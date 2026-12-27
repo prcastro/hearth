@@ -1,0 +1,228 @@
+namespace hearth
+
+priv fn sample_message(id: u64, author: u64, at: u64, body: str) -> wire.Message {
+    wire.Message {
+        id: wire.Id { raw: id }
+        channel: wire.Id { raw: 10 }
+        seq: id
+        author: wire.Id { raw: author }
+        sent_at_ms: at
+        body: body.clone()
+        info: .None
+    }
+}
+
+test "the parse cache keeps a document until the message version changes" {
+    let cache = Cache.new()
+    let message = sample_message(1, 2, 1_000, "**bold** and `code`")
+    assert cache.ensure(1, message)
+    assert cache.len() == 1
+    assert cache.get(1) is .Some(_)
+    assert !cache.ensure(1, message)
+    assert cache.len() == 1
+    let edited = sample_message(1, 2, 1_000, "**bold** and `code` now")
+    edited.edited_at_ms = 5_000
+    assert cache.ensure(1, edited)
+    let .Some(parsed) = cache.get(1) else { assert false; return }
+    assert parsed.version == message_version(edited)
+    assert rich.plain(parsed.doc, 100) == "bold and code now"
+    cache.forget(1)
+    assert cache.len() == 0
+    assert cache.get(1) is .None
+}
+
+test "the parse cache stays bounded and still serves the newest message" {
+    let cache = Cache.new()
+    for i in 0..(MAX_CACHE + 20) {
+        assert cache.ensure(i + 1, sample_message(i + 1, 1, 1_000, "message ${i}"))
+    }
+    assert cache.len() <= MAX_CACHE
+    assert cache.get(MAX_CACHE + 20) is .Some(_)
+    cache.clear()
+    assert cache.len() == 0
+}
+
+test "code blocks are highlighted once and kept in document order" {
+    let cache = Cache.new()
+    let message = sample_message(1, 1, 1_000, "```blood\npub fn main() -> u8 { 0 }\n```\n> ```\n> x = 1\n> ```")
+    assert cache.ensure(1, message)
+    let .Some(parsed) = cache.get(1) else { assert false; return }
+    assert parsed.code.len() == 2
+    assert parsed.code[0].language == "blood"
+    assert parsed.code[0].lines.len() == 1
+    assert parsed.code[1].text == "x = 1\n"
+    assert parsed.code[1].lines.len() == 1
+}
+
+test "plain text copy keeps words without markdown and caps the length" {
+    assert plain_text("**bold** [link](https://example.com) `code`") == "bold link code"
+    assert plain_text("") == ""
+    let long = "word ".repeat(20_000)
+    assert plain_text(long).len() <= MAX_COPY_BYTES
+}
+
+test "host_of extracts the authority and ignores credentials and paths" {
+    assert host_of("https://example.com/a/b?q=1") == "example.com"
+    assert host_of("http://user:pass@chat.example.org:8080/x") == "chat.example.org:8080"
+    assert host_of("https://example.com") == "example.com"
+    assert host_of("ftp://example.com") == ""
+    assert host_of("https://") == ""
+    assert host_of("javascript:alert(1)") == ""
+}
+
+test "dates and times format in UTC with Today and Yesterday" {
+    let now = 1_800_000_000_000
+    assert time_label(0) == "00:00"
+    assert time_label(3_661_000) == "01:01"
+    assert time_label(86_399_999) == "23:59"
+    assert day_label(day_index(now), now) == "Today"
+    assert day_label(day_index(now) - 1, now) == "Yesterday"
+    assert day_label(day_index(now) - 2, now) == "Wed, 13 Jan 2027"
+    assert day_index(now) == 20_833
+}
+
+test "messages group only for one author within five minutes on the same day" {
+    let first = sample_message(1, 2, 1_800_000_000_000, "one")
+    let same = sample_message(2, 2, 1_800_000_000_000 + GROUP_WINDOW_MS, "two")
+    let late = sample_message(3, 2, 1_800_000_000_000 + GROUP_WINDOW_MS + 1, "three")
+    let other = sample_message(4, 3, 1_800_000_000_000 + 1_000, "four")
+    let boundary = 20_000 * 86_400_000
+    let midnight = sample_message(5, 2, boundary - 1_000, "before")
+    assert is_continuation(first, same)
+    assert !is_continuation(first, late)
+    assert !is_continuation(first, other)
+    assert !is_continuation(midnight, sample_message(6, 2, boundary + 500, "after"))
+    assert !is_continuation(first, sample_message(7, 2, 1_000, "older"))
+    let deleted = sample_message(8, 2, 1_800_000_001_000, "")
+    deleted.deleted = true
+    assert !is_continuation(first, deleted)
+}
+
+test "first unread finds the first message after the mark only while unread" {
+    let state = model.State.new()
+    let key = model.ThreadKey { channel: wire.Id { raw: 10 }, thread: wire.NONE }
+    let timeline = model.Timeline.new()
+    timeline.messages.push(sample_message(1, 2, 1_000, "one"))
+    timeline.messages.push(sample_message(2, 2, 2_000, "two"))
+    timeline.messages.push(sample_message(3, 2, 3_000, "three"))
+    state.timelines.insert(key, timeline)
+    assert first_unread_seq(state, key) is .None
+    state.read_marks.insert(key, wire.ReadMark { channel: key.channel, seq: 1, latest: 3 })
+    assert first_unread_seq(state, key) == .Some(2)
+    state.read_marks.insert(key, wire.ReadMark { channel: key.channel, seq: 3, latest: 3 })
+    assert first_unread_seq(state, key) is .None
+}
+
+test "wrapping keeps every word, never exceeds the width, and breaks hard lines" {
+    let runs = [
+        rich.Run { text: "The quick ", bold: true }
+        rich.Run { text: "brown fox jumps over the lazy dog" }
+    ]
+    let lines = wrap_runs(runs, 120.0, theme.TEXT_SIZE_BODY)
+    assert lines.len() >= 2
+    let joined = ""
+    for line in lines {
+        if !joined.is_empty() { joined.push(" ") }
+        let width = 0.0
+        for run in line {
+            joined.push(run.text)
+            width += text_width(run.text, theme.TEXT_SIZE_BODY, run.code, run.bold)
+        }
+        assert width <= 120.0
+    }
+    assert joined.replace("  ", " ") == "The quick brown fox jumps over the lazy dog"
+    let hard = [rich.Run { text: "one\n\ntwo" }]
+    let split = wrap_runs(hard, 400.0, theme.TEXT_SIZE_BODY)
+    assert split.len() == 3
+    assert split[1].len() == 0
+}
+
+test "wrapping merges adjacent runs with the same style and splits an overlong word" {
+    let runs = [
+        rich.Run { text: "ab", bold: true }
+        rich.Run { text: "cd", bold: true }
+        rich.Run { text: " supercalifragilistic" }
+    ]
+    let lines = wrap_runs(runs, 60.0, theme.TEXT_SIZE_BODY)
+    assert lines.len() >= 2
+    assert lines[0][0].text == "abcd"
+    assert lines[0][0].bold
+    let text = ""
+    for line in lines {
+        for run in line { text.push(run.text) }
+    }
+    assert text.replace(" ", "") == "abcdsupercalifragilistic"
+}
+
+test "row height grows with width change, blocks, reactions and thread bars" {
+    let cache = Cache.new()
+    let message = sample_message(1, 2, 1_000, "word ".repeat(60))
+    assert cache.ensure(1, message)
+    let .Some(parsed) = cache.get(1) else { assert false; return }
+    let narrow = row_height(message, parsed, RowMeta {
+        width: 360, show_day: false, show_new: false, continuation: false, failed: false, sending: false
+    })
+    let wide = row_height(message, parsed, RowMeta {
+        width: 900, show_day: false, show_new: false, continuation: false, failed: false, sending: false
+    })
+    assert narrow > wide
+    let with_day = row_height(message, parsed, RowMeta {
+        width: 900, show_day: true, show_new: true, continuation: false, failed: false, sending: false
+    })
+    assert with_day > wide + 50
+    message.reactions.push(wire.Reaction { emoji: "👍", users: [wire.Id { raw: 1 }] })
+    let with_reaction = row_height(message, parsed, RowMeta {
+        width: 900, show_day: false, show_new: false, continuation: false, failed: false, sending: false
+    })
+    assert with_reaction > wide
+    message.info = .Some(wire.ThreadInfo { replies: 3, last_seq: 4, last_at_ms: 2_000, recent: [] })
+    let with_thread = row_height(message, parsed, RowMeta {
+        width: 900, show_day: false, show_new: false, continuation: false, failed: false, sending: false
+    })
+    assert with_thread > with_reaction
+}
+
+test "a code block height follows wrapped lines and a table height follows rows" {
+    let short = code_block_height("one\ntwo", 600.0)
+    let long = code_block_height("one\ntwo\nthree\nfour", 600.0)
+    assert long == short + 2.0 * CODE_LINE
+    let narrow = code_block_height("x".repeat(200), 120.0)
+    assert narrow > short
+    let cells: Vec<rich.Run> = [rich.Run { text: "a" }]
+    let row: Vec<Vec<rich.Run>> = [cells.clone(), cells.clone()]
+    let alignments: Vec<rich.Align> = [rich.Align.Left, rich.Align.Right]
+    let rows_one: Vec<Vec<Vec<rich.Run>>> = [row.clone()]
+    let rows_two: Vec<Vec<Vec<rich.Run>>> = [row.clone(), row.clone()]
+    let one = table_block_height(alignments.clone(), rows_one, 600.0)
+    let two = table_block_height(alignments.clone(), rows_two, 600.0)
+    assert two > one
+}
+
+test "property: wrapping preserves every visible character and stays within the width" {
+    verify.property(.{
+        seed: 31u64
+        trials: 120u64
+        shrink_replays: 32u64
+        name: "message_text_wrap_law"
+    }) { mut tape =>
+        let max = 60.0 + tape.uint_span(0, 220).to_f32()
+        let word_count = 1 + tape.pick(12)
+        let text = ""
+        for i in 0..word_count {
+            if i > 0 { text.push(" ") }
+            text.push(tape.ascii(2 + tape.pick(10)))
+        }
+        let runs = [rich.Run { text: text.clone() }]
+        let lines = wrap_runs(runs, max, theme.TEXT_SIZE_BODY)
+        let rebuilt = ""
+        for line in lines {
+            let line_width = 0.0
+            for run in line {
+                rebuilt.push(run.text)
+                line_width += text_width(run.text, theme.TEXT_SIZE_BODY, run.code, run.bold)
+            }
+            if line_width > max + 0.01 { return false }
+        }
+        rebuilt.replace(" ", "") == text.replace(" ", "")
+    }
+}
