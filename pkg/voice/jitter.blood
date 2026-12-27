@@ -44,6 +44,8 @@ pub struct Jitter {
     slot_payload: [u8; 8192]
     has_stream: bool
     started: bool
+    idle: bool
+    spurt_base: u64
     next_seq: u64
     max_ext: u64
     max_ts: u32
@@ -55,7 +57,6 @@ pub struct Jitter {
     jitter: u64
     ts_step: u32
     missing_run: u64
-    held_wait: bool
     current_payload: [u8; 256]
     current_len: u64
 }
@@ -69,6 +70,8 @@ pub fn Jitter.new() -> Jitter {
         slot_payload: [0u8; 8192]
         has_stream: false
         started: false
+        idle: false
+        spurt_base: 0
         next_seq: 0
         max_ext: 0
         max_ts: 0
@@ -80,18 +83,17 @@ pub fn Jitter.new() -> Jitter {
         jitter: 0
         ts_step: 0
         missing_run: 0
-        held_wait: false
         current_payload: [0u8; 256]
         current_len: 0
     }
 }
 
-pub fn Jitter.depth_ms(b: Jitter) -> u64 { b.depth }
+pub fn Jitter.depth_ms(jitter: Jitter) -> u64 { jitter.depth }
 
-pub fn Jitter.payload_into(b: Jitter, mut out: [u8]) -> u64 {
-    let take = if b.current_len < out.len() { b.current_len } else { out.len() }
+pub fn Jitter.payload_into(jitter: Jitter, mut out: [u8]) -> u64 {
+    let take = if jitter.current_len < out.len() { jitter.current_len } else { out.len() }
     for i in 0..take {
-        out[i] = b.current_payload[i]
+        out[i] = jitter.current_payload[i]
     }
     take
 }
@@ -106,159 +108,191 @@ priv fn desired_depth(jitter: u64) -> u64 {
     if d > MAX_DEPTH_MS { MAX_DEPTH_MS } else { d }
 }
 
-priv fn clear_slots(mut b: Jitter) {
+priv fn clear_slots(mut jitter: Jitter) {
     for i in 0..SLOT_COUNT {
-        b.slot_used[i] = false
+        jitter.slot_used[i] = false
     }
 }
 
-priv fn store_packet(mut b: Jitter, ext: u64, timestamp: u32, payload: [u8]) {
+priv fn store_packet(mut jitter: Jitter, ext: u64, timestamp: u32, payload: [u8]) {
     let idx = ext & (SLOT_COUNT - 1)
     let base = idx * MAX_PAYLOAD_BYTES
-    b.slot_used[idx] = true
-    b.slot_ext[idx] = ext
-    b.slot_timestamp[idx] = timestamp
-    b.slot_len[idx] = payload.len().to_u16()
+    jitter.slot_used[idx] = true
+    jitter.slot_ext[idx] = ext
+    jitter.slot_timestamp[idx] = timestamp
+    jitter.slot_len[idx] = payload.len().to_u16()
     for i in 0..payload.len() {
-        b.slot_payload[base + i] = payload[i]
+        jitter.slot_payload[base + i] = payload[i]
     }
 }
 
-priv fn begin_spurt(mut b: Jitter, sequence: u16, timestamp: u32, payload: [u8], now_ms: u64) {
-    clear_slots(mut b)
-    let ext = sequence.to_u64()
-    b.has_stream = true
-    b.started = false
-    b.next_seq = ext
-    b.max_ext = ext
-    b.max_ts = timestamp
-    b.first_arrival_ms = now_ms
-    b.last_arrival_ms = now_ms
-    b.last_receive_ms = now_ms
-    b.play_start_ms = now_ms.saturating_add(b.depth)
-    b.ts_step = 0
-    b.missing_run = 0
-    b.held_wait = false
-    b.current_len = 0
-    store_packet(mut b, ext, timestamp, payload)
+priv fn begin_spurt(mut jitter: Jitter, sequence: u16, timestamp: u32, payload: [u8], now_ms: u64) {
+    clear_slots(mut jitter)
+    let ext = 0x1_0000 + sequence.to_u64()
+    jitter.has_stream = true
+    jitter.started = false
+    jitter.idle = false
+    jitter.spurt_base = ext
+    jitter.next_seq = ext
+    jitter.max_ext = ext
+    jitter.max_ts = timestamp
+    jitter.first_arrival_ms = now_ms
+    jitter.last_arrival_ms = now_ms
+    jitter.last_receive_ms = now_ms
+    jitter.play_start_ms = now_ms.saturating_add(jitter.depth)
+    jitter.ts_step = 0
+    jitter.missing_run = 0
+    jitter.current_len = 0
+    store_packet(mut jitter, ext, timestamp, payload)
 }
 
-priv fn timestamp_jumped(b: Jitter, timestamp: u32, delta: i64) -> bool {
-    if delta <= 0 || b.ts_step == 0 { return false }
-    let expected = b.ts_step.wrapping_mul(delta.to_u32())
-    let actual = timestamp.wrapping_sub(b.max_ts)
+priv fn timestamp_jumped(jitter: Jitter, timestamp: u32, delta: i64) -> bool {
+    if jitter.ts_step == 0 { return false }
+    let expected = jitter.ts_step.wrapping_mul(delta.to_u32())
+    let actual = timestamp.wrapping_sub(jitter.max_ts)
     let diff_wrapped = actual.wrapping_sub(expected).to_i32()
     let diff_abs: i64 = if diff_wrapped < 0 { -(diff_wrapped.to_i64()) } else { diff_wrapped.to_i64() }
-    diff_abs > expected.to_i64() * 4
+    diff_abs > jitter.ts_step.to_i64() * 4
 }
 
-pub fn Jitter.push(mut b: Jitter, sequence: u16, timestamp: u32, payload: [u8], now_ms: u64) -> Pushed {
+priv fn arrival_reset(jitter: Jitter, timestamp: u32, delta: i64, arrival_gap: u64) -> bool {
+    arrival_gap >= TALK_SPURT_GAP_MS || delta > RESET_GAP_FRAMES || timestamp_jumped(jitter, timestamp, delta)
+}
+
+priv fn can_accept_older_before_start(jitter: Jitter, candidate: u64) -> bool {
+    !jitter.started && candidate >= jitter.spurt_base.saturating_sub(2)
+}
+
+priv fn update_arrival(mut jitter: Jitter, candidate: u64, timestamp: u32, now_ms: u64) {
+    let step_delta = candidate - jitter.max_ext
+    if jitter.ts_step == 0 && step_delta == 1 {
+        let actual = timestamp.wrapping_sub(jitter.max_ts)
+        if actual != 0 { jitter.ts_step = actual }
+    }
+    let expected_ms = jitter.last_arrival_ms.saturating_add(FRAME_MS.saturating_mul(step_delta))
+    let deviation = if now_ms >= expected_ms { now_ms - expected_ms } else { expected_ms - now_ms }
+    let capped = if deviation > 1000 { 1000 } else { deviation }
+    jitter.jitter = (jitter.jitter * 3 + capped) / 4
+    let desired = desired_depth(jitter.jitter)
+    if desired > jitter.depth {
+        jitter.depth = jitter.depth + (desired - jitter.depth + 1) / 2
+        if jitter.depth > MAX_DEPTH_MS { jitter.depth = MAX_DEPTH_MS }
+    } else if desired < jitter.depth {
+        jitter.depth -= 1
+        if jitter.depth < MIN_DEPTH_MS { jitter.depth = MIN_DEPTH_MS }
+    }
+    jitter.last_arrival_ms = now_ms
+    jitter.max_ext = candidate
+    jitter.max_ts = timestamp
+    if !jitter.started {
+        jitter.play_start_ms = jitter.first_arrival_ms.saturating_add(jitter.depth)
+    }
+}
+
+pub fn Jitter.push(mut jitter: Jitter, sequence: u16, timestamp: u32, payload: [u8], now_ms: u64) -> Pushed {
     if payload.is_empty() { return .Empty }
     if payload.len() > MAX_PAYLOAD_BYTES { return .TooLarge }
-    if !b.has_stream {
-        begin_spurt(mut b, sequence, timestamp, payload, now_ms)
+    if !jitter.has_stream {
+        begin_spurt(mut jitter, sequence, timestamp, payload, now_ms)
         return .Stored
     }
-    let ref16 = (b.max_ext & 0xFFFF).to_u16()
+    if jitter.idle {
+        begin_spurt(mut jitter, sequence, timestamp, payload, now_ms)
+        return .Reset
+    }
+    let ref16 = (jitter.max_ext & 0xFFFF).to_u16()
     let delta = unwrap_delta(sequence, ref16)
-    let arrival_gap = now_ms.saturating_sub(b.last_receive_ms)
-    let reset = arrival_gap >= TALK_SPURT_GAP_MS || delta > RESET_GAP_FRAMES || timestamp_jumped(b, timestamp, delta)
-    let candidate_i: i64 = b.max_ext.to_i64() + delta
-    if reset {
-        begin_spurt(mut b, sequence, timestamp, payload, now_ms)
+    let arrival_gap = now_ms.saturating_sub(jitter.last_receive_ms)
+    let candidate_i: i64 = jitter.max_ext.to_i64() + delta
+    if arrival_reset(jitter, timestamp, delta, arrival_gap) {
+        begin_spurt(mut jitter, sequence, timestamp, payload, now_ms)
         return .Reset
     }
     if candidate_i < 0 { return .Late }
     let candidate = candidate_i.to_u64()
-    if candidate < b.next_seq { return .Late }
-    if candidate >= b.next_seq + SLOT_COUNT { return .Full }
-    let idx = candidate & (SLOT_COUNT - 1)
-    if b.slot_used[idx] && b.slot_ext[idx] == candidate { return .Duplicate }
-    if candidate > b.max_ext {
-        let step_delta = candidate - b.max_ext
-        if b.ts_step == 0 && step_delta == 1 {
-            let actual = timestamp.wrapping_sub(b.max_ts)
-            if actual != 0 { b.ts_step = actual }
-        }
-        let expected_ms = b.last_arrival_ms.saturating_add(FRAME_MS.saturating_mul(step_delta))
-        let deviation = if now_ms >= expected_ms { now_ms - expected_ms } else { expected_ms - now_ms }
-        let capped = if deviation > 1000 { 1000 } else { deviation }
-        b.jitter = (b.jitter * 3 + capped) / 4
-        let desired = desired_depth(b.jitter)
-        if desired > b.depth {
-            b.depth = b.depth + (desired - b.depth + 1) / 2
-            if b.depth > MAX_DEPTH_MS { b.depth = MAX_DEPTH_MS }
-        } else if desired < b.depth {
-            b.depth -= 1
-            if b.depth < MIN_DEPTH_MS { b.depth = MIN_DEPTH_MS }
-        }
-        b.last_arrival_ms = now_ms
-        b.max_ext = candidate
-        b.max_ts = timestamp
-        if !b.started {
-            b.play_start_ms = b.first_arrival_ms.saturating_add(b.depth)
+    if candidate < jitter.next_seq {
+        if can_accept_older_before_start(jitter, candidate) {
+            jitter.next_seq = candidate
+        } else {
+            return .Late
         }
     }
-    b.last_receive_ms = now_ms
-    store_packet(mut b, candidate, timestamp, payload)
+    if candidate >= jitter.next_seq + SLOT_COUNT { return .Full }
+    let idx = candidate & (SLOT_COUNT - 1)
+    if jitter.slot_used[idx] && jitter.slot_ext[idx] == candidate { return .Duplicate }
+    if candidate > jitter.max_ext {
+        update_arrival(mut jitter, candidate, timestamp, now_ms)
+    }
+    jitter.last_receive_ms = now_ms
+    store_packet(mut jitter, candidate, timestamp, payload)
     .Stored
 }
 
-priv fn pending_count(b: Jitter) -> u64 {
+priv fn pending_count(jitter: Jitter) -> u64 {
     let count: u64 = 0
     for i in 0..SLOT_COUNT {
-        if b.slot_used[i] && b.slot_ext[i] >= b.next_seq { count += 1 }
+        if jitter.slot_used[i] && jitter.slot_ext[i] >= jitter.next_seq { count += 1 }
     }
     count
 }
 
-pub fn Jitter.pop(mut b: Jitter, now_ms: u64) -> Playout {
-    if !b.has_stream { return .Silence }
-    if !b.started {
-        if now_ms < b.play_start_ms { return .Silence }
-        b.started = true
+priv fn drop_excess(mut jitter: Jitter) {
+    let target_frames = jitter.depth / FRAME_MS
+    if pending_count(jitter) <= target_frames + 1 { return }
+    let idx = jitter.next_seq & (SLOT_COUNT - 1)
+    if jitter.slot_used[idx] && jitter.slot_ext[idx] == jitter.next_seq {
+        jitter.slot_used[idx] = false
     }
-    let target_frames = b.depth / FRAME_MS
-    if pending_count(b) > target_frames + 1 {
-        let idx = b.next_seq & (SLOT_COUNT - 1)
-        if b.slot_used[idx] && b.slot_ext[idx] == b.next_seq {
-            b.slot_used[idx] = false
+    jitter.next_seq += 1
+}
+
+priv fn play_packet(mut jitter: Jitter, idx: u64) -> Playout {
+    let timestamp = jitter.slot_timestamp[idx]
+    let len = jitter.slot_len[idx].to_u64()
+    let base = idx * MAX_PAYLOAD_BYTES
+    jitter.current_len = len
+    for i in 0..len {
+        jitter.current_payload[i] = jitter.slot_payload[base + i]
+    }
+    jitter.slot_used[idx] = false
+    let sequence = (jitter.next_seq & 0xFFFF).to_u16()
+    jitter.next_seq += 1
+    jitter.missing_run = 0
+    .Play { sequence, timestamp, len }
+}
+
+priv fn conceal_missing(mut jitter: Jitter, has_later: bool) -> Playout {
+    if has_later {
+        if jitter.missing_run >= MAX_CONCEAL_FRAMES {
+            jitter.next_seq += 1
+            return .Silence
         }
-        b.next_seq += 1
-        b.held_wait = false
-    }
-    let idx = b.next_seq & (SLOT_COUNT - 1)
-    let hit = b.slot_used[idx] && b.slot_ext[idx] == b.next_seq
-    if hit {
-        let timestamp = b.slot_timestamp[idx]
-        let len = b.slot_len[idx].to_u64()
-        let base = idx * MAX_PAYLOAD_BYTES
-        b.current_len = len
-        for i in 0..len {
-            b.current_payload[i] = b.slot_payload[base + i]
-        }
-        b.slot_used[idx] = false
-        let sequence = (b.next_seq & 0xFFFF).to_u16()
-        b.next_seq += 1
-        b.missing_run = 0
-        b.held_wait = false
-        return .Play { sequence, timestamp, len }
-    }
-    b.current_len = 0
-    if b.missing_run >= MAX_CONCEAL_FRAMES {
-        b.next_seq += 1
-        b.held_wait = false
-        return .Silence
-    }
-    b.missing_run += 1
-    let has_later = b.max_ext > b.next_seq
-    if !has_later && !b.held_wait {
-        b.held_wait = true
+        jitter.missing_run += 1
+        jitter.next_seq += 1
         return .Conceal
     }
-    b.held_wait = false
-    b.next_seq += 1
+    if jitter.missing_run >= MAX_CONCEAL_FRAMES {
+        jitter.idle = true
+        return .Silence
+    }
+    jitter.missing_run += 1
     .Conceal
+}
+
+pub fn Jitter.pop(mut jitter: Jitter, now_ms: u64) -> Playout {
+    if !jitter.has_stream || jitter.idle { return .Silence }
+    if !jitter.started {
+        if now_ms < jitter.play_start_ms { return .Silence }
+        jitter.started = true
+    }
+    drop_excess(mut jitter)
+    let idx = jitter.next_seq & (SLOT_COUNT - 1)
+    if jitter.slot_used[idx] && jitter.slot_ext[idx] == jitter.next_seq {
+        return play_packet(mut jitter, idx)
+    }
+    jitter.current_len = 0
+    let has_later = jitter.max_ext > jitter.next_seq
+    conceal_missing(mut jitter, has_later)
 }
 
 pub struct Concealer {
@@ -281,46 +315,46 @@ pub fn Concealer.new() -> Concealer {
     }
 }
 
-pub fn Concealer.reset(mut c: Concealer) {
-    c.filled = 0
-    c.pitch = 0
-    c.pitch_ready = false
-    c.fade_pos = 0
-    c.phase = 0
+pub fn Concealer.reset(mut concealer: Concealer) {
+    concealer.filled = 0
+    concealer.pitch = 0
+    concealer.pitch_ready = false
+    concealer.fade_pos = 0
+    concealer.phase = 0
     for i in 0..HISTORY_SAMPLES {
-        c.history[i] = 0
+        concealer.history[i] = 0
     }
 }
 
-pub fn Concealer.observe(mut c: Concealer, frame: [i16]) {
+pub fn Concealer.observe(mut concealer: Concealer, frame: [i16]) {
     let total = frame.len()
     if total == 0 { return }
     let take = if total > FRAME_SAMPLES { FRAME_SAMPLES } else { total }
     let skip = total - take
     let keep = HISTORY_SAMPLES - take
     for i in 0..keep {
-        c.history[i] = c.history[i + take]
+        concealer.history[i] = concealer.history[i + take]
     }
     for i in 0..take {
-        c.history[keep + i] = frame[skip + i]
+        concealer.history[keep + i] = frame[skip + i]
     }
-    let filled = c.filled + take
-    c.filled = if filled > HISTORY_SAMPLES { HISTORY_SAMPLES } else { filled }
-    c.pitch = 0
-    c.pitch_ready = false
-    c.fade_pos = 0
-    c.phase = 0
+    let filled = concealer.filled + take
+    concealer.filled = if filled > HISTORY_SAMPLES { HISTORY_SAMPLES } else { filled }
+    concealer.pitch = 0
+    concealer.pitch_ready = false
+    concealer.fade_pos = 0
+    concealer.phase = 0
 }
 
-priv fn estimate_pitch(c: Concealer) -> u64 {
-    if c.filled < PITCH_WINDOW + PITCH_MIN { return 0 }
-    let room = c.filled - PITCH_WINDOW
+priv fn estimate_pitch(concealer: Concealer) -> u64 {
+    if concealer.filled < PITCH_WINDOW + PITCH_MIN { return 0 }
+    let room = concealer.filled - PITCH_WINDOW
     let max_lag = if room < PITCH_MAX { room } else { PITCH_MAX }
     if max_lag < PITCH_MIN { return 0 }
     let recent = HISTORY_SAMPLES - PITCH_WINDOW
     let energy1: i64 = 0
     for i in 0..PITCH_WINDOW {
-        let s = c.history[recent + i].to_i64()
+        let s = concealer.history[recent + i].to_i64()
         energy1 += s * s
     }
     if energy1 == 0 { return 0 }
@@ -330,10 +364,10 @@ priv fn estimate_pitch(c: Concealer) -> u64 {
         let corr: i64 = 0
         let energy2: i64 = 0
         for i in 0..PITCH_WINDOW {
-            let a = c.history[recent + i].to_i64()
-            let b = c.history[recent + i - lag].to_i64()
-            corr += a * b
-            energy2 += b * b
+            let a = concealer.history[recent + i].to_i64()
+            let jitter = concealer.history[recent + i - lag].to_i64()
+            corr += a * jitter
+            energy2 += jitter * jitter
         }
         if energy2 > 0 && corr > 0 {
             let denom = std.f64.sqrt(energy1.to_f64() * energy2.to_f64())
@@ -350,32 +384,32 @@ priv fn estimate_pitch(c: Concealer) -> u64 {
     best_lag
 }
 
-pub fn Concealer.conceal(mut c: Concealer, mut out: [i16]) -> bool {
+pub fn Concealer.conceal(mut concealer: Concealer, mut out: [i16]) -> bool {
     let n = out.len()
     for i in 0..n {
         out[i] = 0
     }
-    if n == 0 || c.filled == 0 { return false }
-    if !c.pitch_ready {
-        c.pitch = estimate_pitch(c)
-        c.pitch_ready = true
-        c.fade_pos = 0
-        c.phase = 0
+    if n == 0 || concealer.filled == 0 { return false }
+    if !concealer.pitch_ready {
+        concealer.pitch = estimate_pitch(concealer)
+        concealer.pitch_ready = true
+        concealer.fade_pos = 0
+        concealer.phase = 0
     }
-    if c.pitch == 0 || c.fade_pos >= FADE_SAMPLES { return false }
-    let base = HISTORY_SAMPLES - c.pitch
+    if concealer.pitch == 0 || concealer.fade_pos >= FADE_SAMPLES { return false }
+    let base = HISTORY_SAMPLES - concealer.pitch
     let wrote = false
     for i in 0..n {
-        if c.fade_pos >= FADE_SAMPLES {
+        if concealer.fade_pos >= FADE_SAMPLES {
             out[i] = 0
         } else {
-            let idx = base + (c.phase % c.pitch)
-            let value = c.history[idx].to_i64()
-            let gain = (FADE_SAMPLES - c.fade_pos).to_i64()
+            let idx = base + (concealer.phase % concealer.pitch)
+            let value = concealer.history[idx].to_i64()
+            let gain = (FADE_SAMPLES - concealer.fade_pos).to_i64()
             out[i] = ((value * gain) / FADE_SAMPLES.to_i64()).to_i16()
-            c.phase += 1
-            if c.phase >= c.pitch { c.phase = 0 }
-            c.fade_pos += 1
+            concealer.phase += 1
+            if concealer.phase >= concealer.pitch { concealer.phase = 0 }
+            concealer.fade_pos += 1
             wrote = true
         }
     }
