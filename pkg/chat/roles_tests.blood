@@ -1,0 +1,335 @@
+namespace chat
+
+priv fn team(mut world: World) -> (Peer, Peer, Peer, wire.Community) needs { Ports } fails { Problem } {
+    let ann = world.person("ann")?
+    let ben = world.person("ben")?
+    let cat = world.person("cat")?
+    let community = world.community([ann.clone(), ben.clone(), cat.clone()])?
+    (ann, ben, cat, community)
+}
+
+priv fn make_role(mut world: World, owner: Peer, community: wire.Id, name: str, allow: u64, rank: u32) -> wire.Id needs { Ports } fails { Problem } {
+    let role = world.made(owner, .CreateRole { community, name: name.clone(), allow: wire.Id { raw: allow } })?
+    let _ = world.answer(owner, .UpdateRole { role, name: name.clone(), allow: wire.Id { raw: allow }, rank, color: 0 })?
+    role
+}
+
+priv fn add_overwrite(mut world: World, community_id: wire.Id, channel_id: wire.Id, overwrite: wire.Overwrite) needs { Ports } fails { Problem } {
+    let .Some(found) = world.engine.communities.get_cloned(community_id) else { fail Problem.Broken { reason: "community missing" } }
+    let channels: Vec<wire.Channel> = Vec.with_capacity(found.channels.len())
+    for channel in found.channels {
+        if channel.id == channel_id {
+            let overwrites: Vec<wire.Overwrite> = Vec.with_capacity(channel.overwrites.len() + 1)
+            for old in channel.overwrites { overwrites.push(old) }
+            overwrites.push(overwrite)
+            let updated = wire.Channel { overwrites, ..channel.clone() }
+            store.Spaces.put_channel(updated) catch { e => fail broken(e) }
+            channels.push(updated)
+        } else {
+            channels.push(channel.clone())
+        }
+    }
+    let updated = wire.Community { channels, ..found.clone() }
+    world.engine.index_community(updated)
+}
+
+priv fn add_voice_channel(mut world: World, community_id: wire.Id) -> wire.Channel needs { Ports } fails { Problem } {
+    let channel = wire.Channel { id: world.engine.new_id(), community: community_id, kind: .Voice, name: "voice" }
+    store.Spaces.put_channel(channel) catch { e => fail broken(e) }
+    let .Some(found) = world.engine.communities.get_cloned(community_id) else { fail Problem.Broken { reason: "community missing" } }
+    let updated = found.clone()
+    updated.channels.push(channel.clone())
+    world.engine.index_community(updated)
+    channel
+}
+
+priv fn seat(mut world: World, peer: Peer, channel: wire.Channel, source: u32) {
+    let member = wire.VoiceMember { channel: channel.id, user: peer.user, source }
+    world.engine.speakers.insert(source, Speaker { conn: peer.conn, member })
+}
+
+priv fn reload() -> Engine needs { Ports } fails { Problem } {
+    Engine.load(Settings { server: "Test" }, wire.NONE, START_MS) catch { e => fail broken(e) }
+}
+
+priv fn quiet(mut world: World, peers: Vec<Peer>) {
+    for peer in peers { let _ = world.take(peer.conn) }
+}
+
+priv fn member_of(community: wire.Community, user: wire.Id) -> Option<wire.Member> {
+    for member in community.members {
+        if member.user == user { return .Some(member.clone()) }
+    }
+    .None
+}
+
+test "roles are created, updated and deleted with events and persistence" {
+    provide { Memory } {
+        let world = World.new()?
+        let (ann, ben, cat, community) = team(mut world)?
+        let channel_id = community.channels[0].id
+        quiet(mut world, [ann.clone(), ben.clone(), cat.clone()])
+        let created = world.made(ann, .CreateRole { community: community.id, name: " Moderator ", allow: wire.Id { raw: access.VIEW | access.SEND | access.MANAGE_ROLES }, color: 7 })? 
+        let created_events = world.events(ben.conn)
+        assert created_events.len() == 1
+        match created_events[0] {
+            .RoleSet { role } => {
+                assert role.id == created
+                assert role.community == community.id
+                assert role.name == "Moderator"
+                assert role.rank == 0
+                assert role.allow.raw == (access.VIEW | access.SEND | access.MANAGE_ROLES)
+                assert role.color == 7
+            }
+            _ => assert false,
+        }
+        assert world.events(cat.conn).len() == 1
+        let _ = world.take(ben.conn)
+        let _ = world.answer(ann, .UpdateRole { role: created, name: "Senior", allow: wire.Id { raw: access.VIEW | access.KICK }, rank: 6, color: 42 })? 
+        match world.events(ben.conn)[0] {
+            .RoleSet { role } => {
+                assert role.name == "Senior"
+                assert role.rank == 6
+                assert role.allow.raw == (access.VIEW | access.KICK)
+                assert role.color == 42
+            }
+            _ => assert false,
+        }
+        add_overwrite(mut world, community.id, channel_id, wire.Overwrite { kind: .Role, subject: created, allow: wire.Id { raw: access.VIEW }, deny: wire.NONE })?
+        let _ = world.take(ben.conn)
+        let _ = world.answer(ann, .DeleteRole { role: created })? 
+        assert world.events(ben.conn) == [.RoleRemoved { community: community.id, role: created }]
+        let .Some(current) = world.engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        assert !current.roles.any({ role => role.id == created })
+        assert !(member_of(current, ben.user) ?? wire.Member { community: community.id, user: ben.user }).roles.contains(created)
+        assert !current.channels[0].overwrites.any({ overwrite => overwrite.subject == created })
+        let engine = reload()?
+        let .Some(saved) = engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        assert !saved.roles.any({ role => role.id == created })
+        assert !(member_of(saved, ben.user) ?? wire.Member { community: community.id, user: ben.user }).roles.contains(created)
+        assert !saved.channels[0].overwrites.any({ overwrite => overwrite.subject == created })
+        assert world.refusal(ann, .DeleteRole { role: created })? == .NotFound
+        assert world.refusal(ann, .DeleteRole { role: community.id })? == .Forbidden
+    }
+}
+
+test "role creation checks access, names, permissions and the role limit" {
+    provide { Memory } {
+        let world = World.new()?
+        let (ann, ben, _cat, community) = team(mut world)?
+        let dan = world.person("dan")?
+        let create = wire.Op.CreateRole { community: community.id, name: "helper", allow: wire.Id { raw: access.VIEW } }
+        assert world.refusal(dan, create)? == .NotFound
+        assert world.refusal(ben, create)? == .Forbidden
+        assert world.refusal(ann, .CreateRole { community: community.id, name: "bad\tname", allow: wire.NONE })? == .BadRequest
+        assert world.refusal(ann, .CreateRole { community: community.id, name: "bad", allow: wire.Id { raw: 1 << 40 } })? == .Forbidden
+        let _ = world.take(ben.conn)
+        for index in 0..99u64 {
+            if index > 0 { world.wait(1_000)? }
+            let name = "role"
+            std.text.push_u64(mut name, index)
+            let _ = world.made(ann, .CreateRole { community: community.id, name, allow: wire.NONE, color: index.to_u32() })? 
+            let _ = world.take(ben.conn)
+        }
+        let .Some(full) = world.engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        assert full.roles.len() == 100
+        assert world.refusal(ann, .CreateRole { community: community.id, name: "overflow", allow: wire.NONE })? == .Conflict
+    }
+}
+
+test "role changes and grants respect hierarchy and never expose hidden things" {
+    provide { Memory } {
+        let world = World.new()?
+        let (ann, ben, cat, community) = team(mut world)?
+        let dan = world.person("dan")?
+        let mod_allow = access.VIEW | access.SEND | access.MANAGE_ROLES | access.KICK | access.BAN | access.TIMEOUT
+        let moderator = make_role(mut world, ann, community.id, "moderator", mod_allow, 5)?
+        let _ = world.answer(ann, .GrantRole { user: ben.user, role: moderator })? 
+        quiet(mut world, [ann.clone(), ben.clone(), cat.clone(), dan.clone()])
+        assert world.refusal(ben, .UpdateRole { role: moderator, name: "self", allow: wire.Id { raw: mod_allow }, rank: 5, color: 0 })? == .Forbidden
+        assert world.refusal(ben, .DeleteRole { role: moderator })? == .Forbidden
+        assert world.refusal(ben, .CreateRole { community: community.id, name: "admin", allow: wire.Id { raw: access.ADMIN } })? == .Forbidden
+        let lower = world.made(ben, .CreateRole { community: community.id, name: "lower", allow: wire.Id { raw: access.VIEW } })? 
+        assert world.refusal(ben, .UpdateRole { role: lower, name: "lower", allow: wire.Id { raw: access.VIEW }, rank: 5, color: 0 })? == .Forbidden
+        assert world.refusal(ben, .GrantRole { user: cat.user, role: moderator })? == .Forbidden
+        assert world.refusal(ben, .GrantRole { user: ann.user, role: lower })? == .Forbidden
+        assert world.refusal(cat, .GrantRole { user: cat.user, role: lower })? == .Forbidden
+        assert world.refusal(dan, .UpdateRole { role: lower, name: "lower", allow: wire.Id { raw: access.VIEW }, rank: 0, color: 0 })? == .NotFound
+        assert world.refusal(dan, .DeleteRole { role: lower })? == .NotFound
+        assert world.refusal(dan, .GrantRole { user: cat.user, role: lower })? == .NotFound
+        assert world.refusal(ann, .DeleteRole { role: community.id })? == .Forbidden
+    }
+}
+
+test "granting and revoking a role updates members and survives a reload" {
+    provide { Memory } {
+        let world = World.new()?
+        let (ann, ben, cat, community) = team(mut world)?
+        let role = make_role(mut world, ann, community.id, "crew", access.VIEW | access.SEND, 2)?
+        let dan = world.person("dan")?
+        quiet(mut world, [ann.clone(), ben.clone(), cat.clone(), dan.clone()])
+        let _ = world.answer(ann, .GrantRole { user: ben.user, role })? 
+        let events = world.events(ben.conn)
+        assert events.len() == 1
+        match events[0] {
+            .MemberSet { member, user } => {
+                assert member.community == community.id
+                assert member.user == ben.user
+                assert member.roles == [role]
+                assert user.id == ben.user
+            }
+            _ => assert false,
+        }
+        assert world.events(cat.conn).len() == 1
+        let _ = world.answer(ann, .GrantRole { user: ben.user, role })? 
+        assert world.events(ben.conn).is_empty()
+        let engine = reload()?
+        let .Some(saved) = engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        let .Some(saved_member) = member_of(saved, ben.user) else { fail Problem.Broken { reason: "member missing" } }
+        assert saved_member.roles == [role]
+        let _ = world.answer(ann, .RevokeRole { user: ben.user, role })? 
+        match world.events(ben.conn)[0] {
+            .MemberSet { member, .. } => assert member.roles.is_empty(),
+            _ => assert false,
+        }
+        let _ = world.answer(ann, .RevokeRole { user: ben.user, role })? 
+        assert world.events(ben.conn).is_empty()
+        let engine = reload()?
+        let .Some(saved) = engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        let .Some(saved_member) = member_of(saved, ben.user) else { fail Problem.Broken { reason: "member missing" } }
+        assert saved_member.roles.is_empty()
+        assert world.refusal(cat, .GrantRole { user: cat.user, role })? == .Forbidden
+        assert world.refusal(dan, .GrantRole { user: ben.user, role })? == .NotFound
+        assert world.refusal(ann, .GrantRole { user: ben.user, role: wire.Id { raw: 999_999 } })? == .NotFound
+    }
+}
+
+test "kicking a member removes them from the community and ends their voice" {
+    provide { Memory } {
+        let world = World.new()?
+        let (ann, ben, cat, community) = team(mut world)?
+        let voice = add_voice_channel(mut world, community.id)?
+        seat(mut world, ben, voice, 7)
+        quiet(mut world, [ann.clone(), ben.clone(), cat.clone()])
+        assert world.refusal(cat, .Kick { community: community.id, user: ben.user })? == .Forbidden
+        assert world.refusal(ann, .Kick { community: community.id, user: ann.user })? == .Forbidden
+        let _ = world.answer(ann, .Kick { community: community.id, user: ben.user })? 
+        let cat_events = world.events(cat.conn)
+        assert cat_events.any({ event => event == .VoiceGone { channel: voice.id, user: ben.user } })
+        assert cat_events.any({ event => event == .MemberRemoved { community: community.id, user: ben.user } })
+        assert world.events(ben.conn) == [.CommunityRemoved { community: community.id }]
+        assert world.engine.speakers.is_empty()
+        assert world.work.contains(.CloseMedia { source: 7 })
+        let .Some(current) = world.engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        assert member_of(current, ben.user) is .None
+        let engine = reload()?
+        let .Some(saved) = engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        assert member_of(saved, ben.user) is .None
+        assert member_of(saved, ann.user) is .Some
+        assert world.refusal(ben, .CreateRole { community: community.id, name: "back", allow: wire.NONE })? == .NotFound
+        let banned = store.Spaces.banned(community.id, ben.user) catch { e => fail broken(e) }
+        assert !banned
+        let dan = world.person("dan")?
+        assert world.refusal(ann, .Kick { community: community.id, user: dan.user })? == .NotFound
+    }
+}
+
+test "banning a member records the ban and removes the community" {
+    provide { Memory } {
+        let world = World.new()?
+        let (ann, ben, cat, community) = team(mut world)?
+        let dan = world.person("dan")?
+        quiet(mut world, [ann.clone(), ben.clone(), cat.clone(), dan.clone()])
+        assert world.refusal(cat, .Ban { community: community.id, user: ben.user })? == .Forbidden
+        assert world.refusal(ann, .Ban { community: community.id, user: ann.user })? == .Forbidden
+        assert world.refusal(ann, .Ban { community: community.id, user: dan.user })? == .NotFound
+        let _ = world.answer(ann, .Ban { community: community.id, user: ben.user })? 
+        assert world.events(cat.conn).any({ event => event == .MemberRemoved { community: community.id, user: ben.user } })
+        assert world.events(ben.conn) == [.CommunityRemoved { community: community.id }]
+        assert store.Spaces.banned(community.id, ben.user) catch { e => fail broken(e) }
+        let engine = reload()?
+        let .Some(saved) = engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        assert member_of(saved, ben.user) is .None
+        assert world.refusal(ann, .Ban { community: community.id, user: ben.user })? == .NotFound
+    }
+}
+
+test "timeout masks a member, ends their voice and can be cleared" {
+    provide { Memory } {
+        let world = World.new()?
+        let (ann, ben, cat, community) = team(mut world)?
+        let voice = add_voice_channel(mut world, community.id)?
+        let admin_role = make_role(mut world, ann, community.id, "admin", access.VIEW | access.ADMIN, 10)?
+        let _ = world.answer(ann, .GrantRole { user: cat.user, role: admin_role })? 
+        seat(mut world, ben, voice, 9)
+        quiet(mut world, [ann.clone(), ben.clone(), cat.clone()])
+        assert world.refusal(ben, .Timeout { community: community.id, user: cat.user, until_ms: START_MS + 5_000 })? == .Forbidden
+        assert world.refusal(ann, .Timeout { community: community.id, user: cat.user, until_ms: START_MS + 5_000 })? == .Forbidden
+        assert world.refusal(ann, .Timeout { community: community.id, user: ben.user, until_ms: START_MS + access.MAX_TIMEOUT_MS + 1 })? == .BadRequest
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, until_ms: START_MS + 5_000 })? 
+        assert world.events(ben.conn).any({ event => event == .VoiceGone { channel: voice.id, user: ben.user } })
+        assert world.events(cat.conn).any({ event => event == .MemberSet { member: wire.Member { community: community.id, user: ben.user, roles: [], timeout_until_ms: START_MS + 5_000 }, user: wire.User { id: ben.user, name: "ben", display: "ben", kind: .Person, presence: .Online } } })
+        assert world.engine.speakers.is_empty()
+        assert world.work.contains(.CloseMedia { source: 9 })
+        let engine = reload()?
+        let .Some(saved) = engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        let .Some(member) = member_of(saved, ben.user) else { fail Problem.Broken { reason: "member missing" } }
+        assert member.timeout_until_ms == START_MS + 5_000
+        let channel = saved.channels[0].clone()
+        assert access.effective(saved, .Some(channel.clone()), ben.user, START_MS + 1_000) == access.VIEW
+        quiet(mut world, [ann.clone(), ben.clone(), cat.clone()])
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, until_ms: 0 })? 
+        let cleared = world.events(ben.conn)
+        assert cleared.any({ event => event == .MemberSet { member: wire.Member { community: community.id, user: ben.user, roles: [], timeout_until_ms: 0 }, user: wire.User { id: ben.user, name: "ben", display: "ben", kind: .Person, presence: .Online } } })
+        let engine = reload()?
+        let .Some(saved) = engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        assert access.effective(saved, .Some(channel), ben.user, START_MS + 1_000) == access.DEFAULT_EVERYONE
+    }
+}
+
+test "a bot is an account with scoped login and joins the community" {
+    provide { Memory } {
+        let world = World.new()?
+        let (ann, ben, cat, community) = team(mut world)?
+        let dan = world.person("dan")?
+        let bot_allow = access.VIEW | access.SEND | access.MANAGE_BOTS
+        let manager = make_role(mut world, ann, community.id, "botmanager", bot_allow, 3)?
+        let _ = world.answer(ann, .GrantRole { user: ben.user, role: manager })? 
+        quiet(mut world, [ann.clone(), ben.clone(), cat.clone(), dan.clone()])
+        assert world.refusal(dan, .CreateBot { community: community.id, name: "outsider bot", scopes: wire.NONE })? == .NotFound
+        assert world.refusal(cat, .CreateBot { community: community.id, name: "catbot", scopes: wire.Id { raw: access.VIEW } })? == .Forbidden
+        assert world.refusal(ben, .CreateBot { community: community.id, name: "badbot", scopes: wire.Id { raw: access.VIEW | access.KICK } })? == .Forbidden
+        assert world.refusal(ann, .CreateBot { community: community.id, name: "badbot", scopes: wire.Id { raw: 1 << 40 } })? == .Forbidden
+        let .Bot { user: bot, token } = world.answer(ann, .CreateBot { community: community.id, name: "Helper", scopes: wire.Id { raw: access.VIEW | access.SEND } })? else {
+            fail Problem.Broken { reason: "not a bot answer" }
+        }
+        assert bot.kind == .Bot
+        assert bot.name == "helper"
+        assert token.len() > 20
+        let bot_events = world.events(ben.conn)
+        assert bot_events.any({ event => event == .MemberSet { member: wire.Member { community: community.id, user: bot.id }, user: bot.clone() } })
+        assert world.refusal(ann, .CreateBot { community: community.id, name: "helper", scopes: wire.Id { raw: access.VIEW } })? == .Conflict
+        assert world.refusal(ann, .CreateBot { community: community.id, name: "x", scopes: wire.Id { raw: access.VIEW } })? == .BadRequest
+        let hash = vault.token_hash(token)
+        let login = store.Accounts.login(hash) catch { e => fail broken(e) }
+        let .Some(record) = login else { fail Problem.Broken { reason: "login missing" } }
+        assert record.user == bot.id
+        assert record.scopes == (access.VIEW | access.SEND)
+        assert record.device.is_some()
+        let account = store.Accounts.by_name("helper") catch { e => fail broken(e) }
+        let .Some(stored) = account else { fail Problem.Broken { reason: "account missing" } }
+        assert stored.user.kind == .Bot
+        assert stored.user.id == bot.id
+        let .Bot { user: second, token: second_token } = world.answer(ben, .CreateBot { community: community.id, name: "benchbot", scopes: wire.Id { raw: access.VIEW | access.SEND } })? else {
+            fail Problem.Broken { reason: "not a bot answer" }
+        }
+        assert second.kind == .Bot
+        assert second_token.len() > 20
+        let engine = reload()?
+        let .Some(saved) = engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
+        assert member_of(saved, bot.id) is .Some
+        assert member_of(saved, second.id) is .Some
+        assert engine.people.get_view(bot.id) is .Some
+        assert engine.people.get_view(second.id) is .Some
+    }
+}
