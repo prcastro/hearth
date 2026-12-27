@@ -1,0 +1,830 @@
+namespace chat
+
+priv fn msg_repeated(piece: str, size: u64) -> str {
+    let out: str = ""
+    while out.len() + piece.len() <= size { out.push(piece) }
+    out
+}
+
+priv fn msg_send(mut world: World, peer: Peer, channel: wire.Id, thread: wire.Id, body: str, nonce: str) -> wire.Message
+    needs { Ports }
+    fails { Problem } {
+    let answer = world.answer(peer, .Send { channel, thread, body: body.clone(), nonce: nonce.clone() })?
+    let .Sent { message } = answer else { fail Problem.Broken { reason: "send did not answer with a message" } }
+    message
+}
+
+priv fn msg_history(mut world: World, peer: Peer, channel: wire.Id, thread: wire.Id, limit: u32) -> (Vec<wire.Message>, bool)
+    needs { Ports }
+    fails { Problem } {
+    let answer = world.answer(peer, .History { channel, thread, before: 0, after: 0, limit })?
+    let .Page { messages, more } = answer else { fail Problem.Broken { reason: "history did not answer with a page" } }
+    (messages, more)
+}
+
+priv fn msg_sealed_direct(mut world: World, people: Vec<Peer>, epoch: u64) -> wire.Channel
+    needs { Ports }
+    fails { Problem } {
+    let id = world.engine.new_id()
+    let members: Vec<wire.Id> = []
+    for person in people { members.push(person.user) }
+    let channel = wire.Channel {
+        id,
+        community: wire.NONE,
+        kind: .Direct,
+        name: "dm",
+        privacy: .Sealed,
+        members,
+        last_seq: 0,
+        epoch,
+    }
+    store.Spaces.put_channel(channel) catch { e => fail broken(e) }
+    world.engine.directs.insert(id, channel.clone())
+    channel
+}
+
+priv fn msg_mark_of(marks: Vec<wire.ReadMark>, channel: wire.Id, thread: wire.Id) -> Option<wire.ReadMark> {
+    for mark in marks {
+        if mark.channel == channel && mark.thread == thread { return .Some(mark) }
+    }
+    .None
+}
+
+test "a sent message reaches viewers, stays after reload, and a stranger sees nothing" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let _ = world.take(ben.conn)
+        let _ = world.take(eve.conn)
+        let message = msg_send(mut world, ann, channel, wire.NONE, "hello", "nonce-1")?
+        assert message.seq == 1u64
+        assert message.author == ann.user
+        assert message.body == "hello"
+        assert message.thread.is_none()
+        assert world.events(ben.conn) == [.MessageSent { message: message.clone(), nonce: "nonce-1" }]
+        assert world.events(ann.conn).contains(.MessageSent { message: message.clone(), nonce: "nonce-1" })
+        assert world.events(eve.conn).is_empty()
+        assert world.refusal(eve, .History { channel, limit: 10 })? == .NotFound
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let .Some(saved) = loaded.find_channel(channel) else { fail Problem.Broken { reason: "channel was not saved" } }
+        assert saved.last_seq == 1u64
+        let ben_marks = loaded.marks_for(ben.user)?
+        let .Some(ben_mark) = msg_mark_of(ben_marks, channel, wire.NONE) else { fail Problem.Broken { reason: "missing main mark" } }
+        assert ben_mark.latest == 1u64 && ben_mark.seq == 0u64
+        let ann_marks = loaded.marks_for(ann.user)?
+        let .Some(ann_mark) = msg_mark_of(ann_marks, channel, wire.NONE) else { fail Problem.Broken { reason: "missing own mark" } }
+        assert ann_mark.seq == 1u64
+        let page = store.Messages.page(store.PageQuery { channel, limit: 10 })?
+        assert page == [message]
+    }
+}
+
+test "blank, oversized and nul bodies are refused and a repeated nonce answers once" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let _ = world.take(ben.conn)
+        assert world.refusal(ann, .Send { channel, body: "", nonce: "" })? == .BadRequest
+        assert world.refusal(ann, .Send { channel, body: "   ", nonce: "" })? == .BadRequest
+        assert world.refusal(ann, .Send { channel, body: msg_repeated("a", wire.MAX_BODY + 1), nonce: "" })? == .TooLarge
+        assert world.refusal(ann, .Send { channel, body: "a\0b", nonce: "" })? == .BadRequest
+        assert world.events(ben.conn).is_empty()
+        let first = msg_send(mut world, ann, channel, wire.NONE, "first", "same-nonce")?
+        assert world.events(ben.conn).len() == 1u64
+        let answer = world.answer(ann, .Send { channel, body: "second", nonce: "same-nonce" })?
+        let .Sent { message } = answer else { fail Problem.Broken { reason: "repeat did not answer with a message" } }
+        assert message == first
+        assert world.events(ben.conn).is_empty()
+        let (page, more) = msg_history(mut world, ben, channel, wire.NONE, 10)?
+        assert page.len() == 1u64 && !more
+    }
+}
+
+test "open channel mentions keep only claimed tokens of people who can see the channel" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let text: str = "hi <@"
+        std.text.push_u64(mut text, ben.user.raw)
+        text.push("> <@")
+        std.text.push_u64(mut text, eve.user.raw)
+        text.push(">")
+        let answer = world.answer(ann, .Send { channel, body: text, nonce: "m1", mentions: [ben.user, eve.user] })?
+        let .Sent { message } = answer else { fail Problem.Broken { reason: "send failed" } }
+        assert message.mentions == [ben.user]
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let ben_marks = loaded.marks_for(ben.user)?
+        let .Some(mark) = msg_mark_of(ben_marks, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert mark.mentions == 1 && mark.latest == 1u64
+        let answer = world.answer(ann, .Send { channel, body: "<@everyone>", nonce: "m2", mentions: [community.id] })?
+        let .Sent { message: everyone } = answer else { fail Problem.Broken { reason: "send failed" } }
+        assert everyone.mentions == [community.id]
+        let answer = world.answer(ben, .Send { channel, body: "<@everyone>", nonce: "m3", mentions: [community.id] })?
+        let .Sent { message: denied } = answer else { fail Problem.Broken { reason: "send failed" } }
+        assert denied.mentions.is_empty()
+    }
+}
+
+test "sealed channels require ciphertext, a current epoch and keep only member mentions" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let open = community.channels[0].id
+        assert world.refusal(ann, .Send { channel: open, body: "hi", sealed: "x", nonce: "o1" })? == .BadRequest
+        let sealed = msg_sealed_direct(mut world, [ann.clone(), ben.clone()], 3)?
+        assert world.refusal(ann, .Send { channel: sealed.id, body: "hi", sealed: "cipher", epoch: 3, nonce: "s1" })? == .BadRequest
+        assert world.refusal(ann, .Send { channel: sealed.id, body: "", sealed: "", epoch: 3, nonce: "s2" })? == .BadRequest
+        assert world.refusal(ann, .Send { channel: sealed.id, body: "", sealed: "cipher", epoch: 2, nonce: "s3" })? == .StaleEpoch
+        let _ = world.take(ben.conn)
+        let answer = world.answer(ann, .Send { channel: sealed.id, body: "", sealed: "cipher", epoch: 3, nonce: "s4", mentions: [ben.user, eve.user] })?
+        let .Sent { message } = answer else { fail Problem.Broken { reason: "send failed" } }
+        assert message.sealed == "cipher" && message.body.is_empty()
+        assert message.mentions == [ben.user]
+        assert world.events(ben.conn) == [.MessageSent { message: message.clone(), nonce: "s4" }]
+        assert world.refusal(eve, .History { channel: sealed.id, limit: 10 })? == .NotFound
+        assert world.refusal(ann, .Edit { channel: sealed.id, message: message.id, body: "", sealed: "next", epoch: 2 })? == .StaleEpoch
+        assert world.refusal(ann, .Edit { channel: sealed.id, message: message.id, body: "plain", sealed: "next", epoch: 3 })? == .BadRequest
+        assert world.answer(ann, .Edit { channel: sealed.id, message: message.id, body: "", sealed: "next", epoch: 3 })? == .Done
+        let (page, more) = msg_history(mut world, ben, sealed.id, wire.NONE, 10)?
+        assert !more && page.len() == 1u64 && page[0].sealed == "next" && page[0].body.is_empty()
+    }
+}
+
+test "replies stay out of the main timeline, update the root and follow the replier" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let cara = world.person("cara")?
+        let community = world.community([ann.clone(), ben.clone(), cara.clone()])?
+        let channel = community.channels[0].id
+        let root = msg_send(mut world, ann, channel, wire.NONE, "root", "r1")?
+        let _ = world.take(ben.conn)
+        let _ = world.take(cara.conn)
+        let _ = world.take(ann.conn)
+        let reply = msg_send(mut world, ben, channel, root.id, "reply", "r2")?
+        assert reply.thread == root.id && reply.seq == 2u64
+        let ann_events = world.events(ann.conn)
+        let info1 = wire.ThreadInfo { replies: 1, last_seq: 2, last_at_ms: reply.sent_at_ms, recent: [ben.user] }
+        assert ann_events.contains(.MessageSent { message: reply.clone(), nonce: "r2" })
+        assert ann_events.contains(.ThreadChanged { channel, root: root.id, info: info1.clone() })
+        let self_mark = wire.ReadMark { channel, thread: root.id, seq: 2, mentions: 0, following: true, latest: 2 }
+        assert world.events(ben.conn).contains(.ReadMoved { mark: self_mark })
+        let (main_now, main_more) = msg_history(mut world, ann, channel, wire.NONE, 10)?
+        assert !main_more && main_now.len() == 1u64 && main_now[0].id == root.id
+        let root_now = main_now[0].clone()
+        assert root_now.info == .Some(info1)
+        let (thread_page, thread_more) = msg_history(mut world, ann, channel, root.id, 10)?
+        assert !thread_more && thread_page.len() == 2u64
+        assert thread_page[0].id == root.id && thread_page[1].id == reply.id
+        assert world.refusal(ann, .Send { channel, thread: reply.id, body: "nested", nonce: "r3" }) ? == .BadRequest
+        let mention_body: str = "hey <@"
+        std.text.push_u64(mut mention_body, cara.user.raw)
+        mention_body.push(">")
+        let _ = world.take(cara.conn)
+        let third = world.answer(ann, .Send { channel, thread: root.id, body: mention_body, nonce: "r4", mentions: [cara.user] })?
+        let .Sent { message: third_message } = third else { fail Problem.Broken { reason: "send failed" } }
+        let cara_events = world.events(cara.conn)
+        let mention_mark = wire.ReadMark { channel, thread: root.id, seq: 0, mentions: 1, following: true, latest: third_message.seq }
+        assert cara_events.contains(.ReadMoved { mark: mention_mark })
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let cara_marks = loaded.marks_for(cara.user)?
+        let .Some(followed) = msg_mark_of(cara_marks, channel, root.id) else { fail Problem.Broken { reason: "missing followed mark" } }
+        assert followed.following && followed.mentions == 1 && followed.seq == 0u64 && followed.latest == 3u64
+        let root_now = msg_history(mut world, ann, channel, wire.NONE, 10)?.0[0].clone()
+        assert root_now.info == .Some(wire.ThreadInfo { replies: 2, last_seq: 3, last_at_ms: third_message.sent_at_ms, recent: [ann.user, ben.user] })
+    }
+}
+
+test "a quote must point at a message in the same channel" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let first = world.community([ann.clone(), ben.clone()])?
+        let second = world.community([ann.clone(), ben.clone()])?
+        let one = first.channels[0].id
+        let two = second.channels[0].id
+        let root = msg_send(mut world, ann, one, wire.NONE, "one", "q1")?
+        assert world.refusal(ann, .Send { channel: two, body: "cross", nonce: "q2", quote: root.id })? == .NotFound
+        assert world.refusal(ann, .Send { channel: one, body: "missing", nonce: "q3", quote: wire.Id { raw: 999_999_999 } })? == .NotFound
+        let answer = world.answer(ann, .Send { channel: one, body: "same", nonce: "q4", quote: root.id })?
+        let .Sent { message } = answer else { fail Problem.Broken { reason: "send failed" } }
+        assert message.quote == root.id
+    }
+}
+
+test "only the author edits and every edit reaches the other viewers" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let root = msg_send(mut world, ann, channel, wire.NONE, "before", "e1")?
+        let _ = world.take(ben.conn)
+        assert world.refusal(ben, .Edit { channel, message: root.id, body: "hack" })? == .Forbidden
+        assert world.refusal(ann, .Edit { channel, message: root.id, body: " " })? == .BadRequest
+        assert world.refusal(ann, .Edit { channel, message: root.id, body: msg_repeated("a", wire.MAX_BODY + 1) })? == .TooLarge
+        assert world.events(ben.conn).is_empty()
+        assert world.answer(ann, .Edit { channel, message: root.id, body: "after" })? == .Done
+        let events = world.events(ben.conn)
+        assert events.len() == 1u64
+        let changed = match events[0] {
+            .MessageChanged { message } => message
+            _ => fail Problem.Broken { reason: "expected a changed message" }
+        }
+        assert changed.id == root.id && changed.body == "after" && changed.edited_at_ms > 0u64
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let _ = loaded
+        let saved = store.Messages.get(channel, root.id)?
+        assert saved.is_some()
+        let .Some(saved_message) = saved else { fail Problem.Broken { reason: "missing message" } }
+        assert saved_message.body == "after" && saved_message.edited_at_ms == changed.edited_at_ms
+        assert world.answer(ann, .Delete { channel, message: root.id })? == .Done
+        assert world.refusal(ann, .Edit { channel, message: root.id, body: "late" })? == .BadRequest
+    }
+}
+
+test "deleting empties content, drops reactions and keeps a root tombstone readable" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let mention_body: str = "hi <@"
+        std.text.push_u64(mut mention_body, ben.user.raw)
+        mention_body.push(">")
+        let answer = world.answer(ann, .Send { channel, body: mention_body, nonce: "d1", mentions: [ben.user] })?
+        let .Sent { message } = answer else { fail Problem.Broken { reason: "send failed" } }
+        assert world.answer(ben, .React { channel, message: message.id, emoji: "x" })? == .Done
+        let _ = world.take(ben.conn)
+        assert world.refusal(ben, .Delete { channel, message: message.id })? == .Forbidden
+        assert world.answer(ann, .Delete { channel, message: message.id })? == .Done
+        let events = world.events(ben.conn)
+        let changed = match events[0] {
+            .MessageChanged { message } => message
+            _ => fail Problem.Broken { reason: "expected a changed message" }
+        }
+        assert changed.deleted && changed.body.is_empty() && changed.sealed.is_empty()
+        assert changed.mentions.is_empty() && changed.reactions.is_empty()
+        assert world.answer(ann, .Delete { channel, message: message.id })? == .Done
+        assert world.events(ben.conn).is_empty()
+        let saved = store.Messages.get(channel, message.id)?
+        let .Some(tombstone) = saved else { fail Problem.Broken { reason: "missing tombstone" } }
+        assert tombstone.deleted && tombstone.body.is_empty() && tombstone.reactions.is_empty() && tombstone.mentions.is_empty()
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let ben_marks = loaded.marks_for(ben.user)?
+        let .Some(mark) = msg_mark_of(ben_marks, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert mark.mentions == 0
+        let root = msg_send(mut world, ann, channel, wire.NONE, "root", "d2")?
+        let reply = msg_send(mut world, ben, channel, root.id, "reply", "d3")?
+        assert world.answer(ann, .Delete { channel, message: root.id })? == .Done
+        let (thread, more) = msg_history(mut world, ben, channel, root.id, 10)?
+        assert !more && thread.len() == 2u64
+        assert thread[0].id == root.id && thread[0].deleted && thread[0].body.is_empty()
+        assert thread[0].info is .Some && thread[1].id == reply.id
+        let other = msg_send(mut world, ben, channel, wire.NONE, "ben's", "d4")?
+        assert world.answer(ann, .Delete { channel, message: other.id })? == .Done
+        let saved_other = store.Messages.get(channel, other.id)?
+        let .Some(other_row) = saved_other else { fail Problem.Broken { reason: "missing message" } }
+        assert other_row.deleted
+    }
+}
+
+test "reactions toggle, stay capped at twenty and reject bad emoji" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let cara = world.person("cara")?
+        let community = world.community([ann.clone(), ben.clone(), cara.clone()])?
+        let channel = community.channels[0].id
+        let message = msg_send(mut world, ann, channel, wire.NONE, "react", "x1")?
+        let _ = world.take(cara.conn)
+        assert world.answer(ben, .React { channel, message: message.id, emoji: "x" })? == .Done
+        let events = world.events(cara.conn)
+        assert events.len() == 1u64
+        assert world.answer(ben, .React { channel, message: message.id, emoji: "x" })? == .Done
+        assert world.events(cara.conn).is_empty()
+        assert world.answer(cara, .React { channel, message: message.id, emoji: "x" })? == .Done
+        let saved = store.Messages.get(channel, message.id)?
+        let .Some(found) = saved else { fail Problem.Broken { reason: "missing message" } }
+        assert found.reactions == [wire.Reaction { emoji: "x", users: [ben.user, cara.user] }]
+        assert world.answer(ben, .React { channel, message: message.id, emoji: "x", on: false })? == .Done
+        let saved = store.Messages.get(channel, message.id)?
+        let .Some(found) = saved else { fail Problem.Broken { reason: "missing message" } }
+        assert found.reactions == [wire.Reaction { emoji: "x", users: [cara.user] }]
+        assert world.answer(cara, .React { channel, message: message.id, emoji: "x", on: false })? == .Done
+        let saved = store.Messages.get(channel, message.id)?
+        let .Some(found) = saved else { fail Problem.Broken { reason: "missing message" } }
+        assert found.reactions.is_empty()
+        assert world.refusal(ben, .React { channel, message: message.id, emoji: "" })? == .BadRequest
+        assert world.refusal(ben, .React { channel, message: message.id, emoji: msg_repeated("e", 257) })? == .TooLarge
+        for i in 0..20u64 {
+            let emoji: str = "e"
+            std.text.push_u64(mut emoji, i)
+            assert world.answer(ben, .React { channel, message: message.id, emoji })? == .Done
+        }
+        assert world.refusal(ben, .React { channel, message: message.id, emoji: "extra" })? == .BadRequest
+        assert world.answer(ann, .Delete { channel, message: message.id })? == .Done
+        assert world.refusal(ben, .React { channel, message: message.id, emoji: "late" })? == .BadRequest
+    }
+}
+
+test "history pages in both directions and a thread page reaching the start begins with the root" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let one = msg_send(mut world, ann, channel, wire.NONE, "one", "h1")?
+        let two = msg_send(mut world, ann, channel, wire.NONE, "two", "h2")?
+        let three = msg_send(mut world, ann, channel, wire.NONE, "three", "h3")?
+        let four = msg_send(mut world, ann, channel, wire.NONE, "four", "h4")?
+        let five = msg_send(mut world, ann, channel, wire.NONE, "five", "h5")?
+        let newest = world.answer(ben, .History { channel, limit: 2 })?
+        let .Page { messages, more } = newest else { fail Problem.Broken { reason: "not a page" } }
+        assert more && messages == [four.clone(), five.clone()]
+        let middle = world.answer(ben, .History { channel, before: four.seq, limit: 2 })?
+        let .Page { messages: middle_messages, more: middle_more } = middle else { fail Problem.Broken { reason: "not a page" } }
+        assert middle_more && middle_messages == [two.clone(), three.clone()]
+        let oldest = world.answer(ben, .History { channel, before: two.seq, limit: 2 })?
+        let .Page { messages: old_messages, more: old_more } = oldest else { fail Problem.Broken { reason: "not a page" } }
+        assert !old_more && old_messages == [one.clone()]
+        let newer = world.answer(ben, .History { channel, after: two.seq, limit: 2 })?
+        let .Page { messages: newer_messages, more: newer_more } = newer else { fail Problem.Broken { reason: "not a page" } }
+        assert newer_more && newer_messages == [three.clone(), four.clone()]
+        let last = world.answer(ben, .History { channel, after: four.seq, limit: 2 })?
+        let .Page { messages: last_messages, more: last_more } = last else { fail Problem.Broken { reason: "not a page" } }
+        assert !last_more && last_messages == [five]
+        let empty = world.answer(ben, .History { channel, limit: 0 })?
+        assert empty == .Page { messages: [], more: false }
+        let root = msg_send(mut world, ann, channel, wire.NONE, "root", "h6")?
+        let _ = msg_send(mut world, ben, channel, root.id, "reply one", "h7")?
+        let reply_two = msg_send(mut world, ben, channel, root.id, "reply two", "h8")?
+        let part = world.answer(ben, .History { channel, thread: root.id, limit: 1 })?
+        let .Page { messages: part_messages, more: part_more } = part else { fail Problem.Broken { reason: "not a page" } }
+        assert part_more && part_messages == [reply_two.clone()]
+        let start = world.answer(ben, .History { channel, thread: root.id, before: reply_two.seq, limit: 10 })?
+        let .Page { messages: start_messages, more: start_more } = start else { fail Problem.Broken { reason: "not a page" } }
+        assert !start_more && start_messages.len() == 2u64
+        assert start_messages[0].id == root.id && start_messages[1].seq == reply_two.seq - 1u64
+    }
+}
+
+test "a history page never exceeds the protocol maximum" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        for seq in 1..=105u64 {
+            let id = world.engine.new_id()
+            let message = wire.Message {
+                id,
+                channel,
+                seq,
+                author: ann.user,
+                sent_at_ms: START_MS + seq,
+                body: "row",
+                info: .None,
+            }
+            let _ = store.Messages.add(message)?
+        }
+        let answer = world.answer(ben, .History { channel, limit: 500 })?
+        let .Page { messages, more } = answer else { fail Problem.Broken { reason: "not a page" } }
+        assert more && messages.len() == 100u64
+        assert messages[0].seq == 6u64 && messages[99].seq == 105u64
+        let older = world.answer(ben, .History { channel, before: 6, limit: 100 })?
+        let .Page { messages: old_messages, more: old_more } = older else { fail Problem.Broken { reason: "not a page" } }
+        assert !old_more && old_messages.len() == 5u64 && old_messages[0].seq == 1u64
+    }
+}
+
+priv struct MirrorMessage {
+    priv id: wire.Id,
+    priv thread: wire.Id,
+    priv seq: u64,
+    priv author: wire.Id,
+    priv sent_at_ms: u64,
+    priv edited_at_ms: u64,
+    priv deleted: bool,
+    priv body: str,
+    priv mentions: Vec<wire.Id>,
+    priv quote: wire.Id,
+    priv reactions: Vec<wire.Reaction>,
+    priv info: Option<wire.ThreadInfo>,
+}
+
+priv struct MirrorMark {
+    priv user: wire.Id,
+    priv mark: wire.ReadMark,
+}
+
+priv struct Mirror {
+    priv messages: Vec<MirrorMessage>,
+    priv marks: Map<str, MirrorMark>,
+    priv next_seq: u64,
+}
+
+priv fn mirror_key(user: wire.Id, thread: wire.Id) -> str {
+    let key: str = ""
+    std.text.push_u64(mut key, user.raw)
+    key.push(":")
+    std.text.push_u64(mut key, thread.raw)
+    key
+}
+
+priv fn mirror_find(mirror: Mirror, id: wire.Id) -> Option<u64> {
+    for i in 0..mirror.messages.len() {
+        if mirror.messages[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mirror_latest(mirror: Mirror, thread: wire.Id) -> u64 {
+    let latest: u64 = 0
+    for message in mirror.messages {
+        if message.thread == thread && message.seq > latest { latest = message.seq }
+    }
+    latest
+}
+
+priv fn mirror_mark(mirror: Mirror, user: wire.Id, channel: wire.Id, thread: wire.Id) -> wire.ReadMark {
+    let latest = mirror_latest(mirror, thread)
+    let key = mirror_key(user, thread)
+    match mirror.marks.get_view(key) {
+        .Some(saved) => wire.ReadMark { latest, ..saved.mark },
+        .None => wire.ReadMark { channel, thread, seq: 0, mentions: 0, following: true, latest },
+    }
+}
+
+priv fn mirror_save_mark(mut mirror: Mirror, user: wire.Id, mark: wire.ReadMark) {
+    mirror.marks.insert(mirror_key(user, mark.thread), MirrorMark { user, mark: mark.clone() })
+}
+
+priv fn mirror_add_user(users: Vec<wire.Id>, user: wire.Id) -> Vec<wire.Id> {
+    let out: Vec<wire.Id> = Vec.with_capacity(users.len() + 1)
+    let placed = false
+    for old in users {
+        if !placed && user.raw < old.raw {
+            out.push(user)
+            placed = true
+        }
+        out.push(old)
+    }
+    if !placed { out.push(user) }
+    out
+}
+
+priv fn mirror_message_matches(actual: wire.Message, expected: MirrorMessage, channel: wire.Id, device: wire.Id) -> bool {
+    actual.id == expected.id
+        && actual.channel == channel
+        && actual.thread == expected.thread
+        && actual.seq == expected.seq
+        && actual.author == expected.author
+        && actual.sent_at_ms == expected.sent_at_ms
+        && actual.edited_at_ms == expected.edited_at_ms
+        && actual.deleted == expected.deleted
+        && actual.body == expected.body
+        && actual.sealed.is_empty()
+        && actual.device == device
+        && actual.mentions == expected.mentions
+        && actual.quote == expected.quote
+        && actual.attachments.is_empty()
+        && actual.reactions == expected.reactions
+        && actual.info == expected.info
+}
+
+priv fn mirror_expected_thread(mirror: Mirror, root: wire.Id) -> Vec<MirrorMessage> {
+    let out: Vec<MirrorMessage> = []
+    for message in mirror.messages {
+        if message.id == root { out.push(message.clone()) }
+    }
+    for message in mirror.messages {
+        if message.thread == root { out.push(message.clone()) }
+    }
+    out
+}
+
+priv fn mirror_check(mut world: World, mirror: Mirror, channel: wire.Id, people: Vec<Peer>) -> bool
+    needs { Ports }
+    fails { Problem } {
+    let main: Vec<MirrorMessage> = []
+    for message in mirror.messages {
+        if message.thread.is_none() { main.push(message.clone()) }
+    }
+    let answer = world.answer(people[0], .History { channel, limit: 100 })?
+    let .Page { messages, .. } = answer else { return false }
+    if messages.len() != main.len() { return false }
+    for i in 0..main.len() {
+        let expected = main[i].clone()
+        let device = if expected.author == people[0].user { people[0].device } else if expected.author == people[1].user { people[1].device } else { people[2].device }
+        if !mirror_message_matches(messages[i], expected, channel, device) { return false }
+    }
+    for message in mirror.messages {
+        if message.thread.is_some() || message.deleted { continue () }
+        let has_reply = mirror.messages.any({ item => item.thread == message.id })
+        if !has_reply { continue () }
+        let expected = mirror_expected_thread(mirror, message.id)
+        let answer = world.answer(people[0], .History { channel, thread: message.id, limit: 100 })?
+        let .Page { messages: thread_messages, .. } = answer else { return false }
+        if thread_messages.len() != expected.len() { return false }
+        for i in 0..expected.len() {
+            let row = expected[i].clone()
+            let device = if row.author == people[0].user { people[0].device } else if row.author == people[1].user { people[1].device } else { people[2].device }
+            if !mirror_message_matches(thread_messages[i], row, channel, device) { return false }
+        }
+    }
+    for person in people {
+        let engine_marks = Engine.marks_for(world.engine, person.user)?
+        let expected: Vec<wire.ReadMark> = []
+        expected.push(mirror_mark(mirror, person.user, channel, wire.NONE))
+        for saved in mirror.marks.values() {
+            if saved.user == person.user && saved.mark.thread.is_some() && saved.mark.following {
+                expected.push(mirror_mark(mirror, person.user, channel, saved.mark.thread))
+            }
+        }
+        if engine_marks.len() != expected.len() { return false }
+        for mark in expected {
+            let .Some(found) = msg_mark_of(engine_marks, mark.channel, mark.thread) else { return false }
+            if found != mark { return false }
+        }
+    }
+    true
+}
+
+priv fn mirror_react(actual: Vec<wire.Reaction>, emoji: str, user: wire.Id, on: bool) -> Vec<wire.Reaction> {
+    let out: Vec<wire.Reaction> = []
+    let placed = false
+    if on {
+        for reaction in actual {
+            if reaction.emoji == emoji {
+                placed = true
+                if reaction.users.contains(user) {
+                    out.push(reaction.clone())
+                } else {
+                    out.push(wire.Reaction { emoji: reaction.emoji.clone(), users: mirror_add_user(reaction.users, user) })
+                }
+            } else {
+                out.push(reaction.clone())
+            }
+        }
+        if !placed {
+            let added = wire.Reaction { emoji: emoji.clone(), users: [user] }
+            let inserted = false
+            let sorted: Vec<wire.Reaction> = []
+            for reaction in out {
+                if !inserted && std.text.cmp(emoji, reaction.emoji) is .Less {
+                    sorted.push(added.clone())
+                    inserted = true
+                }
+                sorted.push(reaction.clone())
+            }
+            if !inserted { sorted.push(added) }
+            return sorted
+        }
+        return out
+    }
+    for reaction in actual {
+        if reaction.emoji != emoji {
+            out.push(reaction.clone())
+            continue ()
+        }
+        if !reaction.users.contains(user) {
+            out.push(reaction.clone())
+            continue ()
+        }
+        let users: Vec<wire.Id> = []
+        for id in reaction.users {
+            if id != user { users.push(id) }
+        }
+        if !users.is_empty() { out.push(wire.Reaction { emoji: reaction.emoji.clone(), users }) }
+    }
+    out
+}
+
+priv fn mirror_run(mut tape: std.Tape) -> bool
+    needs { Ports, sql.Db }
+    fails { Problem } {
+    let world = World.new()?
+    let ann = world.person("ann")?
+    let ben = world.person("ben")?
+    let cara = world.person("cara")?
+    let people: Vec<Peer> = [ann.clone(), ben.clone(), cara.clone()]
+    let community = world.community(people)?
+    let channel = community.channels[0].id
+    let mirror = Mirror { messages: [], marks: Map.new(), next_seq: 0 }
+    let steps = 28u64
+    for step in 0..steps {
+        world.wait(1_000)?
+        let kind = tape.uint_span(0, 5)
+        let actor_index = tape.uint_span(0, 2)
+        let actor = people[actor_index].clone()
+        let nonce: str = "n"
+        std.text.push_u64(mut nonce, step)
+        if kind == 0 || kind == 1 {
+            let thread = wire.NONE
+            let root_index: u64 = 0
+            if kind == 1 {
+                let roots: Vec<u64> = []
+                for i in 0..mirror.messages.len() {
+                    if mirror.messages[i].thread.is_none() { roots.push(i) }
+                }
+                if roots.is_empty() {
+                    thread = wire.NONE
+                } else {
+                    root_index = roots[tape.pick(roots.len())]
+                    thread = mirror.messages[root_index].id
+                }
+            }
+            let body: str = "m"
+            std.text.push_u64(mut body, step)
+            let quote = wire.NONE
+            if mirror.messages.len() > 0 && tape.pick(4) == 0 {
+                quote = mirror.messages[tape.pick(mirror.messages.len())].id
+            }
+            let answer = world.answer(actor, .Send { channel, thread, body: body.clone(), nonce: nonce.clone(), quote })?
+            let .Sent { message } = answer else { return false }
+            mirror.next_seq += 1
+            let expected = MirrorMessage {
+                id: message.id,
+                thread,
+                seq: mirror.next_seq,
+                author: actor.user,
+                sent_at_ms: world.clock_ms,
+                edited_at_ms: 0,
+                deleted: false,
+                body,
+                mentions: [],
+                quote,
+                reactions: [],
+                info: .None,
+            }
+            if message.seq != mirror.next_seq { return false }
+            if thread.is_some() {
+                let .Some(index) = mirror_find(mirror, thread) else { return false }
+                let old = mirror.messages[index].clone()
+                let replies = if old.info is .Some(info) { info.replies + 1 } else { 1 }
+                let recent: Vec<wire.Id> = []
+                recent.push(actor.user)
+                if old.info is .Some(info) {
+                    for id in info.recent {
+                        if id != actor.user && recent.len() < 5 { recent.push(id) }
+                    }
+                }
+                mirror.messages[index].info = .Some(wire.ThreadInfo {
+                    replies,
+                    last_seq: mirror.next_seq,
+                    last_at_ms: world.clock_ms,
+                    recent,
+                })
+                let old_mark = mirror_mark(mirror, actor.user, channel, thread)
+                let seq = if old_mark.seq < mirror.next_seq { mirror.next_seq } else { old_mark.seq }
+                mirror_save_mark(mut mirror, actor.user, wire.ReadMark {
+                    channel,
+                    thread,
+                    seq,
+                    mentions: old_mark.mentions,
+                    following: true,
+                    latest: mirror.next_seq,
+                })
+            } else {
+                let old_mark = mirror_mark(mirror, actor.user, channel, wire.NONE)
+                let seq = if old_mark.seq < mirror.next_seq { mirror.next_seq } else { old_mark.seq }
+                mirror_save_mark(mut mirror, actor.user, wire.ReadMark {
+                    channel,
+                    thread: wire.NONE,
+                    seq,
+                    mentions: old_mark.mentions,
+                    following: true,
+                    latest: mirror.next_seq,
+                })
+            }
+            mirror.messages.push(expected)
+        } else if kind == 2 {
+            if mirror.messages.len() > 0 {
+                let index = tape.pick(mirror.messages.len())
+                let target = mirror.messages[index].clone()
+                let body: str = "e"
+                std.text.push_u64(mut body, step)
+                if target.deleted {
+                    if world.refusal(actor, .Edit { channel, message: target.id, body }) ? != .BadRequest { return false }
+                } else if target.author != actor.user {
+                    if world.refusal(actor, .Edit { channel, message: target.id, body }) ? != .Forbidden { return false }
+                } else {
+                    if world.answer(actor, .Edit { channel, message: target.id, body: body.clone() })? != .Done { return false }
+                    mirror.messages[index].body = body
+                    mirror.messages[index].edited_at_ms = world.clock_ms
+                }
+            }
+        } else if kind == 3 {
+            if mirror.messages.len() > 0 {
+                let index = tape.pick(mirror.messages.len())
+                let target = mirror.messages[index].clone()
+                let allowed = actor.user == target.author || actor.user == people[0].user
+                if target.deleted {
+                    if allowed {
+                        if world.answer(actor, .Delete { channel, message: target.id })? != .Done { return false }
+                    } else if world.refusal(actor, .Delete { channel, message: target.id }) ? != .Forbidden { return false }
+                } else if !allowed {
+                    if world.refusal(actor, .Delete { channel, message: target.id }) ? != .Forbidden { return false }
+                } else {
+                    if world.answer(actor, .Delete { channel, message: target.id })? != .Done { return false }
+                    mirror.messages[index].deleted = true
+                    mirror.messages[index].body = ""
+                    mirror.messages[index].mentions = []
+                    mirror.messages[index].reactions = []
+                    mirror.messages[index].edited_at_ms = world.clock_ms
+                }
+            }
+        } else if kind == 4 {
+            if mirror.messages.len() > 0 {
+                let index = tape.pick(mirror.messages.len())
+                let target = mirror.messages[index].clone()
+                let emoji = ["a", "b", "c"][tape.pick(3)].clone()
+                let on = tape.bool()
+                if target.deleted {
+                    if world.refusal(actor, .React { channel, message: target.id, emoji, on })? != .BadRequest { return false }
+                } else {
+                    if world.answer(actor, .React { channel, message: target.id, emoji: emoji.clone(), on })? != .Done { return false }
+                    mirror.messages[index].reactions = mirror_react(target.reactions, emoji, actor.user, on)
+                }
+            }
+        } else {
+            let thread = wire.NONE
+            let candidates: Vec<wire.Id> = []
+            for saved in mirror.marks.values() {
+                if saved.user == actor.user && saved.mark.thread.is_some() && saved.mark.following {
+                    candidates.push(saved.mark.thread)
+                }
+            }
+            if candidates.len() > 0 && tape.bool() { thread = candidates[tape.pick(candidates.len())] }
+            let latest = mirror_latest(mirror, thread)
+            let requested = tape.uint_span(0, latest + 1)
+            if world.answer(actor, .MarkRead { channel, thread, seq: requested })? != .Done { return false }
+            let old = mirror_mark(mirror, actor.user, channel, thread)
+            if thread.is_none() || mirror.marks.get_view(mirror_key(actor.user, thread)) is .Some(existing) && existing.mark.following {
+                let capped = if requested < latest { requested } else { latest }
+                if capped > old.seq {
+                    mirror_save_mark(mut mirror, actor.user, wire.ReadMark {
+                        channel,
+                        thread,
+                        seq: capped,
+                        mentions: 0,
+                        following: true,
+                        latest,
+                    })
+                }
+            }
+        }
+        if !mirror_check(mut world, mirror, channel, people)? { return false }
+    }
+    true
+}
+
+test "random sends, replies, edits, deletes, reactions and reads match a simple model" {
+    verify.property(name: "messages_match_simple_model", seed: 404u64, trials: 10u64, shrink_replays: 32u64) { mut tape =>
+        let held = try {
+            provide { Memory } {
+                mirror_run(mut tape)?
+            }
+        } catch {
+            Problem.Refused { .. } => false
+            Problem.Broken { .. } => false
+            sql.Error.Connection => false
+            sql.Error.Busy => false
+            sql.Error.Timeout => false
+            sql.Error.UniqueViolation => false
+            sql.Error.ForeignKeyViolation => false
+            sql.Error.Constraint => false
+            sql.Error.Syntax { .. } => false
+            sql.Error.NotFound => false
+            sql.Error.Decode => false
+            sql.Error.Transaction => false
+            sql.Error.MigrationMismatch { .. } => false
+            sql.Error.Usage => false
+            sql.Error.Internal => false
+        }
+        held
+    }
+}
+
