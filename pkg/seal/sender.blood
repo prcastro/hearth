@@ -5,6 +5,7 @@ pub const MAX_SKIP: u64 = 512
 pub const ROTATE_MESSAGES: u64 = 500
 pub const ROTATE_MS: u64 = 604_800_000
 pub const MAX_PLAINTEXT: u64 = wire.MAX_BODY + 1_024
+pub const MAX_CLAIMS: u64 = 20_000
 
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -13,12 +14,14 @@ pub enum Error {
     Version,
     WrongKey,
     WrongEpoch,
+    WrongDevice,
     BeforeStart,
     TooFar,
     BadSignature,
     Decrypt,
     TooLarge,
     Crypto,
+    NeedsRotation,
 }
 
 @derive(Copy, Eq, Show)
@@ -46,8 +49,8 @@ pub struct SenderKey {
     pub created_at_ms: u64
 }
 
-@derive(Copy)
 pub struct ReceiverKey {
+    pub device: wire.Id
     pub key_id: [u8; 16]
     pub epoch: u64
     pub chain_key: [u8; 32]
@@ -58,29 +61,32 @@ pub struct Opened {
     pub plain: Vec<u8>
     pub key_id: [u8; 16]
     pub index: u64
+    pub sent_at_ms: u64
 }
 
 pub struct Slots {
     priv claims: std.SecureMap<Vec<u8>, wire.Id>,
+    priv order: Vec<[u8; 32]>,
+    priv head: u64,
 }
 
 priv const KEY_ID_LEN: u64 = 16
 priv const CHAIN_KEY_LEN: u64 = 32
 priv const TAG_LEN: u64 = 16
 priv const SIG_LEN: u64 = 64
+priv const TIME_LEN: u64 = 8
 priv const HEADER_LEN: u64 = 33
-priv const MAX_RAW: u64 = HEADER_LEN + MAX_PLAINTEXT + TAG_LEN + SIG_LEN
+priv const MAX_RAW: u64 = HEADER_LEN + TIME_LEN + MAX_PLAINTEXT + TAG_LEN + SIG_LEN
 priv const MAX_SEALED_CHARS: u64 = (MAX_RAW / 3 + 1) * 4
-priv const EXPORT_HEADER: u64 = 65
-priv const MAX_EXPORT_RAW: u64 = EXPORT_HEADER
-priv const MAX_EXPORT_CHARS: u64 = (MAX_EXPORT_RAW / 3 + 1) * 4
+priv const EXPORT_HEADER: u64 = 73
+priv const MAX_EXPORT_CHARS: u64 = (EXPORT_HEADER / 3 + 1) * 4
+priv const SLOTS_HEADER: u64 = 9
+priv const SLOTS_RECORD_LEN: u64 = 40
+priv const SLOTS_EXPORT_MAX_RAW: u64 = SLOTS_HEADER + MAX_CLAIMS * SLOTS_RECORD_LEN
+priv const SLOTS_EXPORT_MAX_CHARS: u64 = (SLOTS_EXPORT_MAX_RAW / 3 + 1) * 4
 
 priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
     vault.random(n) catch { _ => fail Error.Random }
-}
-
-priv fn encode_base64(raw: [u8]) -> str {
-    vault.base64url_encode(raw)
 }
 
 priv fn decode_base64(text: str, max_chars: u64) -> Vec<u8> fails { Error } {
@@ -98,7 +104,7 @@ priv fn hkdf(salt: [u8], input: [u8], info: [u8], len: u64) -> Vec<u8> fails { E
 priv fn seal_aead(key: [u8; 32], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Vec<u8> fails { Error } {
     vault.seal(key, nonce, aad, plain) catch {
         vault.Error.TooLarge => fail Error.TooLarge
-        _ => fail Error.Decrypt
+        _ => fail Error.Crypto
     }
 }
 
@@ -109,22 +115,8 @@ priv fn open_aead(key: [u8; 32], nonce: [u8; 12], aad: [u8], sealed_bytes: [u8])
     }
 }
 
-priv fn get_array_16(src: [u8], at: u64) -> [u8; 16] {
-    let out: [u8; 16] = [0; 16]
-    let _ = std.slice.copy_bytes(mut out, src[at..at + 16])
-    out
-}
-
-priv fn get_array_32(src: [u8], at: u64) -> [u8; 32] {
-    let out: [u8; 32] = [0; 32]
-    let _ = std.slice.copy_bytes(mut out, src[at..at + 32])
-    out
-}
-
-priv fn get_array_12(src: [u8]) -> [u8; 12] {
-    let out: [u8; 12] = [0; 12]
-    let _ = std.slice.copy_bytes(mut out, src)
-    out
+priv fn copy_out(src: [u8], at: u64, mut out: [u8]) {
+    let _ = std.slice.copy_bytes(mut out, src[at..at + out.len()])
 }
 
 priv fn purpose_byte(purpose: Purpose) -> u8 {
@@ -150,54 +142,43 @@ priv fn build_aad(version: u8, key_id: [u8; 16], epoch: u64, index: u64, context
     out
 }
 
-priv fn step_chain(chain_key: [u8; 32], key_id: [u8; 16], epoch: u64, index: u64) -> ([u8; 32], [u8; 32]) fails { Error } {
+priv fn derive_at(chain_key: [u8; 32], key_id: [u8; 16], epoch: u64, index: u64) -> ([u8; 32], [u8; 12], [u8; 32]) fails { Error } {
     let info: std.bytes.Bytes = std.bytes.Bytes.new()
     info.push_bytes(key_id)
     info.push_u64_be(epoch)
     info.push_u64_be(index)
-    let material: Vec<u8> = hkdf(b"hearth sender chain v1", chain_key, info.view_of(), 64)?
-    if material.len() < 64u64 { fail Error.Crypto }
+    let material: Vec<u8> = hkdf(b"hearth sender chain v1", chain_key, info.view_of(), 76)?
     let source: [u8] = material.view_of()
-    let message_key: [u8; 32] = get_array_32(source, 0)
-    let next_chain: [u8; 32] = get_array_32(source, 32)
-    (message_key, next_chain)
-}
-
-priv fn message_nonce(message_key: [u8; 32]) -> [u8; 12] fails { Error } {
-    let bytes: Vec<u8> = hkdf(b"hearth sender nonce v1", message_key, b"", 12)?
-    if bytes.len() < 12u64 { fail Error.Crypto }
-    get_array_12(bytes.view_of())
-}
-
-priv fn derive_message_key(key: ReceiverKey, index: u64) -> [u8; 32] fails { Error } {
-    let chain: [u8; 32] = key.chain_key
-    let at: u64 = key.index
-    while at < index {
-        let (_, next_chain) = step_chain(chain, key.key_id, key.epoch, at)?
-        chain = next_chain
-        at += 1
-    }
-    let (message_key, _) = step_chain(chain, key.key_id, key.epoch, index)?
-    message_key
+    let message_key: [u8; 32] = [0; 32]
+    let nonce: [u8; 12] = [0; 12]
+    let next_chain: [u8; 32] = [0; 32]
+    copy_out(source, 0, mut message_key)
+    copy_out(source, 32, mut nonce)
+    copy_out(source, 44, mut next_chain)
+    (message_key, nonce, next_chain)
 }
 
 pub fn SenderKey.new(epoch: u64, now_ms: u64) -> SenderKey needs { std.sys.Random } fails { Error } {
     let entropy: Vec<u8> = random_bytes(KEY_ID_LEN + CHAIN_KEY_LEN)?
     let source: [u8] = entropy.view_of()
-    let key_id: [u8; 16] = get_array_16(source, 0)
-    let chain_key: [u8; 32] = get_array_32(source, KEY_ID_LEN)
+    let key_id: [u8; 16] = [0; 16]
+    let chain_key: [u8; 32] = [0; 32]
+    copy_out(source, 0, mut key_id)
+    copy_out(source, KEY_ID_LEN, mut chain_key)
     SenderKey { key_id, epoch, chain_key, index: 0, created_at_ms: now_ms }
 }
 
-pub fn SenderKey.encrypt(mut key: SenderKey, signing_seed: [u8; 32], context: Context, plain: [u8]) -> str fails { Error } {
-    let plain_len: u64 = plain.len()
-    if plain_len > MAX_PLAINTEXT { fail Error.TooLarge }
-    if key.index == std.u64.MAX { fail Error.TooFar }
-    let (message_key, next_chain) = step_chain(key.chain_key, key.key_id, key.epoch, key.index)?
-    let nonce: [u8; 12] = message_nonce(message_key)?
+pub fn SenderKey.encrypt(mut key: SenderKey, signing_seed: [u8; 32], context: Context, sent_at_ms: u64, plain: [u8]) -> str fails { Error } {
+    if plain.len() > MAX_PLAINTEXT { fail Error.TooLarge }
+    if key.index >= ROTATE_MESSAGES { fail Error.NeedsRotation }
+    let (message_key, nonce, next_chain) = derive_at(key.chain_key, key.key_id, key.epoch, key.index)?
     let aad: [u8; 74] = build_aad(VERSION, key.key_id, key.epoch, key.index, context)
-    let ciphertext: Vec<u8> = seal_aead(message_key, nonce, aad, plain)?
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_u64_be(sent_at_ms)
+    payload.push_bytes(plain)
+    let ciphertext: Vec<u8> = seal_aead(message_key, nonce, aad, payload.view_of())?
     let signed: std.bytes.Bytes = std.bytes.Bytes.new()
+    signed.push_bytes(b"hearth-message-v1")
     signed.push_bytes(aad)
     signed.push_bytes(ciphertext.view_of())
     let signature: [u8; 64] = vault.sign(signing_seed, signed.view_of())
@@ -208,49 +189,59 @@ pub fn SenderKey.encrypt(mut key: SenderKey, signing_seed: [u8; 32], context: Co
     raw.push_u64_be(key.index)
     raw.push_bytes(ciphertext.view_of())
     raw.push_bytes(signature)
-    let encoded: str = encode_base64(raw.view_of())
+    let encoded: str = vault.base64url_encode(raw.view_of())
     key.chain_key = next_chain
     key.index = key.index + 1
     encoded
 }
 
-pub fn ReceiverKey.new(key_id: [u8; 16], epoch: u64, chain_key: [u8; 32], index: u64) -> ReceiverKey {
-    ReceiverKey { key_id, epoch, chain_key, index }
+pub fn ReceiverKey.new(device: wire.Id, key_id: [u8; 16], epoch: u64, chain_key: [u8; 32], index: u64) -> ReceiverKey {
+    ReceiverKey { device, key_id, epoch, chain_key, index }
 }
 
-pub fn ReceiverKey.from_sender(key: SenderKey) -> ReceiverKey {
-    ReceiverKey.new(key.key_id, key.epoch, key.chain_key, key.index)
+pub fn ReceiverKey.from_sender(device: wire.Id, key: SenderKey) -> ReceiverKey {
+    ReceiverKey.new(device, key.key_id, key.epoch, key.chain_key, key.index)
 }
 
-pub fn ReceiverKey.decrypt(mut key: ReceiverKey, sender_identity: [u8; 32], context: Context, sealed: str) -> Opened fails { Error } {
+pub fn ReceiverKey.decrypt(key: ReceiverKey, sender_identity: [u8; 32], context: Context, sealed: str) -> Opened fails { Error } {
     let raw: Vec<u8> = decode_base64(sealed, MAX_SEALED_CHARS)?
-    if raw.len() < HEADER_LEN + TAG_LEN + SIG_LEN { fail Error.Malformed }
+    if raw.len() < HEADER_LEN + TIME_LEN + TAG_LEN + SIG_LEN { fail Error.Malformed }
     if raw.len() > MAX_RAW { fail Error.TooLarge }
     if raw[0] != VERSION { fail Error.Version }
     let source: [u8] = raw.view_of()
-    let key_id: [u8; 16] = get_array_16(source, 1)
+    let key_id: [u8; 16] = [0; 16]
+    copy_out(source, 1, mut key_id)
     let epoch: u64 = std.bytes.load_u64_be(source, 17)
     let index: u64 = std.bytes.load_u64_be(source, 25)
-    let ciphertext_len: u64 = raw.len() - HEADER_LEN - SIG_LEN
-    if ciphertext_len < TAG_LEN { fail Error.Malformed }
-    if ciphertext_len - TAG_LEN > MAX_PLAINTEXT { fail Error.TooLarge }
     let ciphertext_end: u64 = raw.len() - SIG_LEN
     let ciphertext: [u8] = source[HEADER_LEN..ciphertext_end]
     let signature: [u8] = source[ciphertext_end..raw.len()]
+    let ciphertext_len: u64 = ciphertext_end - HEADER_LEN
+    if ciphertext_len - TIME_LEN - TAG_LEN > MAX_PLAINTEXT { fail Error.TooLarge }
     if key_id != key.key_id { fail Error.WrongKey }
     if epoch != key.epoch { fail Error.WrongEpoch }
+    if context.device != key.device { fail Error.WrongDevice }
     let aad: [u8; 74] = build_aad(VERSION, key_id, epoch, index, context)
     let signed: std.bytes.Bytes = std.bytes.Bytes.new()
+    signed.push_bytes(b"hearth-message-v1")
     signed.push_bytes(aad)
     signed.push_bytes(ciphertext)
     if !vault.verify(sender_identity, signed.view_of(), signature) { fail Error.BadSignature }
     if index < key.index { fail Error.BeforeStart }
     let gap: u64 = index - key.index
     if gap > MAX_SKIP { fail Error.TooFar }
-    let message_key: [u8; 32] = derive_message_key(key, index)?
-    let nonce: [u8; 12] = message_nonce(message_key)?
-    let plain: Vec<u8> = open_aead(message_key, nonce, aad, ciphertext)?
-    Opened { plain, key_id, index }
+    let chain: [u8; 32] = key.chain_key
+    let at: u64 = key.index
+    while at < index {
+        let (_, _, next_chain) = derive_at(chain, key.key_id, key.epoch, at)?
+        chain = next_chain
+        at += 1
+    }
+    let (message_key, nonce, _) = derive_at(chain, key.key_id, key.epoch, index)?
+    let decrypted: Vec<u8> = open_aead(message_key, nonce, aad, ciphertext)?
+    let sent_at_ms: u64 = std.bytes.load_u64_be(decrypted.view_of(), 0)
+    let plain: Vec<u8> = decrypted.slice(TIME_LEN, decrypted.len())
+    Opened { plain, key_id, index, sent_at_ms }
 }
 
 pub fn needs_rotation(key: SenderKey, epoch: u64, now_ms: u64) -> bool {
@@ -262,44 +253,99 @@ pub fn needs_rotation(key: SenderKey, epoch: u64, now_ms: u64) -> bool {
 pub fn ReceiverKey.export(key: ReceiverKey) -> str {
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     raw.push_byte(VERSION)
+    raw.push_u64_be(key.device.raw)
     raw.push_bytes(key.key_id)
     raw.push_u64_be(key.epoch)
     raw.push_bytes(key.chain_key)
     raw.push_u64_be(key.index)
-    encode_base64(raw.view_of())
+    vault.base64url_encode(raw.view_of())
 }
 
 pub fn ReceiverKey.import(text: str) -> ReceiverKey fails { Error } {
     let raw: Vec<u8> = decode_base64(text, MAX_EXPORT_CHARS)?
-    if raw.len() < EXPORT_HEADER { fail Error.Malformed }
-    if raw.len() > MAX_EXPORT_RAW { fail Error.TooLarge }
+    if raw.len() != EXPORT_HEADER {
+        if raw.len() < EXPORT_HEADER { fail Error.Malformed }
+        fail Error.TooLarge
+    }
     if raw[0] != VERSION { fail Error.Version }
     let source: [u8] = raw.view_of()
-    let key_id: [u8; 16] = get_array_16(source, 1)
-    let epoch: u64 = std.bytes.load_u64_be(source, 17)
-    let chain_key: [u8; 32] = get_array_32(source, 25)
-    let index: u64 = std.bytes.load_u64_be(source, 57)
-    ReceiverKey { key_id, epoch, chain_key, index }
+    let device: wire.Id = wire.Id { raw: std.bytes.load_u64_be(source, 1) }
+    let key_id: [u8; 16] = [0; 16]
+    let chain_key: [u8; 32] = [0; 32]
+    copy_out(source, 9, mut key_id)
+    copy_out(source, 33, mut chain_key)
+    let epoch: u64 = std.bytes.load_u64_be(source, 25)
+    let index: u64 = std.bytes.load_u64_be(source, 65)
+    ReceiverKey { device, key_id, epoch, chain_key, index }
 }
 
 pub fn Slots.new() -> Slots needs { std.sys.Random } fails { Error } {
     let claims: std.SecureMap<Vec<u8>, wire.Id> = std.SecureMap.new() catch { _ => fail Error.Random }
-    Slots { claims }
+    let order: Vec<[u8; 32]> = Vec.new()
+    Slots { claims, order, head: 0 }
 }
 
-priv fn slot_key(key_id: [u8; 16], index: u64) -> [u8; 24] {
-    let out: [u8; 24] = [0; 24]
-    let _ = std.slice.copy_bytes(mut out[0..16], key_id)
-    std.bytes.store_u64_be_slice(mut out, 16, index)
+priv fn slot_key(device: wire.Id, key_id: [u8; 16], index: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    std.bytes.store_u64_be_slice(mut out, 0, device.raw)
+    let _ = std.slice.copy_bytes(mut out[8..24], key_id)
+    std.bytes.store_u64_be_slice(mut out, 24, index)
     out
 }
 
-pub fn Slots.claim(mut slots: Slots, key_id: [u8; 16], index: u64, message: wire.Id) -> bool {
-    let key_bytes: [u8; 24] = slot_key(key_id, index)
+pub fn Slots.claim(mut slots: Slots, device: wire.Id, key_id: [u8; 16], index: u64, message: wire.Id) -> bool {
+    let key_bytes: [u8; 32] = slot_key(device, key_id, index)
     if slots.claims.index_of_slice_opt(key_bytes) is .Some(position) {
         return slots.claims.values_view()[position] == message
     }
+    if slots.order.len() < MAX_CLAIMS {
+        let owned: Vec<u8> = std.slice.to_vec(key_bytes)
+        slots.claims.insert(move owned, message)
+        slots.order.push(key_bytes)
+        return true
+    }
+    let old_key: [u8; 32] = slots.order[slots.head]
+    let old_owned: Vec<u8> = std.slice.to_vec(old_key)
+    let _ = slots.claims.remove(old_owned)
     let owned: Vec<u8> = std.slice.to_vec(key_bytes)
     slots.claims.insert(move owned, message)
+    slots.order[slots.head] = key_bytes
+    slots.head = (slots.head + 1u64) % MAX_CLAIMS
     true
+}
+
+pub fn Slots.export(slots: Slots) -> str {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_byte(VERSION)
+    raw.push_u64_be(slots.claims.len())
+    let keys: [Vec<u8>] = slots.claims.keys_view()
+    let values: [wire.Id] = slots.claims.values_view()
+    for i in 0..keys.len() {
+        raw.push_bytes(keys[i].view_of())
+        raw.push_u64_be(values[i].raw)
+    }
+    vault.base64url_encode(raw.view_of())
+}
+
+pub fn Slots.import(text: str) -> Slots needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = decode_base64(text, SLOTS_EXPORT_MAX_CHARS)?
+    if raw.len() < SLOTS_HEADER { fail Error.Malformed }
+    if raw[0] != VERSION { fail Error.Version }
+    let source: [u8] = raw.view_of()
+    let count: u64 = std.bytes.load_u64_be(source, 1)
+    if count > MAX_CLAIMS { fail Error.TooLarge }
+    if raw.len() != SLOTS_HEADER + count * SLOTS_RECORD_LEN { fail Error.Malformed }
+    let claims: std.SecureMap<Vec<u8>, wire.Id> = std.SecureMap.new() catch { _ => fail Error.Random }
+    let order: Vec<[u8; 32]> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at: u64 = SLOTS_HEADER + i * SLOTS_RECORD_LEN
+        let key_bytes: [u8; 32] = [0; 32]
+        copy_out(source, at, mut key_bytes)
+        if claims.index_of_slice_opt(key_bytes) is .Some(_) { fail Error.Malformed }
+        let owned: Vec<u8> = std.slice.to_vec(key_bytes)
+        let message: wire.Id = wire.Id { raw: std.bytes.load_u64_be(source, at + 32u64) }
+        claims.insert(move owned, message)
+        order.push(key_bytes)
+    }
+    Slots { claims, order, head: 0 }
 }

@@ -73,7 +73,7 @@ Applies to every DM and group. Community channels stay readable by the server. B
 ### Reading history and refusing replays
 - The client stores no message text, so it must be able to decrypt any message of a key again, in any order, after a restart. A stored receiver key therefore stays at the index where it was handed over and never moves forward. A sender key covers at most 500 messages, so deriving from the start is cheap; a cache may speed it up but is never needed for correctness.
 - Consequence: someone who steals a device's stored keys can read everything those keys cover. This was already accepted above.
-- Replay is refused by the reader, not by deleting keys: each `(key ID, index)` belongs to exactly one message ID. If the server shows the same pair under a second message ID, the client marks the second one as invalid.
+- Replay is refused by the reader, not by deleting keys: each `(device, key ID, index)` belongs to exactly one message ID, and a receiver key is bound to its owning device. If the server shows the same triple under a second message ID, the client marks the second one as invalid.
 - Associated data also binds a purpose (message, edit, reaction) and, for edits and reactions, the target message ID, so one kind cannot be passed off as another.
 - The mention list and quote ID that matter to the reader are inside the encrypted payload. The outer copies only drive server notifications and are not trusted by the client.
 
