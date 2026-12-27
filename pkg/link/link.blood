@@ -1,1 +1,443 @@
 namespace link
+
+pub struct Config {
+    pub url: str
+    pub protocol: Option<str> = Option.None
+    pub extra_headers: [(str, str)] = []
+    pub allow_insecure: bool = false
+    pub allow_private_ips: bool = false
+    pub connect_timeout_ms: u64 = 10_000u64
+    pub read_poll_ms: u64 = 20u64
+    pub reconnect_min_ms: u64 = 200u64
+    pub reconnect_max_ms: u64 = 10_000u64
+    pub max_frame_bytes: u64 = 1_048_576u64
+    pub max_message_bytes: u64 = 4_194_304u64
+    pub trust_pem: Option<str> = Option.None
+}
+
+pub enum Command {
+    SendText(str)
+    Close
+}
+
+pub enum Event {
+    Up
+    Text(str)
+    Down { reason: str }
+    Retry { in_ms: u64 }
+}
+
+pub struct Client {
+    priv commands: std.sync.Channel<Command>,
+    priv events: std.sync.Channel<Event>,
+}
+
+pub struct Worker {
+    priv commands: std.sync.Receiver<Command>,
+    priv events: std.sync.Sink<Event>,
+    priv wake: std.os.Fd,
+}
+
+/// Readable descriptor the UI watches to know an event is queued; drain it after each readiness.
+pub struct Wake {
+    priv fd: std.os.Fd,
+}
+
+const MAX_PENDING: u64 = 128u64
+
+priv fn clone_receiver<T: ?Discard + std.Portable>(
+    ch: std.sync.Channel<T>,
+) -> std.sync.Receiver<T> {
+    std.sync.Channel.with_receiver<T, std.sync.Receiver<T>>(ch, |r: std.sync.Receiver<T>| -> std.sync.Receiver<T> {
+        std.sync.Receiver.share<T>(r)
+    })
+}
+
+pub fn open() -> (Client, Worker, Wake) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (read_fd, write_fd) = std.sys.Unix.pair_nonblocking()?
+    let commands: std.sync.Channel<Command> = std.sync.Channel.new<Command>(MAX_PENDING)
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let commands_rx: std.sync.Receiver<Command> = clone_receiver<Command>(commands)
+    let events_tx: std.sync.Sink<Event> = std.sync.Channel.sink<Event>(events)
+    let client: Client = Client { commands, events }
+    let worker: Worker = Worker { commands: commands_rx, events: events_tx, wake: write_fd }
+    let wake: Wake = Wake { fd: read_fd }
+    (client, worker, wake)
+}
+
+pub fn Wake.raw(w: Wake) -> i32 {
+    w.fd.borrow().raw_fd()
+}
+
+pub fn Wake.drain(w: Wake) -> u64 needs { std.sys.Net } {
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    let reading: bool = true
+    while reading {
+        scratch.clear()
+        let got: u64 = try {
+            std.sys.Net.recv(w.fd, mut scratch)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            reading = false
+        } else {
+            total += got
+        }
+    }
+    total
+}
+
+pub fn Wake.close(move w: Wake) needs { std.sys.Net } {
+    let Wake { fd } = move w
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Client.send_text(c: Client, text: str) -> bool {
+    c.try_command(Command.SendText(text.clone()))
+}
+
+pub fn Client.close_connection(c: Client) -> bool {
+    c.try_command(Command.Close)
+}
+
+pub fn Client.try_command(c: Client, move command: Command) -> bool {
+    match c.commands.try_send(move command) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn Client.try_next(c: Client) -> Option<Event> {
+    match c.events.try_recv() {
+        .Ok(ev) => Option.Some(move ev),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn Client.next_timeout(c: Client, timeout_ms: u64) -> Option<Event> {
+    let ns: u64 = timeout_ms * 1_000_000u64
+    match c.events.recv_timeout(ns) {
+        .Ok(ev) => Option.Some(move ev),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn Client.deinit(move c: Client) {
+    let _ = c.commands.try_send(Command.Close)
+    std.sync.Channel.close(c.commands)
+    std.sync.Channel.close(c.events)
+    let Client { commands, events } = c
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+}
+
+/// Equal-jitter delay in [base / 2, base] for sample 0..=65535, with base doubling per attempt from max(1, min_ms) up to max(max_ms, min_ms).
+pub fn backoff(attempt: u32, min_ms: u64, max_ms: u64, sample: u16) -> u64 {
+    let low: u64 = if min_ms == 0u64 { 1u64 } else { min_ms }
+    let ceiling: u64 = if max_ms < low { low } else { max_ms }
+    let base: u64 = backoff_base(attempt, low, ceiling)
+    let half: u64 = base / 2u64
+    let span: u64 = base - half
+    let fraction: u64 = span / 65535u64 * sample.to_u64()
+        + (span % 65535u64) * sample.to_u64() / 65535u64
+    half + fraction
+}
+
+priv fn backoff_base(attempt: u32, low: u64, ceiling: u64) -> u64 {
+    let base: u64 = low
+    let step: u32 = 0u32
+    while step < attempt && base < ceiling {
+        base = if base > ceiling / 2u64 { ceiling } else { base * 2u64 }
+        if base > ceiling { base = ceiling }
+        step += 1u32
+    }
+    base
+}
+
+priv fn random_sample() -> u16 needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(2u64)?
+    } catch {
+        std.os.Errno { .. } => return 0u16,
+    }
+    if raw.len() < 2u64 { return 0u16 }
+    let low: u16 = raw.byte(0u64).to_u16()
+    let high: u16 = raw.byte(1u64).to_u16()
+    low | (high << 8u16)
+}
+
+priv fn next_delay(config: Config, attempt: u32) -> u64 needs { std.sys.Random } {
+    backoff(attempt, config.reconnect_min_ms, config.reconnect_max_ms, random_sample())
+}
+
+priv fn signal(wake: std.os.Fd) -> bool needs { std.sys.Net } {
+    let byte: [u8; 1] = [1u8]
+    try {
+        std.sys.Net.send(wake, byte)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, .. } => false,
+    }
+}
+
+priv fn emit(events: std.sync.Sink<Event>, wake: std.os.Fd, move ev: Event) -> bool needs { std.sys.Net } {
+    match events.try_send(move ev) {
+        .Ok(_) => {
+            let _ = signal(wake)
+            true
+        },
+        .Err(.Closed { .. }) => false,
+        .Err(.Full { .. }) => true,
+    }
+}
+
+priv fn show_conn_error(err: http.WsConnError) -> str {
+    let msg: str = ""
+    err.show(mut msg)
+    msg
+}
+
+priv fn wait_retry(ms: u64, commands: std.sync.Receiver<Command>, mut pending: Vec<str>) -> bool
+    needs { std.tasks.Tasks } {
+    let left: u64 = ms
+    while left > 0u64 {
+        if commands.is_closed() { return false }
+        let draining: bool = true
+        while draining {
+            match commands.try_recv() {
+                .Ok(Command.SendText(text)) => {
+                    if pending.len() < MAX_PENDING { pending.push(move text) }
+                },
+                .Ok(Command.Close) => return false,
+                .Err(.Empty) => draining = false,
+                .Err(.Closed) => return false,
+            }
+        }
+        let step: u64 = if left > 25u64 { 25u64 } else { left }
+        let slept: bool = try {
+            std.tasks.sleep(std.time.millis(step.to_i64()))?
+            true
+        } catch {
+            std.tasks.Cancelled {} => false,
+        }
+        if !slept { return false }
+        left -= step
+    }
+    !commands.is_closed()
+}
+
+priv fn dial(config: Config) -> http.WsConn
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+    } fails { http.WsConnError } {
+    let dial_cfg: http.WsDialConfig = http.WsDialConfig {
+        allow_insecure: config.allow_insecure,
+        allow_private_ips: config.allow_private_ips,
+        connect_timeout_ms: config.connect_timeout_ms,
+        client: http.WsClientConfig {
+            max_frame_bytes: config.max_frame_bytes,
+            max_message_bytes: config.max_message_bytes,
+        },
+    }
+    match config.trust_pem {
+        Option.None => {
+            let conn: http.WsConn = http.WsConn.connect(config.url, config.extra_headers, config.protocol, dial_cfg)?
+            conn
+        },
+        Option.Some(pem) => {
+            let pem_bytes: Vec<u8> = std.bytes.of_str(pem)
+            let roots: tls.TrustStore = try {
+                tls.TrustStore.from_pem(pem_bytes.view_of())?
+            } catch {
+                err => fail http.WsConnError.Transport(http.FetchError.Tls { err }),
+            }
+            let conn: http.WsConn = http.WsConn.connect_with_roots(config.url, config.extra_headers, config.protocol, dial_cfg, roots)?
+            conn
+        },
+    }
+}
+
+pub fn run(config: Config, worker: Worker) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.tasks.Tasks,
+} {
+    run_loop(config, worker.commands, worker.events, worker.wake)
+}
+
+pub fn release_worker(move worker: Worker) needs { std.sys.Net } {
+    let Worker { commands, events, wake } = move worker
+    std.sys.Net.close_quiet(move wake)
+    std.sync.Receiver.release(move commands)
+    std.sync.Sink.release(move events)
+}
+
+priv fn run_loop(
+    config: Config,
+    commands: std.sync.Receiver<Command>,
+    events: std.sync.Sink<Event>,
+    wake: std.os.Fd,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.tasks.Tasks,
+} {
+    let pending: Vec<str> = []
+    let attempt: u32 = 0u32
+    let alive: bool = true
+    while alive && !commands.is_closed() {
+        let conn: http.WsConn = try {
+            dial(config)?
+        } catch {
+            err => {
+                let reason: str = show_conn_error(err)
+                if !emit(events, wake, Event.Down { reason }) { break }
+                let delay: u64 = next_delay(config, attempt)
+                attempt = if attempt < 31u32 { attempt + 1u32 } else { attempt }
+                if !emit(events, wake, Event.Retry { in_ms: delay }) { break }
+                if !wait_retry(delay, commands, mut pending) { break }
+                continue
+            },
+        }
+        attempt = 0u32
+        if !emit(events, wake, Event.Up) {
+            conn.abort()
+            break
+        }
+        let outcome: ServeResult = serve(config, conn, commands, events, wake, mut pending)
+        match outcome {
+            .Stop => break,
+            .Down { reason } => {
+                if !emit(events, wake, Event.Down { reason }) { break }
+                let delay: u64 = next_delay(config, attempt)
+                attempt = if attempt < 31u32 { attempt + 1u32 } else { attempt }
+                if !emit(events, wake, Event.Retry { in_ms: delay }) { break }
+                if !wait_retry(delay, commands, mut pending) { break }
+            },
+        }
+    }
+}
+
+priv enum ServeResult {
+    Stop
+    Down { reason: str }
+}
+
+priv enum PollOutcome {
+    Event(http.WsEvent)
+    Closed
+    Timeout
+    Failed { reason: str }
+}
+
+priv fn send_one(mut conn: http.WsConn, config: Config, text: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), config.connect_timeout_ms)
+    let result: Option<str> = try {
+        conn.send_text(text, dl)?
+        Option.None
+    } catch {
+        err => Option.Some(show_conn_error(err)),
+    }
+    result
+}
+
+priv fn serve(
+    config: Config,
+    move conn: http.WsConn,
+    commands: std.sync.Receiver<Command>,
+    events: std.sync.Sink<Event>,
+    wake: std.os.Fd,
+    mut pending: Vec<str>,
+) -> ServeResult needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    defer conn.close(http.WsClose.normal(), 250u64)
+    if pending.len() > 0u64 {
+        for i in 0..pending.len() {
+            match send_one(mut conn, config, pending[i]) {
+                Option.Some(reason) => {
+                    pending.clear()
+                    return ServeResult.Down { reason }
+                },
+                Option.None => (),
+            }
+        }
+        pending.clear()
+    }
+    let running: bool = true
+    while running && !commands.is_closed() {
+        let draining: bool = true
+        while draining && !commands.is_closed() {
+            match commands.try_recv() {
+                .Ok(Command.SendText(text)) => {
+                    match send_one(mut conn, config, text) {
+                        Option.Some(reason) => return ServeResult.Down { reason },
+                        Option.None => (),
+                    }
+                },
+                .Ok(Command.Close) => return ServeResult.Stop,
+                .Err(.Empty) => draining = false,
+                .Err(.Closed) => return ServeResult.Stop,
+            }
+        }
+        if commands.is_closed() { return ServeResult.Stop }
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), config.read_poll_ms)
+        let polled: PollOutcome = try {
+            match conn.next_event(dl)? {
+                Option.Some(ev) => PollOutcome.Event(ev),
+                Option.None => PollOutcome.Closed,
+            }
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => PollOutcome.Timeout,
+            err => PollOutcome.Failed { reason: show_conn_error(err) },
+        }
+        match move polled {
+            .Timeout => (),
+            .Closed => return ServeResult.Down { reason: "connection closed" },
+            .Failed { reason } => return ServeResult.Down { reason },
+            .Event(ev) => {
+                match move ev {
+                    http.WsEvent.Opened { .. } => (),
+                    http.WsEvent.Message(http.WsMessage.Text(text)) => {
+                        if !emit(events, wake, Event.Text(move text)) { return ServeResult.Stop }
+                    },
+                    http.WsEvent.Message(http.WsMessage.Binary(_)) => (),
+                    http.WsEvent.Ping(_) | http.WsEvent.Pong(_) => (),
+                    http.WsEvent.Closed(closed) => {
+                        match move closed {
+                            http.WsClosed.Clean(close) => {
+                                match move close {
+                                    http.WsClose.NoStatus => return ServeResult.Down { reason: "closed" },
+                                    http.WsClose.Status { code: _, reason } => {
+                                        let text: str = if reason.len() > 0u64 { reason } else { "closed" }
+                                        return ServeResult.Down { reason: text }
+                                    },
+                                }
+                            },
+                            http.WsClosed.Abnormal => return ServeResult.Down { reason: "connection closed" },
+                        }
+                    },
+                }
+            },
+        }
+    }
+    ServeResult.Stop
+}
