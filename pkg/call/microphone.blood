@@ -1,0 +1,299 @@
+namespace call
+
+priv const MIC_FRAME_SAMPLES_16: u64 = 320
+priv const G722_BYTES: u64 = 160
+
+@derive(Copy)
+priv struct MicDelta {
+    frames: u64 = 0,
+    sent_frames: u64 = 0,
+    sent_keepalives: u64 = 0,
+    sent_bytes: u64 = 0,
+    errors: u64 = 0,
+    missing: bool = false,
+}
+
+priv struct MicJob {
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    source: u32,
+    key: [u8; 32],
+    capture: str,
+    backend: Backend,
+    api: Option<sound.AlsaApi>,
+}
+
+priv struct MicPipeline {
+    gate: voice.Gate,
+    down: voice.Down48,
+    encoder: voice.Encoder,
+}
+
+priv fn new_mic_pipeline() -> MicPipeline {
+    MicPipeline {
+        gate: voice.Gate.new(5.0, 80.0, 200.0),
+        down: voice.Down48.new(),
+        encoder: voice.Encoder.new(),
+    }
+}
+
+priv fn reset_mic_pipeline(mut p: MicPipeline) {
+    p.gate = voice.Gate.new(5.0, 80.0, 200.0)
+    p.down = voice.Down48.new()
+    p.encoder = voice.Encoder.new()
+}
+
+priv fn encode_mic_pipeline(mut p: MicPipeline, input: [i16], mut encoded: [u8; 160]) -> bool {
+    let gated: [i16; 960] = [0; 960]
+    let pcm: [i16; 320] = [0; 320]
+    let gcount = p.gate.process(input, mut gated, SAMPLE_RATE)
+    let down_count = p.down.process(gated[0..gcount], mut pcm)
+    if down_count.written != MIC_FRAME_SAMPLES_16 {
+        return false
+    }
+    let result: Result<(), voice.Error> = try p.encoder.encode(pcm, mut encoded)
+    result is .Ok
+}
+
+priv fn release_mic_job(move job: MicJob) {
+    let MicJob { control, source: _, key: _, capture: _, backend: _, api: _ } = move job
+    std.sync.Shared.release_mutex<Control>(move control)
+}
+
+priv fn mic_entry(move job: MicJob) -> bool needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Fs,
+    sound.AlsaDyn,
+} {
+    let ok = match job.backend {
+        .Null => provide { sound.Null } { mic_session(job) },
+        .File => provide { sound.File } { mic_session(job) },
+        .Alsa => provide { sound.Null } { mic_session(job) },
+    }
+    release_mic_job(move job)
+    ok
+}
+
+priv fn mic_session(job: MicJob) -> bool needs {
+    sound.Device,
+    sound.AlsaDyn,
+    std.sys.Net,
+    std.sys.Clock,
+} {
+    let control = job.control
+    let start_at = wait_start(control)
+    wait_until(start_at)
+    let link = wait_socket(control)
+    let .Some(pair) = link else {
+        return true
+    }
+    let (socket_raw, destination) = pair
+    let key_result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.new(job.key, .ClientToServer)
+    let media_key = match key_result {
+        .Ok(key) => key,
+        .Err(_) => {
+            mark_failed(control, "bad key")
+            return false
+        },
+    }
+    let input: [i16; 960] = [0; 960]
+    let encoded: [u8; 160] = [0; 160]
+    let packet: [u8; 256] = [0; 256]
+    let pipeline = new_mic_pipeline()
+    let alsa_device: Option<sound.AlsaDevice> = .None
+    let opened = false
+    let missing = false
+    let retry_at: u64 = 0
+    let was_muted = false
+    let sequence: u16 = 0
+    let timestamp: u32 = 0
+    let keepalive_sequence: u16 = 0
+    let next_keepalive = std.sys.Clock.now()
+    loop {
+        let flags = read_flags(control)
+        if flags.stopped {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        let delta = MicDelta { missing }
+        if now_ns >= next_keepalive {
+            let kseq = keepalive_sequence
+            keepalive_sequence = keepalive_sequence.wrapping_add(1)
+            let sealed: Result<u64, voice.PacketError> = try {
+                .Ok(media_key.keepalive_into(job.source, kseq, mut packet)?)
+            } catch {
+                e => .Err(e)
+            }
+            match sealed {
+                .Ok(n) => {
+                    if send_datagram(socket_raw, destination, packet[0..n]) {
+                        delta.sent_keepalives = 1
+                        delta.sent_bytes = n
+                    } else {
+                        delta.errors += 1
+                    }
+                },
+                .Err(_) => { delta.errors += 1 },
+            }
+            next_keepalive = now_ns + KEEPALIVE_NS
+        }
+        if !opened && now_ns >= retry_at {
+            let opened_now = mic_open_device(job, mut alsa_device, opened)
+            let (next_opened, next_missing, next_device) = opened_now
+            opened = next_opened
+            missing = next_missing
+            alsa_device = next_device
+            if !opened {
+                retry_at = if job.backend is .File && job.capture.len() == 0 { std.u64.MAX } else { now_ns + RETRY_NS }
+            }
+        }
+        if flags.muted {
+            was_muted = true
+        } else if was_muted {
+            reset_mic_pipeline(mut pipeline)
+            encoded.fill(0)
+            was_muted = false
+        }
+        if opened {
+            let read_ok = mic_read_device(job, mut alsa_device, opened, mut input)
+            let (next_opened, next_device, next_missing) = read_ok
+            opened = next_opened
+            alsa_device = next_device
+            if opened {
+                delta.frames = 1
+            } else {
+                missing = next_missing
+                retry_at = now_ns + RETRY_NS
+                delta.errors += 1
+            }
+        }
+        if opened && !flags.muted {
+            if encode_mic_pipeline(mut pipeline, input, mut encoded) {
+                let header = voice.Header {
+                    version: voice.VERSION,
+                    stream: .Audio,
+                    codec: .G722,
+                    source: job.source,
+                    sequence,
+                    timestamp,
+                    flags: 0,
+                }
+                let sealed: Result<u64, voice.PacketError> = try {
+                    .Ok(media_key.seal_into(header, encoded, mut packet)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match sealed {
+                    .Ok(n) => {
+                        if send_datagram(socket_raw, destination, packet[0..n]) {
+                            delta.sent_frames = 1
+                            delta.sent_bytes += n
+                        } else {
+                            delta.errors += 1
+                        }
+                        sequence = sequence.wrapping_add(1)
+                        timestamp = timestamp.wrapping_add(MIC_FRAME_SAMPLES_16.to_u32())
+                    },
+                    .Err(_) => { delta.errors += 1 },
+                }
+            } else {
+                delta.errors += 1
+            }
+        }
+        let speaking = opened && pipeline.gate.gain > 0.5 && !flags.muted
+        delta.missing = missing
+        publish_mic(control, now_ns / 1_000_000, delta, job.source, speaking)
+        if !opened {
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    mic_close_device(job, alsa_device, opened)
+    true
+}
+
+priv fn mic_open_device(
+    job: MicJob,
+    mut alsa_device: Option<sound.AlsaDevice>,
+    opened: bool,
+) -> (bool, bool, Option<sound.AlsaDevice>) needs { sound.Device, sound.AlsaDyn } {
+    let _ = opened
+    if job.backend is .Alsa {
+        let api_option = job.api
+        match api_option {
+            .Some(api) => {
+                let name = if job.capture.len() == 0 { ALSA_DEFAULT_DEVICE } else { job.capture.clone() }
+                let result: Result<sound.AlsaDevice, sound.Error> = try sound.AlsaDevice.open(api, name, true)
+                match result {
+                    .Ok(device) => {
+                        alsa_device = .Some(device)
+                        return (true, false, alsa_device)
+                    },
+                    .Err(_) => return (false, true, .None),
+                }
+            },
+            .None => return (false, true, .None),
+        }
+    }
+    if job.backend is .File && job.capture.len() == 0 {
+        return (false, true, .None)
+    }
+    let config = if job.backend is .Null {
+        sound.Config {}
+    } else {
+        sound.Config { capture: job.capture.clone(), playback: "" }
+    }
+    let result: Result<(), sound.Error> = try sound.Device.open(config)
+    match result {
+        .Ok(_) => (true, false, .None),
+        .Err(_) => (false, true, .None),
+    }
+}
+
+priv fn mic_read_device(
+    job: MicJob,
+    mut alsa_device: Option<sound.AlsaDevice>,
+    opened: bool,
+    mut input: [i16],
+) -> (bool, Option<sound.AlsaDevice>, bool) needs { sound.Device, sound.AlsaDyn } {
+    let _ = opened
+    if job.backend is .Alsa {
+        let device_option = alsa_device
+        match device_option {
+            .Some(device) => {
+                let result: Result<u64, sound.Error> = try sound.AlsaDevice.read(device, mut input)
+                match result {
+                    .Ok(_) => (true, alsa_device, false),
+                    .Err(_) => {
+                        sound.AlsaDevice.close(device)
+                        alsa_device = .None
+                        (false, .None, true)
+                    },
+                }
+            },
+            .None => (false, .None, true),
+        }
+    } else {
+        let result: Result<u64, sound.Error> = try sound.Device.read(mut input)
+        match result {
+            .Ok(_) => (true, .None, false),
+            .Err(_) => {
+                sound.Device.close()
+                (false, .None, true)
+            },
+        }
+    }
+}
+
+priv fn mic_close_device(job: MicJob, alsa_device: Option<sound.AlsaDevice>, opened: bool) needs { sound.Device, sound.AlsaDyn } {
+    if !opened {
+        return
+    }
+    if job.backend is .Alsa {
+        match alsa_device {
+            .Some(device) => sound.AlsaDevice.close(device),
+            .None => (),
+        }
+    } else {
+        sound.Device.close()
+    }
+}
