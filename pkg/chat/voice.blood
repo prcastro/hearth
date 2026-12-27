@@ -1,22 +1,182 @@
 namespace chat
 
-fn Engine.join_voice(mut _engine: Engine, _peer: Peer, _channel: wire.Id) -> wire.Answer
+priv const MAX_VOICE_MEMBERS: u64 = 25
+priv const VOICE_KEY_BYTES: u64 = 32
+
+fn Engine.join_voice(mut engine: Engine, peer: Peer, channel_id: wire.Id) -> wire.Answer
     needs { Ports }
     fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+    let channel = engine.visible_channel(peer, channel_id)?
+    if channel.kind != .Voice || channel.community.is_none() {
+        fail refuse(.NotFound, "no such channel")
+    }
+    let bits = engine.powers(peer, channel.community, .Some(channel.clone()))
+    if bits & access.JOIN_VOICE == 0 { fail refuse(.Forbidden, "cannot join voice") }
+    if engine.voice_count(channel.id, peer) >= MAX_VOICE_MEMBERS {
+        fail refuse(.Conflict, "voice channel is full")
+    }
+    let source = engine.pick_source()
+    let key = voice_key(source)?
+    engine.drop_calls_of(peer)
+    let member = wire.VoiceMember {
+        channel: channel.id
+        user: peer.user
+        source
+        muted: bits & access.SPEAK == 0
+        deafened: false
+    }
+    engine.speakers.insert(source, Speaker { conn: peer.conn, member: member.clone() })
+    engine.outbox.push(.OpenMedia { source, channel: channel.id, key: key.clone() })
+    engine.show_voice(channel.id, .VoiceSet { member })
+    .Media { grant: wire.MediaGrant {
+        channel: channel.id
+        host: engine.settings.media_host.clone()
+        port: engine.settings.media_port
+        source
+        key
+    } }
 }
 
-fn Engine.leave_voice(mut _engine: Engine, _peer: Peer) -> wire.Answer
+fn Engine.leave_voice(mut engine: Engine, peer: Peer) -> wire.Answer
     needs { Ports }
     fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+    if engine.call_source_of(peer.conn) is .Some(source) { engine.end_call(source, .None) }
+    .Done
 }
 
-fn Engine.set_voice(mut _engine: Engine, _peer: Peer, _muted: bool, _deafened: bool) -> wire.Answer
+fn Engine.set_voice(mut engine: Engine, peer: Peer, muted: bool, deafened: bool) -> wire.Answer
     needs { Ports }
     fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+    let .Some(source) = engine.call_source_of(peer.conn) else {
+        fail refuse(.BadRequest, "not in a call")
+    }
+    let .Some(speaker) = engine.speakers.get_cloned(source) else {
+        fail refuse(.BadRequest, "not in a call")
+    }
+    let .Some(channel) = engine.find_channel(speaker.member.channel) else {
+        fail refuse(.BadRequest, "not in a call")
+    }
+    let bits = engine.powers(peer, channel.community, .Some(channel.clone()))
+    let new_muted = muted || bits & access.SPEAK == 0
+    let member = speaker.member.clone()
+    let changed = member.muted != new_muted || member.deafened != deafened
+    member.muted = new_muted
+    member.deafened = deafened
+    engine.speakers.insert(source, Speaker { conn: speaker.conn, member: member.clone() })
+    engine.outbox.push(.MuteMedia { source, muted: new_muted })
+    if changed { engine.show_voice(channel.id, .VoiceSet { member }) }
+    .Done
 }
 
 /// Ends the call this connection is in, if any.
-fn Engine.hang_up(mut _engine: Engine, _conn: u64) {}
+fn Engine.hang_up(mut engine: Engine, conn: u64) {
+    if engine.call_source_of(conn) is .Some(source) { engine.end_call(source, .Some(conn)) }
+}
+
+fn Engine.recheck_voice(mut engine: Engine, community: wire.Id) {
+    let current = engine.speakers.values()
+    for speaker in current {
+        let .Some(channel) = engine.find_channel(speaker.member.channel) else {
+            engine.end_call(speaker.member.source, .None)
+            continue
+        }
+        if channel.community != community { continue }
+        if channel.kind != .Voice {
+            engine.end_call(speaker.member.source, .None)
+            continue
+        }
+        let .Some(peer) = engine.peers.get_cloned(speaker.conn) else {
+            engine.end_call(speaker.member.source, .None)
+            continue
+        }
+        let bits = engine.powers(peer, community, .Some(channel.clone()))
+        if bits & access.VIEW == 0 || bits & access.JOIN_VOICE == 0 {
+            engine.end_call(speaker.member.source, .None)
+            continue
+        }
+        if bits & access.SPEAK == 0 && !speaker.member.muted {
+            let member = speaker.member.clone()
+            member.muted = true
+            engine.speakers.insert(member.source, Speaker { conn: speaker.conn, member: member.clone() })
+            engine.outbox.push(.MuteMedia { source: member.source, muted: true })
+            engine.show_voice(channel.id, .VoiceSet { member })
+        }
+    }
+}
+
+priv fn Engine.voice_count(engine: Engine, channel: wire.Id, peer: Peer) -> u64 {
+    let count: u64 = 0
+    for speaker in engine.speakers.values() {
+        if speaker.member.channel == channel && speaker.conn != peer.conn && speaker.member.user != peer.user {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn Engine.pick_source(mut engine: Engine) -> u32 {
+    let start = engine.next_source
+    let candidate = start
+    let tries = engine.speakers.len() + 1
+    for _ in 0..tries {
+        if !engine.speakers.contains(candidate) {
+            engine.next_source = next_source(candidate)
+            return candidate
+        }
+        candidate = next_source(candidate)
+    }
+    start
+}
+
+priv fn next_source(source: u32) -> u32 {
+    if source == std.u32.MAX { 1 } else { source + 1 }
+}
+
+priv fn voice_key(source: u32) -> str needs { std.sys.Random } fails { Problem } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(VOICE_KEY_BYTES)?
+    } catch { _ => fail .Broken { reason: "random failed" } }
+    if raw.len() != VOICE_KEY_BYTES { fail .Broken { reason: "random failed" } }
+    raw[0] = raw[0] ^ (source >> 24).to_u8()
+    raw[1] = raw[1] ^ (source >> 16).to_u8()
+    raw[2] = raw[2] ^ (source >> 8).to_u8()
+    raw[3] = raw[3] ^ source.to_u8()
+    std.enc.hex_str(raw.view_of())
+}
+
+priv fn Engine.call_source_of(engine: Engine, conn: u64) -> Option<u32> {
+    for speaker in engine.speakers.values() {
+        if speaker.conn == conn { return .Some(speaker.member.source) }
+    }
+    .None
+}
+
+priv fn Engine.drop_calls_of(mut engine: Engine, peer: Peer) {
+    let sources: Vec<u32> = []
+    for speaker in engine.speakers.values() {
+        if speaker.conn == peer.conn || speaker.member.user == peer.user {
+            sources.push(speaker.member.source)
+        }
+    }
+    for source in sources { engine.end_call(source, .None) }
+}
+
+priv fn Engine.end_call(mut engine: Engine, source: u32, skip: Option<u64>) {
+    let .Some(speaker) = engine.speakers.remove(source) else { return }
+    engine.outbox.push(.CloseMedia { source })
+    engine.show_voice_not_to(speaker.member.channel, .VoiceGone { channel: speaker.member.channel, user: speaker.member.user }, skip)
+}
+
+priv fn Engine.show_voice(mut engine: Engine, channel: wire.Id, event: wire.Event) {
+    engine.show_voice_not_to(channel, event, .None)
+}
+
+priv fn Engine.show_voice_not_to(mut engine: Engine, channel_id: wire.Id, event: wire.Event, skip: Option<u64>) {
+    let .Some(channel) = engine.find_channel(channel_id) else { return }
+    let viewers = engine.viewers_of(channel)
+    let conns: Vec<u64> = match skip {
+        .Some(conn) => viewers.filter { other => other != conn }
+        .None => viewers
+    }
+    engine.send_frame(conns, .Event { at: 0, event: event.clone() })
+}
