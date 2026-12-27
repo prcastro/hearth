@@ -1,42 +1,65 @@
 namespace chat
 
-priv const SPACES_MAX_CHANNELS: u64 = 200
-priv const SPACES_MAX_COMMUNITIES: u64 = 100
-priv const SPACES_MAX_NAME: u64 = 100
-priv const SPACES_MAX_TOPIC: u64 = 256
-priv const SPACES_MAX_INVITE_USES: u32 = 100
-priv const SPACES_MAX_INVITE_TTL_S: u64 = 2_592_000
-priv const SPACES_INVITE_BYTES: u64 = 16
-priv const SPACES_INVITE_CODE_LEN: u64 = 22
+priv const MAX_CHANNELS: u64 = 200
+priv const MAX_COMMUNITIES: u64 = 100
+priv const MAX_COMMUNITY_NAME: u64 = 100
+priv const MAX_CHANNEL_TOPIC: u64 = 256
+priv const MAX_INVITE_USES: u32 = 100
+priv const MAX_INVITE_TTL_S: u64 = 2_592_000
+priv const INVITE_CODE_BYTES: u64 = 16
+priv const INVITE_CODE_CHARS: u64 = 22
 
-pub fn Engine.add_member(mut engine: Engine, community: wire.Id, user: wire.Id)
+pub fn Engine.check_new_member(engine: Engine, community: wire.Id, user: wire.Id)
     needs { Ports }
     fails { Problem } {
     let .Some(found) = engine.communities.get_cloned(community) else {
         fail refuse(.NotFound, "no such community")
-    }
-    let .Some(account) = engine.people.get_cloned(user) else {
-        fail refuse(.NotFound, "no such user")
     }
     if found.members.any({ member => member.user == user }) {
         fail refuse(.Conflict, "already a member")
     }
     let banned = store.Spaces.banned(community, user) catch { e => fail broken(e) }
     if banned { fail refuse(.Forbidden, "banned from this community") }
-    if spaces_count_communities(engine, user) >= SPACES_MAX_COMMUNITIES {
+    if count_memberships(engine, user) >= MAX_COMMUNITIES {
         fail refuse(.Conflict, "too many communities")
     }
+}
+
+pub fn Engine.add_member(mut engine: Engine, community: wire.Id, user: wire.Id)
+    needs { Ports }
+    fails { Problem } {
+    engine.check_new_member(community, user)?
+    let .Some(found) = engine.communities.get_cloned(community) else {
+        fail refuse(.NotFound, "no such community")
+    }
+    let .Some(account) = engine.people.get_cloned(user) else {
+        fail refuse(.NotFound, "no such user")
+    }
     let member = wire.Member { community, user }
-    store.Spaces.put_member(member) catch { e => fail broken(e) }
     let changed = found.clone()
     changed.members.push(member.clone())
-    spaces_replace_community(mut engine, changed)
+    let marks: Vec<wire.ReadMark> = []
+    for channel in engine.channels_for(changed, user) {
+        let latest = store.Messages.latest(channel.id, wire.NONE) catch { e => fail broken(e) }
+        marks.push(wire.ReadMark {
+            channel: channel.id
+            thread: wire.NONE
+            seq: latest
+            mentions: 0
+            following: true
+            latest: latest
+        })
+    }
+    store.Spaces.put_member(member) catch { e => fail broken(e) }
+    for mark in marks { store.Reads.put(user, mark.clone()) catch { e => fail broken(e) } }
+    replace_community(mut engine, changed)
     let visible = engine.community_for(changed, user)
     engine.publish(.Community(community), .MemberSet { member: member.clone(), user: account.user.clone() })?
     engine.publish(.User(user), .CommunityAdded { community: visible })?
+    for mark in marks { engine.publish(.User(user), .ReadMoved { mark }) ? }
 }
 
-priv fn spaces_count_communities(engine: Engine, user: wire.Id) -> u64 {
+priv fn count_memberships(engine: Engine, user: wire.Id) -> u64 {
     let count: u64 = 0
     for community in engine.communities.values() {
         if community.members.any({ member => member.user == user }) { count += 1 }
@@ -44,33 +67,21 @@ priv fn spaces_count_communities(engine: Engine, user: wire.Id) -> u64 {
     count
 }
 
-priv fn spaces_replace_community(mut engine: Engine, changed: wire.Community) {
+priv fn replace_community(mut engine: Engine, changed: wire.Community) {
     engine.forget_viewers(changed.id)
     engine.index_community(changed)
     engine.forget_viewers(changed.id)
 }
 
-priv fn spaces_is_member(community: wire.Community, user: wire.Id) -> bool {
-    if community.owner == user { return true }
-    community.members.any({ member => member.user == user })
-}
-
-priv fn spaces_check_topic(topic: str) -> str fails { Problem } {
+priv fn check_topic(topic: str) -> str fails { Problem } {
     if topic.is_empty() { return "" }
-    let .Some(label) = base.check_label(topic, SPACES_MAX_TOPIC) else {
+    let .Some(label) = base.check_label(topic, MAX_CHANNEL_TOPIC) else {
         fail refuse(.BadRequest, "invalid topic")
     }
     label
 }
 
-priv fn spaces_has_channel(community: wire.Community, channel: wire.Id) -> bool {
-    for found in community.channels {
-        if found.id == channel { return true }
-    }
-    false
-}
-
-priv fn spaces_with_channel(community: wire.Community, channel: wire.Channel) -> wire.Community {
+priv fn community_with_channel(community: wire.Community, channel: wire.Channel) -> wire.Community {
     let changed = community.clone()
     let list: Vec<wire.Channel> = Vec.with_capacity(changed.channels.len())
     for existing in changed.channels {
@@ -84,19 +95,25 @@ priv fn spaces_with_channel(community: wire.Community, channel: wire.Channel) ->
     changed
 }
 
-priv fn spaces_without_channel(community: wire.Community, channel: wire.Id) -> wire.Community {
+priv fn community_without_channel(community: wire.Community, channel: wire.Id) -> wire.Community {
     let changed = community.clone()
     changed.channels = changed.channels.filter { existing => existing.id != channel }
     changed
 }
 
-priv fn spaces_without_member(community: wire.Community, user: wire.Id) -> wire.Community {
-    let changed = community.clone()
-    changed.members = changed.members.filter { member => member.user != user }
-    changed
+/// The community without this person and without the rights channels gave them.
+fn community_without_member(community: wire.Community, user: wire.Id) -> wire.Community {
+    let members = community.members.filter { member => member.user != user }
+    let channels = community.channels.map { channel =>
+        let overwrites = channel.overwrites.filter { overwrite =>
+            !(overwrite.kind == .Member && overwrite.subject == user)
+        }
+        wire.Channel { overwrites, ..channel.clone() }
+    }
+    wire.Community { members, channels, ..community.clone() }
 }
 
-priv fn spaces_with_overwrite(channel: wire.Channel, overwrite: wire.Overwrite) -> wire.Channel {
+priv fn channel_with_overwrite(channel: wire.Channel, overwrite: wire.Overwrite) -> wire.Channel {
     let list: Vec<wire.Overwrite> = Vec.with_capacity(channel.overwrites.len() + 1)
     let replaced = false
     for existing in channel.overwrites {
@@ -111,7 +128,7 @@ priv fn spaces_with_overwrite(channel: wire.Channel, overwrite: wire.Overwrite) 
     wire.Channel { overwrites: list, ..channel.clone() }
 }
 
-priv fn spaces_without_overwrite(channel: wire.Channel, kind: wire.SubjectKind, subject: wire.Id) -> wire.Channel {
+priv fn channel_without_overwrite(channel: wire.Channel, kind: wire.SubjectKind, subject: wire.Id) -> wire.Channel {
     let list: Vec<wire.Overwrite> = Vec.with_capacity(channel.overwrites.len())
     for existing in channel.overwrites {
         if !(existing.kind == kind && existing.subject == subject) { list.push(existing) }
@@ -119,35 +136,17 @@ priv fn spaces_without_overwrite(channel: wire.Channel, kind: wire.SubjectKind, 
     wire.Channel { overwrites: list, ..channel.clone() }
 }
 
-priv fn spaces_channel_visible(community: wire.Community, channel: wire.Channel, user: wire.Id, now_ms: u64) -> bool {
-    access.effective(community, .Some(channel.clone()), user, now_ms) & access.VIEW != 0
-}
-
-priv fn spaces_viewer_users(engine: Engine, community: wire.Community, channel: wire.Channel) -> Vec<wire.Id> {
+priv fn viewer_users(engine: Engine, community: wire.Community, channel: wire.Channel) -> Vec<wire.Id> {
     let users: Vec<wire.Id> = []
     for member in community.members {
-        if spaces_channel_visible(community, channel, member.user, engine.now_ms) { users.push(member.user) }
+        if access.effective(community, .Some(channel.clone()), member.user, engine.now_ms) & access.VIEW != 0 {
+            users.push(member.user)
+        }
     }
     users
 }
 
-priv fn spaces_lost_viewers(
-    old: wire.Community,
-    updated: wire.Community,
-    old_channel: wire.Channel,
-    new_channel: wire.Channel,
-    now_ms: u64,
-) -> Vec<wire.Id> {
-    let lost: Vec<wire.Id> = []
-    for member in updated.members {
-        let before = spaces_channel_visible(old, old_channel, member.user, now_ms)
-        let after = spaces_channel_visible(updated, new_channel, member.user, now_ms)
-        if before && !after { lost.push(member.user) }
-    }
-    lost
-}
-
-priv fn spaces_community_of_channel(engine: Engine, channel: wire.Channel) -> wire.Community fails { Problem } {
+priv fn community_of_channel(engine: Engine, channel: wire.Channel) -> wire.Community fails { Problem } {
     if channel.community.is_none() { fail refuse(.Forbidden, "not a community channel") }
     let .Some(community) = engine.communities.get_cloned(channel.community) else {
         fail refuse(.NotFound, "no such channel")
@@ -158,10 +157,10 @@ priv fn spaces_community_of_channel(engine: Engine, channel: wire.Channel) -> wi
 fn Engine.create_community(mut engine: Engine, peer: Peer, name: str) -> wire.Answer
     needs { Ports }
     fails { Problem } {
-    let .Some(checked_name) = base.check_label(name, SPACES_MAX_NAME) else {
+    let .Some(checked_name) = base.check_label(name, MAX_COMMUNITY_NAME) else {
         fail refuse(.BadRequest, "invalid name")
     }
-    if spaces_count_communities(engine, peer.user) >= SPACES_MAX_COMMUNITIES {
+    if count_memberships(engine, peer.user) >= MAX_COMMUNITIES {
         fail refuse(.Conflict, "too many communities")
     }
     let community_id = engine.new_id()
@@ -200,7 +199,7 @@ fn Engine.create_community(mut engine: Engine, peer: Peer, name: str) -> wire.An
         store.Spaces.put_channel(channel)?
         store.Spaces.put_member(member)?
     } catch { e => fail broken(e) }
-    spaces_replace_community(mut engine, community)
+    replace_community(mut engine, community)
     let visible = engine.community_for(community, peer.user)
     engine.publish(.User(peer.user), .CommunityAdded { community: visible })?
     .Made { id: community_id }
@@ -212,14 +211,16 @@ fn Engine.create_invite(mut engine: Engine, peer: Peer, community_id: wire.Id, u
     let .Some(community) = engine.communities.get_cloned(community_id) else {
         fail refuse(.NotFound, "no such community")
     }
-    if !spaces_is_member(community, peer.user) { fail refuse(.NotFound, "no such community") }
+    if community.owner != peer.user && !community.members.any({ member => member.user == peer.user }) {
+        fail refuse(.NotFound, "no such community")
+    }
     if engine.powers(peer, community_id, .None) & access.INVITE == 0 {
         fail refuse(.Forbidden, "not allowed")
     }
-    if uses == 0 || uses > SPACES_MAX_INVITE_USES { fail refuse(.BadRequest, "invalid invite uses") }
-    if ttl_s == 0 || ttl_s > SPACES_MAX_INVITE_TTL_S { fail refuse(.BadRequest, "invalid invite time") }
+    if uses == 0 || uses > MAX_INVITE_USES { fail refuse(.BadRequest, "invalid invite uses") }
+    if ttl_s == 0 || ttl_s > MAX_INVITE_TTL_S { fail refuse(.BadRequest, "invalid invite time") }
     let expires_at_ms = engine.now_ms.saturating_add(ttl_s.saturating_mul(1000))
-    let raw = vault.random(SPACES_INVITE_BYTES) catch { _ => fail .Broken { reason: "random" } }
+    let raw = vault.random(INVITE_CODE_BYTES) catch { _ => fail .Broken { reason: "random" } }
     let code = vault.base64url_encode(raw.view_of())
     let invite = store.Invite {
         code_hash: vault.token_hash(code),
@@ -236,13 +237,20 @@ fn Engine.create_invite(mut engine: Engine, peer: Peer, community_id: wire.Id, u
 fn Engine.join_community(mut engine: Engine, peer: Peer, invite: str) -> wire.Answer
     needs { Ports }
     fails { Problem } {
-    if invite.len() != SPACES_INVITE_CODE_LEN { fail refuse(.NotFound, "no such invite") }
+    if invite.len() != INVITE_CODE_CHARS { fail refuse(.NotFound, "no such invite") }
     let raw = vault.base64url_decode(invite) catch { _ => fail refuse(.NotFound, "no such invite") }
-    if raw.len() != SPACES_INVITE_BYTES { fail refuse(.NotFound, "no such invite") }
-    let used = store.Accounts.use_invite(vault.token_hash(invite), engine.now_ms) catch { e => fail broken(e) }
-    let .Some(found) = used else { fail refuse(.NotFound, "no such invite") }
+    if raw.len() != INVITE_CODE_BYTES { fail refuse(.NotFound, "no such invite") }
+    let code_hash = vault.token_hash(invite)
+    let record = store.Accounts.invite(code_hash) catch { e => fail broken(e) }
+    let .Some(found) = record else { fail refuse(.NotFound, "no such invite") }
+    if found.uses_left == 0 || found.expires_at_ms <= engine.now_ms {
+        fail refuse(.NotFound, "no such invite")
+    }
     if found.admin || found.community.is_none() { fail refuse(.BadRequest, "not a community invite") }
-    engine.add_member(found.community, peer.user)?
+    engine.check_new_member(found.community, peer.user)?
+    let used = store.Accounts.use_invite(code_hash, engine.now_ms) catch { e => fail broken(e) }
+    let .Some(consumed) = used else { fail refuse(.NotFound, "no such invite") }
+    engine.add_member(consumed.community, peer.user)?
     .Done
 }
 
@@ -256,16 +264,9 @@ fn Engine.leave_community(mut engine: Engine, peer: Peer, community_id: wire.Id)
     if !community.members.any({ member => member.user == peer.user }) {
         fail refuse(.NotFound, "no such community")
     }
-    let calls: Vec<u64> = []
-    for speaker in engine.speakers.values() {
-        if speaker.member.user == peer.user && spaces_has_channel(community, speaker.member.channel) {
-            if !calls.contains(speaker.conn) { calls.push(speaker.conn) }
-        }
-    }
     store.Spaces.drop_member(community.id, peer.user) catch { e => fail broken(e) }
-    for conn in calls { engine.hang_up(conn) }
-    let changed = spaces_without_member(community, peer.user)
-    spaces_replace_community(mut engine, changed)
+    let changed = community_without_member(community, peer.user)
+    engine.reshape(changed)
     engine.publish(.Community(community.id), .MemberRemoved { community: community.id, user: peer.user })?
     engine.publish(.User(peer.user), .CommunityRemoved { community: community.id })?
     .Done
@@ -291,8 +292,8 @@ fn Engine.create_channel(mut engine: Engine, peer: Peer, community_id: wire.Id, 
         fail refuse(.BadRequest, "invalid name")
     }
     if kind != .Text && kind != .Voice { fail refuse(.BadRequest, "invalid channel kind") }
-    let checked_topic = spaces_check_topic(topic)?
-    if community.channels.len() >= SPACES_MAX_CHANNELS {
+    let checked_topic = check_topic(topic)?
+    if community.channels.len() >= MAX_CHANNELS {
         fail refuse(.Conflict, "too many channels")
     }
     let channel = wire.Channel {
@@ -311,7 +312,7 @@ fn Engine.create_channel(mut engine: Engine, peer: Peer, community_id: wire.Id, 
     store.Spaces.put_channel(channel) catch { e => fail broken(e) }
     let changed = community.clone()
     changed.channels.push(channel.clone())
-    spaces_replace_community(mut engine, changed)
+    replace_community(mut engine, changed)
     engine.publish(.Channel(channel.id), .ChannelSet { channel: channel.clone() })?
     .Made { id: channel.id }
 }
@@ -320,12 +321,12 @@ fn Engine.update_channel(mut engine: Engine, peer: Peer, channel_id: wire.Id, na
     needs { Ports }
     fails { Problem } {
     let channel = engine.visible_channel(peer, channel_id)?
-    let community = spaces_community_of_channel(engine, channel)?
+    let community = community_of_channel(engine, channel)?
     access.can_update_channel(community, channel, actor_of(peer), engine.now_ms) catch { refusal => fail denied(refusal) }
     let .Some(checked_name) = base.check_name(name) else {
         fail refuse(.BadRequest, "invalid name")
     }
-    let checked_topic = spaces_check_topic(topic)?
+    let checked_topic = check_topic(topic)?
     let updated = wire.Channel {
         name: checked_name,
         topic: checked_topic,
@@ -334,8 +335,8 @@ fn Engine.update_channel(mut engine: Engine, peer: Peer, channel_id: wire.Id, na
     }
     if updated == channel { return .Done }
     store.Spaces.put_channel(updated) catch { e => fail broken(e) }
-    let changed = spaces_with_channel(community, updated)
-    spaces_replace_community(mut engine, changed)
+    let changed = community_with_channel(community, updated)
+    replace_community(mut engine, changed)
     engine.publish(.Channel(updated.id), .ChannelSet { channel: updated })?
     .Done
 }
@@ -344,23 +345,16 @@ fn Engine.delete_channel(mut engine: Engine, peer: Peer, channel_id: wire.Id) ->
     needs { Ports }
     fails { Problem } {
     let channel = engine.visible_channel(peer, channel_id)?
-    let community = spaces_community_of_channel(engine, channel)?
+    let community = community_of_channel(engine, channel)?
     access.can_delete_channel(community, channel, actor_of(peer), engine.now_ms) catch { refusal => fail denied(refusal) }
-    let viewers = spaces_viewer_users(engine, community, channel)
-    let viewer_conns = engine.conns_of(viewers)
-    let calls: Vec<u64> = []
-    for speaker in engine.speakers.values() {
-        if speaker.member.channel == channel.id && !calls.contains(speaker.conn) {
-            calls.push(speaker.conn)
-        }
-    }
+    let viewer_conns = engine.conns_of(viewer_users(engine, community, channel))
     store.Spaces.drop_channel(channel.id) catch { e => fail broken(e) }
-    for conn in calls { engine.hang_up(conn) }
-    let changed = spaces_without_channel(community, channel.id)
-    spaces_replace_community(mut engine, changed)
+    let changed = community_without_channel(community, channel.id)
+    replace_community(mut engine, changed)
+    engine.reshape(changed)
     let _ = engine.homes.remove(channel.id)
     let event = wire.Event.ChannelRemoved { community: channel.community, channel: channel.id }
-    let at = store.Log.append(.Channel(channel.id), std.json.encode<wire.Event>(event.clone()), engine.now_ms) catch { e => fail broken(e) }
+    let at = store.Log.append(.Community(channel.community), std.json.encode<wire.Event>(event.clone()), engine.now_ms) catch { e => fail broken(e) }
     engine.log_at = at
     engine.send_frame(viewer_conns, .Event { at, event: event.clone() })
     .Done
@@ -370,19 +364,14 @@ fn Engine.set_overwrite(mut engine: Engine, peer: Peer, channel_id: wire.Id, ove
     needs { Ports }
     fails { Problem } {
     let channel = engine.visible_channel(peer, channel_id)?
-    let community = spaces_community_of_channel(engine, channel)?
+    let community = community_of_channel(engine, channel)?
     access.can_set_overwrite(community, channel, actor_of(peer), overwrite, engine.now_ms) catch { refusal => fail denied(refusal) }
-    let updated_channel = spaces_with_overwrite(channel, overwrite)
+    let updated_channel = channel_with_overwrite(channel, overwrite)
     if updated_channel == channel { return .Done }
-    let changed = spaces_with_channel(community, updated_channel)
-    let lost = spaces_lost_viewers(community, changed, channel, updated_channel, engine.now_ms)
+    let changed = community_with_channel(community, updated_channel)
     store.Spaces.put_channel(updated_channel) catch { e => fail broken(e) }
-    spaces_replace_community(mut engine, changed)
     engine.reshape(changed)
     engine.publish(.Channel(updated_channel.id), .ChannelSet { channel: updated_channel.clone() })?
-    for user in lost {
-        engine.show([user], .ChannelRemoved { community: community.id, channel: updated_channel.id })
-    }
     .Done
 }
 
@@ -390,18 +379,13 @@ fn Engine.clear_overwrite(mut engine: Engine, peer: Peer, channel_id: wire.Id, k
     needs { Ports }
     fails { Problem } {
     let channel = engine.visible_channel(peer, channel_id)?
-    let community = spaces_community_of_channel(engine, channel)?
+    let community = community_of_channel(engine, channel)?
     access.can_clear_overwrite(community, channel, actor_of(peer), kind, subject, engine.now_ms) catch { refusal => fail denied(refusal) }
-    let updated_channel = spaces_without_overwrite(channel, kind, subject)
+    let updated_channel = channel_without_overwrite(channel, kind, subject)
     if updated_channel == channel { return .Done }
-    let changed = spaces_with_channel(community, updated_channel)
-    let lost = spaces_lost_viewers(community, changed, channel, updated_channel, engine.now_ms)
+    let changed = community_with_channel(community, updated_channel)
     store.Spaces.put_channel(updated_channel) catch { e => fail broken(e) }
-    spaces_replace_community(mut engine, changed)
     engine.reshape(changed)
     engine.publish(.Channel(updated_channel.id), .ChannelSet { channel: updated_channel.clone() })?
-    for user in lost {
-        engine.show([user], .ChannelRemoved { community: community.id, channel: updated_channel.id })
-    }
     .Done
 }

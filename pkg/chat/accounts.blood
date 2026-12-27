@@ -7,8 +7,8 @@ priv const MAX_DEVICE_LABEL: u64 = 64
 priv const MAX_DISPLAY: u64 = 64
 priv const INVITE_BYTES: u64 = 16
 priv const INVITE_CODE_LENGTH: u64 = 22
-priv const AUTH_CAPACITY: u64 = 10
-priv const AUTH_TIME_DIVISOR: u64 = 10
+priv const LOGIN_TRIES: u64 = 10
+priv const LOGIN_TRIES_PER_MIN: u64 = 6
 priv const FIRST_INVITE_TTL_MS: u64 = 86_400_000
 priv const DUMMY_HASH: str = r"$argon2id$v=19$m=19456,t=2,p=1$4iCoOXsdza9ueJ5qobll9A$nuZYC86SEqx9f0LUeZCE4e5KSBSAaEzSsJE7w0+CNZY"
 
@@ -49,50 +49,9 @@ priv fn auth_bucket_key(prefix: str, value: str) -> str {
     key
 }
 
-priv fn session_token(device: wire.Id) -> str needs { std.sys.Random } fails { Problem } {
-    let raw: Vec<u8> = vault.random(32) catch { _ => fail .Broken { reason: "token generation failed" } }
-    if raw.len() != 32 { fail .Broken { reason: "token generation failed" } }
-    let tail: [u8] = raw.slice_mut(24, 32)
-    for index in 0..8 {
-        let shift: u64 = 56 - index * 8
-        let part: u8 = ((device.raw >> shift) & 255).to_u8()
-        tail[index] = tail[index] ^ part
-    }
-    vault.base64url_encode(raw.view_of())
-}
-
-priv fn invite_material(engine: Engine, nonce: wire.Id) -> Option<Vec<u8>> needs { std.sys.Random } {
-    let raw = vault.random(INVITE_BYTES) catch {
-        vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => return .None
-    }
-    if raw.len() != INVITE_BYTES { return .None }
-    let tail: [u8] = raw.slice_mut(8, 16)
-    for index in 0..8 {
-        let shift: u64 = 56 - index * 8
-        let part: u8 = ((nonce.raw >> shift) & 255).to_u8()
-        tail[index] = tail[index] ^ part
-    }
-    .Some(raw)
-}
-
-priv fn Engine.auth_bucket(mut engine: Engine, key: str) fails { Problem } {
-    let scaled_ms: u64 = engine.now_ms / AUTH_TIME_DIVISOR
-    let bucket = engine.buckets.get_cloned(key) ?? base.Bucket.new(AUTH_CAPACITY, 1)
-    let wait = bucket.take(scaled_ms, 1)
-    engine.buckets.insert(key.clone(), bucket)
-    if wait is .Some(scaled_wait) {
-        let retry_ms: u64 = if scaled_wait > std.u64.MAX / AUTH_TIME_DIVISOR {
-            std.u64.MAX
-        } else {
-            scaled_wait * AUTH_TIME_DIVISOR
-        }
-        fail .Refused(Refused { code: .RateLimited, message: "slow down", retry_ms })
-    }
-}
-
 priv fn Engine.auth_limit(mut engine: Engine, address: str, name: str) fails { Problem } {
-    engine.auth_bucket(auth_bucket_key("auth:address:", address))?
-    engine.auth_bucket(auth_bucket_key("auth:name:", name))?
+    engine.take(auth_bucket_key("auth:address:", address), LOGIN_TRIES, LOGIN_TRIES_PER_MIN, 1)?
+    engine.take(auth_bucket_key("auth:name:", name), LOGIN_TRIES, LOGIN_TRIES_PER_MIN, 1)?
 }
 
 fn Engine.cancel_waiting(mut engine: Engine, conn: u64) {
@@ -109,31 +68,19 @@ fn Engine.cancel_waiting(mut engine: Engine, conn: u64) {
     for ticket in stale { let _ = engine.waiting.remove(ticket) }
 }
 
+/// A one-time invite for the very first account, which administers the server.
 pub fn Engine.first_invite(mut engine: Engine) -> Option<str>
-    needs { store.Accounts, std.sys.Random } {
+    needs { store.Accounts, std.sys.Random } fails { Problem } {
     if !engine.people.is_empty() { return .None }
-    let stored = store.Accounts.all() catch { e =>
-        match e {
-            store.Error.Missing | store.Error.Duplicate | store.Error.Broken { .. } => return .None,
-        }
-    }
-    if !stored.is_empty() { return .None }
-    let nonce = engine.new_id()
-    let .Some(raw) = invite_material(engine, nonce) else { return .None }
-    let code: str = vault.base64url_encode(raw.view_of())
+    let raw = vault.random(INVITE_BYTES) catch { _ => fail .Broken { reason: "random" } }
+    let code = vault.base64url_encode(raw.view_of())
     let invite = store.Invite {
         code_hash: vault.token_hash(code)
-        community: wire.NONE
-        made_by: wire.NONE
         uses_left: 1
         expires_at_ms: engine.now_ms.saturating_add(FIRST_INVITE_TTL_MS)
         admin: true
     }
-    store.Accounts.add_invite(invite) catch { e =>
-        match e {
-            store.Error.Missing | store.Error.Duplicate | store.Error.Broken { .. } => return .None,
-        }
-    }
+    store.Accounts.add_invite(invite) catch { e => fail broken(e) }
     .Some(code)
 }
 
@@ -148,6 +95,9 @@ fn Engine.register(mut engine: Engine, peer: Peer, n: u64, invite: str, name: st
     if !valid_invite_code(invite) { fail refuse(.BadRequest, "invite is not valid") }
     let label = device_label(device)?
     engine.auth_limit(peer.address, canonical)?
+    let known = store.Accounts.invite(vault.token_hash(invite)) catch { e => fail broken(e) }
+    let usable = known is .Some(found) && found.uses_left > 0 && found.expires_at_ms > engine.now_ms
+    if !usable { fail refuse(.NotFound, "no such invite") }
     if engine.names.contains(canonical) { fail refuse(.Conflict, "name is taken") }
     engine.cancel_waiting(peer.conn)
     let ticket = engine.next_ticket
@@ -167,6 +117,7 @@ fn Engine.login(mut engine: Engine, peer: Peer, n: u64, name: str, password: str
     needs { Ports }
     fails { Problem } {
     if peer.user.is_some() { fail refuse(.BadRequest, "already signed in") }
+    if password.len() > MAX_PASSWORD_BYTES { fail refuse(.Unauthenticated, "wrong name or password") }
     let label = device_label(device)?
     let trimmed: str = name.trim()
     let canonical: Option<str> = base.check_name(name)
@@ -260,6 +211,7 @@ fn Engine.logout(mut engine: Engine, peer: Peer) -> wire.Answer
     needs { Ports }
     fails { Problem } {
     store.Accounts.drop_login(peer.token_hash) catch { e => fail broken(e) }
+    engine.forget_device(peer.user, peer.device)?
     let closing: Vec<u64> = []
     for other in engine.peers.values() {
         if other.token_hash == peer.token_hash && !other.token_hash.is_empty() {
@@ -315,7 +267,7 @@ fn Engine.hashed(mut engine: Engine, ticket: u64, hash: str)
     }
     let user_id = engine.new_id()
     let device_id = engine.new_id()
-    let token = session_token(device_id)?
+    let token = vault.new_token() catch { _ => fail .Broken { reason: "random" } }
     let login = store.Login {
         token_hash: vault.token_hash(token)
         user: user_id
@@ -382,7 +334,7 @@ fn Engine.checked(mut engine: Engine, ticket: u64, matches: bool)
         return
     }
     let device_id = engine.new_id()
-    let token = session_token(device_id)?
+    let token = vault.new_token() catch { _ => fail .Broken { reason: "random" } }
     let login = store.Login {
         token_hash: vault.token_hash(token)
         user: found.user.id

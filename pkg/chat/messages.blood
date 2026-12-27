@@ -3,6 +3,8 @@ namespace chat
 priv const MAX_REACTIONS: u64 = 20
 priv const MAX_EMOJI_BYTES: u64 = 256
 priv const MAX_NONCE_BYTES: u64 = 128
+priv const HOUR_MS: u64 = 3_600_000
+priv const DAY_MS: u64 = 24 * HOUR_MS
 
 priv fn require_thread_root(channel: wire.Id, thread: wire.Id) -> wire.Message
     needs { store.Messages }
@@ -76,45 +78,89 @@ priv fn message_mentions(engine: Engine, peer: Peer, channel: wire.Channel, body
     kept
 }
 
-priv fn apply_channel_seq(mut engine: Engine, moved: wire.Channel) {
-    if moved.community.is_none() {
-        let directs = engine.directs.values_view_mut()
-        for i in 0..directs.len() {
-            if directs[i].id == moved.id { directs[i].last_seq = moved.last_seq }
+priv fn apply_channel_seq(mut engine: Engine, channel_id: wire.Id, seq: u64) {
+    if engine.directs.modify(channel_id, { mut direct => direct.last_seq = seq }) { return }
+    let .Some(home) = engine.homes.get_cloned(channel_id) else { return }
+    let _ = engine.communities.modify(home, { mut community =>
+        for channel in mut community.channels {
+            if channel.id == channel_id { channel.last_seq = seq }
         }
+    })
+}
+
+priv fn sweep_nonces(mut engine: Engine) needs { store.Messages } fails { Problem } {
+    if engine.nonce_swept_at_ms != 0 && engine.now_ms >= engine.nonce_swept_at_ms && engine.now_ms - engine.nonce_swept_at_ms < HOUR_MS {
         return
     }
-    let communities = engine.communities.values_view_mut()
-    for i in 0..communities.len() {
-        if communities[i].id == moved.community {
-            let channels = communities[i].channels.view_of_mut()
-            for j in 0..channels.len() {
-                if channels[j].id == moved.id { channels[j].last_seq = moved.last_seq }
+    let cutoff = if engine.now_ms > DAY_MS { engine.now_ms - DAY_MS } else { 0 }
+    let _ = store.Messages.forget_nonces(cutoff) catch { e => fail broken(e) }
+    engine.nonce_swept_at_ms = engine.now_ms
+}
+
+priv fn update_reactions(reactions: [wire.Reaction], emoji: str, user: wire.Id, on: bool) -> Option<Vec<wire.Reaction>> {
+    let out: Vec<wire.Reaction> = Vec.with_capacity(reactions.len() + 1)
+    let found = false
+    let changed = false
+    if on {
+        for reaction in reactions {
+            if reaction.emoji == emoji {
+                found = true
+                if reaction.users.contains(user) {
+                    out.push(reaction.clone())
+                } else {
+                    let users: Vec<wire.Id> = []
+                    let placed = false
+                    for existing in reaction.users {
+                        if !placed && user.raw < existing.raw {
+                            users.push(user)
+                            placed = true
+                        }
+                        users.push(existing)
+                    }
+                    if !placed { users.push(user) }
+                    changed = true
+                    out.push(wire.Reaction { emoji: reaction.emoji.clone(), users })
+                }
+            } else {
+                out.push(reaction.clone())
+            }
+        }
+        if !found {
+            let added = wire.Reaction { emoji: emoji.clone(), users: [user] }
+            let sorted: Vec<wire.Reaction> = Vec.with_capacity(reactions.len() + 1)
+            let placed = false
+            for reaction in out {
+                if !placed && std.text.cmp(emoji, reaction.emoji) is .Less {
+                    sorted.push(added.clone())
+                    placed = true
+                }
+                sorted.push(reaction.clone())
+            }
+            if !placed { sorted.push(added) }
+            return .Some(sorted)
+        }
+    } else {
+        for reaction in reactions {
+            if reaction.emoji != emoji {
+                out.push(reaction.clone())
+                continue ()
+            }
+            found = true
+            if !reaction.users.contains(user) {
+                out.push(reaction.clone())
+                continue ()
+            }
+            changed = true
+            let users: Vec<wire.Id> = []
+            for existing in reaction.users {
+                if existing != user { users.push(existing) }
+            }
+            if !users.is_empty() {
+                out.push(wire.Reaction { emoji: reaction.emoji.clone(), users })
             }
         }
     }
-}
-
-priv fn add_reaction_user(users: Vec<wire.Id>, user: wire.Id) -> Vec<wire.Id> {
-    let out: Vec<wire.Id> = Vec.with_capacity(users.len() + 1)
-    let placed = false
-    for existing in users {
-        if !placed && user.raw < existing.raw {
-            out.push(user)
-            placed = true
-        }
-        out.push(existing)
-    }
-    if !placed { out.push(user) }
-    out
-}
-
-priv fn without_reaction_user(users: Vec<wire.Id>, user: wire.Id) -> Vec<wire.Id> {
-    let out: Vec<wire.Id> = []
-    for existing in users {
-        if existing != user { out.push(existing) }
-    }
-    out
+    if changed { .Some(out) } else { .None }
 }
 
 fn Engine.send(mut engine: Engine, peer: Peer, op: wire.Op) -> wire.Answer
@@ -137,7 +183,11 @@ fn Engine.send(mut engine: Engine, peer: Peer, op: wire.Op) -> wire.Answer
     let needed = if thread.is_none() { access.SEND } else { access.REPLY_IN_THREADS }
     if bits & needed == 0 { fail refuse(.Forbidden, "cannot send here") }
     check_content(found, body, sealed, epoch)?
-    if thread.is_some() { let _ = require_thread_root(found.id, thread)? }
+    let root: Option<wire.Message> = if thread.is_some() {
+        .Some(require_thread_root(found.id, thread)?)
+    } else {
+        .None
+    }
     if quote.is_some() {
         let quoted = store.Messages.get(found.id, quote) catch { e => fail broken(e) }
         if quoted.is_none() { fail refuse(.NotFound, "no such message") }
@@ -160,24 +210,21 @@ fn Engine.send(mut engine: Engine, peer: Peer, op: wire.Op) -> wire.Answer
         quote,
         info: .None,
     }
-    let updates = plan_send_marks(engine, found, message)?
-    let moved = found.clone()
-    moved.last_seq = seq
+    let updates = plan_send_marks(engine, found, message, root)?
     let info = store.Messages.add(message) catch { e => fail broken(e) }
     if nonce.len() > 0 {
         store.Messages.remember_nonce(peer.user, nonce, id, engine.now_ms) catch { e => fail broken(e) }
     }
-    store.Spaces.put_channel(moved) catch { e => fail broken(e) }
-    for i in 0..updates.len() { mark_put(updates[i].0, updates[i].1)? }
-    apply_channel_seq(mut engine, moved)
+    for change in updates { mark_put(change.user, change.mark)? }
+    apply_channel_seq(mut engine, found.id, seq)
     engine.publish(.Channel(found.id), .MessageSent { message: message.clone(), nonce: nonce.clone() })?
     if thread.is_some() {
         let .Some(thread_info) = info else { fail .Broken { reason: "reply has no thread info" } }
         engine.publish(.Channel(found.id), .ThreadChanged { channel: found.id, root: thread, info: thread_info })?
     }
-    for i in 0..updates.len() {
-        if updates[i].2 {
-            engine.publish(.User(updates[i].0), .ReadMoved { mark: updates[i].1.clone() })?
+    for change in updates {
+        if change.announce {
+            engine.publish(.User(change.user), .ReadMoved { mark: change.mark.clone() })?
         }
     }
     .Sent { message }
@@ -194,15 +241,28 @@ fn Engine.edit(mut engine: Engine, peer: Peer, op: wire.Op) -> wire.Answer
     let .Some(original) = existing else { fail refuse(.NotFound, "no such message") }
     if original.deleted { fail refuse(.BadRequest, "message is deleted") }
     if original.author != peer.user { fail refuse(.Forbidden, "only the author edits") }
+    let bits = engine.powers(peer, found.community, .Some(found.clone()))
+    let needed = if original.thread.is_none() { access.SEND } else { access.REPLY_IN_THREADS }
+    if bits & needed == 0 { fail refuse(.Forbidden, "cannot edit here") }
     check_content(found, body, sealed, epoch)?
     let kept = message_mentions(engine, peer, found, body, mentions)
+    let new_targets = mention_targets(engine, found, kept.view_of(), original.author)
+    let old_targets = mention_targets(engine, found, original.mentions.view_of(), original.author)
+    let affected = join_users(old_targets, new_targets)
     let changed = original.clone()
     changed.body = body.clone()
     changed.sealed = sealed.clone()
     changed.mentions = kept
     changed.edited_at_ms = engine.now_ms
     store.Messages.change(changed) catch { e => fail broken(e) }
+    let updates = recount_marks(found, original.thread, affected, new_targets)?
+    for change in updates { mark_put(change.user, change.mark)? }
     engine.publish(.Channel(found.id), .MessageChanged { message: changed })?
+    for change in updates {
+        if change.announce {
+            engine.publish(.User(change.user), .ReadMoved { mark: change.mark.clone() })?
+        }
+    }
     .Done
 }
 
@@ -217,7 +277,7 @@ fn Engine.delete(mut engine: Engine, peer: Peer, channel: wire.Id, message: wire
         if bits & access.DELETE_OTHERS == 0 { fail refuse(.Forbidden, "cannot delete this message") }
     }
     if original.deleted { return .Done }
-    let updates = plan_delete_marks(engine, found, original)?
+    let affected = mention_targets(engine, found, original.mentions.view_of(), original.author)
     let changed = original.clone()
     changed.deleted = true
     changed.body = ""
@@ -232,10 +292,13 @@ fn Engine.delete(mut engine: Engine, peer: Peer, channel: wire.Id, message: wire
         }
     }
     store.Messages.change(changed) catch { e => fail broken(e) }
-    for i in 0..updates.len() { mark_put(updates[i].0, updates[i].1)? }
+    let updates = recount_marks(found, original.thread, affected, [])?
+    for change in updates { mark_put(change.user, change.mark)? }
     engine.publish(.Channel(found.id), .MessageChanged { message: changed })?
-    for i in 0..updates.len() {
-        engine.publish(.User(updates[i].0), .ReadMoved { mark: updates[i].1.clone() })?
+    for change in updates {
+        if change.announce {
+            engine.publish(.User(change.user), .ReadMoved { mark: change.mark.clone() })?
+        }
     }
     .Done
 }
@@ -251,57 +314,14 @@ fn Engine.react(mut engine: Engine, peer: Peer, channel: wire.Id, message: wire.
     if bits & access.REACT == 0 { fail refuse(.Forbidden, "cannot react here") }
     if emoji.is_empty() { fail refuse(.BadRequest, "emoji is empty") }
     if emoji.len() > MAX_EMOJI_BYTES { fail refuse(.TooLarge, "emoji is too large") }
-    let at: Option<u64> = for i in 0..original.reactions.len() {
-        if original.reactions[i].emoji == emoji { break .Some(i) }
-    } else {
-        .None
-    }
-    let changed = false
-    let updated_reactions: Vec<wire.Reaction> = []
     if on {
-        if at is .Some(index) {
-            let reaction = original.reactions[index].clone()
-            if reaction.users.contains(peer.user) { return .Done }
-            changed = true
-            let users = add_reaction_user(reaction.users, peer.user)
-            for i in 0..original.reactions.len() {
-                if i == index {
-                    updated_reactions.push(wire.Reaction { emoji: reaction.emoji.clone(), users: users.clone() })
-                } else {
-                    updated_reactions.push(original.reactions[i].clone())
-                }
-            }
-        } else {
-            if original.reactions.len() >= MAX_REACTIONS { fail refuse(.BadRequest, "too many reactions") }
-            changed = true
-            let reaction = wire.Reaction { emoji: emoji.clone(), users: [peer.user] }
-            let placed = false
-            for known in original.reactions {
-                if !placed && std.text.cmp(emoji, known.emoji) is .Less {
-                    updated_reactions.push(reaction.clone())
-                    placed = true
-                }
-                updated_reactions.push(known.clone())
-            }
-            if !placed { updated_reactions.push(reaction) }
-        }
-    } else {
-        let .Some(index) = at else { return .Done }
-        let reaction = original.reactions[index].clone()
-        if !reaction.users.contains(peer.user) { return .Done }
-        changed = true
-        let users = without_reaction_user(reaction.users, peer.user)
-        for i in 0..original.reactions.len() {
-            if i == index {
-                if !users.is_empty() {
-                    updated_reactions.push(wire.Reaction { emoji: reaction.emoji.clone(), users: users.clone() })
-                }
-            } else {
-                updated_reactions.push(original.reactions[i].clone())
-            }
-        }
+        let known = original.reactions.any({ reaction => reaction.emoji == emoji })
+        if !known && original.reactions.len() >= MAX_REACTIONS { fail refuse(.BadRequest, "too many reactions") }
     }
-    if !changed { return .Done }
+    let updated_reactions = match update_reactions(original.reactions.view_of(), emoji, peer.user, on) {
+        .Some(list) => list,
+        .None => return .Done,
+    }
     let updated = original.clone()
     updated.reactions = updated_reactions
     store.Messages.react(found.id, original.id, peer.user, emoji, on) catch { e => fail broken(e) }
