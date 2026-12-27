@@ -1,1 +1,1088 @@
 namespace gate
+
+pub const MAX_MESSAGE: u64 = 65_536
+pub const UNSENT_CAP: u64 = 262_144
+
+priv const MAX_HEAD: u64 = 8192
+priv const MAX_HEADERS: u64 = 32
+priv const LISTENER_TOKEN: u64 = 0
+priv const POLL_TICK_NS: u64 = 5_000_000
+priv const READ_CHUNK: u64 = 16_384
+priv const MAX_READS_PER_TURN: u64 = 8
+
+@derive(Eq, Show)
+pub struct Config {
+    pub max_connections: u64 = 1024
+    pub max_per_address: u64 = 64
+    pub handshake_timeout_ms: u64 = 10_000
+    pub idle_timeout_ms: u64 = 90_000
+    pub ping_ms: u64 = 30_000
+    pub origin: Option<str> = .None
+    pub trusted_proxy: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum Inbound {
+    Opened { conn: u64, address: str }
+    Text { conn: u64, text: str }
+    Closed { conn: u64 }
+}
+
+@derive(Eq, Show)
+pub enum Outbound {
+    Send { conn: u64, bytes: Vec<u8> }
+    Broadcast { conns: Vec<u64>, bytes: Vec<u8> }
+    Close { conn: u64, code: u16 }
+}
+
+@derive(Copy)
+priv enum Phase {
+    Handshake
+    Open
+    Closing
+}
+
+priv struct Conn {
+    id: u64,
+    gen: u32,
+    active: bool,
+    opened: bool,
+    addressed: bool,
+    peer: str,
+    address: str,
+    phase: Phase,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    frag: std.bytes.Bytes,
+    frag_active: bool,
+    last_in_ms: u64,
+    deadline_ms: u64,
+    last_ping_ms: u64,
+    want_write: bool,
+}
+
+priv fn Conn.init(id: u64, gen: u32, peer: str, addressed: bool, now: u64, config: Config) -> Conn {
+    Conn {
+        id,
+        gen,
+        active: true,
+        opened: false,
+        addressed,
+        peer: peer.clone(),
+        address: peer.clone(),
+        phase: .Handshake,
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        frag: std.bytes.Bytes.new(),
+        frag_active: false,
+        last_in_ms: now,
+        deadline_ms: now + config.handshake_timeout_ms,
+        last_ping_ms: now,
+        want_write: false,
+    }
+}
+
+priv struct Core {
+    config: Config,
+    slots: Vec<Conn>,
+    free: Vec<u64>,
+    counts: std.SecureMap<str, u64>,
+    poller: std.sys.Poller,
+    open_total: u64,
+    next_gen: u32,
+}
+
+priv enum Handshake {
+    Health
+    Upgrade { accept: str, address: str }
+    Reject { status: u16, body: str }
+}
+
+priv fn now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000
+}
+
+priv fn peer_text(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let bits: u32 = try {
+        std.os.peer_addr(fd)?
+    } catch {
+        std.os.Errno { .. } => 0u32,
+    }
+    if bits == 0u32 {
+        return ""
+    }
+    std.sys.Ipv4Addr.from_bits(bits).text()
+}
+
+priv fn header_text(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let span: std.bytes.Span = try {
+        http.header(rx, head, name)?
+    } catch {
+        std.NotFound {} => return .None,
+    }
+    let start: u64 = span.off.to_u64()
+    let end: u64 = start + span.len.to_u64()
+    try {
+        .Some(http.text(rx, start, end)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn forwarded_address(rx: [u8], head: http.RequestHead) -> Option<str> {
+    let value: str = match header_text(rx, head, "X-Forwarded-For") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parts: Vec<str> = value.split(",")
+    let chosen: Option<str> = .None
+    for part in parts {
+        let item: str = part.trim()
+        if item.len == 0u64 || item.len > 64u64 {
+            continue
+        }
+        let parsed: bool = try {
+            let _ = std.sys.IpAddr.parse(item)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        if parsed {
+            chosen = .Some(item.clone())
+        }
+    }
+    chosen
+}
+
+priv fn reject_handshake(status: u16, body: str) -> Handshake {
+    Handshake.Reject { status, body: body.clone() }
+}
+
+priv fn decide_handshake(rx: [u8], head: http.RequestHead, config: Config, peer: str, addressed: bool) -> Handshake {
+    let path: str = http.path(rx, head)
+    if path == "/health" {
+        if head.method is .Get {
+            return Handshake.Health
+        }
+        return reject_handshake(405u16, "method not allowed\n")
+    }
+    if path != "/gateway" {
+        return reject_handshake(404u16, "not found\n")
+    }
+    if !(head.method is .Get) {
+        return reject_handshake(405u16, "method not allowed\n")
+    }
+    if head.content_length != 0u64 || head.chunked {
+        return reject_handshake(400u16, "bad handshake\n")
+    }
+    let websocket: bool = match http.RequestHead.upgrade_protocol(head, rx) {
+        .Some(proto) => proto.eq_ignore_ascii_case("websocket"),
+        .None => false,
+    }
+    if !websocket {
+        return reject_handshake(400u16, "bad handshake\n")
+    }
+    let version: str = match header_text(rx, head, "Sec-WebSocket-Version") {
+        .Some(v) => v,
+        .None => "",
+    }
+    if version != "13" {
+        return reject_handshake(400u16, "bad handshake\n")
+    }
+    let key: str = match header_text(rx, head, "Sec-WebSocket-Key") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let accept: str = http.websocket_accept_key(key)
+    if accept.len == 0u64 {
+        return reject_handshake(400u16, "bad handshake\n")
+    }
+    if config.origin is .Some(expected) {
+        let origin: str = match header_text(rx, head, "Origin") {
+            .Some(v) => v,
+            .None => "",
+        }
+        if origin != expected {
+            return reject_handshake(403u16, "forbidden\n")
+        }
+    }
+    let trusted: bool = if config.trusted_proxy is .Some(proxy) { peer.len > 0u64 && peer == proxy } else { false }
+    let address: str = if trusted && !addressed {
+        match forwarded_address(rx, head) {
+            .Some(a) => a,
+            .None => peer.clone(),
+        }
+    } else {
+        peer.clone()
+    }
+    Handshake.Upgrade { accept, address }
+}
+
+priv fn response(status: u16, body: str) -> std.bytes.Bytes {
+    let reason: str = match status {
+        200u16 => "OK",
+        400u16 => "Bad Request",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        414u16 => "URI Too Long",
+        426u16 => "Upgrade Required",
+        431u16 => "Request Header Fields Too Large",
+        503u16 => "Service Unavailable",
+        _ => "Error",
+    }
+    let length: str = ""
+    std.text.push_u64(mut length, body.len)
+    let text: str = "HTTP/1.1 $status $reason\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: $length\r\nConnection: close\r\n\r\n$body"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    out.push_str(text)
+    out
+}
+
+priv fn send_inbound(inbound: std.sync.Sink<Inbound>, move event: Inbound) -> bool {
+    match inbound.try_send(move event) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn close_slot(
+    slot: u64,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if slot >= core.slots.len() || !core.slots[slot].active {
+        return
+    }
+    let conn_id: u64 = core.slots[slot].id
+    let opened: bool = core.slots[slot].opened
+    let counted: bool = core.slots[slot].addressed
+    if fds[slot] is .Some(fd) {
+        let _ = std.sys.Poll.deregister_fd(mut core.poller, fd.borrow()) ?? ()
+    }
+    let previous = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move previous is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+    if counted {
+        let address: str = core.slots[slot].address.clone()
+        let count: u64 = core.counts.get_cloned_str(address) ?? 0u64
+        if count <= 1u64 {
+            let _ = core.counts.remove(address)
+        } else {
+            core.counts.insert(address, count - 1u64)
+        }
+    }
+    if core.open_total > 0u64 {
+        core.open_total -= 1u64
+    }
+    core.slots[slot].active = false
+    core.slots[slot].opened = false
+    core.slots[slot].addressed = false
+    core.slots[slot].peer = ""
+    core.slots[slot].address = ""
+    core.slots[slot].phase = .Handshake
+    core.slots[slot].rx = std.bytes.Bytes.new()
+    core.slots[slot].tx = std.bytes.Bytes.new()
+    core.slots[slot].frag = std.bytes.Bytes.new()
+    core.slots[slot].frag_active = false
+    core.slots[slot].want_write = false
+    core.slots[slot].deadline_ms = 0
+    core.free.push(slot)
+    if opened {
+        let _ = send_inbound(inbound, Inbound.Closed { conn: conn_id })
+    }
+}
+
+priv fn set_writable(
+    slot: u64,
+    want: bool,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+) -> bool needs { std.sys.Poll } {
+    let interest: std.sys.Interest = if want {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let ok: bool = try {
+        if fds[slot] is .Some(fd) {
+            std.sys.Poll.modify_fd(mut core.poller, fd.borrow(), std.sys.Token { raw: slot + 1u64 }, interest)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        core.slots[slot].want_write = want
+    }
+    ok
+}
+
+priv fn flush_slot(slot: u64, mut core: Core, mut fds: Vec<Option<std.os.Fd>>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !core.slots[slot].active {
+        return false
+    }
+    while core.slots[slot].tx.len() > 0u64 {
+        let result: Result<u64, std.sys.IoError> = if fds[slot] is .Some(fd) {
+            try std.sys.Net.send_from(fd, core.slots[slot].tx, 0u64)
+        } else {
+            .Err(std.sys.io(std.sys.IoKind.Invalid, ""))
+        }
+        match result {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                core.slots[slot].tx.consume(n)
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if core.slots[slot].want_write {
+                        return true
+                    }
+                    return set_writable(slot, true, mut core, mut fds)
+                }
+                return false
+            }
+        }
+    }
+    if core.slots[slot].want_write {
+        return set_writable(slot, false, mut core, mut fds)
+    }
+    true
+}
+
+priv fn enqueue_frame(
+    slot: u64,
+    wire: [u8],
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !core.slots[slot].active || core.slots[slot].phase is .Handshake {
+        return false
+    }
+    let pending: u64 = core.slots[slot].tx.len()
+    if pending + wire.len() > UNSENT_CAP {
+        close_slot(slot, mut core, mut fds, inbound)
+        return false
+    }
+    core.slots[slot].tx.push_bytes(wire)
+    let alive: bool = flush_slot(slot, mut core, mut fds)
+    if !alive {
+        close_slot(slot, mut core, mut fds, inbound)
+        return false
+    }
+    if core.slots[slot].phase is .Closing && core.slots[slot].tx.len() == 0u64 {
+        close_slot(slot, mut core, mut fds, inbound)
+        return false
+    }
+    true
+}
+
+priv fn reject_slot(
+    slot: u64,
+    status: u16,
+    body: str,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !core.slots[slot].active {
+        return
+    }
+    let bytes: std.bytes.Bytes = response(status, body)
+    let pending: u64 = core.slots[slot].tx.len()
+    if pending + bytes.len() > UNSENT_CAP {
+        close_slot(slot, mut core, mut fds, inbound)
+        return
+    }
+    core.slots[slot].tx.push_bytes(bytes.view_of())
+    core.slots[slot].phase = .Closing
+    core.slots[slot].rx = std.bytes.Bytes.new()
+    core.slots[slot].frag = std.bytes.Bytes.new()
+    core.slots[slot].frag_active = false
+    core.slots[slot].deadline_ms = now_ms() + core.config.idle_timeout_ms
+    let alive: bool = flush_slot(slot, mut core, mut fds)
+    if !alive {
+        close_slot(slot, mut core, mut fds, inbound)
+        return
+    }
+    if core.slots[slot].tx.len() == 0u64 {
+        close_slot(slot, mut core, mut fds, inbound)
+    }
+}
+
+priv fn close_payload(code: u16) -> std.bytes.Bytes {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    payload.push_u16_be(code)
+    payload
+}
+
+priv fn send_close_payload(
+    slot: u64,
+    payload: [u8],
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !core.slots[slot].active || core.slots[slot].phase is .Closing {
+        return
+    }
+    let wire: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload, Option.None)
+    let pending: u64 = core.slots[slot].tx.len()
+    if pending + wire.len() > UNSENT_CAP {
+        close_slot(slot, mut core, mut fds, inbound)
+        return
+    }
+    core.slots[slot].tx.push_bytes(wire.view_of())
+    core.slots[slot].phase = .Closing
+    core.slots[slot].rx = std.bytes.Bytes.new()
+    core.slots[slot].frag = std.bytes.Bytes.new()
+    core.slots[slot].frag_active = false
+    core.slots[slot].deadline_ms = now_ms() + core.config.idle_timeout_ms
+    let alive: bool = flush_slot(slot, mut core, mut fds)
+    if !alive {
+        close_slot(slot, mut core, mut fds, inbound)
+        return
+    }
+    if core.slots[slot].tx.len() == 0u64 {
+        close_slot(slot, mut core, mut fds, inbound)
+    }
+}
+
+priv fn send_close_code(
+    slot: u64,
+    code: u16,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let payload: std.bytes.Bytes = close_payload(code)
+    send_close_payload(slot, payload.view_of(), mut core, mut fds, inbound)
+}
+
+priv fn emit_text(
+    slot: u64,
+    move text: str,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let conn_id: u64 = core.slots[slot].id
+    if !send_inbound(inbound, Inbound.Text { conn: conn_id, text }) {
+        send_close_code(slot, 1013u16, mut core, mut fds, inbound)
+    }
+}
+
+priv fn send_control(
+    slot: u64,
+    opcode: u8,
+    payload: [u8],
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let wire: std.bytes.Bytes = http.ws_encode_frame(true, opcode, payload, Option.None)
+    let _ = enqueue_frame(slot, wire.view_of(), mut core, mut fds, inbound)
+}
+
+priv fn handle_frame(
+    slot: u64,
+    frame: http.WsFrame,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !core.slots[slot].active || !(core.slots[slot].phase is .Open) {
+        return
+    }
+    core.slots[slot].last_in_ms = now_ms()
+    if frame.opcode == http.WS_OPCODE_PING {
+        send_control(slot, http.WS_OPCODE_PONG, frame.payload.view_of(), mut core, mut fds, inbound)
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_PONG {
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_CLOSE {
+        send_close_payload(slot, frame.payload.view_of(), mut core, mut fds, inbound)
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_BINARY {
+        send_close_code(slot, 1003u16, mut core, mut fds, inbound)
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_CONTINUATION {
+        if !core.slots[slot].frag_active {
+            send_close_code(slot, 1002u16, mut core, mut fds, inbound)
+            return
+        }
+        let total: u64 = core.slots[slot].frag.len() + frame.payload.len()
+        if total > MAX_MESSAGE {
+            send_close_code(slot, 1009u16, mut core, mut fds, inbound)
+            return
+        }
+        core.slots[slot].frag.push_bytes(frame.payload.view_of())
+        if !frame.fin {
+            return
+        }
+        if !std.bytes.is_valid_utf8(core.slots[slot].frag.view_of()) {
+            send_close_code(slot, 1007u16, mut core, mut fds, inbound)
+            return
+        }
+        let text: str = std.bytes.to_str(core.slots[slot].frag.view_of()) ?? ""
+        core.slots[slot].frag = std.bytes.Bytes.new()
+        core.slots[slot].frag_active = false
+        emit_text(slot, move text, mut core, mut fds, inbound)
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_TEXT {
+        if core.slots[slot].frag_active {
+            send_close_code(slot, 1002u16, mut core, mut fds, inbound)
+            return
+        }
+        if !frame.fin {
+            core.slots[slot].frag = std.bytes.Bytes.new()
+            core.slots[slot].frag.push_bytes(frame.payload.view_of())
+            core.slots[slot].frag_active = true
+            return
+        }
+        if !std.bytes.is_valid_utf8(frame.payload.view_of()) {
+            send_close_code(slot, 1007u16, mut core, mut fds, inbound)
+            return
+        }
+        let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
+        emit_text(slot, move text, mut core, mut fds, inbound)
+        return
+    }
+    send_close_code(slot, 1002u16, mut core, mut fds, inbound)
+}
+
+priv fn malformed_close_code(rx: [u8]) -> u16 {
+    if rx.len < 2u64 {
+        return 1002u16
+    }
+    let b0: u8 = rx[0]
+    let b1: u8 = rx[1]
+    let fin: bool = (b0 & 0x80u8) != 0u8
+    let opcode: u8 = b0 & 0x0fu8
+    let masked: bool = (b1 & 0x80u8) != 0u8
+    let len7: u8 = b1 & 0x7fu8
+    let at: u64 = 2u64
+    let plen: u64 = if len7 < 126u8 {
+        len7.to_u64()
+    } else if len7 == 126u8 {
+        if rx.len < 4u64 {
+            return 1002u16
+        }
+        (rx[2].to_u64() << 8u8) | rx[3].to_u64()
+    } else {
+        if rx.len < 10u64 {
+            return 1002u16
+        }
+        let v: u64 = std.bytes.load_u64_be(rx, 2u64)
+        if (v >> 63u8) != 0u64 {
+            return 1002u16
+        }
+        v
+    }
+    if plen > MAX_MESSAGE || !masked {
+        return 1002u16
+    }
+    let key: [u8; 4] = [0u8; 4]
+    let after_header: u64 = at + 4u64
+    if rx.len < after_header {
+        return 1002u16
+    }
+    key = [rx[at], rx[at + 1u64], rx[at + 2u64], rx[at + 3u64]]
+    let data_start: u64 = after_header
+    if plen > rx.len - data_start {
+        return 1002u16
+    }
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    for i in 0u64..plen {
+        payload.push_byte(rx[data_start + i] ^ key[i & 3u64])
+    }
+    if opcode == http.WS_OPCODE_TEXT && fin && !std.bytes.is_valid_utf8(payload.view_of()) {
+        return 1007u16
+    }
+    if opcode == http.WS_OPCODE_CLOSE && plen > 2u64 && !std.bytes.is_valid_utf8(payload.view_of()[2u64..plen]) {
+        return 1007u16
+    }
+    1002u16
+}
+
+priv fn process_frames(
+    slot: u64,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        if !core.slots[slot].active || !(core.slots[slot].phase is .Open) {
+            return
+        }
+        if core.slots[slot].rx.len() == 0u64 {
+            return
+        }
+        let decoded: http.WsDecoded = http.ws_decode_frame(core.slots[slot].rx.view_of(), MAX_MESSAGE)
+        match move decoded {
+            .Incomplete => return,
+            .Malformed => {
+                let code: u16 = malformed_close_code(core.slots[slot].rx.view_of())
+                send_close_code(slot, code, mut core, mut fds, inbound)
+                return
+            }
+            .TooLarge { .. } => {
+                send_close_code(slot, 1009u16, mut core, mut fds, inbound)
+                return
+            }
+            .Frame { frame, consumed } => {
+                core.slots[slot].rx.consume(consumed)
+                if !frame.masked {
+                    send_close_code(slot, 1002u16, mut core, mut fds, inbound)
+                    return
+                }
+                handle_frame(slot, frame, mut core, mut fds, inbound)
+            }
+        }
+    }
+}
+
+priv fn process_handshake(
+    slot: u64,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !core.slots[slot].active {
+        return
+    }
+    let limits: http.ConnLimits = http.ConnLimits {
+        max_head: MAX_HEAD,
+        max_headers: MAX_HEADERS,
+        max_body: 0u64,
+    }
+    let scan: u64 = 0u64
+    let step: http.HeadStep = http.next_head(core.slots[slot].rx.view_of(), mut scan, limits)
+    match move step {
+        .More => {
+            if core.slots[slot].rx.len() >= MAX_HEAD {
+                reject_slot(slot, 431u16, "header too large\n", mut core, mut fds, inbound)
+            }
+        }
+        .Refused { status, at: _ } => {
+            let body: str = if status == 414u16 { "uri too long\n" } else { "bad request\n" }
+            reject_slot(slot, status, body, mut core, mut fds, inbound)
+        }
+        .Whole { head, end } => {
+            let peer: str = core.slots[slot].peer.clone()
+            let addressed: bool = core.slots[slot].addressed
+            let decision: Handshake = decide_handshake(core.slots[slot].rx.view_of(), head, core.config, peer, addressed)
+            match decision {
+                .Health => {
+                    reject_slot(slot, 200u16, "ok\n", mut core, mut fds, inbound)
+                }
+                .Reject { status, body } => {
+                    reject_slot(slot, status, body, mut core, mut fds, inbound)
+                }
+                .Upgrade { accept, address } => {
+                    if !core.slots[slot].addressed {
+                        let count: u64 = core.counts.get_cloned_str(address) ?? 0u64
+                        if count >= core.config.max_per_address {
+                            reject_slot(slot, 503u16, "too many connections\n", mut core, mut fds, inbound)
+                            return
+                        }
+                        core.counts.insert(address.clone(), count + 1u64)
+                        core.slots[slot].addressed = true
+                    }
+                    core.slots[slot].address = address
+                    core.slots[slot].rx.consume(end)
+                    core.slots[slot].phase = .Open
+                    core.slots[slot].opened = true
+                    let now: u64 = now_ms()
+                    core.slots[slot].last_in_ms = now
+                    core.slots[slot].last_ping_ms = now
+                    core.slots[slot].deadline_ms = 0
+                    let head_text: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+                    core.slots[slot].tx.push_str(head_text)
+                    let alive: bool = flush_slot(slot, mut core, mut fds)
+                    if !alive {
+                        close_slot(slot, mut core, mut fds, inbound)
+                        return
+                    }
+                    let conn_id: u64 = core.slots[slot].id
+                    let opened_address: str = core.slots[slot].address.clone()
+                    if !send_inbound(inbound, Inbound.Opened { conn: conn_id, address: opened_address }) {
+                        close_slot(slot, mut core, mut fds, inbound)
+                        return
+                    }
+                    if core.slots[slot].rx.len() > 0u64 {
+                        process_frames(slot, mut core, mut fds, inbound)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn read_slot(
+    slot: u64,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let reads: u64 = 0u64
+    while reads < MAX_READS_PER_TURN {
+        if !core.slots[slot].active || core.slots[slot].phase is .Closing {
+            return
+        }
+        let result: Result<u64, std.sys.IoError> = if fds[slot] is .Some(fd) {
+            try std.sys.Net.recv_upto(fd, mut core.slots[slot].rx, READ_CHUNK)
+        } else {
+            .Err(std.sys.io(std.sys.IoKind.Invalid, ""))
+        }
+        match result {
+            .Ok(n) => {
+                if n == 0u64 {
+                    close_slot(slot, mut core, mut fds, inbound)
+                    return
+                }
+                if core.slots[slot].phase is .Handshake {
+                    process_handshake(slot, mut core, mut fds, inbound)
+                    if !core.slots[slot].active {
+                        return
+                    }
+                }
+                if core.slots[slot].phase is .Open {
+                    process_frames(slot, mut core, mut fds, inbound)
+                }
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    return
+                }
+                close_slot(slot, mut core, mut fds, inbound)
+                return
+            }
+        }
+        reads += 1u64
+    }
+}
+
+priv fn allocate_conn(
+    move fd: std.os.Fd,
+    peer: str,
+    addressed: bool,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let slot: u64 = match (try core.free.pop()) {
+        .Ok(index) => {
+            let previous = std.mem.replace<Option<std.os.Fd>>(mut fds[index], .Some(move fd))
+            if move previous is .Some(old) {
+                std.sys.Net.close_quiet(move old)
+            }
+            index
+        }
+        .Err(_) => {
+            let index: u64 = fds.len_linear()
+            fds.push_linear(.Some(move fd))
+            index
+        }
+    }
+    let gen: u32 = core.next_gen
+    if core.next_gen == std.u32.MAX {
+        core.next_gen = 1u32
+    } else {
+        core.next_gen += 1u32
+    }
+    let conn_id: u64 = (gen.to_u64() << 32u64) | slot
+    let now: u64 = now_ms()
+    let conn: Conn = Conn.init(conn_id, gen, peer, addressed, now, core.config)
+    if slot < core.slots.len() {
+        let old: Conn = std.mem.replace<Conn>(mut core.slots[slot], conn)
+        let _ = old
+    } else {
+        core.slots.push(conn)
+    }
+    if addressed {
+        let count: u64 = core.counts.get_cloned_str(peer) ?? 0u64
+        core.counts.insert(peer.clone(), count + 1u64)
+    }
+    core.open_total += 1u64
+    let registered: bool = try {
+        if fds[slot] is .Some(bound_fd) {
+            std.sys.Poll.register_fd(
+                mut core.poller,
+                bound_fd.borrow(),
+                std.sys.Token { raw: slot + 1u64 },
+                std.sys.Interest.of(.Readable),
+            )?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        close_slot(slot, mut core, mut fds, inbound)
+    }
+}
+
+priv fn accept_all(
+    listener: std.os.Fd,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    loop {
+        let accepted: Option<std.os.Fd> = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(fd) => .Some(fd),
+            .Err(_) => .None,
+        }
+        let .Some(cfd) = move accepted else {
+            return
+        }
+        if core.open_total >= core.config.max_connections {
+            std.sys.Net.close_quiet(move cfd)
+            continue
+        }
+        let peer: str = peer_text(cfd)
+        let trusted: bool = if core.config.trusted_proxy is .Some(proxy) {
+            peer.len > 0u64 && peer == proxy
+        } else {
+            false
+        }
+        if !trusted {
+            let count: u64 = core.counts.get_cloned_str(peer) ?? 0u64
+            if count >= core.config.max_per_address {
+                std.sys.Net.close_quiet(move cfd)
+                continue
+            }
+        }
+        allocate_conn(move cfd, peer, !trusted, mut core, mut fds, inbound)
+    }
+}
+
+priv fn find_slot(core: Core, conn: u64) -> Option<u64> {
+    let slot: u64 = conn & 0xffff_ffffu64
+    let gen: u64 = conn >> 32u64
+    if slot >= core.slots.len() {
+        return .None
+    }
+    if !core.slots[slot].active {
+        return .None
+    }
+    if core.slots[slot].gen.to_u64() != gen {
+        return .None
+    }
+    .Some(slot)
+}
+
+priv fn handle_outbound(
+    move command: Outbound,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    match move command {
+        .Send { conn, bytes } => {
+            let slot: Option<u64> = find_slot(core, conn)
+            if slot is .Some(index) {
+                if core.slots[index].active && core.slots[index].phase is .Open {
+                    if bytes.len() > MAX_MESSAGE {
+                        send_close_code(index, 1009u16, mut core, mut fds, inbound)
+                    } else {
+                        let wire: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bytes.view_of(), Option.None)
+                        let _ = enqueue_frame(index, wire.view_of(), mut core, mut fds, inbound)
+                    }
+                }
+            }
+        }
+        .Broadcast { conns, bytes } => {
+            if bytes.len() > MAX_MESSAGE {
+                for conn in conns {
+                    match find_slot(core, conn) {
+                        .Some(index) => send_close_code(index, 1009u16, mut core, mut fds, inbound),
+                        .None => (),
+                    }
+                }
+            } else {
+                let wire: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bytes.view_of(), Option.None)
+                for conn in conns {
+                    match find_slot(core, conn) {
+                        .Some(index) => {
+                            if core.slots[index].active && core.slots[index].phase is .Open {
+                                let _ = enqueue_frame(index, wire.view_of(), mut core, mut fds, inbound)
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+        }
+        .Close { conn, code } => {
+            match find_slot(core, conn) {
+                .Some(index) => {
+                    if core.slots[index].active && core.slots[index].phase is .Open {
+                        send_close_code(index, code, mut core, mut fds, inbound)
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+}
+
+priv fn drain_outbound(
+    outbound: std.sync.Channel<Outbound>,
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        match outbound.try_recv() {
+            .Ok(command) => handle_outbound(move command, mut core, mut fds, inbound),
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn stop_requested(stop: std.sync.Channel<()>) -> bool {
+    match stop.try_recv() {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn run_timers(
+    mut core: Core,
+    mut fds: Vec<Option<std.os.Fd>>,
+    inbound: std.sync.Sink<Inbound>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let now: u64 = now_ms()
+    let len: u64 = core.slots.len()
+    for i in 0u64..len {
+        if !core.slots[i].active {
+            continue
+        }
+        if core.slots[i].phase is .Handshake {
+            if now >= core.slots[i].deadline_ms {
+                close_slot(i, mut core, mut fds, inbound)
+            }
+            continue
+        }
+        if core.slots[i].phase is .Closing {
+            if core.slots[i].deadline_ms != 0u64 && now >= core.slots[i].deadline_ms {
+                close_slot(i, mut core, mut fds, inbound)
+            }
+            continue
+        }
+        if core.config.idle_timeout_ms > 0u64 && now >= core.slots[i].last_in_ms && now - core.slots[i].last_in_ms >= core.config.idle_timeout_ms {
+            send_close_code(i, 1001u16, mut core, mut fds, inbound)
+            continue
+        }
+        if core.config.ping_ms > 0u64 && now >= core.slots[i].last_ping_ms && now - core.slots[i].last_ping_ms >= core.config.ping_ms {
+            core.slots[i].last_ping_ms = now
+            let ping: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PING, b"", Option.None)
+            let _ = enqueue_frame(i, ping.view_of(), mut core, mut fds, inbound)
+        }
+    }
+}
+
+pub fn serve(
+    listener: std.os.Fd,
+    move config: Config,
+    move inbound: std.sync.Sink<Inbound>,
+    move outbound: std.sync.Channel<Outbound>,
+    move stop: std.sync.Channel<()>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    defer std.sync.Sink.release<Inbound>(move inbound)
+    defer std.sync.Channel.release<Outbound>(move outbound)
+    defer std.sync.Channel.release<()>(move stop)
+    let counts: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    let fds: Vec<Option<std.os.Fd>> = Vec.new_linear<Option<std.os.Fd>>()
+    defer {
+        Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+            match move opt {
+                .Some(fd) => std.sys.Net.close_quiet(move fd),
+                .None => (),
+            }
+        }
+    }
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: LISTENER_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )?
+    let core: Core = Core {
+        config,
+        slots: Vec.new<Conn>(),
+        free: Vec.new<u64>(),
+        counts,
+        poller,
+        open_total: 0u64,
+        next_gen: 1u32,
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256u64)
+    loop {
+        if stop_requested(stop) {
+            break
+        }
+        drain_outbound(outbound, mut core, mut fds, inbound)
+        run_timers(mut core, mut fds, inbound)
+        let waited: u64 = match (try std.sys.Poll.wait(mut core.poller, mut events, .Some(POLL_TICK_NS))) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        for k in 0u64..waited {
+            let token: u64 = events[k].token.raw
+            if token == LISTENER_TOKEN {
+                accept_all(listener, mut core, mut fds, inbound)
+                continue
+            }
+            if token == std.sys.WAKE_TOKEN.raw {
+                continue
+            }
+            let slot: u64 = token - 1u64
+            if slot >= core.slots.len() || !core.slots[slot].active {
+                continue
+            }
+            if events[k].writable && core.slots[slot].active {
+                let alive: bool = flush_slot(slot, mut core, mut fds)
+                if !alive {
+                    close_slot(slot, mut core, mut fds, inbound)
+                    continue
+                }
+                if core.slots[slot].phase is .Closing && core.slots[slot].tx.len() == 0u64 {
+                    close_slot(slot, mut core, mut fds, inbound)
+                    continue
+                }
+            }
+            if !core.slots[slot].active {
+                continue
+            }
+            if events[k].readable || events[k].hangup {
+                read_slot(slot, mut core, mut fds, inbound)
+            } else if events[k].error {
+                close_slot(slot, mut core, mut fds, inbound)
+            }
+        }
+        drain_outbound(outbound, mut core, mut fds, inbound)
+        run_timers(mut core, mut fds, inbound)
+    }
+    let len: u64 = core.slots.len()
+    for i in 0u64..len {
+        if core.slots[i].active {
+            close_slot(i, mut core, mut fds, inbound)
+        }
+    }
+    let _ = std.sys.Poll.close(mut core.poller) ?? ()
+}
