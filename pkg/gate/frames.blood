@@ -1,0 +1,153 @@
+namespace gate
+
+priv fn close_payload(code: u16) -> std.bytes.Bytes {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+    payload.push_u16_be(code)
+    payload
+}
+
+priv fn Gate.send_close_payload(mut g: Gate, slot: u64, payload: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    if !g.slots[slot].active || g.slots[slot].phase is .Closing {
+        return
+    }
+    let wire: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload, Option.None)
+    if g.slots[slot].tx.len() > UNSENT_CAP {
+        g.close_slot(slot)
+        return
+    }
+    g.slots[slot].tx.push_bytes(wire.view_of())
+    g.slots[slot].phase = .Closing
+    g.slots[slot].rx = std.bytes.Bytes.new()
+    g.slots[slot].frag = std.bytes.Bytes.new()
+    g.slots[slot].frag_active = false
+    g.slots[slot].scan = 0
+    g.slots[slot].deadline_ms = now_ms() + g.config.idle_timeout_ms
+    let alive: bool = g.flush_slot(slot)
+    if !alive {
+        g.close_slot(slot)
+        return
+    }
+    if g.slots[slot].tx.len() == 0 {
+        g.close_slot(slot)
+    }
+}
+
+pub fn Gate.send_close_code(mut g: Gate, slot: u64, code: u16) needs { std.sys.Net, std.sys.Poll } {
+    let payload: std.bytes.Bytes = close_payload(code)
+    g.send_close_payload(slot, payload.view_of())
+}
+
+priv fn Gate.send_control(mut g: Gate, slot: u64, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    let wire: std.bytes.Bytes = http.ws_encode_frame(true, opcode, payload, Option.None)
+    let _ = g.enqueue_frame(slot, wire.view_of())
+}
+
+priv fn Gate.emit_text(mut g: Gate, slot: u64, move text: str) needs { std.sys.Poll } {
+    let conn_id: u64 = g.slots[slot].id
+    g.deliver(Inbound.Text { conn: conn_id, text })
+}
+
+priv fn Gate.handle_frame(mut g: Gate, slot: u64, frame: http.WsFrame) needs { std.sys.Net, std.sys.Poll } {
+    if !g.slots[slot].active || !(g.slots[slot].phase is .Open) {
+        return
+    }
+    g.slots[slot].last_in_ms = now_ms()
+    if frame.opcode == http.WS_OPCODE_PING {
+        g.send_control(slot, http.WS_OPCODE_PONG, frame.payload.view_of())
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_PONG {
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_CLOSE {
+        g.send_close_payload(slot, frame.payload.view_of())
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_BINARY {
+        g.send_close_code(slot, 1003)
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_CONTINUATION {
+        if !g.slots[slot].frag_active {
+            g.send_close_code(slot, 1002)
+            return
+        }
+        let total: u64 = g.slots[slot].frag.len() + frame.payload.len()
+        if total > MAX_MESSAGE {
+            g.send_close_code(slot, 1009)
+            return
+        }
+        g.slots[slot].frag.push_bytes(frame.payload.view_of())
+        if !frame.fin {
+            return
+        }
+        if !std.bytes.is_valid_utf8(g.slots[slot].frag.view_of()) {
+            g.send_close_code(slot, 1007)
+            return
+        }
+        let text: str = std.bytes.to_str(g.slots[slot].frag.view_of()) ?? ""
+        g.slots[slot].frag = std.bytes.Bytes.new()
+        g.slots[slot].frag_active = false
+        if !g.allow_message(slot) {
+            g.send_close_code(slot, 1008)
+            return
+        }
+        g.emit_text(slot, move text)
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_TEXT {
+        if g.slots[slot].frag_active {
+            g.send_close_code(slot, 1002)
+            return
+        }
+        if !frame.fin {
+            g.slots[slot].frag = std.bytes.Bytes.new()
+            g.slots[slot].frag.push_bytes(frame.payload.view_of())
+            g.slots[slot].frag_active = true
+            return
+        }
+        if !std.bytes.is_valid_utf8(frame.payload.view_of()) {
+            g.send_close_code(slot, 1007)
+            return
+        }
+        let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
+        if !g.allow_message(slot) {
+            g.send_close_code(slot, 1008)
+            return
+        }
+        g.emit_text(slot, move text)
+        return
+    }
+    g.send_close_code(slot, 1002)
+}
+
+pub fn Gate.process_frames(mut g: Gate, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        if !g.slots[slot].active || !(g.slots[slot].phase is .Open) || g.pending.len() > 0 {
+            return
+        }
+        if g.slots[slot].rx.len() == 0 {
+            return
+        }
+        let decoded: http.WsDecoded = http.ws_decode_frame(g.slots[slot].rx.view_of(), MAX_MESSAGE)
+        match move decoded {
+            .Incomplete => return,
+            .Malformed => {
+                g.send_close_code(slot, 1002)
+                return
+            }
+            .TooLarge { .. } => {
+                g.send_close_code(slot, 1009)
+                return
+            }
+            .Frame { frame, consumed } => {
+                g.slots[slot].rx.consume(consumed)
+                if !frame.masked {
+                    g.send_close_code(slot, 1002)
+                    return
+                }
+                g.handle_frame(slot, frame)
+            }
+        }
+    }
+}

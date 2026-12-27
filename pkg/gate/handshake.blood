@@ -1,0 +1,233 @@
+namespace gate
+
+priv enum Handshake {
+    Health
+    Upgrade { accept: str, address: str }
+    Reject { status: u16, body: str }
+}
+
+priv fn peer_text(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let bits: u32 = try {
+        std.os.peer_addr(fd)?
+    } catch {
+        std.os.Errno { .. } => 0,
+    }
+    if bits == 0 {
+        return ""
+    }
+    std.sys.Ipv4Addr.from_bits(bits).text()
+}
+
+priv fn header_text(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let span: std.bytes.Span = try {
+        http.header(rx, head, name)?
+    } catch {
+        NotFound {} => return .None,
+    }
+    let start: u64 = span.off.to_u64()
+    let end: u64 = start + span.len.to_u64()
+    try {
+        .Some(http.text(rx, start, end)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn forwarded_address(rx: [u8], head: http.RequestHead) -> Option<str> {
+    let value: str = match header_text(rx, head, "X-Forwarded-For") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parts: Vec<str> = value.split(",")
+    if parts.len() == 0 {
+        return .None
+    }
+    let last: str = parts[parts.len() - 1].trim()
+    if last.len() == 0 || last.len() > 64 {
+        return .None
+    }
+    try {
+        let ip: std.sys.IpAddr = std.sys.IpAddr.parse(last)?
+        .Some(ip.text())
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn reject_handshake(status: u16, body: str) -> Handshake {
+    Handshake.Reject { status, body: body.clone() }
+}
+
+priv fn decide_handshake(rx: [u8], head: http.RequestHead, config: Config, peer: str, addressed: bool) -> Handshake {
+    let path: str = http.path(rx, head)
+    if path == "/health" {
+        if head.method is .Get {
+            return Handshake.Health
+        }
+        return reject_handshake(405, "method not allowed\n")
+    }
+    if path != "/gateway" {
+        return reject_handshake(404, "not found\n")
+    }
+    if !(head.method is .Get) {
+        return reject_handshake(405, "method not allowed\n")
+    }
+    if head.content_length != 0 || head.chunked {
+        return reject_handshake(400, "bad handshake\n")
+    }
+    let websocket: bool = match http.RequestHead.upgrade_protocol(head, rx) {
+        .Some(proto) => proto.eq_ignore_ascii_case("websocket"),
+        .None => false,
+    }
+    if !websocket {
+        return reject_handshake(400, "bad handshake\n")
+    }
+    let version: str = match header_text(rx, head, "Sec-WebSocket-Version") {
+        .Some(v) => v,
+        .None => "",
+    }
+    if version != "13" {
+        return reject_handshake(400, "bad handshake\n")
+    }
+    let key: str = match header_text(rx, head, "Sec-WebSocket-Key") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let accept: str = http.websocket_accept_key(key)
+    if accept.len() == 0 {
+        return reject_handshake(400, "bad handshake\n")
+    }
+    if config.origin is .Some(expected) {
+        let origin: str = match header_text(rx, head, "Origin") {
+            .Some(v) => v,
+            .None => "",
+        }
+        if origin != expected {
+            return reject_handshake(403, "forbidden\n")
+        }
+    }
+    let trusted: bool = if config.trusted_proxy is .Some(proxy) { peer.len > 0 && peer == proxy } else { false }
+    let address: str = if trusted && !addressed {
+        match forwarded_address(rx, head) {
+            .Some(a) => a,
+            .None => peer.clone(),
+        }
+    } else {
+        peer.clone()
+    }
+    Handshake.Upgrade { accept, address }
+}
+
+priv fn response(status: u16, body: str) -> std.bytes.Bytes {
+    let reason: str = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        414 => "URI Too Long",
+        426 => "Upgrade Required",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+    let length: str = ""
+    std.text.push_u64(mut length, body.len)
+    let text: str = "HTTP/1.1 $status $reason\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: $length\r\nConnection: close\r\n\r\n$body"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    out.push_str(text)
+    out
+}
+
+priv fn Gate.reject_slot(mut g: Gate, slot: u64, status: u16, body: str) needs { std.sys.Net, std.sys.Poll } {
+    if !g.slots[slot].active {
+        return
+    }
+    let bytes: std.bytes.Bytes = response(status, body)
+    if g.slots[slot].tx.len() > UNSENT_CAP {
+        g.close_slot(slot)
+        return
+    }
+    g.slots[slot].tx.push_bytes(bytes.view_of())
+    g.slots[slot].phase = .Closing
+    g.slots[slot].rx = std.bytes.Bytes.new()
+    g.slots[slot].frag = std.bytes.Bytes.new()
+    g.slots[slot].frag_active = false
+    g.slots[slot].scan = 0
+    g.slots[slot].deadline_ms = now_ms() + g.config.idle_timeout_ms
+    let alive: bool = g.flush_slot(slot)
+    if !alive {
+        g.close_slot(slot)
+        return
+    }
+    if g.slots[slot].tx.len() == 0 {
+        g.close_slot(slot)
+    }
+}
+
+pub fn Gate.process_handshake(mut g: Gate, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !g.slots[slot].active {
+        return
+    }
+    let limits: http.ConnLimits = http.ConnLimits {
+        max_head: MAX_HEAD,
+        max_headers: MAX_HEADERS,
+        max_body: 0,
+    }
+    let scan: u64 = g.slots[slot].scan
+    let step: http.HeadStep = http.next_head(g.slots[slot].rx.view_of(), mut scan, limits)
+    g.slots[slot].scan = scan
+    match move step {
+        .More => {
+            if g.slots[slot].rx.len() >= MAX_HEAD {
+                g.reject_slot(slot, 431, "header too large\n")
+            }
+        }
+        .Refused { status, at: _ } => {
+            let body: str = if status == 414 { "uri too long\n" } else { "bad request\n" }
+            g.reject_slot(slot, status, body)
+        }
+        .Whole { head, end } => {
+            let peer: str = g.slots[slot].peer.clone()
+            let addressed: bool = g.slots[slot].addressed
+            let decision: Handshake = decide_handshake(g.slots[slot].rx.view_of(), head, g.config, peer, addressed)
+            match decision {
+                .Health => g.reject_slot(slot, 200, "ok\n"),
+                .Reject { status, body } => g.reject_slot(slot, status, body),
+                .Upgrade { accept, address } => {
+                    if !g.slots[slot].addressed {
+                        let count: u64 = g.counts.get_cloned_str(address) ?? 0
+                        if count >= g.config.max_per_address {
+                            g.reject_slot(slot, 503, "too many connections\n")
+                            return
+                        }
+                        g.counts.insert(address.clone(), count + 1)
+                        g.slots[slot].addressed = true
+                    }
+                    g.slots[slot].address = address
+                    g.slots[slot].rx.consume(end)
+                    g.slots[slot].phase = .Open
+                    g.slots[slot].opened = true
+                    g.slots[slot].scan = 0
+                    let now: u64 = now_ms()
+                    g.slots[slot].last_in_ms = now
+                    g.slots[slot].last_ping_ms = now
+                    g.slots[slot].deadline_ms = 0
+                    let head_text: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+                    g.slots[slot].tx.push_str(head_text)
+                    let alive: bool = g.flush_slot(slot)
+                    if !alive {
+                        g.close_slot(slot)
+                        return
+                    }
+                    let conn_id: u64 = g.slots[slot].id
+                    let opened_address: str = g.slots[slot].address.clone()
+                    g.deliver(Inbound.Opened { conn: conn_id, address: opened_address })
+                    if g.pending.len() == 0 && g.slots[slot].rx.len() > 0 {
+                        g.process_frames(slot)
+                    }
+                }
+            }
+        }
+    }
+}

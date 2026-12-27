@@ -1,0 +1,159 @@
+namespace gate
+
+pub fn Gate.open(
+    move listener: std.os.Fd,
+    move config: Config,
+    move inbound: std.sync.Sink<Inbound>,
+    move outbound: std.sync.Channel<Outbound>,
+) -> (Gate, std.sys.Waker) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move listener)
+    errdefer std.sync.Sink.release<Inbound>(move inbound)
+    errdefer std.sync.Channel.release<Outbound>(move outbound)
+    let counts: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: LISTENER_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )?
+    let waker: std.sys.Waker = poller.waker(std.sys.WAKE_TOKEN)?
+    let fds: Vec<Option<std.os.Fd>> = Vec.new_linear<Option<std.os.Fd>>()
+    let gate: Gate = Gate {
+        listener,
+        config,
+        inbound,
+        outbound,
+        poller,
+        slots: Vec.new<Conn>(),
+        fds,
+        free: Vec.new<u64>(),
+        counts,
+        pending: std.VecDeque.new<Inbound>(),
+        open_total: 0,
+        next_gen: 1,
+        next_timers_ms: now_ms() + TIMER_INTERVAL_MS,
+        polling_paused: false,
+    }
+    (gate, waker)
+}
+
+priv fn Gate.run_timers(mut g: Gate, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..g.slots.len() {
+        if !g.slots[i].active {
+            continue
+        }
+        if g.slots[i].phase is .Handshake {
+            if now >= g.slots[i].deadline_ms {
+                g.close_slot(i)
+            }
+            continue
+        }
+        if g.slots[i].phase is .Closing {
+            if g.slots[i].deadline_ms != 0 && now >= g.slots[i].deadline_ms {
+                g.close_slot(i)
+            }
+            continue
+        }
+        if g.config.idle_timeout_ms > 0 && now >= g.slots[i].last_in_ms && now - g.slots[i].last_in_ms >= g.config.idle_timeout_ms {
+            g.send_close_code(i, 1001)
+            continue
+        }
+        if g.config.ping_ms > 0 && now >= g.slots[i].last_ping_ms && now - g.slots[i].last_ping_ms >= g.config.ping_ms {
+            g.slots[i].last_ping_ms = now
+            let ping: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PING, b"", Option.None)
+            let _ = g.enqueue_frame(i, ping.view_of())
+        }
+    }
+}
+
+pub fn Gate.run(move g: Gate) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
+    loop {
+        g.flush_inbound()
+        if g.drain_outbound() {
+            break
+        }
+        let now: u64 = now_ms()
+        if now >= g.next_timers_ms {
+            g.run_timers(now)
+            g.next_timers_ms = now + TIMER_INTERVAL_MS
+            g.flush_inbound()
+        }
+        let now_wait: u64 = now_ms()
+        let wait_ms: u64 = if g.next_timers_ms > now_wait {
+            let diff: u64 = g.next_timers_ms - now_wait
+            if diff < MAX_WAIT_MS { diff } else { MAX_WAIT_MS }
+        } else {
+            0
+        }
+        let waited: u64 = match (try std.sys.Poll.wait(mut g.poller, mut events, .Some(wait_ms * 1_000_000))) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        for k in 0..waited {
+            let token: u64 = events[k].token.raw
+            if token == LISTENER_TOKEN {
+                if g.pending.len() == 0 {
+                    g.accept_all()
+                }
+                continue
+            }
+            if token == std.sys.WAKE_TOKEN.raw {
+                continue
+            }
+            let slot: u64 = token - 1
+            if slot >= g.slots.len() || !g.slots[slot].active {
+                continue
+            }
+            if events[k].writable && g.slots[slot].active {
+                let alive: bool = g.flush_slot(slot)
+                if !alive {
+                    g.close_slot(slot)
+                    continue
+                }
+                if g.slots[slot].phase is .Closing && g.slots[slot].tx.len() == 0 {
+                    g.close_slot(slot)
+                    continue
+                }
+            }
+            if !g.slots[slot].active || g.pending.len() > 0 {
+                continue
+            }
+            if events[k].readable || events[k].hangup {
+                g.read_slot(slot)
+            } else if events[k].error {
+                g.close_slot(slot)
+            }
+        }
+        g.flush_inbound()
+        if g.drain_outbound() {
+            break
+        }
+    }
+    g.close_all()
+    g.flush_pending_blocking()
+    finish(move g)
+}
+
+priv fn finish(move g: Gate) needs { std.sys.Net, std.sys.Poll } {
+    let Gate { listener, inbound, outbound, poller, fds, .. } = move g
+    let _ = std.sys.Poll.deregister_fd(mut poller, listener.borrow()) ?? ()
+    std.sys.Net.close_quiet(move listener)
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+        match move opt {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => (),
+        }
+    }
+    let _ = std.sys.Poll.close(mut poller) ?? ()
+    std.sync.Sink.release<Inbound>(move inbound)
+    std.sync.Channel.release<Outbound>(move outbound)
+}
+
+pub fn Gate.close(move g: Gate) needs { std.sys.Net, std.sys.Poll } {
+    g.close_all()
+    g.flush_pending_blocking()
+    finish(move g)
+}
