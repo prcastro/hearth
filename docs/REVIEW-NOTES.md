@@ -16,3 +16,5 @@
 - `tools/Dockerfile` and CI pipe an install script from a moving branch into a shell. Pin it to a release.
 - `vault` and `sender`: helper functions that only copy byte arrays may have a std equivalent.
 - `pkg/timeline`: `remove` rebuilds everything, so dropping old rows one by one at the 20,000 row cap is quadratic. The client needs one call that drops a run of rows from either end.
+- `store_sql/accounts.blood`: presence is live state and should not be stored. Loops index with `rows[index]` where `for row in rows` would do, and values are cloned before binding without need.
+- `store.Log`: the position must never be reused after the log is trimmed to empty. Check in package 18.
