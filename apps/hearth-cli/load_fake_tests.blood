@@ -1,0 +1,662 @@
+namespace hearth_cli
+
+const FAKE_FRAME_MAX: u64 = 1_048_576;
+const FAKE_TX_MAX: u64 = 1_048_576;
+
+priv struct FakeConn {
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    closed: bool,
+    closing: bool,
+    ready: bool,
+    user: u64,
+}
+
+priv struct FakeHearth {
+    next_id: u64,
+    next_token: u64,
+    seq: u64,
+    community: wire.Id,
+    channel: wire.Id,
+    tokens: Map<str, u64>,
+    invites: Map<str, u32>,
+    conns: Vec<FakeConn>,
+    delayed_text: str,
+}
+
+priv fn fake_conn_new() -> FakeConn {
+    FakeConn {
+        rx: std.bytes.Bytes.new()
+        tx: std.bytes.Bytes.new()
+        closed: false
+        closing: false
+        ready: false
+        user: 0
+    }
+}
+
+priv fn fake_hearth_new(initial_invite: str) -> FakeHearth {
+    let invites: Map<str, u32> = Map.new()
+    invites.insert(initial_invite.clone(), 1)
+    FakeHearth {
+        next_id: 100
+        next_token: 1
+        seq: 0
+        community: wire.NONE
+        channel: wire.NONE
+        tokens: Map.new()
+        invites
+        conns: []
+        delayed_text: ""
+    }
+}
+
+priv fn fake_header_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 4 { return .None }
+    let i: u64 = 0
+    while i + 4 <= bytes.len() {
+        if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn fake_server_handshake(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let blocking: bool = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !blocking { return false }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    let done: Option<u64> = .None
+    while done is .None {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+        let received: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut chunk, 4096)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move received {
+            .Ok(0) => return false,
+            .Ok(got) => {
+                if rx.len() + got > 32_768 { return false }
+                rx.push_bytes(chunk.view_of())
+                done = fake_header_end(rx.view_of())
+            }
+            .Err(_) => return false,
+        }
+    }
+    let text: str = std.bytes.to_str(rx.view_of()) ?? ""
+    let key_start: Option<u64> = try {
+        .Some(text.find("Sec-WebSocket-Key: ")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(start) = key_start else { return false }
+    let from: u64 = start + 19
+    if from >= text.len() { return false }
+    let key_end: Option<u64> = try {
+        .Some(text.find_from("\r\n", from)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(end) = key_end else { return false }
+    if end < from || end - from != 24 { return false }
+    let key: view str = text[from..end]
+    let accept: str = http.websocket_accept_key(key)
+    if accept.len() == 0 { return false }
+    let response: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+    let bytes: Vec<u8> = std.bytes.of_str(response)
+    let sent: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, bytes.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match move sent {
+        .Ok(()) => (),
+        .Err(_) => return false,
+    }
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn fake_queue_ws(mut conn: FakeConn, opcode: u8, payload: [u8]) {
+    let frame: std.bytes.Bytes = http.ws_encode_frame(true, opcode, payload, .None)
+    if conn.tx.len() + frame.len() <= FAKE_TX_MAX {
+        conn.tx.push_bytes(frame.view_of())
+    }
+}
+
+priv fn fake_queue_text(mut conn: FakeConn, text: str) {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    fake_queue_ws(mut conn, http.WS_OPCODE_TEXT, bytes.view_of())
+}
+
+priv fn fake_queue_frame(mut conn: FakeConn, frame: wire.Frame) {
+    let text: str = wire.encode_frame(frame)
+    fake_queue_text(mut conn, text)
+}
+
+priv fn fake_flush(fd: std.os.Fd, mut conn: FakeConn) needs { std.sys.Net } {
+    if conn.closed || conn.tx.len() == 0 { return }
+    let flushing: bool = true
+    while flushing && conn.tx.len() > 0 && !conn.closed {
+        let sent: u64 = try {
+            std.sys.Net.send_from(fd, conn.tx, 0)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { 0 } else { conn.closed = true; 0 }
+            },
+        }
+        if sent == 0 {
+            flushing = false
+        } else {
+            conn.tx.consume(sent)
+        }
+    }
+}
+
+priv fn fake_read(fd: std.os.Fd, mut conn: FakeConn) needs { std.sys.Net } {
+    if conn.closed { return }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let reading: bool = true
+    while reading && !conn.closed {
+        chunk.clear()
+        let received: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut chunk, 4096)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move received {
+            .Ok(0) => {
+                conn.closed = true
+                reading = false
+            }
+            .Ok(got) => {
+                if conn.rx.len() + chunk.len() > FAKE_FRAME_MAX {
+                    conn.closed = true
+                    reading = false
+                } else {
+                    conn.rx.push_bytes(chunk.view_of())
+                    if got < 4096 { reading = false }
+                }
+            }
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) { conn.closed = true }
+                reading = false
+            }
+        }
+    }
+}
+
+priv fn fake_session_frame(n: u64, user: wire.User, device: wire.Id, token: str) -> wire.Frame {
+    let session = wire.Session {
+        user: user.clone()
+        server: "fake"
+        device
+        token: token.clone()
+        cursor: 0
+        users: []
+        communities: []
+        directs: []
+        reads: []
+        voice: []
+        letters: []
+    }
+    wire.Frame.Reply { n, answer: .Session { session } }
+}
+
+priv fn fake_reply_fault(mut conn: FakeConn, n: u64, code: wire.FaultCode, message: str) {
+    fake_queue_frame(mut conn, .Fault { n, code, message: message.clone(), retry_ms: 0 })
+}
+
+priv fn fake_broadcast_message(mut state: FakeHearth, text: str, ordinal: u64, mode: u64, seq: u64) {
+    let payload: Vec<u8> = std.bytes.of_str(text)
+    let ws: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload.view_of(), .None)
+    let receivers: u64 = state.conns.len()
+    let delivered_ordinal: u64 = 0
+    for i in 0..receivers {
+        if !state.conns[i].ready || state.conns[i].closed || state.conns[i].closing { continue }
+        let current: u64 = delivered_ordinal
+        delivered_ordinal += 1
+        let is_delay_receiver: bool = mode == 1 && current == 2
+        let is_duplicate_receiver: bool = mode == 1 && current == 0
+        let is_drop_receiver: bool = mode == 1 && current == 1
+        if is_drop_receiver && seq == 2 { continue }
+        if is_delay_receiver && seq == 1 {
+            state.delayed_text = text.clone()
+            continue
+        }
+        if state.conns[i].tx.len() + ws.len() <= FAKE_TX_MAX {
+            state.conns[i].tx.push_bytes(ws.view_of())
+        }
+        if is_duplicate_receiver && seq == 1 && state.conns[i].tx.len() + ws.len() <= FAKE_TX_MAX {
+            state.conns[i].tx.push_bytes(ws.view_of())
+        }
+    }
+    if mode == 1 && seq == 2 && state.delayed_text.len() > 0 {
+        let delayed: Vec<u8> = std.bytes.of_str(state.delayed_text)
+        let ws_delayed: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, delayed.view_of(), .None)
+        let again: u64 = 0
+        for i in 0..receivers {
+            if !state.conns[i].ready || state.conns[i].closed || state.conns[i].closing { continue }
+            let current: u64 = again
+            again += 1
+            if current == 2 && state.conns[i].tx.len() + ws_delayed.len() <= FAKE_TX_MAX {
+                state.conns[i].tx.push_bytes(ws_delayed.view_of())
+            }
+        }
+        state.delayed_text = ""
+    }
+    if mode == 2 && seq == 2 {
+        let last: u64 = receivers
+        let close_frame: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload[0..0], .None)
+        let _ = close_frame
+        for i in 0..last {
+            if state.conns[i].ready && !state.conns[i].closed && !state.conns[i].closing {
+                state.conns[i].closing = true
+                let empty: Vec<u8> = []
+                let close_ws: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, empty.view_of(), .None)
+                if state.conns[i].tx.len() + close_ws.len() <= FAKE_TX_MAX {
+                    state.conns[i].tx.push_bytes(close_ws.view_of())
+                }
+                break
+            }
+        }
+    }
+    let _ = ordinal
+}
+
+priv fn fake_handle_request(mut state: FakeHearth, idx: u64, request: wire.Request, mode: u64) {
+    let n: u64 = request.n
+    match request.op {
+        .Register { invite, name, .. } => {
+            let left: Option<u32> = state.invites.get_cloned(invite.clone())
+            let valid: bool = false
+            match left {
+                .Some(uses) => if uses > 0 {
+                    valid = true
+                    if uses == 1 {
+                        let _ = state.invites.remove(invite.clone())
+                    } else {
+                        state.invites.insert(invite.clone(), uses - 1)
+                    }
+                },
+                .None => (),
+            }
+            if !valid {
+                fake_reply_fault(mut state.conns[idx], n, .NotFound, "no such invite")
+                return ()
+            }
+            let user_id: u64 = state.next_id
+            state.next_id += 1
+            let token: str = "tok"
+            std.text.push_u64(mut token, state.next_token)
+            state.next_token += 1
+            state.tokens.insert(token.clone(), user_id)
+            state.conns[idx].ready = true
+            state.conns[idx].user = user_id
+            let user = wire.User { id: wire.Id { raw: user_id }, name: name.clone(), display: name.clone() }
+            let frame = fake_session_frame(n, user, wire.Id { raw: 2 }, token)
+            fake_queue_frame(mut state.conns[idx], frame)
+        }
+        .CreateCommunity { .. } => {
+            let id: wire.Id = wire.Id { raw: state.next_id }
+            state.next_id += 1
+            state.community = id
+            fake_queue_frame(mut state.conns[idx], .Reply { n, answer: .Made { id } })
+        }
+        .CreateChannel { .. } => {
+            let id: wire.Id = wire.Id { raw: state.next_id }
+            state.next_id += 1
+            state.channel = id
+            fake_queue_frame(mut state.conns[idx], .Reply { n, answer: .Made { id } })
+        }
+        .CreateInvite { uses, .. } => {
+            let code: str = "code"
+            std.text.push_u64(mut code, state.next_token)
+            state.next_token += 1
+            state.invites.insert(code.clone(), uses)
+            fake_queue_frame(mut state.conns[idx], .Reply { n, answer: .Invite { code: code.clone() } })
+        }
+        .Resume { token, .. } => {
+            match state.tokens.get_cloned(token.clone()) {
+                .Some(user_id) => {
+                    state.conns[idx].ready = true
+                    state.conns[idx].user = user_id
+                    let user = wire.User { id: wire.Id { raw: user_id }, name: "load", display: "load" }
+                    let frame = fake_session_frame(n, user, wire.Id { raw: 2 }, "")
+                    fake_queue_frame(mut state.conns[idx], frame)
+                }
+                .None => fake_reply_fault(mut state.conns[idx], n, .Unauthenticated, "log in first"),
+            }
+        }
+        .Ping => fake_queue_frame(mut state.conns[idx], .Reply { n, answer: .Done }),
+        .Send { channel, thread, nonce, body, mentions, quote, .. } => {
+            if !state.conns[idx].ready || channel != state.channel {
+                fake_reply_fault(mut state.conns[idx], n, .NotFound, "no such channel")
+                return ()
+            }
+            state.seq += 1
+            let seq: u64 = state.seq
+            let user_id: u64 = state.conns[idx].user
+            let message = wire.Message {
+                id: wire.Id { raw: 900_000 + seq }
+                channel
+                thread
+                seq
+                author: wire.Id { raw: user_id }
+                sent_at_ms: 1_000
+                body: body.clone()
+                device: wire.Id { raw: 2 }
+                mentions: mentions.clone()
+                quote
+                info: .None
+            }
+            fake_queue_frame(mut state.conns[idx], .Reply { n, answer: .Sent { message: message.clone() } })
+            let event = wire.Frame.Event { at: seq, event: .MessageSent { message: message.clone(), nonce: nonce.clone() } }
+            let text: str = wire.encode_frame(event)
+            fake_broadcast_message(mut state, text, seq, mode, seq)
+        }
+        _ => fake_reply_fault(mut state.conns[idx], n, .BadRequest, "unsupported"),
+    }
+}
+
+priv fn fake_process_conn(mut state: FakeHearth, idx: u64, mode: u64) {
+    let running: bool = true
+    while running && !state.conns[idx].closed && !state.conns[idx].closing {
+        let decoded: http.WsDecoded = http.ws_decode_frame(state.conns[idx].rx.view_of(), FAKE_FRAME_MAX)
+        match decoded {
+            http.WsDecoded.Incomplete => running = false,
+            http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => {
+                state.conns[idx].closed = true
+                running = false
+            }
+            http.WsDecoded.Frame { frame, consumed } => {
+                state.conns[idx].rx.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
+                    let request: Option<wire.Request> = try {
+                        .Some(wire.decode_request(text)?)
+                    } catch {
+                        std.json.Bad { .. } => .None
+                    }
+                    match request {
+                        .Some(req) => fake_handle_request(mut state, idx, req, mode),
+                        .None => {
+                            state.conns[idx].closed = true
+                            running = false
+                        },
+                    }
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    fake_queue_ws(mut state.conns[idx], http.WS_OPCODE_PONG, frame.payload.view_of())
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    fake_queue_ws(mut state.conns[idx], http.WS_OPCODE_CLOSE, frame.payload.view_of())
+                    state.conns[idx].closing = true
+                    running = false
+                }
+            },
+        }
+    }
+}
+
+priv fn fake_hearth_server(listener: std.os.Fd, expected: u64, initial_invite: str, mode: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 30_000)
+    let result: Result<str, Failure> = try {
+        try { std.sys.Net.set_nonblocking(listener, true)? } catch {
+            std.sys.IoError { .. } => fail Failure.runtime("listener"),
+        }
+        let poller: std.sys.Poller = try {
+            std.sys.Poll.open()?
+        } catch {
+            std.sys.IoError { .. } => fail Failure.runtime("poller"),
+        }
+        defer {
+            let closed: bool = close_poller_quiet(mut poller)
+            let _ = closed
+        }
+        try {
+            std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        } catch {
+            std.sys.IoError { .. } => fail Failure.runtime("register listener"),
+        }
+        let fds: Vec<Option<std.os.Fd>> = Vec.new_linear<Option<std.os.Fd>>()
+        defer {
+            Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+                match move opt {
+                    .Some(fd) => std.sys.Net.close_quiet(move fd),
+                    .None => (),
+                }
+            }
+        }
+        let state = fake_hearth_new(initial_invite)
+        let accepted: u64 = 0
+        let open_count: u64 = 0
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64)
+        let running: bool = true
+        while running {
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline { fail Failure.runtime("fake server timed out") }
+            let count: u64 = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000))?
+            } catch {
+                std.sys.IoError { .. } => fail Failure.runtime("fake server poll failed"),
+            }
+            for e in 0..count {
+                let token: u64 = events[e].token.raw
+                if token == 0 {
+                    let accepting: bool = true
+                    while accepting {
+                        let accepted_fd: Result<std.os.Fd, std.sys.IoError> = try {
+                            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+                        } catch {
+                            err => .Err(err),
+                        }
+                        match move accepted_fd {
+                            .Err(_) => accepting = false,
+                            .Ok(fd) => {
+                                if !fake_server_handshake(fd) {
+                                    std.sys.Net.close_quiet(move fd)
+                                } else {
+                                    let slot: u64 = fds.len_linear()
+                                    fds.push_linear(.Some(move fd))
+                                    state.conns.push(fake_conn_new())
+                                    accepted += 1
+                                    open_count += 1
+                                    if fds[slot] is .Some(ref_fd) {
+                                        try {
+                                            std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot + 1 }, std.sys.Interest.of(.Readable))?
+                                        } catch {
+                                            std.sys.IoError { .. } => fail Failure.runtime("register connection"),
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    let idx: u64 = token - 1
+                    if idx >= state.conns.len() || state.conns[idx].closed || state.conns[idx].closing { continue }
+                    if fds[idx] is .Some(ref_fd) {
+                        fake_read(ref_fd, mut state.conns[idx])
+                        if !state.conns[idx].closed {
+                            fake_process_conn(mut state, idx, mode)
+                        }
+                    }
+                }
+            }
+            let total_conns: u64 = state.conns.len()
+            for i in 0..total_conns {
+                if fds[i] is .Some(ref_fd) {
+                    fake_flush(ref_fd, mut state.conns[i])
+                    if state.conns[i].closing && state.conns[i].tx.len() == 0 {
+                        state.conns[i].closed = true
+                    }
+                    if state.conns[i].closed {
+                        let gone: bool = deregister_quiet(mut poller, ref_fd.borrow())
+                        let _ = gone
+                        let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[i], .None)
+                        if move prev is .Some(fd) {
+                            std.sys.Net.close_quiet(move fd)
+                            if open_count > 0 { open_count -= 1 }
+                        }
+                    }
+                }
+            }
+            if accepted >= expected && open_count == 0 {
+                break
+            }
+        }
+        .Ok("")
+    } catch {
+        err => .Err(err),
+    }
+    match result {
+        .Ok(text) => text,
+        .Err(err) => err.message,
+    }
+}
+
+test "load registers invites sends messages to all receivers and resumes saved accounts" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-load")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let accounts_path: str = std.path.join(std.r#test.TempDir.path(dir), "accounts.json")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_hearth_server(listener, 9, "ADMIN-INVITE", 0) }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let first: u8 = run(["load", url.clone(), "--invite", "ADMIN-INVITE", "--accounts", accounts_path.clone(), "--users", "3", "--active", "2", "--rate", "10", "--seconds", "1"])
+            assert first == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("lost=0")
+            assert out.contains("lost_messages=0")
+            assert out.contains("partial_messages=0")
+            assert out.contains("repeated=0")
+            assert out.contains("out_of_order=0")
+            assert out.contains("connections_dropped=0")
+            assert out.contains("sent=10")
+            assert out.contains("receivers=3")
+            assert out.contains("expected=30")
+            assert out.contains("delivered=30")
+            assert out.contains("confirmations=10")
+            assert out.contains("unconfirmed=0")
+            assert out.contains("p50=")
+            assert out.contains("confirm_p50=")
+            assert out.contains("generator_p50=")
+            assert std.sys.Fs.stat(accounts_path)?.mode & 0o7777u16 == 0o600u16
+            let saved: Option<LoadAccounts> = load_accounts(accounts_path, 3)?
+            let .Some(file_accounts) = saved else { fail Failure.runtime("missing accounts") }
+            assert file_accounts.tokens.len() == 3
+            assert file_accounts.channel.is_some()
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let second: u8 = run(["load", url.clone(), "--invite", "ADMIN-INVITE", "--accounts", accounts_path.clone(), "--users", "3", "--active", "1", "--rate", "10", "--seconds", "1"])
+            assert second == 0
+            let resumed: str = std.sys.Stdio.Capture.stdout_text()?
+            assert resumed.contains("delivered=30")
+            assert resumed.contains("confirmations=10")
+            assert resumed.contains("lost=0")
+        }
+    }
+}
+
+test "load counts repeated out of order and lost deliveries from the fake server" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-load-fault")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let accounts_path: str = std.path.join(std.r#test.TempDir.path(dir), "accounts.json")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_hearth_server(listener, 6, "ADMIN-INVITE", 1) }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run(["load", url.clone(), "--invite", "ADMIN-INVITE", "--accounts", accounts_path.clone(), "--users", "3", "--active", "1", "--rate", "5", "--seconds", "1"])
+            assert code == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("repeated=1")
+            assert out.contains("out_of_order=1")
+            assert out.contains("lost=1")
+            assert out.contains("lost_messages=0")
+            assert out.contains("partial_messages=1")
+            assert out.contains("delivered=14")
+        }
+    }
+}
+
+
+test "load reports a dropped receiver connection and the deliveries it lost" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-load-drop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let accounts_path: str = std.path.join(std.r#test.TempDir.path(dir), "accounts.json")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_hearth_server(listener, 6, "ADMIN-INVITE", 2) }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run(["load", url.clone(), "--invite", "ADMIN-INVITE", "--accounts", accounts_path.clone(), "--users", "3", "--active", "1", "--rate", "5", "--seconds", "1"])
+            assert code == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("connections_dropped=1")
+            assert !out.contains("lost=0")
+            assert !out.contains("unconfirmed=0")
+        }
+    }
+}
