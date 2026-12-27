@@ -1,1 +1,281 @@
 namespace fetch
+
+pub const MAX_REDIRECTS: u8 = 3
+pub const DEFAULT_TIMEOUT_MS: u64 = 10_000
+pub const MAX_TIMEOUT_MS: u64 = 60_000
+pub const MAX_BYTES: u64 = 67_108_864
+pub const DEFAULT_MAX_PIXELS: u64 = image.DEFAULT_MAX_PIXELS
+pub const MAX_CHUNKS: u64 = image.DEFAULT_MAX_CHUNKS
+
+@derive(Eq, Show)
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Box {
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub allow_private: bool = false
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    pub max_pixels: u64 = DEFAULT_MAX_PIXELS
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    BadUrl
+    BadRedirect
+    TooManyRedirects { max: u8 }
+    PrivateAddress { host: str }
+    TooLarge { max: u64 }
+    Timeout
+    Network { detail: str }
+    Status { status: u16 }
+    UnsupportedImage
+    MalformedImage
+    PixelLimit
+    BadBox
+    NotFound
+}
+
+pub struct StubResponse {
+    pub url: str
+    pub status: u16 = 200u16
+    pub body: Vec<u8> = []
+}
+
+pub struct StubConfig {
+    pub responses: Vec<StubResponse> = []
+    pub max_pixels: u64 = DEFAULT_MAX_PIXELS
+}
+
+pub fn StubConfig.default() -> StubConfig {
+    StubConfig {}
+}
+
+pub fn StubConfig.with_response(move config: StubConfig, move response: StubResponse) -> StubConfig {
+    let StubConfig { responses, max_pixels } = move config
+    responses.push(move response)
+    StubConfig { responses, max_pixels }
+}
+
+/// Decode never runs on the caller's UI thread: call from a worker.
+pub shareable service Images {
+    fn load(url: str, max_bytes: u64, box: Box) -> Picture fails { Error };
+}
+
+pub layer Images.Stub(move config: StubConfig): Images {
+    fn load(url: str, max_bytes: u64, box: Box) -> Picture fails { Error } {
+        let limit: u64 = clamp_bytes(max_bytes)
+        for response in config.responses {
+            if response.url == url {
+                if response.status < 200u16 || response.status >= 300u16 {
+                    fail Error.Status { status: response.status }
+                }
+                if response.body.len() > limit {
+                    fail Error.TooLarge { max: limit }
+                }
+                return decode_picture(response.body.view_of(), box, config.max_pixels)?
+            }
+        }
+        fail Error.NotFound
+    }
+}
+
+pub layer Images.Live(config: Config): Images needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    fn load(url: str, max_bytes: u64, box: Box) -> Picture fails { Error } {
+        load_live(config, url, max_bytes, box)?
+    }
+}
+
+priv fn clamp_bytes(max_bytes: u64) -> u64 {
+    std.num.min<u64>(max_bytes, MAX_BYTES)
+}
+
+priv fn clamp_pixels(max_pixels: u64) -> u64 {
+    std.num.min<u64>(max_pixels, image.MAX_RASTER_PIXELS)
+}
+
+priv fn clamp_timeout(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        DEFAULT_TIMEOUT_MS
+    } else {
+        std.num.min<u64>(timeout_ms, MAX_TIMEOUT_MS)
+    }
+}
+
+priv fn fit_box(width: u32, height: u32, box: Box) -> (u32, u32) {
+    if width <= box.width && height <= box.height {
+        return (width, height)
+    }
+    let w: u64 = width.to_u64()
+    let h: u64 = height.to_u64()
+    let bw: u64 = box.width.to_u64()
+    let bh: u64 = box.height.to_u64()
+    if w * bh >= h * bw {
+        let out_h: u64 = (h * bw + w / 2u64) / w
+        (bw.to_u32(), if out_h == 0u64 { 1u32 } else { out_h.to_u32() })
+    } else {
+        let out_w: u64 = (w * bh + h / 2u64) / h
+        (if out_w == 0u64 { 1u32 } else { out_w.to_u32() }, bh.to_u32())
+    }
+}
+
+priv fn map_image_error(err: image.Error) -> Error {
+    match err {
+        image.Error.Malformed => Error.MalformedImage,
+        image.Error.Unsupported => Error.UnsupportedImage,
+        image.Error.PixelLimit { .. } => Error.PixelLimit,
+    }
+}
+
+priv fn decode_picture(bytes: [u8], box: Box, max_pixels: u64) -> Picture fails { Error } {
+    if box.width == 0u32 || box.height == 0u32 {
+        fail Error.BadBox
+    }
+    let pixel_limit: u64 = clamp_pixels(max_pixels)
+    let caps: image.Caps = image.Caps {
+        max_pixels: pixel_limit,
+        max_chunks: MAX_CHUNKS,
+    }
+    let source: image.Image = try {
+        image.decode(bytes, caps)?
+    } catch {
+        err => fail map_image_error(err),
+    }
+    let source_width: u32 = source.w
+    let source_height: u32 = source.h
+    let (out_width, out_height): (u32, u32) = fit_box(source_width, source_height, box)
+    if out_width == source_width && out_height == source_height {
+        return Picture { width: source_width, height: source_height, rgba: source.pixels }
+    }
+    let resized: image.Image = try {
+        image.resize_with_cap(source, out_width, out_height, pixel_limit)?
+    } catch {
+        err => fail map_image_error(err),
+    }
+    Picture { width: resized.w, height: resized.h, rgba: resized.pixels }
+}
+
+priv fn map_client_error(err: http.ClientError) -> Error {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.InvalidUrl { .. } => Error.BadUrl,
+            http.RequestError.Insecure { .. } => Error.BadUrl,
+            http.RequestError.PrivateAddress { host, .. } => Error.PrivateAddress { host: host.clone() },
+            http.RequestError.Downgrade { .. } => Error.BadRedirect,
+            http.RequestError.BadRedirect { .. } => Error.BadRedirect,
+            http.RequestError.TooManyRedirects { max } => Error.TooManyRedirects { max },
+            http.RequestError.Timeout { .. } => Error.Timeout,
+            http.RequestError.Cancelled => Error.Network { detail: "cancelled" },
+            http.RequestError.Connect { detail }
+            | http.RequestError.Dns { detail, .. }
+            | http.RequestError.Tls { detail, .. }
+            | http.RequestError.Transport { detail }
+            | http.RequestError.BodyRead { detail } => Error.Network { detail: detail.clone() },
+            http.RequestError.InvalidHeader { .. } => Error.Network { detail: "invalid header" },
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { max, .. } => Error.TooLarge { max },
+            http.ResponseError.Status => Error.Status { status },
+            http.ResponseError.Decode { detail } | http.ResponseError.Malformed { detail } => Error.Network { detail: detail.clone() },
+        },
+    }
+}
+
+priv fn fetch_body(
+    move start_url: http.Url,
+    limit: u64,
+    timeout_ms: u64,
+    started: u64,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+    loop (current: http.Url = start_url, hops: u8 = 0u8) {
+        let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), started)
+        let elapsed_ms: u64 = elapsed_ns / 1_000_000u64
+        if elapsed_ms >= timeout_ms {
+            fail Error.Timeout
+        }
+        let remaining_ms: u64 = timeout_ms - elapsed_ms
+        let timeout: http.ClientTimeout = http.ClientTimeout {
+            connect_ms: remaining_ms,
+            headers_ms: remaining_ms,
+            total_ms: remaining_ms,
+            idle_ms: remaining_ms,
+        }
+        let request: http.ClientRequest = http.ClientRequest.get(http.url_text(current))
+            .with_timeout(timeout)
+            .with_max_response_bytes(limit)
+        let response: http.ClientResponse = try {
+            http.Client.execute(request)?
+        } catch {
+            err => fail map_client_error(err),
+        }
+        let status: u16 = response.status
+        if http.is_redirect(status) {
+            if hops >= MAX_REDIRECTS {
+                fail Error.TooManyRedirects { max: MAX_REDIRECTS }
+            }
+            let location: Option<str> = response.header("Location")
+            let .Some(loc) = location else {
+                fail Error.Status { status }
+            }
+            if loc.len == 0u64 {
+                fail Error.Status { status }
+            }
+            let next: http.Url = try {
+                http.resolve_location(current, loc)?
+            } catch {
+                http.FetchError.BadRedirect { .. } => fail Error.BadRedirect,
+                _ => fail Error.BadRedirect,
+            }
+            if current.scheme is http.Scheme.Https && next.scheme is http.Scheme.Http {
+                fail Error.BadRedirect
+            }
+            continue(next, hops + 1u8)
+        }
+        if status < 200u16 || status >= 300u16 {
+            fail Error.Status { status }
+        }
+        return response.body
+    }
+}
+
+priv fn load_live(
+    config: Config,
+    url: str,
+    max_bytes: u64,
+    box: Box,
+) -> Picture
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if box.width == 0u32 || box.height == 0u32 {
+        fail Error.BadBox
+    }
+    let initial: http.Url = try {
+        http.parse_url(url)?
+    } catch {
+        http.BadUrl { .. } => fail Error.BadUrl,
+    }
+    let limit: u64 = clamp_bytes(max_bytes)
+    let timeout_ms: u64 = clamp_timeout(config.timeout_ms)
+    let pixel_limit: u64 = clamp_pixels(config.max_pixels)
+    let started: u64 = std.sys.Clock.now()
+    let fetch_config: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: config.allow_private,
+    }
+    provide { http.ClientFetch(fetch_config) } {
+        let body: Vec<u8> = fetch_body(move initial, limit, timeout_ms, started)?
+        decode_picture(body.view_of(), box, pixel_limit)?
+    }
+}
