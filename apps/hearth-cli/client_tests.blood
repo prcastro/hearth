@@ -1,0 +1,722 @@
+namespace hearth_cli
+
+priv layer CliTestTty: std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
+    }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sys.TtyMode { words: [0; 9] }
+    }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } { () }
+}
+
+priv fn accept_until(listener: std.os.Fd, deadline: u64) -> Option<std.os.Fd>
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let enabled: bool = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !enabled { return .None }
+    while std.sys.Clock.now() < deadline {
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move accepted {
+            .Ok(fd) => return .Some(move fd),
+            .Err(_) => (),
+        }
+        std.tasks.sleep(std.time.millis(2)) catch {
+            std.tasks.Cancelled {} => return .None,
+        }
+    }
+    .None
+}
+
+priv fn read_ws_request(mut sock: http.Socket, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
+    let key: str = ""
+    let done: bool = false
+    while !done {
+        let line: Option<str> = sock.read_line_str(4096, deadline)?
+        match move line {
+            .None => return "",
+            .Some(text) => if text.len() == 0 {
+                done = true
+            } else if text.starts_with("Sec-WebSocket-Key: ") {
+                key = text[19..text.len()].clone()
+            },
+        }
+    }
+    key
+}
+
+priv fn write_upgrade(mut sock: http.Socket, key: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    let accept: str = http.websocket_accept_key(key)
+    let response = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    response.push_str(accept)
+    response.push_str("\r\n\r\n")
+    sock.write_all(response.view_of(), deadline)?
+}
+
+priv fn write_server_frame(mut sock: http.Socket, deadline: u64, frame: wire.Frame)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    let text: str = wire.encode_frame(frame)
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bytes.view_of(), .None)
+    sock.write_all(out.view_of(), deadline)?
+}
+
+priv fn fake_id(raw: u64) -> wire.Id {
+    wire.Id { raw }
+}
+
+priv fn fake_session(name: str, token: str) -> wire.Session {
+    let user = wire.User { id: fake_id(42), name: name.clone(), display: "Ann" }
+    let bob = wire.User { id: fake_id(43), name: "bob", display: "Bob", presence: .Online }
+    let channel = wire.Channel {
+        id: fake_id(200)
+        community: fake_id(100)
+        kind: .Text
+        name: "general"
+        topic: "Main room"
+        position: 1
+        privacy: .Open
+        last_seq: 5
+    }
+    let community = wire.Community {
+        id: fake_id(100)
+        name: "Club"
+        owner: fake_id(42)
+        channels: [channel]
+        members: [wire.Member { community: fake_id(100), user: fake_id(42) }]
+    }
+    let direct = wire.Channel {
+        id: fake_id(300)
+        community: wire.NONE
+        kind: .Direct
+        name: "bob"
+        privacy: .Sealed
+        members: [fake_id(42), fake_id(43)]
+        last_seq: 0
+        epoch: 1
+    }
+    wire.Session {
+        user: user.clone()
+        server: "fake"
+        device: fake_id(9)
+        token: token.clone()
+        cursor: 0
+        users: [user, bob]
+        communities: [community]
+        directs: [direct]
+        reads: []
+        voice: []
+        letters: []
+    }
+}
+
+priv fn fake_message(channel: wire.Id, thread: wire.Id, seq: u64, body: str) -> wire.Message {
+    let id: wire.Id = if thread.is_none() { fake_id(500 + seq) } else { fake_id(600 + seq) }
+    wire.Message {
+        id
+        channel
+        thread
+        seq
+        author: fake_id(42)
+        sent_at_ms: 1_000
+        body: body.clone()
+        device: fake_id(9)
+        mentions: []
+        quote: wire.NONE
+        info: .None
+    }
+}
+
+priv fn reply_fault(mut sock: http.Socket, deadline: u64, n: u64, code: wire.FaultCode, message: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    write_server_frame(mut sock, deadline, .Fault { n, code, message: message.clone(), retry_ms: 0 })?
+}
+
+priv fn respond_fake(
+    mut sock: http.Socket,
+    deadline: u64,
+    request: wire.Request,
+    password: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    let n: u64 = request.n
+    match request.op {
+        .Register { invite, name, password: got, device } => {
+            let _ = invite
+            let _ = device
+            if got != password {
+                reply_fault(mut sock, deadline, n, .BadRequest, "wrong password")?
+            } else {
+                let session = fake_session(name, "tok-${name}")
+                write_server_frame(mut sock, deadline, .Reply { n, answer: .Session { session: session.clone() } })?
+            }
+        }
+        .Login { name, password: got, device } => {
+            let _ = device
+            if got != password {
+                reply_fault(mut sock, deadline, n, .BadRequest, "wrong password")?
+            } else {
+                let session = fake_session(name, "tok-${name}")
+                write_server_frame(mut sock, deadline, .Reply { n, answer: .Session { session: session.clone() } })?
+            }
+        }
+        .Resume { token, cursor } => {
+            let _ = cursor
+            let name: str = if token.starts_with("tok-") { token[4..].clone() } else { "ann" }
+            let session = fake_session(name, "")
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Session { session: session.clone() } })?
+        }
+        .Ping => write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?,
+        .Send { channel, thread, nonce, body, sealed, epoch, mentions, quote } => {
+            let _ = sealed
+            let _ = epoch
+            if body == "deny" {
+                reply_fault(mut sock, deadline, n, .Forbidden, "cannot send here")?
+            } else {
+                let message = wire.Message {
+                    id: if thread.is_none() { fake_id(510) } else { fake_id(610) }
+                    channel
+                    thread
+                    seq: 1
+                    author: fake_id(42)
+                    sent_at_ms: 1_000
+                    body: body.clone()
+                    device: fake_id(9)
+                    mentions: mentions.clone()
+                    quote
+                    info: .None
+                }
+                write_server_frame(mut sock, deadline, .Reply { n, answer: .Sent { message: message.clone() } })?
+                write_server_frame(mut sock, deadline, .Event { at: 1, event: .MessageSent { message: message.clone(), nonce: nonce.clone() } })?
+            }
+        }
+        .History { channel, thread, .. } => {
+            let message = fake_message(channel, thread, 7, "hello from fake")
+            let messages: Vec<wire.Message> = [message]
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Page { messages, more: false } })?
+        }
+        .Threads { .. } => {
+            let info = wire.ThreadInfo { replies: 2, last_seq: 3, last_at_ms: 2_000, recent: [fake_id(42)] }
+            let root = wire.Message {
+                id: fake_id(700)
+                channel: fake_id(200)
+                thread: wire.NONE
+                seq: 1
+                author: fake_id(42)
+                sent_at_ms: 1_000
+                body: "root"
+                device: fake_id(9)
+                info: .Some(info.clone())
+            }
+            let mark = wire.ReadMark { channel: fake_id(200), thread: fake_id(700), seq: 0, mentions: 1, following: true, latest: 3 }
+            let roots: Vec<wire.Message> = [root]
+            let reads: Vec<wire.ReadMark> = [mark]
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .ThreadList { roots, reads } })?
+        }
+        .CreateCommunity { .. } => {
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Made { id: fake_id(101) } })?
+        }
+        .CreateInvite { .. } => {
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Invite { code: "INVITE-CODE" } })?
+        }
+        .JoinCommunity { .. } => write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?,
+        .CreateChannel { .. } => {
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Made { id: fake_id(102) } })?
+        }
+        _ => reply_fault(mut sock, deadline, n, .BadRequest, "unsupported request")?,
+    }
+}
+
+priv fn handle_fake_connection(mut sock: http.Socket, deadline: u64, password: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
+    let key: str = read_ws_request(mut sock, deadline)?
+    if key.len() == 0 { return "missing key" }
+    write_upgrade(mut sock, key, deadline)?
+    write_server_frame(mut sock, deadline, .Welcome { version: wire.VERSION, server: "fake" })?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096, deadline)?
+        if n == 0 { return "" }
+        rx.push_bytes(chunk.view_of())
+        let reading: bool = true
+        while reading {
+            match http.ws_decode_frame(rx.view_of(), wire.MAX_FRAME) {
+                http.WsDecoded.Incomplete => reading = false,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad frame",
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
+                        let request: wire.Request = try {
+                            wire.decode_request(text)?
+                        } catch {
+                            std.json.Bad { .. } => return "bad request json",
+                        }
+                        respond_fake(mut sock, deadline, request, password)?
+                    } else if frame.opcode == http.WS_OPCODE_PING {
+                        let pong: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                        sock.write_all(pong.view_of(), deadline)?
+                    } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let close: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), .None)
+                        let _: Result<(), str> = try { sock.write_all(close.view_of(), deadline)?; .Ok(()) } catch {
+                            std.sys.IoError { .. } => .Err("write failed"),
+                            _ => .Err("write failed"),
+                        }
+                        return ""
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn fake_server(listener: std.os.Fd, connections: u64, password: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+    try {
+        for _ in 0..connections {
+            let accepted: Option<std.os.Fd> = accept_until(listener, deadline)
+            let .Some(fd) = move accepted else { return "accept timeout" }
+            let sock: http.Socket = http.Socket.from_fd(move fd)?
+            defer sock.close_before(deadline)
+            let outcome: str = handle_fake_connection(mut sock, deadline, password)?
+            if outcome.len() > 0 { return outcome }
+        }
+        ""
+    } catch {
+        err => {
+            dbg(err)
+            "server error"
+        },
+    }
+}
+
+test "register saves a mode 0600 token and whoami resumes it" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_server(listener, 2, "pw-from-stdin") }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            std.sys.Stdio.Capture.feed_text("pw-from-stdin\n")
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "register", "ann", "invite"])
+            assert code == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"name\":\"ann\"")
+            assert !out.contains("tok-ann")
+            let mode_stat = std.sys.Fs.stat(state_path)?
+            assert (mode_stat.mode & 0o7777u16) == 0o600u16
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let second: u8 = run([url.clone(), "--state", state_path.clone(), "whoami"])
+            assert second == 0
+            let who: str = std.sys.Stdio.Capture.stdout_text()?
+            assert who.contains("\"name\":\"ann\"")
+        }
+    }
+}
+
+
+priv fn fake_watch_server(listener: std.os.Fd) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+    try {
+        let accepted: Option<std.os.Fd> = accept_until(listener, deadline)
+        let .Some(fd) = move accepted else { return "accept timeout" }
+        let sock: http.Socket = http.Socket.from_fd(move fd)?
+        defer sock.close_before(deadline)
+        let key: str = read_ws_request(mut sock, deadline)?
+        if key.len() == 0 { return "missing key" }
+        write_upgrade(mut sock, key, deadline)?
+        write_server_frame(mut sock, deadline, .Welcome { version: wire.VERSION, server: "fake" })?
+        let rx = std.bytes.Bytes.new()
+        let done: bool = false
+        while !done {
+            let chunk = std.bytes.Bytes.new()
+            if sock.read(mut chunk, 4096, deadline)? == 0 { return "closed early" }
+            rx.push_bytes(chunk.view_of())
+            let reading: bool = true
+            while reading {
+                match http.ws_decode_frame(rx.view_of(), wire.MAX_FRAME) {
+                    http.WsDecoded.Incomplete => reading = false,
+                    http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad frame",
+                    http.WsDecoded.Frame { frame, consumed } => {
+                        rx.consume(consumed)
+                        if frame.opcode == http.WS_OPCODE_TEXT {
+                            let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
+                            let request: wire.Request = try {
+                                wire.decode_request(text)?
+                            } catch {
+                                std.json.Bad { .. } => return "bad request",
+                            }
+                            if request.op is .Resume { .. } {
+                                let session = fake_session("ann", "")
+                                write_server_frame(mut sock, deadline, .Reply { n: request.n, answer: .Session { session: session.clone() } })?
+                                let message = wire.Message {
+                                    id: fake_id(900)
+                                    channel: fake_id(200)
+                                    thread: wire.NONE
+                                    seq: 9
+                                    author: fake_id(42)
+                                    sent_at_ms: 3_000
+                                    body: "watched"
+                                    device: fake_id(9)
+                                    info: .None
+                                }
+                                write_server_frame(mut sock, deadline, .Event { at: 5, event: .MessageSent { message, nonce: "" } })?
+                                let empty_close = [0u8; 1]
+                                let close: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, empty_close[0..0], .None)
+                                sock.write_all(close.view_of(), deadline)?
+                                done = true
+                                reading = false
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        ""
+    } catch {
+        err => {
+            dbg(err)
+            "server error"
+        },
+    }
+}
+
+test "login reads a password file and saves the returned token" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let password_path: str = std.path.join(std.r#test.TempDir.path(dir), "password")
+        std.sys.Fs.write(password_path, std.bytes.of_str("file-secret\n"))?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_server(listener, 1, "file-secret") }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "--password-file", password_path.clone(), "login", "bob"])
+            assert code == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"name\":\"bob\"")
+            assert load_token(state_path)? == .Some("tok-bob")
+            assert std.sys.Fs.stat(state_path)?.mode & 0o7777u16 == 0o600u16
+        }
+    }
+}
+
+test "channels and threads print one JSON object per line" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-list")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        save_token(state_path, "tok-ann")?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_server(listener, 2, "x") }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let first: u8 = run([url.clone(), "--state", state_path.clone(), "channels"])
+            assert first == 0
+            let channels_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert channels_out.contains("\"name\":\"general\"")
+            assert channels_out.contains("\"name\":\"bob\"")
+            assert channels_out.lines().len() == 2
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let second: u8 = run([url.clone(), "--state", state_path.clone(), "threads", "--limit", "10"])
+            assert second == 0
+            let threads_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert threads_out.contains("\"root\":\"700\"")
+            assert threads_out.contains("\"replies\":2")
+            assert threads_out.contains("\"unread\":true")
+            assert threads_out.contains("\"mentions\":1")
+        }
+    }
+}
+
+test "send reply read and raw exchange requests with the server" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-chat")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        save_token(state_path, "tok-ann")?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_server(listener, 5, "x") }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            assert run([url.clone(), "--state", state_path.clone(), "send", "general", "hello"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"body\":\"hello\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run([url.clone(), "--state", state_path.clone(), "reply", "general", "500", "in-thread"]) == 0
+            let reply_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert reply_out.contains("\"thread\":\"500\"")
+            assert reply_out.contains("\"body\":\"in-thread\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run([url.clone(), "--state", state_path.clone(), "read", "general", "--limit", "3"]) == 0
+            let read_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert read_out.contains("\"body\":\"hello from fake\"")
+            assert read_out.contains("\"seq\":7")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Stdio.Capture.feed_text("piped text\n")
+            assert run([url.clone(), "--state", state_path.clone(), "send", "general", "-"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"body\":\"piped text\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let raw_json: str = "{\"n\":77,\"op\":{\"t\":\"Ping\"}}"
+            assert run([url.clone(), "--state", state_path.clone(), "raw", raw_json]) == 0
+            let raw_out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert raw_out.contains("\"n\":77")
+            assert raw_out.contains("\"t\":\"Reply\"")
+        }
+    }
+}
+
+test "a server fault goes to standard error and exits one" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-fault")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        save_token(state_path, "tok-ann")?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_server(listener, 1, "x") }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "send", "general", "deny"])
+            assert code == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("Forbidden")
+            assert err.contains("cannot send here")
+        }
+    }
+}
+
+test "a command without a saved token fails before connecting" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let code: u8 = run(["ws://127.0.0.1:1/gateway", "--state", "/tmp/opencode/no-such-hearth-cli-token", "whoami"])
+        assert code == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no saved token")
+    }
+}
+
+test "community invite and channel commands print their answers" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-space")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        save_token(state_path, "tok-ann")?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_server(listener, 4, "x") }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            assert run([url.clone(), "--state", state_path.clone(), "create-community", "Club"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"id\":\"101\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run([url.clone(), "--state", state_path.clone(), "invite", "100"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"INVITE-CODE\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run([url.clone(), "--state", state_path.clone(), "join", "INVITE-CODE"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"joined\":true")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run([url.clone(), "--state", state_path.clone(), "create-channel", "100", "stage", "--kind", "voice", "--topic", "Talk", "--private"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"id\":\"102\"")
+        }
+    }
+}
+
+test "watch prints event frames as JSON lines and ends on a clean close" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        save_token(state_path, "tok-ann")?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_watch_server(listener) }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "watch"])
+            assert code == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.lines().len() == 1
+            assert out.contains("\"t\":\"Event\"")
+            assert out.contains("\"body\":\"watched\"")
+        }
+    }
+}
+
+
+test "dm refuses before connecting and never sends plain text" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        let code: u8 = run([url.clone(), "dm", "bob", "secret"])
+        assert code == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("private messages require encryption")
+    }
+}

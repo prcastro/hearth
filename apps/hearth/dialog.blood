@@ -1,7 +1,7 @@
 /// Small forms: new community, new channel, invites, members, roles, devices, profile.
 namespace hearth
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum DialogKind {
     NewCommunity
     JoinCommunity
@@ -15,28 +15,464 @@ pub enum DialogKind {
     Profile
 }
 
-pub struct Dialog { pub kind: DialogKind, pub text: str, pub problem: str }
-
 @derive(Eq, Show)
-pub enum DialogMsg { Text(str), Confirm }
+pub enum DialogMsg {
+    Text(str)
+    ChannelKind(wire.ChannelKind)
+    TogglePrivate
+    TogglePerson { user: wire.Id }
+    Confirm
+    PickRole { role: wire.Id }
+    NewRole
+    RoleRankUp
+    RoleRankDown
+    RoleBit { bit: u64 }
+    DeleteRole
+    PickSubject { kind: wire.SubjectKind, id: wire.Id }
+    AccessBit { bit: u64 }
+    ClearOverwrite
+    RemoveDevice { device: wire.Id }
+    Kick { user: wire.Id }
+    Ban { user: wire.Id }
+    Timeout { user: wire.Id }
+    ToggleRole { user: wire.Id, role: wire.Id }
+    CopyInvite
+}
 
-pub fn Dialog.new(kind: DialogKind) -> Dialog { Dialog { kind: kind.clone(), text: "", problem: "" } }
+@derive(Copy, Eq, Show)
+priv enum WaitKind {
+    None
+    CreateCommunity
+    Join
+    CreateChannel { community: wire.Id }
+    OpenDirect
+    CreateInvite { community: wire.Id }
+    SetProfile { user: wire.Id }
+    CreateRole { community: wire.Id }
+    UpdateRole { role: wire.Id }
+    DeleteRole { role: wire.Id }
+    Kick { community: wire.Id, user: wire.Id }
+    Ban { community: wire.Id, user: wire.Id }
+    Timeout { community: wire.Id, user: wire.Id }
+    ToggleRole { community: wire.Id, user: wire.Id }
+    SetOverwrite { channel: wire.Id }
+    ClearOverwrite { channel: wire.Id }
+    RemoveDevice { user: wire.Id }
+    LoadDevices { user: wire.Id }
+}
 
-pub fn Dialog.on(mut dialog: Dialog, move msg: DialogMsg, _state: model.State) -> Vec<Act> {
-    match msg {
-        .Text(text) => { dialog.text = text; [] }
-        .Confirm => match dialog.kind {
-            .NewCommunity => [.Ask(.CreateCommunity { name: dialog.text.clone() }), .Dismiss]
-            .JoinCommunity => [.Ask(.JoinCommunity { invite: dialog.text.clone() }), .Dismiss]
-            _ => [.Dismiss]
+pub struct Dialog {
+    pub kind: DialogKind,
+    pub text: str,
+    pub problem: str,
+    pub channel_kind: wire.ChannelKind,
+    pub private: bool,
+    pub selected: Vec<wire.Id>,
+    pub invite_code: str,
+    pub copied: bool,
+    pub selected_role: wire.Id,
+    pub role_allow: u64,
+    pub role_rank: u32,
+    pub role_color: u32,
+    pub role_new: bool,
+    pub subject_kind: wire.SubjectKind,
+    pub subject: wire.Id,
+    pub access_allow: u64,
+    pub access_deny: u64,
+    pub loading_devices: bool,
+    pub busy: bool,
+    priv wait: WaitKind,
+    priv pending: Option<u64>
+}
+
+pub fn Dialog.new(kind: DialogKind) -> Dialog {
+    Dialog {
+        kind, text: "", problem: "", channel_kind: .Text, private: false, selected: []
+        invite_code: "", copied: false, selected_role: wire.NONE, role_allow: 0, role_rank: 0, role_color: 0, role_new: false
+        subject_kind: .Role, subject: wire.NONE, access_allow: 0, access_deny: 0, loading_devices: false, busy: false
+        wait: .None, pending: .None
+    }
+}
+
+pub fn Dialog.opened(mut dialog: Dialog, state: model.State) {
+    dialog.problem = ""
+    match dialog.kind {
+        .Profile => {
+            let me = model.connected_id(state)
+            if state.users.get_view(me) is .Some(user) {
+                dialog.text = if !user.display.is_empty() { user.display.clone() } else { user.name.clone() }
+            }
+        }
+        .Roles { community } => {
+            if state.communities.get_view(community) is .Some(found) {
+                if found.roles.get_view(0) is .Some(role) {
+                    let role_id = role.id
+                    let _ = roles_pick(mut dialog, community, role_id, state)
+                }
+            }
+        }
+        .Access { channel } => {
+            if state.channels.get_view(channel) is .Some(found) {
+                if state.communities.get_view(found.community) is .Some(community) {
+                    let subject = if community.roles.len() > 0 { community.id } else { wire.NONE }
+                    if subject.is_some() {
+                        let _ = access_pick(mut dialog, channel, .Role, subject, state)
+                    }
+                }
+            }
+        }
+        .Devices => { dialog.loading_devices = true }
+        _ => ()
+    }
+}
+
+pub fn Dialog.asked(mut dialog: Dialog, n: u64) { dialog.pending = .Some(n) }
+
+pub fn Dialog.track_load(mut dialog: Dialog, n: u64, user: wire.Id) {
+    dialog.pending = .Some(n)
+    dialog.wait = .LoadDevices { user }
+}
+
+pub fn Dialog.focus_id(kind: DialogKind) -> ui.Id {
+    let panel = ui.key("root").child("dialog").child("center").child("panel")
+    match kind {
+        .NewCommunity | .JoinCommunity | .NewChannel | .Profile => panel.child("body").child("text")
+        .NewDirect => panel.child("body").child("filter")
+        .Roles { .. } => panel.child("columns").child("editor").child("edit").child("role_name")
+        .Invite { .. } => panel.child("footer").child("confirm")
+        .Members { .. } | .Access { .. } | .Devices => panel.child("footer").child("close")
+    }
+}
+
+pub fn Dialog.on(mut dialog: Dialog, move msg: DialogMsg, state: model.State) -> Vec<Act> {
+    if dialog.busy { return [] }
+    match move msg {
+        .Text(text) => {
+            dialog.text = cap_text(text)
+            dialog.problem = ""
+            []
+        }
+        .Confirm => dialog_confirm(mut dialog, state),
+        .ChannelKind(kind) => {
+            if dialog.kind is .NewChannel { dialog.channel_kind = kind }
+            []
+        }
+        .TogglePrivate => {
+            if dialog.kind is .NewChannel { dialog.private = !dialog.private }
+            []
+        }
+        .TogglePerson { user } => {
+            if dialog.kind is .NewDirect { toggle_person(mut dialog, user) }
+            []
+        }
+        .PickRole { role } => match dialog.kind {
+            .Roles { community } => roles_pick(mut dialog, community, role, state),
+            _ => []
+        },
+        .NewRole => match dialog.kind {
+            .Roles { community } => roles_new(mut dialog, community, state),
+            _ => []
+        },
+        .RoleRankUp => {
+            if dialog.kind is .Roles { .. } { roles_rank(mut dialog, true) }
+            []
+        }
+        .RoleRankDown => {
+            if dialog.kind is .Roles { .. } { roles_rank(mut dialog, false) }
+            []
+        }
+        .RoleBit { bit } => {
+            if dialog.kind is .Roles { .. } { roles_bit(mut dialog, bit) }
+            []
+        }
+        .DeleteRole => match dialog.kind {
+            .Roles { community } => roles_delete(mut dialog, community, state),
+            _ => []
+        },
+        .PickSubject { kind, id } => match dialog.kind {
+            .Access { channel } => access_pick(mut dialog, channel, kind, id, state),
+            _ => []
+        },
+        .AccessBit { bit } => {
+            if dialog.kind is .Access { .. } { access_bit(mut dialog, bit) }
+            []
+        }
+        .ClearOverwrite => match dialog.kind {
+            .Access { channel } => access_clear(mut dialog, channel, state),
+            _ => []
+        },
+        .RemoveDevice { device } => match dialog.kind {
+            .Devices => devices_remove(mut dialog, device, state),
+            _ => []
+        },
+        .Kick { user } => match dialog.kind {
+            .Members { community } => members_kick(mut dialog, community, user, state),
+            _ => []
+        },
+        .Ban { user } => match dialog.kind {
+            .Members { community } => members_ban(mut dialog, community, user, state),
+            _ => []
+        },
+        .Timeout { user } => match dialog.kind {
+            .Members { community } => members_timeout(mut dialog, community, user, state),
+            _ => []
+        },
+        .ToggleRole { user, role } => match dialog.kind {
+            .Members { community } => members_toggle_role(mut dialog, community, user, role, state),
+            _ => []
+        },
+        .CopyInvite => {
+            if dialog.kind is .Invite { .. } && dialog.invite_code.len() > 0 {
+                dialog.copied = true
+                [.Copy { text: dialog.invite_code.clone() }]
+            } else {
+                []
+            }
         }
     }
 }
 
+priv fn toggle_person(mut dialog: Dialog, user: wire.Id) {
+    let kept: Vec<wire.Id> = []
+    let removed = false
+    for picked in dialog.selected {
+        if picked == user { removed = true } else { kept.push(picked) }
+    }
+    if !removed { kept.push(user) }
+    dialog.selected = kept
+    dialog.problem = ""
+}
+
+priv fn cap_text(text: str) -> str {
+    let out: str = ""
+    let used: u64 = 0
+    for c in text.chars() {
+        let piece: str = std.text.from_scalar(c)
+        let next = used + piece.len()
+        if next > 256 { break }
+        out.push(piece)
+        used = next
+    }
+    out
+}
+
+priv fn dialog_confirm(mut dialog: Dialog, state: model.State) -> Vec<Act> {
+    dialog.problem = ""
+    match dialog.kind {
+        .NewCommunity => new_community_confirm(mut dialog, state),
+        .JoinCommunity => join_confirm(mut dialog, state),
+        .NewChannel { community } => channel_confirm(mut dialog, community, state),
+        .NewDirect => direct_confirm(mut dialog, state),
+        .Invite { community } => invite_confirm(mut dialog, community, state),
+        .Profile => profile_confirm(mut dialog, state),
+        .Roles { community } => roles_confirm(mut dialog, community, state),
+        .Access { channel } => access_confirm(mut dialog, channel, state),
+        .Members { .. } | .Devices => []
+    }
+}
+
+priv fn begin_action(mut dialog: Dialog, wait: WaitKind) {
+    dialog.problem = ""
+    dialog.busy = true
+    dialog.wait = wait
+    dialog.pending = .None
+}
+
+pub fn Dialog.changed(mut dialog: Dialog, change: model.Change, state: model.State) -> bool {
+    match change {
+        .Fault { n, fault } => {
+            let ours = match dialog.pending {
+                .Some(request) => request == n,
+                .None => dialog.busy || dialog.loading_devices
+            }
+            if ours {
+                dialog.problem = fault.message.clone()
+                dialog.busy = false
+                dialog.pending = .None
+                if dialog.wait is .LoadDevices { dialog.loading_devices = false }
+                dialog.wait = .None
+            }
+            return false
+        }
+        .Devices { .. } => {
+            dialog.loading_devices = false
+            if dialog.wait is .LoadDevices {
+                dialog.busy = false
+                dialog.pending = .None
+                dialog.wait = .None
+            }
+            return false
+        }
+        .DevicesChanged { user } => {
+            let me = model.connected_id(state)
+            if user == me && dialog.kind is .Devices {
+                dialog.loading_devices = true
+                if dialog.wait is .RemoveDevice { .. } {
+                    dialog.busy = false
+                    dialog.pending = .None
+                    dialog.wait = .None
+                }
+            }
+            return false
+        }
+        _ => ()
+    }
+    if dialog.wait is .None || dialog.wait is .LoadDevices { return false }
+    let wait = dialog.wait
+    if !wait_accepts(wait, change, dialog, state) { return false }
+    dialog.busy = false
+    dialog.pending = .None
+    dialog.wait = .None
+    dialog.problem = ""
+    match wait {
+        .CreateCommunity | .Join | .CreateChannel { .. } | .OpenDirect
+        | .SetProfile { .. } | .CreateRole { .. } | .UpdateRole { .. } | .DeleteRole { .. } => true,
+        .CreateInvite { .. } => {
+            if change is .Invite { code } {
+                dialog.invite_code = code.clone()
+                dialog.copied = false
+            }
+            false
+        }
+        .SetOverwrite { .. } | .ClearOverwrite { .. } => {
+            if dialog.kind is .Access { .. } { access_reload(mut dialog, state) }
+            false
+        }
+        .RemoveDevice { .. } | .Kick { .. } | .Ban { .. } | .Timeout { .. }
+        | .ToggleRole { .. } => false,
+        .None | .LoadDevices { .. } => false
+    }
+}
+
+priv fn wait_accepts(wait: WaitKind, change: model.Change, dialog: Dialog, state: model.State) -> bool {
+    match wait {
+        .CreateCommunity => change is .Made || change is .Community { removed: false },
+        .Join => change is .Community { removed: false },
+        .CreateChannel { .. } => change is .Made || change is .Channel { removed: false },
+        .OpenDirect => change is .Made || change is .Channel { removed: false },
+        .CreateInvite { .. } => change is .Invite { .. },
+        .SetProfile { user } => change is .User { user: changed } && changed == user,
+        .CreateRole { community } => change is .Role { community: c, removed: false } && c == community,
+        .UpdateRole { role } => change is .Role { role: r, removed: false } && r == role,
+        .DeleteRole { role } => change is .Role { role: r, removed: true } && r == role,
+        .Kick { community, user } => change is .Member { community: c, user: u, removed: true } && c == community && u == user,
+        .Ban { community, user } => change is .Member { community: c, user: u, removed: true } && c == community && u == user,
+        .Timeout { community, user } => change is .Member { community: c, user: u, removed: false } && c == community && u == user,
+        .ToggleRole { community, user } => change is .Member { community: c, user: u, removed: false } && c == community && u == user,
+        .SetOverwrite { channel } => change is .Channel { channel: c, removed: false } && c == channel,
+        .ClearOverwrite { channel } => change is .Channel { channel: c, removed: false } && c == channel,
+        .RemoveDevice { user } => change is .DevicesChanged { user: changed } && changed == user,
+        .LoadDevices { .. } => change is .Devices { .. },
+        .None => false
+    }
+}
+
 pub fn Dialog.draw(dialog: Dialog, app: App, mut v: ui.View<Msg>) {
-    let back = v.style(surface(app.theme.raised, theme.SPACE_16))
-    v.col("dialog", ui.Box { style: back, w: .Fixed { pt: 480.0 } }) { mut v =>
-        v.field("text", "Name", dialog.text, ui.FieldSpec {}, { move text => .Dialog(.Text(move text)) })
-        v.button("confirm", "OK", .Dialog(.Confirm))
+    let colors = app.theme
+    let screen = v.vp()
+    let width = std.num.min<f32>(dialog_width(dialog.kind), std.num.max<f32>(screen.w - 32.0, 280.0))
+    let max_h = std.num.max<f32>(screen.h - 32.0, 220.0)
+    let scrim_st = v.style(scrim(0.56))
+    let panel_st = v.style(overlay_panel(colors))
+    let title_st = v.style(heading(colors))
+    let body_ink = v.style(secondary(colors))
+    v.stack("dialog", ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, max_h: max_h, gap: theme.SPACE_12 }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .Dismiss)
+                v.describe_dialog()
+                v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("title", dialog_title(dialog.kind), title_st)
+                }
+                match dialog.kind {
+                    .NewCommunity => new_community_draw(dialog, app, mut v),
+                    .JoinCommunity => join_draw(dialog, app, mut v),
+                    .NewChannel { .. } => channel_draw(dialog, app, mut v),
+                    .NewDirect => direct_draw(dialog, app, mut v),
+                    .Invite { .. } => invite_draw(dialog, app, mut v),
+                    .Members { .. } => members_draw(dialog, app, mut v),
+                    .Roles { .. } => roles_draw(dialog, app, mut v),
+                    .Access { .. } => access_draw(dialog, app, mut v),
+                    .Devices => devices_draw(dialog, app, mut v),
+                    .Profile => profile_draw(dialog, app, mut v)
+                }
+                if !dialog.problem.is_empty() {
+                    let wrong_st = v.style(error_ink(colors))
+                    v.text("problem", dialog.problem, wrong_st)
+                } else if dialog.busy {
+                    v.text("busy", "Saving…", body_ink)
+                }
+                draw_footer(dialog, app, mut v)
+            }
+        }
+    }
+}
+
+priv fn dialog_width(kind: DialogKind) -> f32 {
+    match kind {
+        .Members { .. } | .Roles { .. } | .Access { .. } => 620.0
+        .NewDirect => 500.0
+        _ => 440.0
+    }
+}
+
+priv fn dialog_title(kind: DialogKind) -> str {
+    match kind {
+        .NewCommunity => "New community"
+        .JoinCommunity => "Join with an invite"
+        .NewChannel { .. } => "New channel"
+        .NewDirect => "New direct chat"
+        .Invite { .. } => "Invite people"
+        .Members { .. } => "Members"
+        .Roles { .. } => "Roles"
+        .Access { .. } => "Channel access"
+        .Devices => "Devices"
+        .Profile => "Profile"
+    }
+}
+
+priv fn draw_footer(dialog: Dialog, app: App, mut v: ui.View<Msg>) {
+    let colors = app.theme
+    let close_st = v.style(secondary_button(colors))
+    let primary_st = v.style(primary_button(colors))
+    let close_label: str = if dialog.kind is .NewCommunity || dialog.kind is .JoinCommunity
+        || dialog.kind is .NewChannel { .. } || dialog.kind is .NewDirect || dialog.kind is .Profile {
+        "Cancel"
+    } else if dialog.kind is .Invite { .. } && dialog.invite_code.len() > 0 {
+        "Done"
+    } else {
+        "Close"
+    }
+    v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: theme.SPACE_8 }) { mut v =>
+        v.button_box("close", close_label, .Hug, .Fixed { pt: 32.0 }, close_st, .Dismiss)
+        if show_primary(dialog, app) {
+            let label: str = if dialog.busy { "Saving…" } else { primary_label(dialog.kind) }
+            v.button_box("confirm", label, .Hug, .Fixed { pt: 32.0 }, primary_st, .Dialog(.Confirm))
+        }
+    }
+}
+
+priv fn primary_label(kind: DialogKind) -> str {
+    match kind {
+        .NewCommunity => "Create community"
+        .JoinCommunity => "Join"
+        .NewChannel { .. } => "Create channel"
+        .NewDirect => "Start chat"
+        .Invite { .. } => "Create invite"
+        .Roles { .. } => "Save role"
+        .Access { .. } => "Save changes"
+        .Profile => "Save"
+        .Members { .. } | .Devices => ""
+    }
+}
+
+priv fn show_primary(dialog: Dialog, app: App) -> bool {
+    match dialog.kind {
+        .Members { .. } | .Devices => false,
+        .NewChannel { community } => channel_can_create(app, community),
+        .Invite { community } => dialog.invite_code.is_empty() && invite_can_create(app, community),
+        .Roles { .. } => roles_can_save(dialog, app),
+        .Access { .. } => access_can_save(dialog, app),
+        _ => true
     }
 }

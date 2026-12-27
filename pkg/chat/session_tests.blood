@@ -1,0 +1,395 @@
+namespace chat
+
+priv fn s1_append(world: World, audience: store.Audience, event: wire.Event, now_ms: u64) -> u64
+    needs { store.Log } fails { Problem } {
+    let encoded = std.json.encode<wire.Event>(event)
+    store.Log.append(audience, encoded, now_ms) catch { e => fail broken(e) }
+}
+
+priv fn s1_trim(world: World, before_ms: u64) needs { store.Log } fails { Problem } {
+    let _ = store.Log.trim(before_ms) catch { e => fail broken(e) }
+}
+
+priv fn s1_user(id: wire.Id) -> wire.User {
+    wire.User { id, name: "ann", display: "ann" }
+}
+
+priv fn s1_token(mut world: World, peer: Peer, name: str) -> wire.Session needs { Ports } fails { Problem } {
+    let (frame, _) = e1_login(mut world, peer, name, "password", true)?
+    e1_session(frame)?
+}
+
+priv fn s1_add_channel(mut world: World, community: wire.Community, channel: wire.Channel) -> wire.Community
+    needs { Ports } fails { Problem } {
+    store.Spaces.put_channel(channel.clone()) catch { e => fail broken(e) }
+    let updated = community.clone()
+    updated.channels.push(channel.clone())
+    world.engine.reshape(updated.clone())
+    updated
+}
+
+test "session lists shared people, visible channels, voice and waiting letters" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let carol = world.person("carol")?
+        let dave = world.person("dave")?
+        let community = world.community([ben.clone(), ann.clone()])?
+        let general = community.channels[0]
+        let hidden = wire.Channel {
+            id: world.engine.new_id()
+            community: community.id
+            kind: .Voice
+            name: "secret"
+            position: 1
+            overwrites: [wire.Overwrite {
+                kind: .Role
+                subject: community.id
+                allow: wire.NONE
+                deny: wire.Id { raw: access.VIEW }
+            }]
+        }
+        let _ = s1_add_channel(mut world, community.clone(), hidden.clone())?
+        let direct = wire.Channel {
+            id: world.engine.new_id()
+            community: wire.NONE
+            kind: .Direct
+            name: ""
+            privacy: .Sealed
+            members: [ann.user, carol.user]
+        }
+        store.Spaces.put_channel(direct.clone()) catch { e => fail broken(e) }
+        world.engine.directs.insert(direct.id, direct.clone())
+
+        let login_conn = world.open()?
+        let login_peer = e1_peer(login_conn)
+        let login_session = s1_token(mut world, login_peer, "ann")?
+        assert login_session.token.len() > 0
+        let device = login_session.device
+        let letter = wire.Letter {
+            id: wire.Id { raw: 9001 }
+            from_user: ben.user
+            from_device: ben.device
+            to_device: device
+            data: "secret"
+        }
+        store.Keys.add_letter(letter.clone()) catch { e => fail broken(e) }
+        world.engine.speakers.insert(1, Speaker {
+            conn: ben.conn
+            member: wire.VoiceMember { channel: general.id, user: ben.user, source: 1 }
+        })
+        world.engine.speakers.insert(2, Speaker {
+            conn: carol.conn
+            member: wire.VoiceMember { channel: hidden.id, user: carol.user, source: 2 }
+        })
+
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let session = e1_session(world.ask(resume_peer, .Resume { token: login_session.token.clone(), cursor: 0 })?)?
+        assert session.token.is_empty()
+        assert session.user.id == ann.user
+        assert session.device == device
+        assert session.users.any({ user => user.id == ben.user })
+        assert session.users.any({ user => user.id == carol.user })
+        assert !session.users.any({ user => user.id == ann.user })
+        assert !session.users.any({ user => user.id == dave.user })
+        assert session.communities.len() == 1
+        let visible_community = session.communities[0]
+        assert visible_community.id == community.id
+        assert visible_community.channels.any({ channel => channel.id == general.id })
+        assert !visible_community.channels.any({ channel => channel.id == hidden.id })
+        assert session.directs.any({ channel => channel.id == direct.id })
+        assert session.voice.len() == 1
+        assert session.voice[0].user == ben.user
+        assert session.voice[0].channel == general.id
+        assert session.letters.len() == 1
+        assert session.letters[0].data == "secret"
+    }
+}
+
+test "resume with a cursor replays missed events through current rights and then live state" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let carol = world.person("carol")?
+        let _ = world.community([ann.clone(), ben.clone()])?
+        let hidden_id = world.engine.new_id()
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, world.clock_ms)?
+        let login_conn = world.open()?
+        let login_peer = e1_peer(login_conn)
+        let login_session = s1_token(mut world, login_peer, "ann")?
+        let token = login_session.token.clone()
+        let cursor_conn = world.open()?
+        let cursor_peer = e1_peer(cursor_conn)
+        let initial = e1_session(world.ask(cursor_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        let cursor = initial.cursor
+        assert cursor == 1
+
+        let _ = world.answer(ben, .SetProfile { display: "Ben B" })?
+        let visible_at = world.engine.log_at
+        assert visible_at > cursor
+        let hidden_message = wire.Message {
+            id: world.engine.new_id()
+            channel: hidden_id
+            seq: 1
+            author: ben.user
+            sent_at_ms: world.clock_ms
+            body: "hidden"
+            info: .None
+        }
+        let hidden_at = s1_append(world, .Channel(hidden_id), .MessageSent { message: hidden_message }, world.clock_ms)?
+        let other_at = s1_append(world, .User(carol.user), .UserChanged { user: s1_user(carol.user) }, world.clock_ms)?
+        assert hidden_at > visible_at && other_at > hidden_at
+
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let done = world.ask(resume_peer, .Resume { token: token.clone(), cursor: cursor })?
+        match done {
+            .Reply { answer, .. } => assert answer == .Done,
+            _ => assert false
+        }
+        let frames = world.take(resume_conn)
+        assert frames.len() >= 2
+        match frames[0] {
+            .Reply { answer, .. } => assert answer == .Done,
+            _ => assert false
+        }
+        let saw_visible = frames.any({ frame =>
+            match frame {
+                .Event { at, event } => at == visible_at && event is .UserChanged { .. },
+                _ => false
+            }
+        })
+        assert saw_visible
+        let saw_hidden = frames.any({ frame =>
+            match frame {
+                .Event { at, .. } => at == hidden_at || at == other_at,
+                _ => false
+            }
+        })
+        assert !saw_hidden
+        let saw_presence = frames.any({ frame =>
+            match frame {
+                .Event { at, event } => {
+                    at == 0 && match event {
+                        .PresenceChanged { user, presence } => user == ben.user && presence == .Online,
+                        _ => false
+                    }
+                }
+                _ => false
+            }
+        })
+        assert saw_presence
+    }
+}
+
+test "resume resets when access changed and stays paused until cursor zero" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let member = community.members[0].clone()
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, world.clock_ms)?
+        let login_conn = world.open()?
+        let login_peer = e1_peer(login_conn)
+        let login_session = s1_token(mut world, login_peer, "ann")?
+        let token = login_session.token.clone()
+        let cursor_conn = world.open()?
+        let cursor_peer = e1_peer(cursor_conn)
+        let initial = e1_session(world.ask(cursor_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        let cursor = initial.cursor
+
+        let event = wire.Event.MemberSet { member, user: s1_user(ann.user) }
+        world.engine.publish(.Community(community.id), event)?
+        world.collect()?
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let frame = world.ask(resume_peer, .Resume { token: token.clone(), cursor: cursor })?
+        assert frame == .Reset
+        let paused = world.engine.peers.get_cloned(resume_conn) ?? login_peer
+        assert paused.paused
+        assert world.events(resume_conn).is_empty()
+
+        let session = e1_session(world.ask(resume_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        assert session.token.is_empty()
+        let active = world.engine.peers.get_cloned(resume_conn) ?? login_peer
+        assert !active.paused
+        let _ = world.answer(ben, .SetProfile { display: "Ben B" })?
+        let events = world.events(resume_conn)
+        assert events.any({ event => event is .UserChanged { .. } })
+    }
+}
+
+test "resume resets when the log no longer reaches the cursor" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let _ = world.community([ann.clone(), ben.clone()])?
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, 1_000)?
+        let login_conn = world.open()?
+        let login_peer = e1_peer(login_conn)
+        let login_session = s1_token(mut world, login_peer, "ann")?
+        let token = login_session.token.clone()
+        let cursor_conn = world.open()?
+        let cursor_peer = e1_peer(cursor_conn)
+        let initial = e1_session(world.ask(cursor_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        let cursor = initial.cursor
+        assert cursor == 1
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, 2_000)?
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, 3_000)?
+        s1_trim(world, 3)?
+
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let frame = world.ask(resume_peer, .Resume { token: token.clone(), cursor: cursor })?
+        assert frame == .Reset
+        let paused = world.engine.peers.get_cloned(resume_conn) ?? login_peer
+        assert paused.paused
+
+        let session = e1_session(world.ask(resume_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        assert session.cursor == 3
+        s1_trim(world, 10_000)?
+        let frame2 = world.ask(resume_peer, .Resume { token: token.clone(), cursor: session.cursor })?
+        assert frame2 is .Reply { answer: .Done, .. }
+    }
+}
+
+test "resume replays more than five hundred events in chunks without gaps" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let _ = world.community([ann.clone(), ben.clone()])?
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, world.clock_ms)?
+        let login_conn = world.open()?
+        let login_peer = e1_peer(login_conn)
+        let login_session = s1_token(mut world, login_peer, "ann")?
+        let token = login_session.token.clone()
+        let cursor_conn = world.open()?
+        let cursor_peer = e1_peer(cursor_conn)
+        let initial = e1_session(world.ask(cursor_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        let cursor = initial.cursor
+        for index in 0..600 {
+            let changed = wire.User {
+                id: ann.user
+                name: "ann"
+                display: "ann"
+            }
+            let _ = s1_append(world, .User(ann.user), .UserChanged { user: changed }, 10_000 + index)?
+        }
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let done = world.ask(resume_peer, .Resume { token: token.clone(), cursor: cursor })?
+        match done {
+            .Reply { answer, .. } => assert answer == .Done,
+            _ => assert false
+        }
+        let frames = world.take(resume_conn)
+        let replayed: Vec<wire.Frame> = frames.filter({ frame =>
+            match frame {
+                .Event { at, .. } => at > 0,
+                _ => false
+            }
+        })
+        assert replayed.len() == 600
+        for index in 0..600 {
+            let expected_at = 2 + index
+            match replayed[index] {
+                .Event { at, .. } => assert at == expected_at,
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "resume sends live presence voice and waiting letters after done" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let general = community.channels[0]
+        let login_conn = world.open()?
+        let login_peer = e1_peer(login_conn)
+        let login_session = s1_token(mut world, login_peer, "ann")?
+        let token = login_session.token.clone()
+        let device = login_session.device
+        let letter = wire.Letter {
+            id: wire.Id { raw: 9002 }
+            from_user: ben.user
+            from_device: ben.device
+            to_device: device
+            data: "waiting"
+        }
+        store.Keys.add_letter(letter.clone()) catch { e => fail broken(e) }
+        world.engine.speakers.insert(1, Speaker {
+            conn: ben.conn
+            member: wire.VoiceMember { channel: general.id, user: ben.user, source: 1 }
+        })
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, world.clock_ms)?
+        let cursor_conn = world.open()?
+        let cursor_peer = e1_peer(cursor_conn)
+        let initial = e1_session(world.ask(cursor_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        let cursor = initial.cursor
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let done = world.ask(resume_peer, .Resume { token: token.clone(), cursor: cursor })?
+        match done {
+            .Reply { answer, .. } => assert answer == .Done,
+            _ => assert false
+        }
+        let frames = world.take(resume_conn)
+        let live: Vec<wire.Frame> = frames.filter({ frame =>
+            match frame {
+                .Event { at, .. } => at == 0,
+                _ => false
+            }
+        })
+        assert live.len() == 4
+        let saw_self = live.any({ frame =>
+            match frame {
+                .Event { event, .. } => match event {
+                    .PresenceChanged { user, presence } => user == ann.user && presence == .Online,
+                    _ => false
+                }
+                _ => false
+            }
+        })
+        assert saw_self
+        let saw_ben = live.any({ frame =>
+            match frame {
+                .Event { event, .. } => match event {
+                    .PresenceChanged { user, presence } => user == ben.user && presence == .Online,
+                    _ => false
+                }
+                _ => false
+            }
+        })
+        assert saw_ben
+        let saw_voice = live.any({ frame =>
+            match frame {
+                .Event { event, .. } => match event {
+                    .VoiceSet { member } => member.user == ben.user && member.channel == general.id,
+                    _ => false
+                }
+                _ => false
+            }
+        })
+        assert saw_voice
+        let saw_letter = live.any({ frame =>
+            match frame {
+                .Event { event, .. } => match event {
+                    .LetterCame { letter: got } => got.data == "waiting",
+                    _ => false
+                }
+                _ => false
+            }
+        })
+        assert saw_letter
+        assert letter.data == "waiting"
+    }
+}

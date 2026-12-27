@@ -1,0 +1,313 @@
+namespace hearth_cli
+
+const SETUP_TIMEOUT_MS: u64 = 30_000;
+const SETUP_INVITE_USES_MAX: u64 = 100;
+const SETUP_DEVICE: str = "load";
+const SETUP_PASSWORD: str = "hearth-load-pass";
+const ACCOUNTS_MAX_BYTES: u64 = 8_388_608;
+
+@derive(Eq, std.Json)
+pub struct LoadAccounts {
+    pub tokens: Vec<str>,
+    pub channel: wire.Id,
+}
+
+priv struct FirstAccount {
+    token: str,
+    channel: wire.Id,
+    invites: Vec<str>,
+}
+
+@derive(Copy)
+priv struct SetupState {
+    next_n: u64,
+}
+
+pub fn load_accounts(path: str, users: u64) -> Option<LoadAccounts> needs { std.sys.Fs } fails { Failure } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Failure.runtime("cannot check accounts file ${path}"),
+    }
+    if !exists { return .None }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, ACCOUNTS_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => fail Failure.runtime("cannot read accounts file ${path}"),
+    }
+    let text: str = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => fail Failure.runtime("accounts file ${path} is not valid UTF-8"),
+    }
+    let decoded: Option<LoadAccounts> = try {
+        .Some(std.json.decode<LoadAccounts>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(accounts) = decoded else {
+        fail Failure.runtime("accounts file ${path} is not valid")
+    }
+    if accounts.tokens.len() < users {
+        fail Failure.runtime("accounts file ${path} has ${accounts.tokens.len()} tokens but --users is ${users}; use a fresh file or the original user count")
+    }
+    if accounts.tokens.len() > 100_000 {
+        fail Failure.runtime("accounts file ${path} holds too many tokens")
+    }
+    if accounts.channel.is_none() {
+        fail Failure.runtime("accounts file ${path} has no channel")
+    }
+    if accounts.tokens.len() > users {
+        accounts.tokens.truncate(users)
+    }
+    for i in 0..accounts.tokens.len() {
+        let token: str = accounts.tokens[i]
+        if token.len() == 0 || token.len() > 1024 {
+            fail Failure.runtime("accounts file ${path} holds an invalid token")
+        }
+    }
+    .Some(accounts)
+}
+
+pub fn save_accounts(path: str, accounts: LoadAccounts) -> () needs { std.sys.Fs } fails { Failure } {
+    if accounts.tokens.len() == 0 || accounts.tokens.len() > 100_000 {
+        fail Failure.runtime("refusing to save an invalid accounts file")
+    }
+    let text: str = std.json.encode<LoadAccounts>(accounts)
+    save_private_text(path, text)?
+}
+
+priv fn show_conn_error(err: http.WsConnError) -> str {
+    let msg: str = ""
+    err.show(mut msg)
+    msg
+}
+
+priv fn setup_connect(url: str) -> http.WsConn
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Failure } {
+    let config: http.WsDialConfig = http.WsDialConfig {
+        allow_insecure: true
+        allow_private_ips: true
+        connect_timeout_ms: 8_000
+    }
+    let connected: Result<http.WsConn, http.WsConnError> = try {
+        .Ok(http.WsConn.connect(url, [], .None, config)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move connected {
+        .Ok(conn) => conn,
+        .Err(err) => fail Failure.runtime("cannot connect to ${url}: ${show_conn_error(err)}"),
+    }
+}
+
+priv fn setup_ask(mut conn: http.WsConn, mut state: SetupState, op: wire.Op, retry_limited: bool) -> wire.Answer
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { Failure } {
+    let n: u64 = state.next_n
+    state.next_n += 1
+    let text: str = wire.encode_request(wire.Request { n, op: op.clone() })
+    let attempts: u32 = 0
+    loop {
+        attempts += 1
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), SETUP_TIMEOUT_MS)
+        let sent: Result<(), http.WsConnError> = try {
+            conn.send_text(text, deadline)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        match move sent {
+            .Ok(()) => (),
+            .Err(err) => fail Failure.runtime("cannot send a setup request: ${show_conn_error(err)}"),
+        }
+        let retry_wait: Option<u64> = .None
+        let waiting: bool = true
+        while waiting {
+            let received: Result<Option<http.WsEvent>, http.WsConnError> = try {
+                .Ok(conn.next_event(deadline)?)
+            } catch {
+                err => .Err(err),
+            }
+            let event: Option<http.WsEvent> = match move received {
+                .Ok(value) => value,
+                .Err(err) => fail Failure.runtime("setup connection failed: ${show_conn_error(err)}"),
+            }
+            let .Some(ev) = move event else {
+                fail Failure.runtime("the server closed the connection during setup")
+            }
+            match move ev {
+                .Opened { .. } | .Ping(_) | .Pong(_) | .Message(http.WsMessage.Binary(_)) => (),
+                .Closed(_) => fail Failure.runtime("the server closed the connection during setup"),
+                .Message(http.WsMessage.Text(frame_text)) => {
+                    let decoded: Option<wire.Frame> = try {
+                        .Some(wire.decode_frame(frame_text)?)
+                    } catch {
+                        std.json.Bad { .. } => .None
+                    }
+                    match decoded {
+                        .None => (),
+                        .Some(frame) => match frame {
+                            .Reply { n: got, answer } if got == n => return answer,
+                            .Fault { n: got, code, message, retry_ms } if got == n => {
+                                if retry_limited && code is .RateLimited && attempts < 8 {
+                                    retry_wait = .Some(retry_ms)
+                                    waiting = false
+                                } else {
+                                    let detail: str = fault_text(code, message, retry_ms)
+                                    if code is .RateLimited {
+                                        fail Failure.runtime("setup was rate limited (${detail}); reuse --accounts or raise the server's auth and invite limits")
+                                    }
+                                    fail Failure.runtime("setup failed: ${detail}")
+                                }
+                            }
+                            _ => (),
+                        },
+                    }
+                }
+            }
+        }
+        match retry_wait {
+            .Some(ms) => {
+                let capped: u64 = if ms > 60_000 { 60_000 } else if ms == 0 { 10 } else { ms + 10 }
+                std.sys.Clock.sleep(std.time.millis(capped.to_i64()))
+            }
+            .None => fail Failure.runtime("setup stopped waiting for a reply"),
+        }
+    }
+}
+
+priv fn account_name(seed: u64, index: u64) -> str {
+    let name: str = "l"
+    std.text.push_u64(mut name, seed)
+    name.push("-")
+    std.text.push_u64(mut name, index)
+    name
+}
+
+priv fn setup_session_token(answer: wire.Answer) -> str fails { Failure } {
+    match answer {
+        .Session { session } => {
+            if session.token.len() == 0 {
+                fail Failure.runtime("the server returned no token for a new account")
+            }
+            session.token.clone()
+        }
+        _ => fail Failure.runtime("unexpected answer to register"),
+    }
+}
+
+priv fn setup_first(url: str, invite: str, users: u64, seed: u64) -> FirstAccount
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Failure } {
+    let conn: http.WsConn = setup_connect(url)?
+    let result: Result<FirstAccount, Failure> = try {
+        let state = SetupState { next_n: 1 }
+        let registered: wire.Answer = setup_ask(mut conn, mut state, .Register {
+            invite: invite.clone()
+            name: account_name(seed, 0)
+            password: SETUP_PASSWORD.clone()
+            device: SETUP_DEVICE.clone()
+        }, false)?
+        let token: str = setup_session_token(registered)?
+        let made_community: wire.Answer = setup_ask(mut conn, mut state, .CreateCommunity { name: "load" }, false)?
+        let community: wire.Id = match made_community {
+            .Made { id } => id,
+            _ => fail Failure.runtime("unexpected answer to create-community"),
+        }
+        if community.is_none() { fail Failure.runtime("the server returned no community id") }
+        let made_channel: wire.Answer = setup_ask(mut conn, mut state, .CreateChannel {
+            community
+            name: "load"
+            kind: .Text
+            topic: "load"
+            private: false
+        }, false)?
+        let channel: wire.Id = match made_channel {
+            .Made { id } => id,
+            _ => fail Failure.runtime("unexpected answer to create-channel"),
+        }
+        if channel.is_none() { fail Failure.runtime("the server returned no channel id") }
+        let invites: Vec<str> = []
+        let remaining_users: u64 = if users > 1 { users - 1 } else { 0 }
+        let invite_count: u64 = if remaining_users == 0 { 0 } else { (remaining_users + SETUP_INVITE_USES_MAX - 1) / SETUP_INVITE_USES_MAX }
+        for i in 0..invite_count {
+            let left: u64 = remaining_users - i * SETUP_INVITE_USES_MAX
+            let uses: u64 = if left > SETUP_INVITE_USES_MAX { SETUP_INVITE_USES_MAX } else { left }
+            let answer: wire.Answer = setup_ask(mut conn, mut state, .CreateInvite {
+                community
+                uses: uses.to_u32()
+                ttl_s: 86_400
+            }, true)?
+            match answer {
+                .Invite { code } => invites.push(code.clone()),
+                _ => fail Failure.runtime("unexpected answer to create-invite"),
+            }
+        }
+        .Ok(FirstAccount { token, channel, invites })
+    } catch {
+        err => .Err(err),
+    }
+    conn.close(http.WsClose.normal(), 1_000)
+    match result {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn setup_register(url: str, invite: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Failure } {
+    let conn: http.WsConn = setup_connect(url)?
+    let result: Result<str, Failure> = try {
+        let state = SetupState { next_n: 1 }
+        let answer: wire.Answer = setup_ask(mut conn, mut state, .Register {
+            invite: invite.clone()
+            name: name.clone()
+            password: SETUP_PASSWORD.clone()
+            device: SETUP_DEVICE.clone()
+        }, false)?
+        .Ok(setup_session_token(answer)?)
+    } catch {
+        err => .Err(err),
+    }
+    conn.close(http.WsClose.normal(), 1_000)
+    match result {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn random_seed() -> u64 needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(8)?
+    } catch {
+        std.os.Errno { .. } => return 1_000_003,
+    }
+    if raw.len() < 8 { return 1_000_003 }
+    let value: u64 = 0
+    for i in 0..8 {
+        value = value | (raw[i].to_u64() << (i * 8))
+    }
+    (value % 1_000_000) + 100_000
+}
+
+pub fn setup_accounts(url: str, invite: str, users: u64) -> LoadAccounts
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Failure } {
+    let seed: u64 = random_seed()
+    let first: FirstAccount = setup_first(url, invite, users, seed)?
+    let tokens: Vec<str> = Vec.with_capacity<str>(users)
+    tokens.push(first.token.clone())
+    for index in 1..users {
+        let batch: u64 = (index - 1) / SETUP_INVITE_USES_MAX
+        let code: str = match first.invites.get_view(batch) {
+            .Some(found) => found.to_owned(),
+            .None => fail Failure.runtime("internal invite batch mismatch"),
+        }
+        let token: str = setup_register(url, code, account_name(seed, index))?
+        tokens.push(token)
+    }
+    LoadAccounts { tokens, channel: first.channel }
+}

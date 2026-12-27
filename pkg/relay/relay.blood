@@ -1,1 +1,598 @@
 namespace relay
+
+pub const MAX_ROOM_SOURCES: u64 = 25
+pub const MAX_SOURCES: u64 = 4_096
+pub const RATE_PER_SECOND: u64 = 100
+pub const RATE_BURST: u64 = 50
+pub const SILENT_TIMEOUT_MS: u64 = 60_000
+
+priv const SOCKET_TOKEN: u64 = 1
+priv const MAX_TIMER_WAIT_MS: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub silent_timeout_ms: u64 = SILENT_TIMEOUT_MS
+}
+
+@derive(Eq, Show)
+pub struct Stats {
+    pub received: u64 = 0
+    pub forwarded: u64 = 0
+    pub keepalives: u64 = 0
+    pub dropped_malformed: u64 = 0
+    pub dropped_unknown_source: u64 = 0
+    pub dropped_spoofed_source: u64 = 0
+    pub dropped_authentication: u64 = 0
+    pub dropped_replay: u64 = 0
+    pub dropped_rate_limited: u64 = 0
+    pub dropped_muted: u64 = 0
+    pub dropped_stream: u64 = 0
+    pub dropped_send_failed: u64 = 0
+    pub rejected_room_full: u64 = 0
+    pub rejected_total_full: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Command {
+    Open { source: u32, room: u64, key: [u8; 32] }
+    Close { source: u32 }
+    Mute { source: u32, muted: bool }
+    Stop
+}
+
+@derive(Copy)
+priv struct RateBucket {
+    tokens: u64,
+    last_ms: u64,
+}
+
+priv struct Source {
+    source: u32,
+    room: u64,
+    key: voice.MediaKey,
+    replay: voice.ReplayWindow,
+    address: Option<std.sys.SocketAddr>,
+    last_seen_ms: u64,
+    muted: bool,
+    bucket: RateBucket,
+}
+
+priv struct Room {
+    room_id: u64,
+    members: [u32; 25]
+    count: u64,
+}
+
+pub struct Relay {
+    priv socket: std.os.Fd
+    priv config: Config
+    priv commands: std.sync.Channel<Command>
+    priv poller: std.sys.Poller
+    priv source_index: std.SecureMap<u32, u64>
+    priv sources: Vec<Source>
+    priv room_index: std.SecureMap<u64, u64>
+    priv rooms: Vec<Room>
+    priv stats: Stats
+}
+
+pub fn Relay.open(
+    move socket: std.os.Fd,
+    move config: Config,
+    move commands: std.sync.Channel<Command>,
+) -> (Relay, std.sys.Waker) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move socket)
+    errdefer std.sync.Channel.release<Command>(move commands)
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    errdefer { let _ = std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Net.set_nonblocking(socket, true)?
+    std.sys.Poll.register_fd(
+        mut poller,
+        socket.borrow(),
+        std.sys.Token { raw: SOCKET_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )?
+    let source_index: std.SecureMap<u32, u64> = std.SecureMap.new<u32, u64>()?
+    let room_index: std.SecureMap<u64, u64> = std.SecureMap.new<u64, u64>()?
+    let waker: std.sys.Waker = poller.waker(std.sys.WAKE_TOKEN)?
+    let relay: Relay = Relay {
+        socket
+        config
+        commands
+        poller
+        source_index
+        sources: Vec.with_capacity<Source>(MAX_SOURCES)
+        room_index
+        rooms: Vec.with_capacity<Room>(MAX_SOURCES)
+        stats: Stats {}
+    }
+    (relay, waker)
+}
+
+pub fn Relay.stats(r: Relay) -> Stats {
+    r.stats
+}
+
+pub fn Relay.close(move r: Relay) -> Stats needs { std.sys.Net, std.sys.Poll } {
+    finish(move r)
+}
+
+pub fn Relay.run(move r: Relay) -> Stats needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(voice.MAX_PACKET + 1)
+    let plain: [u8; 1200] = [0; 1200]
+    let out: [u8; 1200] = [0; 1200]
+    let interval: u64 = timer_interval_ms(r.config.silent_timeout_ms)
+    let next_timer: u64 = now_ms() + interval
+    loop {
+        if drain_commands(mut r) { break }
+        let now: u64 = now_ms()
+        if now >= next_timer {
+            expire_silent(mut r, now)
+            next_timer = now + interval
+        }
+        let now_wait: u64 = now_ms()
+        let wait_ms: u64 = if next_timer > now_wait {
+            let diff: u64 = next_timer - now_wait
+            if diff > MAX_TIMER_WAIT_MS { MAX_TIMER_WAIT_MS } else { diff }
+        } else {
+            0
+        }
+        let waited: u64 = match (try std.sys.Poll.wait(mut r.poller, mut events, .Some(wait_ms * 1_000_000))) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        for i in 0..waited {
+            if events[i].token.raw == SOCKET_TOKEN {
+                drain_socket(mut r, mut rx, mut plain, mut out)
+            }
+        }
+    }
+    finish(move r)
+}
+
+priv fn finish(move r: Relay) -> Stats needs { std.sys.Net, std.sys.Poll } {
+    let Relay { socket, commands, poller, stats, .. } = move r
+    let _ = std.sys.Poll.deregister_fd(mut poller, socket.borrow()) ?? ()
+    std.sys.Net.close_quiet(move socket)
+    let _ = std.sys.Poll.close(mut poller) ?? ()
+    std.sync.Channel.release<Command>(move commands)
+    stats
+}
+
+priv fn now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000
+}
+
+priv fn timer_interval_ms(silent_timeout_ms: u64) -> u64 {
+    if silent_timeout_ms == 0 { return MAX_TIMER_WAIT_MS }
+    let quarter: u64 = silent_timeout_ms / 4
+    if quarter == 0 { return 1 }
+    if quarter > MAX_TIMER_WAIT_MS { return MAX_TIMER_WAIT_MS }
+    quarter
+}
+
+priv fn bucket_full(now_ms: u64) -> RateBucket {
+    RateBucket { tokens: RATE_BURST, last_ms: now_ms }
+}
+
+priv fn bucket_take(mut bucket: RateBucket, now_ms: u64) -> bool {
+    if now_ms < bucket.last_ms {
+        bucket.last_ms = now_ms
+    }
+    let elapsed: u64 = now_ms - bucket.last_ms
+    let gained: u64 = elapsed / 10
+    if gained > 0 {
+        if gained >= RATE_BURST || bucket.tokens > RATE_BURST - gained {
+            bucket.tokens = RATE_BURST
+        } else {
+            bucket.tokens += gained
+        }
+        bucket.last_ms += gained * 10
+    }
+    if bucket.tokens == 0 { return false }
+    bucket.tokens -= 1
+    true
+}
+
+priv fn source_slot(r: Relay, source: u32) -> Option<u64> {
+    match r.source_index.get_cloned(source) {
+        .Some(slot) => if slot < r.sources.len() { .Some(slot) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn source_muted(sources: Vec<Source>, slot: u64) -> bool {
+    if slot < sources.len() { sources[slot].muted } else { true }
+}
+
+priv fn source_room(sources: Vec<Source>, slot: u64) -> Option<u64> {
+    if slot < sources.len() { .Some(sources[slot].room) } else { .None }
+}
+
+priv fn source_address(sources: Vec<Source>, slot: u64) -> Option<std.sys.SocketAddr> {
+    if slot < sources.len() {
+        match sources[slot].address {
+            .Some(address) => .Some(address),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn room_add(mut room: Room, source: u32) -> bool {
+    if room.count >= MAX_ROOM_SOURCES { return false }
+    room.members[room.count] = source
+    room.count += 1
+    true
+}
+
+priv fn room_remove(mut room: Room, source: u32) -> bool {
+    for i in 0..room.count {
+        if room.members[i] == source {
+            let last: u64 = room.count - 1
+            room.members[i] = room.members[last]
+            room.count = last
+            return true
+        }
+    }
+    false
+}
+
+priv fn room_count(rooms: Vec<Room>, slot: u64) -> u64 {
+    if slot < rooms.len() { rooms[slot].count } else { 0 }
+}
+
+priv fn room_member(rooms: Vec<Room>, slot: u64, index: u64) -> u32 {
+    if slot < rooms.len() {
+        let room = rooms[slot]
+        if index < room.count { room.members[index] } else { 0 }
+    } else {
+        0
+    }
+}
+
+priv fn drain_commands(mut r: Relay) -> bool {
+    loop {
+        match r.commands.try_recv() {
+            .Ok(command) => match command {
+                .Open { source, room, key } => open_source(mut r, source, room, key),
+                .Close { source } => close_source(mut r, source),
+                .Mute { source, muted } => set_muted(mut r, source, muted),
+                .Stop => return true,
+            },
+            .Err(_) => return false,
+        }
+    }
+}
+
+priv fn open_source(mut r: Relay, source: u32, room: u64, key: [u8; 32]) {
+    close_source(mut r, source)
+    if r.source_index.len() >= MAX_SOURCES {
+        r.stats.rejected_total_full += 1
+        return
+    }
+    let existing_room: Option<u64> = r.room_index.get_cloned(room)
+    match existing_room {
+        .Some(slot) => {
+            if slot >= r.rooms.len() {
+                let _ = r.room_index.remove(room)
+            } else if r.rooms[slot].count >= MAX_ROOM_SOURCES {
+                r.stats.rejected_room_full += 1
+                return
+            }
+        }
+        .None => (),
+    }
+    let media_key: Option<voice.MediaKey> = try {
+        .Some(voice.MediaKey.new(key, .ServerToClient)?)
+    } catch {
+        voice.PacketError.TooSmall | voice.PacketError.TooLarge | voice.PacketError.BadVersion | voice.PacketError.BadStream | voice.PacketError.BadCodec | voice.PacketError.Truncated | voice.PacketError.Authentication | voice.PacketError.Replay | voice.PacketError.CounterExhausted | voice.PacketError.Crypto => .None,
+    }
+    let .Some(media_key) = media_key else { return }
+    let room_slot: u64 = match existing_room {
+        .Some(slot) => if slot < r.rooms.len() { slot } else {
+            let new_slot: u64 = r.rooms.len()
+            r.rooms.push(Room { room_id: room, members: [0u32; 25], count: 0 })
+            let _ = r.room_index.insert(room, new_slot)
+            new_slot
+        },
+        .None => {
+            let new_slot: u64 = r.rooms.len()
+            r.rooms.push(Room { room_id: room, members: [0u32; 25], count: 0 })
+            let _ = r.room_index.insert(room, new_slot)
+            new_slot
+        }
+    }
+    {
+        let room_view = r.rooms.slice_mut(room_slot, room_slot + 1)
+        if !room_add(mut room_view[0], source) {
+            r.stats.rejected_room_full += 1
+            return
+        }
+    }
+    let now: u64 = now_ms()
+    let slot: u64 = r.sources.len()
+    r.sources.push(Source {
+        source: source
+        room: room
+        key: media_key
+        replay: voice.ReplayWindow.new()
+        address: .None
+        last_seen_ms: now
+        muted: false
+        bucket: bucket_full(now)
+    })
+    let _ = r.source_index.insert(source, slot)
+}
+
+priv fn close_source(mut r: Relay, source: u32) {
+    let slot_opt: Option<u64> = r.source_index.remove(source)
+    let .Some(slot) = slot_opt else { return }
+    if slot >= r.sources.len() { return }
+    let removed_result: Result<Source, NotFound> = try {
+        .Ok(r.sources.swap_remove(slot)?)
+    } catch {
+        e => .Err(e),
+    }
+    let removed = match removed_result {
+        .Ok(value) => value,
+        .Err(_) => return,
+    }
+    if slot < r.sources.len() {
+        let moved_source: u32 = r.sources[slot].source
+        let _ = r.source_index.insert(moved_source, slot)
+    }
+    let room: u64 = removed.room
+    let room_opt: Option<u64> = r.room_index.get_cloned(room)
+    let .Some(room_slot) = room_opt else { return }
+    if room_slot >= r.rooms.len() { return }
+    let remaining: u64 = {
+        let room_view = r.rooms.slice_mut(room_slot, room_slot + 1)
+        let _ = room_remove(mut room_view[0], source)
+        room_view[0].count
+    }
+    if remaining == 0 {
+        let _ = r.room_index.remove(room)
+        let removed_room: Result<Room, NotFound> = try {
+            .Ok(r.rooms.swap_remove(room_slot)?)
+        } catch {
+            e => .Err(e),
+        }
+        let _ = removed_room
+        if room_slot < r.rooms.len() {
+            let moved_room: u64 = r.rooms[room_slot].room_id
+            let _ = r.room_index.insert(moved_room, room_slot)
+        }
+    }
+}
+
+priv fn set_muted(mut r: Relay, source: u32, muted: bool) {
+    let slot_opt: Option<u64> = source_slot(r, source)
+    let .Some(slot) = slot_opt else { return }
+    let source_view = r.sources.slice_mut(slot, slot + 1)
+    source_view[0].muted = muted
+}
+
+priv fn expire_silent(mut r: Relay, now: u64) {
+    let timeout: u64 = r.config.silent_timeout_ms
+    if timeout == 0 { return }
+    let count: u64 = r.sources.len()
+    for i in 0..count {
+        let source_view = r.sources.slice_mut(i, i + 1)
+        if source_view[0].address is .Some(_) {
+            let last: u64 = source_view[0].last_seen_ms
+            if now >= last && now - last >= timeout {
+                source_view[0].address = .None
+            }
+        }
+    }
+}
+
+priv fn open_packet(
+    mut sources: Vec<Source>,
+    slot: u64,
+    input: [u8],
+    from: std.sys.SocketAddr,
+    now: u64,
+    mut plain: [u8],
+) -> Result<voice.Opened, voice.PacketError> {
+    let source_view = sources.slice_mut(slot, slot + 1)
+    let replay: voice.ReplayWindow = std.mem.replace(mut source_view[0].replay, voice.ReplayWindow.new())
+    let opened: Result<voice.Opened, voice.PacketError> = try {
+        .Ok(voice.MediaKey.open_into(source_view[0].key, input, mut replay, mut plain)?)
+    } catch {
+        e => .Err(e),
+    }
+    let _ = std.mem.replace(mut source_view[0].replay, move replay)
+    match opened {
+        .Ok(value) => {
+            source_view[0].last_seen_ms = now
+            source_view[0].address = .Some(from)
+            .Ok(value)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn take_rate(mut sources: Vec<Source>, slot: u64, now: u64) -> bool {
+    let source_view = sources.slice_mut(slot, slot + 1)
+    bucket_take(mut source_view[0].bucket, now)
+}
+
+priv fn seal_keepalive(
+    mut sources: Vec<Source>,
+    slot: u64,
+    source: u32,
+    sequence: u16,
+    mut out: [u8],
+) -> Option<u64> {
+    let source_view = sources.slice_mut(slot, slot + 1)
+    let sealed: Option<u64> = try {
+        .Some(voice.MediaKey.keepalive_into(mut source_view[0].key, source, sequence, mut out)?)
+    } catch {
+        voice.PacketError.TooSmall | voice.PacketError.TooLarge | voice.PacketError.BadVersion | voice.PacketError.BadStream | voice.PacketError.BadCodec | voice.PacketError.Truncated | voice.PacketError.Authentication | voice.PacketError.Replay | voice.PacketError.CounterExhausted | voice.PacketError.Crypto => .None,
+    }
+    sealed
+}
+
+priv fn seal_forward(
+    mut sources: Vec<Source>,
+    slot: u64,
+    header: voice.Header,
+    payload: [u8],
+    mut out: [u8],
+) -> Option<u64> {
+    let source_view = sources.slice_mut(slot, slot + 1)
+    let sealed: Option<u64> = try {
+        .Some(voice.MediaKey.seal_into(mut source_view[0].key, header, payload, mut out)?)
+    } catch {
+        voice.PacketError.TooSmall | voice.PacketError.TooLarge | voice.PacketError.BadVersion | voice.PacketError.BadStream | voice.PacketError.BadCodec | voice.PacketError.Truncated | voice.PacketError.Authentication | voice.PacketError.Replay | voice.PacketError.CounterExhausted | voice.PacketError.Crypto => .None,
+    }
+    sealed
+}
+
+priv fn forward_audio(
+    mut r: Relay,
+    speaker_slot: u64,
+    room_id: u64,
+    header: voice.Header,
+    payload: [u8],
+    mut out: [u8],
+) needs { std.sys.Net } {
+    let room_opt: Option<u64> = r.room_index.get_cloned(room_id)
+    let .Some(room_slot) = room_opt else { return }
+    let count: u64 = room_count(r.rooms, room_slot)
+    for i in 0..count {
+        let receiver_source: u32 = room_member(r.rooms, room_slot, i)
+        if receiver_source == header.source { continue }
+        let receiver_opt: Option<u64> = source_slot(r, receiver_source)
+        let .Some(receiver_slot) = receiver_opt else { continue }
+        if receiver_slot == speaker_slot { continue }
+        let address_opt: Option<std.sys.SocketAddr> = source_address(r.sources, receiver_slot)
+        let .Some(address) = address_opt else { continue }
+        let sealed: Option<u64> = seal_forward(mut r.sources, receiver_slot, header, payload, mut out)
+        let n: u64 = match sealed {
+            .Some(n) => n,
+            .None => {
+                r.stats.dropped_send_failed += 1
+                continue
+            }
+        }
+        match (try std.sys.Net.send_to(r.socket, address, out[0..n])) {
+            .Ok(_) => r.stats.forwarded += 1,
+            .Err(_) => r.stats.dropped_send_failed += 1,
+        }
+    }
+}
+
+priv fn handle_datagram(
+    mut r: Relay,
+    from: std.sys.SocketAddr,
+    input: [u8],
+    mut plain: [u8],
+    mut out: [u8],
+) needs { std.sys.Net } {
+    r.stats.received += 1
+    if input.len < voice.HEADER_LEN || input.len > voice.MAX_PACKET {
+        r.stats.dropped_malformed += 1
+        return
+    }
+    let header: voice.Header = match (try voice.decode(input)) {
+        .Ok(value) => value,
+        .Err(_) => {
+            r.stats.dropped_malformed += 1
+            return
+        }
+    }
+    let slot_opt: Option<u64> = source_slot(r, header.source)
+    let .Some(slot) = slot_opt else {
+        r.stats.dropped_unknown_source += 1
+        return
+    }
+    let entry_source: u32 = r.sources[slot].source
+    if entry_source != header.source {
+        r.stats.dropped_spoofed_source += 1
+        return
+    }
+    let now: u64 = now_ms()
+    let opened_result: Result<voice.Opened, voice.PacketError> = open_packet(
+        mut r.sources,
+        slot,
+        input,
+        from,
+        now,
+        mut plain,
+    )
+    let opened: voice.Opened = match opened_result {
+        .Ok(value) => value,
+        .Err(err) => {
+            match err {
+                .Authentication => r.stats.dropped_authentication += 1,
+                .Replay => r.stats.dropped_replay += 1,
+                .Truncated | .TooLarge | .TooSmall | .BadVersion | .BadStream | .BadCodec | .Crypto | .CounterExhausted => r.stats.dropped_malformed += 1,
+            }
+            return
+        }
+    }
+    if !take_rate(mut r.sources, slot, now) {
+        r.stats.dropped_rate_limited += 1
+        return
+    }
+    if opened.header.is_keepalive() {
+        let sealed: Option<u64> = seal_keepalive(
+            mut r.sources,
+            slot,
+            opened.header.source,
+            opened.header.sequence,
+            mut out,
+        )
+        let n: u64 = match sealed {
+            .Some(n) => n,
+            .None => {
+                r.stats.dropped_send_failed += 1
+                return
+            }
+        }
+        match (try std.sys.Net.send_to(r.socket, from, out[0..n])) {
+            .Ok(_) => r.stats.keepalives += 1,
+            .Err(_) => r.stats.dropped_send_failed += 1,
+        }
+        return
+    }
+    if opened.header.stream is .Audio {
+        if source_muted(r.sources, slot) {
+            r.stats.dropped_muted += 1
+            return
+        }
+        let room_opt: Option<u64> = source_room(r.sources, slot)
+        let .Some(room_id) = room_opt else { return }
+        forward_audio(mut r, slot, room_id, opened.header, plain[0..opened.len], mut out)
+        return
+    }
+    r.stats.dropped_stream += 1
+}
+
+priv fn drain_socket(
+    mut r: Relay,
+    mut rx: std.bytes.Bytes,
+    mut plain: [u8],
+    mut out: [u8],
+) needs { std.sys.Net } {
+    loop {
+        rx.clear()
+        let info: std.sys.DatagramInfo = match (try std.sys.Net.recv_from(r.socket, mut rx, voice.MAX_PACKET)) {
+            .Ok(value) => value,
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                if err.kind is .Other { code } && code == std.os.EMSGSIZE {
+                    r.stats.received += 1
+                    r.stats.dropped_malformed += 1
+                    continue
+                }
+                break
+            }
+        }
+        handle_datagram(mut r, info.addr, rx.view_of(), mut plain, mut out)
+    }
+}
