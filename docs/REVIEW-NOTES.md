@@ -18,3 +18,4 @@
 - `pkg/timeline`: `remove` rebuilds everything, so dropping old rows one by one at the 20,000 row cap is quadratic. The client needs one call that drops a run of rows from either end.
 - `store_sql/accounts.blood`: presence is live state and should not be stored. Loops index with `rows[index]` where `for row in rows` would do, and values are cloned before binding without need.
 - `store.Log`: the position must never be reused after the log is trimmed to empty. Check in package 18.
+- `pkg/video`: starts ffmpeg with `-version` and then ffprobe before every use; one missing-program error from the real call is enough. A Player offers each operation twice (free function and method). ffmpeg itself may follow a URL to a private address.
