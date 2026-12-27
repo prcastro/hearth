@@ -1,0 +1,434 @@
+namespace keyring
+
+test "publish signs the device and sends each new one-time key once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-publish-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let path: str = std.path.join(base, "pub.log")
+        let user = wire.Id { raw: 501u64 }
+        let device = wire.Id { raw: 601u64 }
+        let keyring: Keyring = open_at(path, user, device)?
+        let first: wire.Op = publish_at(path, mut keyring)?
+        match first {
+            .PublishKeys { identity, agreement, signature, one_time } => {
+                let record = wire.Device {
+                    id: device,
+                    user,
+                    name: "",
+                    identity,
+                    agreement,
+                    signature,
+                }
+                assert seal.letter.verify_device(record)
+                assert one_time.len() == 32u64
+                let seen: Set<u32> = Set.new<u32>()
+                for key in one_time {
+                    assert key.key.len() == 64u64
+                    assert std.enc.is_lower_hex(key.key)
+                    assert seen.insert(key.id)
+                }
+                assert seen.len() == 32u64
+            },
+            _ => assert false,
+        }
+        let second: wire.Op = publish_at(path, mut keyring)?
+        match second {
+            .PublishKeys { one_time, .. } => assert one_time.len() == 0u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "publish refills when fewer than ten one-time keys remain" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-refill-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let group = Group.new(base, 2u64)?
+        for epoch in 1..=23u64 {
+            let channel = direct_channel(1300u64, epoch, [group.users[0], group.users[1]])
+            let _ = group.sender_message(0u64, channel, wire.NONE, "tick", 1_700_000_000_000u64 + epoch)?
+            group.deliver(1u64)?
+        }
+        let bob: Keyring = group.open_keyring(1u64)?
+        let refilled: wire.Op = publish_at(group.paths[1].clone(), mut bob)?
+        group.keyrings.insert(1u64, bob)
+        match refilled {
+            .PublishKeys { one_time, .. } => {
+                assert one_time.len() == 23u64
+                assert one_time[0].id == 33u32
+                assert one_time[22].id == 55u32
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "note mentions and quote round-trip and edits bind their target" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-edit-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let group = Group.new(base, 2u64)?
+        let channel = direct_channel(1400u64, 1u64, [group.users[0], group.users[1]])
+        let note = Note {
+            body: "with metadata",
+            mentions: [group.users[1]],
+            quote: wire.Id { raw: 4242u64 },
+        }
+        let m1 = group.send_note(0u64, channel, wire.NONE, wire.NONE, .Message, note, 1_700_000_000_000u64)?
+        group.deliver(1u64)?
+        assert group.open_message(1u64, m1)? == Opening.Text {
+            note: Note {
+                body: "with metadata",
+                mentions: [group.users[1]],
+                quote: wire.Id { raw: 4242u64 },
+            },
+            sent_at_ms: 1_700_000_000_000u64,
+            device_known: false,
+        }
+        let (edited_sealed, _) = group.seal_ready(0u64, channel, wire.NONE, m1.id, .Edit, Note { body: "edited body" }, 1_700_000_001_000u64)?
+        let edited = wire.Message {
+            id: m1.id,
+            edited_at_ms: 1_700_000_001_000u64,
+            sealed: edited_sealed,
+            ..m1.clone()
+        }
+        assert group.open_message(1u64, edited)? == Opening.Text {
+            note: Note { body: "edited body" },
+            sent_at_ms: 1_700_000_001_000u64,
+            device_known: true,
+        }
+        let old_shape = edited.clone()
+        old_shape.edited_at_ms = 0u64
+        assert group.open_message(1u64, old_shape)? is Opening.Invalid { .. }
+
+        let alice: Keyring = group.open_keyring(0u64)?
+        let big: str = ""
+        for _ in 0..(wire.MAX_BODY + 1u64) { big.push("x") }
+        let too_big: Option<Error> = try {
+            let _ = seal_at(
+                group.paths[0].clone(),
+                mut alice,
+                channel,
+                wire.NONE,
+                wire.NONE,
+                .Message,
+                Note { body: big },
+                1_700_000_002_000u64,
+            )?
+            .None
+        } catch {
+            error => Option.Some(error)
+        }
+        group.keyrings.insert(0u64, alice)
+        assert too_big == Option.Some(Error.TooLarge)
+    }
+}
+
+test "learn matches the operation and failed restarts a pending share" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-learn-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let group = Group.new(base, 2u64)?
+        let channel = direct_channel(2100u64, 1u64, [group.users[0], group.users[1]])
+        let alice: Keyring = group.open_keyring(0u64)?
+        let path: str = group.paths[0].clone()
+        let user: wire.Id = group.users[0]
+        let device: wire.Id = group.devices[0]
+        let post_op: Option<wire.Op> = .None
+        for _ in 0..12 {
+            if post_op is .Some(_) { break }
+            let sealing_result = seal_at(path, mut alice, channel, wire.NONE, wire.NONE, .Message, Note { body: "pending" }, 1_700_000_000_000u64)?
+            match sealing_result {
+                .Ready { .. } => break,
+                .Needs { ops } => {
+                    for op in ops {
+                        let answer: wire.Answer = group.server.handle(op, user, device)
+                        if op is .PostLetters { post_op = .Some(op.clone()) } else {
+                            learn_at(path, mut alice, op, answer)?
+                        }
+                    }
+                },
+            }
+        }
+        let .Some(sent_op) = post_op else { fail Error.Corrupt }
+        let wrong_op = wire.Op.Send {
+            channel: channel.id,
+            thread: wire.NONE,
+            nonce: "n",
+            body: "x",
+            sealed: "s",
+            epoch: 1u64,
+            mentions: [],
+            quote: wire.NONE,
+        }
+        learn_at(path, mut alice, wrong_op, .Done)?
+        let still = seal_at(path, mut alice, channel, wire.NONE, wire.NONE, .Message, Note { body: "pending" }, 1_700_000_000_001u64)?
+        assert still is .Needs { .. }
+        failed_at(path, mut alice, sent_op)?
+        let restarted = seal_at(path, mut alice, channel, wire.NONE, wire.NONE, .Message, Note { body: "pending" }, 1_700_000_000_002u64)?
+        let .Needs { ops } = restarted else { fail Error.Corrupt }
+        assert ops.len() == 1u64 && ops[0] is .ListDevices { .. }
+        let list_op: wire.Op = ops[0].clone()
+        failed_at(path, mut alice, list_op)?
+        let again = seal_at(path, mut alice, channel, wire.NONE, wire.NONE, .Message, Note { body: "pending" }, 1_700_000_000_003u64)?
+        assert again is .Needs { ops } && ops[0] is .ListDevices { .. }
+        let answer: wire.Answer = group.server.handle(list_op, user, device)
+        learn_at(path, mut alice, list_op, answer)?
+        let after = seal_at(path, mut alice, channel, wire.NONE, wire.NONE, .Message, Note { body: "pending" }, 1_700_000_000_004u64)?
+        assert after is .Needs { .. }
+        let keyrings = group
+        keyrings.keyrings.insert(0u64, alice)
+        assert keyrings.server.next_id > 0u64
+    }
+}
+
+test "reactions seal raw emoji and open only for the sending user" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-reaction-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let group = Group.new(base, 2u64)?
+        let channel = direct_channel(2200u64, 1u64, [group.users[0], group.users[1]])
+        let message = group.sender_message(0u64, channel, wire.NONE, "react here", 1_700_000_000_000u64)?
+        group.deliver(1u64)?
+        assert group.open_message(1u64, message)? is Opening.Text { .. }
+        let sealing = group.seal_reaction_ready(0u64, channel, message.id, "thumbs-up", 1_700_000_000_001u64)?
+        let .Ready { sealed, .. } = sealing else { fail Error.Corrupt }
+        assert sealed.len() < 256u64
+        let bob: Keyring = group.open_keyring(1u64)?
+        let opened: Option<str> = open_reaction(mut bob, message, group.users[0], sealed)
+        assert opened == .Some("thumbs-up")
+        assert open_reaction(mut bob, message, group.users[1], sealed) == .None
+        assert open_reaction(mut bob, message, group.users[0], test_flip_first(sealed)) == .None
+        group.keyrings.insert(1u64, bob)
+        let longest: str = ""
+        for _ in 0..70u64 { longest.push("e") }
+        let longest_sealing: Sealing = group.seal_reaction_ready(0u64, channel, message.id, longest, 1_700_000_000_002u64)?
+        let .Ready { sealed: longest_sealed, .. } = longest_sealing else { fail Error.Corrupt }
+        assert longest_sealed.len() < 256u64
+        let too_long: str = longest.clone()
+        too_long.push("e")
+        let rejected: Option<Error> = try {
+            let _ = group.seal_reaction_ready(0u64, channel, message.id, too_long, 1_700_000_000_003u64)?
+            .None
+        } catch {
+            error => Option.Some(error)
+        }
+        assert rejected == Option.Some(Error.TooLarge)
+    }
+}
+
+test "seal returns TooLarge above four hundred devices in one share" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-too-many-devices-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let alice_user = wire.Id { raw: 6500u64 }
+        let alice_device = wire.Id { raw: 7500u64 }
+        let other_user = wire.Id { raw: 6501u64 }
+        let path: str = std.path.join(base, "alice-too-many.log")
+        let _ = open_at(path, alice_user, alice_device)?
+        let keyring: Keyring = open_at(path, alice_user, alice_device)?
+        let server = Server.new()
+        let published: wire.Op = publish_at(path, mut keyring)?
+        let _ = server.handle(published, alice_user, alice_device)
+        for i in 0..400u64 {
+            server.put_device(test_device(wire.Id { raw: 90_000u64 + i }, other_user))
+        }
+        let channel = direct_channel(2900u64, 1u64, [alice_user, other_user])
+        let failed: Option<Error> = try {
+            let _ = complete_seal(
+                path,
+                mut keyring,
+                mut server,
+                alice_user,
+                alice_device,
+                channel,
+                wire.NONE,
+                wire.NONE,
+                .Message,
+                Note { body: "too many" },
+                1_700_000_000_000u64,
+            )?
+            .None
+        } catch {
+            error => Option.Some(error)
+        }
+        assert failed == Option.Some(Error.TooLarge)
+    }
+}
+
+test "pending share forgets delivered batches across a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-batches-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let alice_user = wire.Id { raw: 6100u64 }
+        let alice_device = wire.Id { raw: 7100u64 }
+        let path: str = std.path.join(base, "alice-batches.log")
+        let _ = open_at(path, alice_user, alice_device)?
+        let keyring: Keyring = open_at(path, alice_user, alice_device)?
+        let server = Server.new()
+        let published: wire.Op = publish_at(path, mut keyring)?
+        let _ = server.handle(published, alice_user, alice_device)
+        let extra_users: Vec<wire.Id> = [wire.Id { raw: 6101u64 }, wire.Id { raw: 6102u64 }, wire.Id { raw: 6103u64 }]
+        let members: Vec<wire.Id> = [alice_user, extra_users[0], extra_users[1], extra_users[2]]
+        for u in 0..3u64 {
+            for i in 0..70u64 {
+                let device_id = wire.Id { raw: 150_000u64 + u * 100u64 + i }
+                server.put_device(test_device(device_id, extra_users[u]))
+            }
+        }
+        let channel = direct_channel(3300u64, 1u64, members)
+        let alice: Keyring = keyring
+        let posted: Vec<wire.Op> = Vec.new()
+        for _ in 0..16u64 {
+            if posted.len() > 0u64 { break }
+            let outcome: Sealing = seal_at(
+                path,
+                mut alice,
+                channel,
+                wire.NONE,
+                wire.NONE,
+                .Message,
+                Note { body: "batched" },
+                1_700_000_000_000u64,
+            )?
+            match outcome {
+                .Ready { .. } => break,
+                .Needs { ops } => {
+                    if ops[0] is .PostLetters { posted = ops; break }
+                    for op in ops {
+                        let answer: wire.Answer = server.handle(op, alice_user, alice_device)
+                        learn_at(path, mut alice, op, answer)?
+                    }
+                },
+            }
+        }
+        assert posted.len() >= 2u64
+        let first_op: wire.Op = posted[0].clone()
+        let .PostLetters { letters: first_letters } = first_op else { fail Error.Corrupt }
+        let first_count: u64 = first_letters.len()
+        let first_data: Vec<str> = Vec.with_capacity<str>(first_count)
+        for letter in first_letters { first_data.push(letter.data.clone()) }
+        let answer: wire.Answer = server.handle(first_op, alice_user, alice_device)
+        learn_at(path, mut alice, first_op, answer)?
+        let reopened: Keyring = open_at(path, alice_user, alice_device)?
+        let outcome: Sealing = seal_at(
+            path,
+            mut reopened,
+            channel,
+            wire.NONE,
+            wire.NONE,
+            .Message,
+            Note { body: "batched" },
+            1_700_000_000_001u64,
+        )?
+        let .Needs { ops: remaining_ops } = outcome else { fail Error.Corrupt }
+        let total: u64 = 0u64
+        for op in posted {
+            if op is .PostLetters { letters } { total += letters.len() }
+        }
+        let remaining: u64 = 0u64
+        let overlap: bool = false
+        for op in remaining_ops {
+            if op is .PostLetters { letters } {
+                for letter in letters {
+                    remaining += 1u64
+                    if first_data.contains(letter.data) { overlap = true }
+                }
+            }
+        }
+        assert !overlap && remaining == total - first_count
+        for op in remaining_ops {
+            let answer: wire.Answer = server.handle(op, alice_user, alice_device)
+            learn_at(path, mut reopened, op, answer)?
+        }
+        let ready: Sealing = complete_seal(
+            path,
+            mut reopened,
+            mut server,
+            alice_user,
+            alice_device,
+            channel,
+            wire.NONE,
+            wire.NONE,
+            .Message,
+            Note { body: "batched" },
+            1_700_000_000_002u64,
+        )?
+        assert ready is .Ready { .. }
+    }
+}
+
+test "seal drops a pending share from an older epoch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-old-epoch-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let group = Group.new(base, 2u64)?
+        let channel = direct_channel(3400u64, 1u64, [group.users[0], group.users[1]])
+        let alice: Keyring = group.open_keyring(0u64)?
+        let old_ops: Vec<wire.Op> = drive_to_posts(
+            group.paths[0].clone(),
+            mut alice,
+            mut group.server,
+            group.users[0],
+            group.devices[0],
+            channel,
+            wire.NONE,
+            wire.NONE,
+            .Message,
+            Note { body: "old epoch" },
+            1_700_000_000_000u64,
+        )?
+        assert old_ops.len() == 1u64
+        let .PostLetters { letters: old_letters } = old_ops[0] else { fail Error.Corrupt }
+        let old_data: Vec<str> = Vec.with_capacity<str>(old_letters.len())
+        for letter in old_letters { old_data.push(letter.data.clone()) }
+        let next_channel = wire.Channel { epoch: 2u64, ..channel.clone() }
+        let outcome: Sealing = seal_at(
+            group.paths[0].clone(),
+            mut alice,
+            next_channel,
+            wire.NONE,
+            wire.NONE,
+            .Message,
+            Note { body: "new epoch" },
+            1_700_000_000_001u64,
+        )?
+        let still_old: bool = false
+        match outcome {
+            .Ready { .. } => (),
+            .Needs { ops } => {
+                for op in ops {
+                    if op is .PostLetters { letters } {
+                        for letter in letters {
+                            if old_data.contains(letter.data) { still_old = true }
+                        }
+                    }
+                }
+            },
+        }
+        assert !still_old
+        let ready: Sealing = complete_seal(
+            group.paths[0].clone(),
+            mut alice,
+            mut group.server,
+            group.users[0],
+            group.devices[0],
+            next_channel,
+            wire.NONE,
+            wire.NONE,
+            .Message,
+            Note { body: "new epoch" },
+            1_700_000_000_001u64,
+        )?
+        assert ready is .Ready { .. }
+        for letter in group.server.letters { assert !old_data.contains(letter.data) }
+    }
+}

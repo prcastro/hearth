@@ -26,16 +26,12 @@ priv fn read_shelf_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Erro
     } catch {
         std.sys.IoError { .. } => fail Error.Storage
     }
-    if !present { return Vec.new<u8>() }
-    let outcome: Result<std.bytes.Bytes, std.sys.IoError> = try {
-        Result.Ok(std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES)?)
-    } catch {
-        e => Result.Err(e)
-    }
+    if !present { return Vec.new() }
+    let outcome: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES)
     match outcome {
         .Ok(bytes) => std.bytes.Bytes.into_vec(move bytes),
         .Err(error) => {
-            if error.kind is std.sys.IoKind.NotFound { return Vec.new<u8>() }
+            if error.kind is std.sys.IoKind.NotFound { return Vec.new() }
             fail Error.Storage
         },
     }
@@ -71,11 +67,6 @@ priv fn scan_records(raw: [u8]) -> Scan fails { Error } {
     Scan { records: out, valid_len: at }
 }
 
-priv fn parse_records(raw: [u8]) -> Vec<Record> fails { Error } {
-    let result: Scan = scan_records(raw)?
-    result.records
-}
-
 priv fn encode_records(records: [Record]) -> Vec<u8> fails { Error } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for record in records {
@@ -93,11 +84,7 @@ priv fn encode_records(records: [Record]) -> Vec<u8> fails { Error } {
 
 priv fn append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
     if data.len() == 0 { return }
-    let opened: Result<std.os.Fd, std.sys.IoError> = try {
-        Result.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, PRIVATE_MODE)?)
-    } catch {
-        e => Result.Err(e)
-    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, PRIVATE_MODE)
     let fd: std.os.Fd = match opened {
         .Ok(value) => value,
         .Err(error) => fail Error.Storage,
@@ -108,7 +95,7 @@ priv fn append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { Error }
         }
         std.sys.Fs.write_all(fd, data)?;
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?;
-        Option.None
+        .None
     } catch {
         e => Option.Some(e)
     }
@@ -118,7 +105,7 @@ priv fn append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { Error }
     }
     let close_failed: Option<std.sys.IoError> = try {
         std.sys.Fs.close(move fd)?
-        Option.None
+        .None
     } catch {
         e => Option.Some(e)
     }
@@ -126,18 +113,14 @@ priv fn append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { Error }
 }
 
 priv fn replace_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
-    let created: Result<std.sys.AtomicFile, std.sys.IoError> = try {
-        Result.Ok(std.sys.AtomicFile.create(path, PRIVATE_MODE)?)
-    } catch {
-        e => Result.Err(e)
-    }
+    let created: Result<std.sys.AtomicFile, std.sys.IoError> = try std.sys.AtomicFile.create(path, PRIVATE_MODE)
     let staged: std.sys.AtomicFile = match created {
         .Ok(value) => value,
         .Err(error) => fail Error.Storage,
     }
     let write_failed: Option<std.sys.IoError> = try {
         std.sys.AtomicFile.write_all(staged, data)?
-        Option.None
+        .None
     } catch {
         e => Option.Some(e)
     }
@@ -147,25 +130,62 @@ priv fn replace_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { Error 
     }
     let commit_failed: Option<std.sys.IoError> = try {
         std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
-        Option.None
+        .None
     } catch {
         e => Option.Some(e)
     }
     if commit_failed is .Some(_) { fail Error.Storage }
 }
 
+@derive(Copy)
+priv struct FileCursor {
+    known: bool
+    valid_len: u64
+}
+
 pub layer Shelf.File(path: str): Shelf needs { std.sys.Fs } {
+    let cursor: std.sync.Shared<std.sync.Mutex<FileCursor>> =
+        std.sync.Shared.new_mutex<FileCursor>(FileCursor { known: false, valid_len: 0 })
+
     fn load() -> Vec<Record> fails { Error } {
         let raw: Vec<u8> = read_shelf_bytes(path)?
-        let records: Vec<Record> = parse_records(raw.view_of())?
-        records
+        let scanned: Scan = scan_records(raw.view_of())?
+        if scanned.valid_len < raw.len() {
+            let prefix: [u8] = raw.view_of()[0..scanned.valid_len]
+            replace_bytes(path, prefix)?
+        }
+        std.sync.Shared.with_mutex<FileCursor, ()>(cursor, |mut state: FileCursor| -> () {
+            state.known = true
+            state.valid_len = scanned.valid_len
+        })
+        scanned.records
     }
 
     fn append(records: Vec<Record>) fails { Error } {
         let encoded: Vec<u8> = encode_records(records.view_of())?
+        let snapshot = std.sync.Shared.with_mutex<FileCursor, (bool, u64)>(cursor, |mut state: FileCursor| -> (bool, u64) {
+            (state.known, state.valid_len)
+        })
+        if snapshot.0 {
+            let new_len: u64 = snapshot.1 + encoded.len()
+            if snapshot.1 == 0 {
+                replace_bytes(path, encoded.view_of())?
+            } else {
+                append_bytes(path, encoded.view_of())?
+            }
+            std.sync.Shared.with_mutex<FileCursor, ()>(cursor, |mut state: FileCursor| -> () {
+                state.known = true
+                state.valid_len = new_len
+            })
+            return
+        }
         let existing: Vec<u8> = read_shelf_bytes(path)?
         if existing.len() == 0 {
             replace_bytes(path, encoded.view_of())?
+            std.sync.Shared.with_mutex<FileCursor, ()>(cursor, |mut state: FileCursor| -> () {
+                state.known = true
+                state.valid_len = encoded.len()
+            })
             return
         }
         let scanned: Scan = scan_records(existing.view_of())?
@@ -174,20 +194,32 @@ pub layer Shelf.File(path: str): Shelf needs { std.sys.Fs } {
             combined.push_bytes(existing.view_of()[0..scanned.valid_len])
             combined.push_bytes(encoded.view_of())
             replace_bytes(path, combined.view_of())?
+            std.sync.Shared.with_mutex<FileCursor, ()>(cursor, |mut state: FileCursor| -> () {
+                state.known = true
+                state.valid_len = combined.len()
+            })
             return
         }
         append_bytes(path, encoded.view_of())?
+        std.sync.Shared.with_mutex<FileCursor, ()>(cursor, |mut state: FileCursor| -> () {
+            state.known = true
+            state.valid_len = existing.len() + encoded.len()
+        })
     }
 
     fn replace(records: Vec<Record>) fails { Error } {
         let encoded: Vec<u8> = encode_records(records.view_of())?
         replace_bytes(path, encoded.view_of())?
+        std.sync.Shared.with_mutex<FileCursor, ()>(cursor, |mut state: FileCursor| -> () {
+            state.known = true
+            state.valid_len = encoded.len()
+        })
     }
 }
 
 pub layer Shelf.Memory: Shelf {
     let store: std.sync.Shared<std.sync.Mutex<Vec<Record>>> =
-        std.sync.Shared.new_mutex<Vec<Record>>(Vec.new<Record>())
+        std.sync.Shared.new_mutex<Vec<Record>>(Vec.new())
 
     fn load() -> Vec<Record> fails { Error } {
         std.sync.Shared.with_mutex<Vec<Record>, Vec<Record>>(store, |mut items: Vec<Record>| -> Vec<Record> {

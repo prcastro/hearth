@@ -4,6 +4,7 @@ priv struct StoredDevice {
     device: wire.Device
     confirmed: bool
     approved: bool
+    removed: bool
 }
 
 priv struct StoredNotice {
@@ -36,7 +37,6 @@ priv struct StoredPending {
     epoch: u64
     targets: Vec<wire.Id>
     letters: Vec<wire.Letter>
-    posts_remaining: u64
 }
 
 priv const RECORD_VERSION: u8 = 1
@@ -53,7 +53,6 @@ priv const DEVICE_PENDING_REMOVE: u8 = 3
 priv const NOTICE_ADD: u8 = 1
 priv const NOTICE_CLEAR: u8 = 2
 priv const SECTION_PENDING: u8 = 1
-priv const SECTION_PENDING_REMAINING: u8 = 2
 priv const SECTION_PENDING_REMOVE: u8 = 3
 priv const SECTION_SEEN: u8 = 4
 priv const COMPACT_MIN_BYTES: u64 = 262_144
@@ -201,8 +200,8 @@ priv fn encode_device_action(kind: u8, action: u8, second: u8, device: wire.Devi
     wrap_record(kind, payload)
 }
 
-priv fn device_upsert_record(device: wire.Device, confirmed: bool, approved: bool) -> Record fails { Error } {
-    let flags: u8 = (if confirmed { 1u8 } else { 0u8 }) | (if approved { 2u8 } else { 0u8 })
+priv fn device_upsert_record(device: wire.Device, confirmed: bool, approved: bool, removed: bool) -> Record fails { Error } {
+    let flags: u8 = (if confirmed { 1 } else { 0 }) | (if approved { 2 } else { 0 }) | (if removed { 4 } else { 0 })
     encode_device_action(RECORD_DEVICE, DEVICE_UPSERT, flags, device)?
 }
 
@@ -282,21 +281,11 @@ priv fn pending_payload(entry: StoredPending) -> std.bytes.Bytes {
     for id in entry.targets { payload.push_u64_le(id.raw) }
     payload.push_u32_le(entry.letters.len().to_u32())
     for letter in entry.letters { push_letter(mut payload, letter) }
-    payload.push_u64_le(entry.posts_remaining)
     payload
 }
 
 priv fn pending_add_record(entry: StoredPending) -> Record {
     wrap_record(RECORD_SENT_LETTER, pending_payload(entry))
-}
-
-priv fn pending_update_record(channel: wire.Id, key_id: [u8; 16], remaining: u64) -> Record {
-    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
-    payload.push_byte(SECTION_PENDING_REMAINING)
-    payload.push_u64_le(channel.raw)
-    payload.push_bytes(key_id)
-    payload.push_u64_le(remaining)
-    wrap_record(RECORD_SENT_LETTER, payload)
 }
 
 priv fn pending_remove_record(channel: wire.Id, key_id: [u8; 16]) -> Record {
@@ -321,12 +310,6 @@ priv fn receiver_map_key(device: wire.Id, key_id: [u8; 16]) -> Vec<u8> {
     key
 }
 
-priv fn key_id_vec(key_id: [u8; 16]) -> Vec<u8> {
-    let key: Vec<u8> = Vec.with_capacity(16)
-    key.push_bytes(key_id)
-    key
-}
-
 priv fn slot_map_key(device: wire.Id, key_id: [u8; 16], index: u64) -> [u8; 32] {
     let out: [u8; 32] = [0; 32]
     std.bytes.store_u64_be_slice(mut out, 0, device.raw)
@@ -337,21 +320,12 @@ priv fn slot_map_key(device: wire.Id, key_id: [u8; 16], index: u64) -> [u8; 32] 
 
 priv fn put_receiver(mut keyring: Keyring, entry: StoredReceiver) {
     let key: Vec<u8> = receiver_map_key(entry.device, entry.key_id)
-    let id_key: Vec<u8> = key_id_vec(entry.key_id)
-    keyring.receiver_devices.insert(move id_key, entry.device.raw)
     keyring.receivers.insert(move key, entry.clone())
 }
 
 priv fn find_receiver(keyring: Keyring, device: wire.Id, key_id: [u8; 16]) -> Option<StoredReceiver> {
     let key: Vec<u8> = receiver_map_key(device, key_id)
     keyring.receivers.get_cloned(key)
-}
-
-priv fn find_receiver_by_key_id(keyring: Keyring, key_id: [u8; 16]) -> Option<StoredReceiver> {
-    let id_key: Vec<u8> = key_id_vec(key_id)
-    let device_raw = keyring.receiver_devices.get_cloned(id_key) ?? return .None
-    let device = wire.Id { raw: device_raw }
-    find_receiver(keyring, device, key_id)
 }
 
 priv fn claim_key_matches(entry: [u8; 32], device: wire.Id, key_id: [u8; 16], index: u64) -> bool {
@@ -382,18 +356,8 @@ priv fn insert_claim(mut keyring: Keyring, device: wire.Id, key_id: [u8; 16], in
     keyring.claim_head = (keyring.claim_head + 1) % MAX_CLAIMS
 }
 
-priv fn remove_pending_at(items: Vec<StoredPending>, at: u64) -> Vec<StoredPending> {
-    let out: Vec<StoredPending> = Vec.with_capacity<StoredPending>(items.len() - 1)
-    let index: u64 = 0
-    for entry in items {
-        if index != at { out.push(entry.clone()) }
-        index += 1
-    }
-    out
-}
-
 priv fn remove_pending_change(items: Vec<wire.Device>, device: wire.Device) -> (Vec<wire.Device>, bool) {
-    let out: Vec<wire.Device> = Vec.new<wire.Device>()
+    let out: Vec<wire.Device> = Vec.new()
     let removed: bool = false
     for entry in items {
         if entry.id == device.id && entry.user == device.user && entry.identity == device.identity && entry.agreement == device.agreement {
@@ -424,10 +388,14 @@ priv fn apply_device_record(mut keyring: Keyring, payload: [u8]) fails { Error }
     if !cursor.finished() { fail Error.Corrupt }
     if action == DEVICE_UPSERT {
         if device.id.is_none() || device.user.is_none() { fail Error.Corrupt }
+        if keyring.devices.get_view(device.id.raw) is .None && keyring.devices.len() >= MAX_DEVICES {
+            fail Error.TooLarge
+        }
         keyring.devices.insert(device.id.raw, StoredDevice {
             device,
-            confirmed: second & 1u8 != 0u8,
-            approved: second & 2u8 != 0u8,
+            confirmed: second & 1 != 0,
+            approved: second & 2 != 0,
+            removed: second & 4 != 0,
         })
     } else if action == DEVICE_PENDING_ADD {
         if keyring.pending_changes.len() < MAX_PENDING_CHANGES {
@@ -468,7 +436,7 @@ priv fn apply_sender_record(mut keyring: Keyring, payload: [u8]) fails { Error }
     let index: u64 = cursor.u64()?
     let created_at_ms: u64 = cursor.u64()?
     let count: u64 = cursor.u32()?.to_u64()
-    if count > MAX_MEMBERS { fail Error.TooLarge }
+    if count > MAX_SHARE_DEVICES { fail Error.TooLarge }
     let shared_with: Vec<wire.Id> = Vec.with_capacity<wire.Id>(count)
     for _ in 0..count { shared_with.push(wire.Id { raw: cursor.u64()? }) }
     if !cursor.finished() { fail Error.Corrupt }
@@ -484,8 +452,11 @@ priv fn apply_receiver_record(mut keyring: Keyring, payload: [u8]) fails { Error
     let chain: [u8; 32] = cursor.bytes32()?
     let index: u64 = cursor.u64()?
     if !cursor.finished() { fail Error.Corrupt }
-    if keyring.receivers.len() >= MAX_RECEIVERS { fail Error.TooLarge }
-    put_receiver(mut keyring, StoredReceiver { channel, device, key_id, epoch, chain, index })
+    let entry = StoredReceiver { channel, device, key_id, epoch, chain, index }
+    if find_receiver(keyring, device, key_id) is .None && keyring.receivers.len() >= MAX_RECEIVERS {
+        fail Error.TooLarge
+    }
+    put_receiver(mut keyring, entry)
 }
 
 priv fn apply_claim_record(mut keyring: Keyring, payload: [u8]) fails { Error } {
@@ -525,7 +496,7 @@ priv fn upsert_pending(mut keyring: Keyring, entry: StoredPending) {
 }
 
 priv fn remove_pending_matching(items: Vec<StoredPending>, channel: wire.Id, key_id: [u8; 16]) -> Vec<StoredPending> {
-    let out: Vec<StoredPending> = Vec.new<StoredPending>()
+    let out: Vec<StoredPending> = Vec.new()
     for entry in items {
         if !(entry.channel == channel && entry.key_id == key_id) { out.push(entry.clone()) }
     }
@@ -540,29 +511,16 @@ priv fn apply_pending_section(mut keyring: Keyring, payload: [u8]) fails { Error
         let key_id: [u8; 16] = cursor.bytes16()?
         let epoch: u64 = cursor.u64()?
         let target_count: u64 = cursor.u32()?.to_u64()
-        if target_count > MAX_MEMBERS { fail Error.TooLarge }
+        if target_count > MAX_SHARE_DEVICES { fail Error.TooLarge }
         let targets: Vec<wire.Id> = Vec.with_capacity<wire.Id>(target_count)
         for _ in 0..target_count { targets.push(wire.Id { raw: cursor.u64()? }) }
         let letter_count: u64 = cursor.u32()?.to_u64()
-        if letter_count > MAX_MEMBERS * 8 { fail Error.TooLarge }
+        if letter_count > MAX_SHARE_DEVICES { fail Error.TooLarge }
         let letters: Vec<wire.Letter> = Vec.with_capacity<wire.Letter>(letter_count)
         for _ in 0..letter_count { letters.push(read_letter_cursor(mut cursor)?) }
-        let posts_remaining: u64 = cursor.u64()?
         if !cursor.finished() { fail Error.Corrupt }
-        let entry = StoredPending { channel, key_id, epoch, targets, letters, posts_remaining }
+        let entry = StoredPending { channel, key_id, epoch, targets, letters }
         upsert_pending(mut keyring, entry)
-        return
-    }
-    if section == SECTION_PENDING_REMAINING {
-        let channel = wire.Id { raw: cursor.u64()? }
-        let key_id: [u8; 16] = cursor.bytes16()?
-        let remaining: u64 = cursor.u64()?
-        if !cursor.finished() { fail Error.Corrupt }
-        for entry in mut keyring.pending_shares {
-            if entry.channel == channel && entry.key_id == key_id {
-                entry.posts_remaining = remaining
-            }
-        }
         return
     }
     if section == SECTION_PENDING_REMOVE {
@@ -676,10 +634,10 @@ priv fn live_size(keyring: Keyring) -> u64 {
 }
 
 priv fn snapshot_records(keyring: Keyring) -> Vec<Record> fails { Error } {
-    let out: Vec<Record> = Vec.new<Record>()
+    let out: Vec<Record> = Vec.new()
     out.push(device_keys_record(keyring))
     for entry in keyring.devices.values_view() {
-        out.push(device_upsert_record(entry.device, entry.confirmed, entry.approved)?)
+        out.push(device_upsert_record(entry.device, entry.confirmed, entry.approved, entry.removed)?)
     }
     for device in keyring.pending_changes {
         out.push(device_pending_record(DEVICE_PENDING_ADD, device)?)
@@ -719,13 +677,27 @@ priv fn records_bytes(records: Vec<Record>) -> u64 {
 priv fn commit(mut keyring: Keyring, records: Vec<Record>) -> () needs { Shelf } fails { Error } {
     if records.len() > 0 {
         let added: u64 = records_bytes(records)
-        Shelf.append(records)?
+        try {
+            Shelf.append(records)?
+        } catch {
+            error => {
+                keyring.broken = true
+                fail Error.Storage
+            },
+        }
         keyring.log_bytes += added
     }
     if keyring.log_bytes > COMPACT_MIN_BYTES && keyring.log_bytes > 2 * live_size(keyring) {
         let snapshot: Vec<Record> = snapshot_records(keyring)?
         let new_size: u64 = records_bytes(snapshot)
-        Shelf.replace(snapshot)?
+        try {
+            Shelf.replace(snapshot)?
+        } catch {
+            error => {
+                keyring.broken = true
+                fail Error.Storage
+            },
+        }
         keyring.log_bytes = new_size
     }
 }
