@@ -1,17 +1,64 @@
 namespace hearth_cli
 
 const LOAD_CONNECT_TIMEOUT_MS: u64 = 8_000;
-const LOAD_MAX_FRAME: u64 = 65_536;
-const LOAD_MAX_RX: u64 = 262_144;
+const LOAD_AUTH_TIMEOUT_MS: u64 = 30_000;
+const LOAD_MAX_FRAME: u64 = 8_388_608;
+const LOAD_MAX_RX: u64 = 8_390_656;
 const LOAD_MAX_TX: u64 = 4_194_304;
 const LOAD_MAX_REQUESTS: u64 = 2_000_000;
+const LOAD_MAX_TRACK_BYTES: u64 = 536_870_912;
 const LOAD_DRAIN_MS: u64 = 2_000;
 
 priv struct LoadConn {
     rx: std.bytes.Bytes,
     tx: std.bytes.Bytes,
     closed: bool,
+    drop_counted: bool,
+    ready: bool,
+    auth_failed: bool,
     rng: u64,
+    last_seq: u64,
+    seen: Vec<u64>,
+}
+
+priv struct LoadStats {
+    delivered_unique: u64,
+    repeated: u64,
+    out_of_order: u64,
+    dropped_connections: u64,
+    confirmations: u64,
+    send_faults: u64,
+    delivery_counts: Vec<u32>,
+    delivered_latencies: Vec<u64>,
+    confirm_latencies: Vec<u64>,
+    generator_lateness: Vec<u64>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoadFrame {
+    Other,
+    Session,
+    Sent { n: u64 },
+    Fault { n: u64 },
+    Message { seq: u64, planned: u64 },
+}
+
+pub struct LoadReport {
+    pub sent: u64,
+    pub receivers: u64,
+    pub delivered: u64,
+    pub expected: u64,
+    pub lost: u64,
+    pub lost_messages: u64,
+    pub partial_messages: u64,
+    pub repeated: u64,
+    pub out_of_order: u64,
+    pub dropped_connections: u64,
+    pub confirmations: u64,
+    pub send_faults: u64,
+    pub delivered_latencies: Vec<u64>,
+    pub confirm_latencies: Vec<u64>,
+    pub generator_lateness: Vec<u64>,
 }
 
 priv fn load_next_rng(state: u64) -> u64 {
@@ -49,13 +96,44 @@ pub fn percentile_ns(sorted: [u64], p: u64) -> u64 {
     sorted[capped]
 }
 
-pub fn summarize_load(latencies: Vec<u64>, sent: u64, duplicates: u64) -> str {
-    let sorted: Vec<u64> = latencies.clone()
-    sorted.sort()
-    let delivered: u64 = sorted.len()
-    let lost: u64 = if sent > delivered { sent - delivered } else { 0 }
-    let max_ns: u64 = if delivered == 0 { 0 } else { percentile_ns(sorted.view_of(), 100) }
-    "p50=${format_ms(percentile_ns(sorted.view_of(), 50))} p95=${format_ms(percentile_ns(sorted.view_of(), 95))} p99=${format_ms(percentile_ns(sorted.view_of(), 99))} max=${format_ms(max_ns)} lost=${lost} duplicates=${duplicates} sent=${sent} delivered=${delivered}"
+pub fn summarize_report(move report: LoadReport) -> str {
+    let deliveries: Vec<u64> = report.delivered_latencies
+    deliveries.sort()
+    let confirms: Vec<u64> = report.confirm_latencies
+    confirms.sort()
+    let lateness: Vec<u64> = report.generator_lateness
+    lateness.sort()
+    let max_delivery: u64 = if deliveries.len() == 0 { 0 } else { percentile_ns(deliveries.view_of(), 100) }
+    let max_confirm: u64 = if confirms.len() == 0 { 0 } else { percentile_ns(confirms.view_of(), 100) }
+    let max_late: u64 = if lateness.len() == 0 { 0 } else { percentile_ns(lateness.view_of(), 100) }
+    let unconfirmed: u64 = if report.sent > report.confirmations { report.sent - report.confirmations } else { 0 }
+    let line: str = ""
+    line.push("p50=${format_ms(percentile_ns(deliveries.view_of(), 50))}")
+    line.push(" p95=${format_ms(percentile_ns(deliveries.view_of(), 95))}")
+    line.push(" p99=${format_ms(percentile_ns(deliveries.view_of(), 99))}")
+    line.push(" max=${format_ms(max_delivery)}")
+    line.push(" confirm_p50=${format_ms(percentile_ns(confirms.view_of(), 50))}")
+    line.push(" confirm_p95=${format_ms(percentile_ns(confirms.view_of(), 95))}")
+    line.push(" confirm_p99=${format_ms(percentile_ns(confirms.view_of(), 99))}")
+    line.push(" confirm_max=${format_ms(max_confirm)}")
+    line.push(" generator_p50=${format_ms(percentile_ns(lateness.view_of(), 50))}")
+    line.push(" generator_p95=${format_ms(percentile_ns(lateness.view_of(), 95))}")
+    line.push(" generator_p99=${format_ms(percentile_ns(lateness.view_of(), 99))}")
+    line.push(" generator_max=${format_ms(max_late)}")
+    line.push(" lost=${report.lost}")
+    line.push(" lost_messages=${report.lost_messages}")
+    line.push(" partial_messages=${report.partial_messages}")
+    line.push(" repeated=${report.repeated}")
+    line.push(" out_of_order=${report.out_of_order}")
+    line.push(" connections_dropped=${report.dropped_connections}")
+    line.push(" sent=${report.sent}")
+    line.push(" receivers=${report.receivers}")
+    line.push(" expected=${report.expected}")
+    line.push(" delivered=${report.delivered}")
+    line.push(" confirmations=${report.confirmations}")
+    line.push(" unconfirmed=${unconfirmed}")
+    line.push(" send_faults=${report.send_faults}")
+    line
 }
 
 priv fn deadline_ns(now: u64, ms: u64) -> u64 {
@@ -63,9 +141,22 @@ priv fn deadline_ns(now: u64, ms: u64) -> u64 {
     if span > std.u64.MAX - now { std.u64.MAX } else { now + span }
 }
 
+priv fn add_span(now: u64, span: u64) -> u64 {
+    if span > std.u64.MAX - now { std.u64.MAX } else { now + span }
+}
+
 priv fn close_poller_quiet(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
     try {
         std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn deregister_quiet(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.deregister_fd(mut poller, fd)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -290,69 +381,119 @@ priv fn read_socket(fd: std.os.Fd, mut state: LoadConn) needs { std.sys.Net } {
     }
 }
 
-priv fn record_reply(
-    n: u64,
-    mut pending: Map<u64, u64>,
-    mut latencies: Vec<u64>,
-    mut duplicates: u64,
-    now: u64,
-) {
-    match pending.remove(n) {
-        .Some(started) => {
-            let elapsed: u64 = if now >= started { now - started } else { 0 }
-            latencies.push(elapsed)
-        }
-        .None => duplicates += 1,
+priv fn shrink_rx(mut state: LoadConn) {
+    if state.rx.len() == 0 && state.rx.cap() > 4096 {
+        let old: std.bytes.Bytes = std.mem.replace(mut state.rx, std.bytes.Bytes.new())
+        let _ = old
     }
 }
 
-priv fn process_frames(
-    mut state: LoadConn,
-    mut pending: Map<u64, u64>,
-    mut latencies: Vec<u64>,
-    mut duplicates: u64,
-    now: u64,
-) {
-    let running: bool = true
-    while running && !state.closed {
-        let decoded: http.WsDecoded = http.ws_decode_frame(state.rx.view_of(), LOAD_MAX_FRAME)
-        match decoded {
-            http.WsDecoded.Incomplete => running = false,
-            http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => {
-                state.closed = true
-                running = false
-            }
-            http.WsDecoded.Frame { frame, consumed } => {
-                state.rx.consume(consumed)
-                if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_BINARY {
-                    let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
-                    let parsed: Option<wire.Frame> = try {
-                        .Some(wire.decode_frame(text)?)
-                    } catch {
-                        std.json.Bad { .. } => .None
-                    }
-                    match parsed {
-                        .Some(inner) => {
-                            let reply_n: Option<u64> = match inner {
-                                .Reply { n, .. } => .Some(n),
-                                .Fault { n, .. } => .Some(n),
-                                _ => .None,
-                            }
-                            if reply_n is .Some(value) {
-                                record_reply(value, mut pending, mut latencies, mut duplicates, now)
-                            }
-                        }
-                        .None => (),
-                    }
-                } else if frame.opcode == http.WS_OPCODE_PING {
-                    let _ = append_frame(mut state, http.WS_OPCODE_PONG, frame.payload.view_of())
-                } else if frame.opcode == http.WS_OPCODE_CLOSE {
-                    state.closed = true
-                    running = false
-                }
-            },
+priv fn parse_uint_until(raw: [u8], from: u64, stop: u8) -> Option<(u64, u64)> {
+    if from >= raw.len() { return .None }
+    let i: u64 = from
+    let value: u64 = 0
+    let digits: u64 = 0
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == stop {
+            if digits == 0 { return .None }
+            return .Some((value, i + 1))
+        }
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if value > (std.u64.MAX - d) / 10 { return .None }
+        value = value * 10 + d
+        digits += 1
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_uint_to_end(raw: [u8], from: u64) -> Option<u64> {
+    if from >= raw.len() { return .None }
+    let i: u64 = from
+    let value: u64 = 0
+    let digits: u64 = 0
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if value > (std.u64.MAX - d) / 10 { return .None }
+        value = value * 10 + d
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return .None }
+    .Some(value)
+}
+
+priv fn parse_message_body(raw: [u8]) -> Option<(u64, u64)> {
+    if raw.len() == 0 || raw.len() > 48 { return .None }
+    let .Some(first) = parse_uint_until(raw, 0, ' ') else { return .None }
+    let seq: u64 = first.0
+    let at: u64 = first.1
+    if at >= raw.len() { return .None }
+    let .Some(planned) = parse_uint_to_end(raw, at) else { return .None }
+    if seq == 0 { return .None }
+    .Some((seq, planned))
+}
+
+priv fn parse_load_frame(text: [u8]) -> LoadFrame fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(text)
+    let kind: str = root.field("t")?.as_str()?
+    if kind == "Event" {
+        let event: std.json.Cursor = root.field("event")?
+        let event_kind: str = event.field("t")?.as_str()?
+        if event_kind != "MessageSent" { return .Other }
+        let message: std.json.Cursor = event.field("message")?
+        let body: [u8] = message.field("body")?.as_str_raw()?
+        match parse_message_body(body) {
+            .Some(pair) => return .Message { seq: pair.0, planned: pair.1 },
+            .None => return .Other,
         }
     }
+    if kind == "Reply" {
+        let n: u64 = root.field("n")?.as_u64()?
+        let answer: std.json.Cursor = root.field("answer")?
+        let answer_kind: str = answer.field("t")?.as_str()?
+        if answer_kind == "Session" { return .Session }
+        if answer_kind == "Sent" { return .Sent { n } }
+        return .Other
+    }
+    if kind == "Fault" {
+        let n: u64 = root.field("n")?.as_u64()?
+        return .Fault { n }
+    }
+    .Other
+}
+
+pub fn classify_load_frame(text: [u8]) -> LoadFrame {
+    let outcome: Result<LoadFrame, std.json.Bad> = try {
+        .Ok(parse_load_frame(text)?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(frame) => frame,
+        .Err(_) => .Other,
+    }
+}
+
+pub fn build_load_body(seq: u64, planned: u64) -> str {
+    let body: str = ""
+    std.text.push_u64(mut body, seq)
+    body.push(" ")
+    std.text.push_u64(mut body, planned)
+    body
+}
+
+priv fn next_nonce(mut state: LoadConn) -> str {
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        state.rng = load_next_rng(state.rng)
+        raw[i] = (state.rng >> 32).to_u8()
+    }
+    std.enc.base64_str(raw[0..16], std.enc.Base64.UrlNoPad)
 }
 
 priv fn conn_seed(index: u64) -> u64 needs { std.sys.Random } {
@@ -369,6 +510,184 @@ priv fn conn_seed(index: u64) -> u64 needs { std.sys.Random } {
         state = state | (raw[i].to_u64() << (i * 8))
     }
     state | 1
+}
+
+priv fn load_conn_new(move tail: std.bytes.Bytes, seed: u64) -> LoadConn {
+    LoadConn {
+        rx: tail
+        tx: std.bytes.Bytes.new()
+        closed: false
+        drop_counted: false
+        ready: false
+        auth_failed: false
+        rng: seed
+        last_seq: 0
+        seen: []
+    }
+}
+
+priv fn clear_rx_frame(mut state: LoadConn, consumed: u64) {
+    state.rx.consume(consumed)
+}
+
+priv fn process_auth_frames(mut state: LoadConn) -> bool {
+    let newly_ready: bool = false
+    let running: bool = true
+    while running && !state.closed {
+        let decoded: http.WsDecoded = http.ws_decode_frame(state.rx.view_of(), LOAD_MAX_FRAME)
+        match decoded {
+            http.WsDecoded.Incomplete => running = false,
+            http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => {
+                state.closed = true
+                running = false
+            }
+            http.WsDecoded.Frame { frame, consumed } => {
+                clear_rx_frame(mut state, consumed)
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    match classify_load_frame(frame.payload.view_of()) {
+                        .Session => if !state.ready {
+                            state.ready = true
+                            newly_ready = true
+                        },
+                        .Fault { .. } => {
+                            state.auth_failed = true
+                            running = false
+                        }
+                        _ => (),
+                    }
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    let _ = append_frame(mut state, http.WS_OPCODE_PONG, frame.payload.view_of())
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    state.closed = true
+                    running = false
+                }
+            },
+        }
+    }
+    shrink_rx(mut state)
+    newly_ready
+}
+
+priv fn process_load_frames(
+    mut state: LoadConn,
+    now: u64,
+    total: u64,
+    mut stats: LoadStats,
+    mut pending_confirm: Map<u64, u64>,
+) {
+    let running: bool = true
+    while running && !state.closed {
+        let decoded: http.WsDecoded = http.ws_decode_frame(state.rx.view_of(), LOAD_MAX_FRAME)
+        match decoded {
+            http.WsDecoded.Incomplete => running = false,
+            http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => {
+                state.closed = true
+                running = false
+            }
+            http.WsDecoded.Frame { frame, consumed } => {
+                clear_rx_frame(mut state, consumed)
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    match classify_load_frame(frame.payload.view_of()) {
+                        .Message { seq, planned } => {
+                            if seq >= 1 && seq <= total {
+                                record_delivery(mut state, seq, planned, now, total, mut stats)
+                            }
+                        }
+                        .Sent { n } => {
+                            match pending_confirm.remove(n) {
+                                .Some(planned) => {
+                                    stats.confirmations += 1
+                                    let elapsed: u64 = if now >= planned { now - planned } else { 0 }
+                                    stats.confirm_latencies.push(elapsed)
+                                }
+                                .None => (),
+                            }
+                        }
+                        .Fault { n } => {
+                            if pending_confirm.remove(n) is .Some {
+                                stats.send_faults += 1
+                            }
+                        }
+                        _ => (),
+                    }
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    let _ = append_frame(mut state, http.WS_OPCODE_PONG, frame.payload.view_of())
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    state.closed = true
+                    running = false
+                }
+            },
+        }
+    }
+    shrink_rx(mut state)
+}
+
+priv fn record_delivery(
+    mut state: LoadConn,
+    seq: u64,
+    planned: u64,
+    now: u64,
+    total: u64,
+    mut stats: LoadStats,
+) {
+    if state.seen.len() == 0 {
+        let words: u64 = (total + 63) / 64
+        state.seen = Vec.with_capacity<u64>(words)
+        for _ in 0..words {
+            state.seen.push(0)
+        }
+    }
+    let zero_based: u64 = seq - 1
+    let word: u64 = zero_based / 64
+    let bit: u64 = zero_based % 64
+    let mask: u64 = 1 << bit
+    let existing: u64 = state.seen[word]
+    if existing & mask != 0 {
+        stats.repeated += 1
+        return
+    }
+    state.seen[word] = existing | mask
+    stats.delivered_unique += 1
+    if seq < state.last_seq {
+        stats.out_of_order += 1
+    } else {
+        state.last_seq = seq
+    }
+    if seq <= stats.delivery_counts.len() {
+        let index: u64 = zero_based
+        let count: u32 = stats.delivery_counts[index]
+        if count < std.u32.MAX {
+            stats.delivery_counts[index] = count + 1
+        }
+    }
+    let elapsed: u64 = if now >= planned { now - planned } else { 0 }
+    stats.delivered_latencies.push(elapsed)
+}
+
+priv fn build_send_request(n: u64, channel: wire.Id, seq: u64, planned: u64, mut state: LoadConn) -> str {
+    let nonce: str = next_nonce(mut state)
+    let body: str = build_load_body(seq, planned)
+    let request = wire.Request {
+        n
+        op: .Send {
+            channel
+            thread: wire.NONE
+            nonce
+            body
+            sealed: ""
+            epoch: 0
+            mentions: []
+            quote: wire.NONE
+        }
+    }
+    wire.encode_request(request)
+}
+
+priv fn count_dropped(mut state: LoadConn, mut stats: LoadStats) {
+    if state.closed && !state.drop_counted {
+        state.drop_counted = true
+        stats.dropped_connections += 1
+    }
 }
 
 priv fn timeout_for(
@@ -389,23 +708,30 @@ priv fn timeout_for(
     if wait > 1_000_000_000 { 1_000_000_000 } else { wait }
 }
 
-pub fn run_load(url: str, users: u64, active: u64, rate: f64, seconds: u64) -> Result<(), Failure>
+pub fn run_load(
+    url: str,
+    invite: str,
+    accounts_path: Option<str>,
+    users: u64,
+    active: u64,
+    rate: f64,
+    seconds: u64,
+) -> Result<(), Failure>
     needs {
         std.sys.Clock,
+        std.sys.Fs,
         std.sys.Net,
         std.sys.Poll,
         std.sys.Random,
         std.sys.Stdio,
+        std.sys.TlsRoots,
         http.HostLookup,
     } {
     let result: Result<(), Failure> = try {
         let parsed: http.Url = try {
             http.ws_parse_url(url)?
         } catch {
-            _ => fail Failure.usage("load needs a ws:// URL"),
-        }
-        if parsed.scheme is http.Scheme.Https {
-            fail Failure.runtime("load currently supports ws:// URLs only")
+            _ => fail Failure.usage("load needs a ws:// or wss:// URL"),
         }
         let raw_total: f64 = rate * seconds.to_f64()
         let total_f: f64 = if raw_total < 1.0 { 1.0 } else { raw_total }
@@ -413,6 +739,22 @@ pub fn run_load(url: str, users: u64, active: u64, rate: f64, seconds: u64) -> R
             fail Failure.usage("load would send too many requests; lower --rate or --seconds")
         }
         let total: u64 = total_f.to_u64()
+        let expected: u64 = total * users
+        let tracking_bytes: u64 = users * ((total + 63) / 64) * 8 + expected * 8 + total * 4
+        if tracking_bytes > LOAD_MAX_TRACK_BYTES {
+            fail Failure.usage("load would need too much memory to track deliveries; lower --users, --rate or --seconds")
+        }
+        let accounts: LoadAccounts = match accounts_path {
+            .Some(path) => match load_accounts(path, users)? {
+                .Some(saved) => saved,
+                .None => {
+                    let created = setup_accounts(url, invite, users)?
+                    save_accounts(path, created)?
+                    created
+                },
+            },
+            .None => setup_accounts(url, invite, users)?,
+        }
         let addrs: Vec<str> = try {
             http.HostLookup.resolve(parsed.host)?
         } catch {
@@ -451,7 +793,7 @@ pub fn run_load(url: str, users: u64, active: u64, rate: f64, seconds: u64) -> R
                 fail Failure.runtime("internal load connection count mismatch")
             }
             let seed: u64 = conn_seed(i)
-            states.push(LoadConn { rx: tail, tx: std.bytes.Bytes.new(), closed: false, rng: seed })
+            states.push(load_conn_new(tail, seed))
         }
         let poller: std.sys.Poller = try {
             std.sys.Poll.open()?
@@ -471,55 +813,118 @@ pub fn run_load(url: str, users: u64, active: u64, rate: f64, seconds: u64) -> R
                 }
             }
         }
-        let pending: Map<u64, u64> = Map.new()
-        let latencies: Vec<u64> = []
-        let duplicates: u64 = 0
-        let t0: u64 = std.sys.Clock.now()
-        let send_deadline: u64 = deadline_ns(t0, seconds * 1000)
-        let drain_deadline: u64 = deadline_ns(send_deadline, LOAD_DRAIN_MS)
+        for i in 0..users {
+            if fds[i] is .Some(ref_fd) {
+                let token: str = accounts.tokens[i]
+                let request: wire.Request = wire.Request { n: 1, op: .Resume { token: token.clone(), cursor: 0 } }
+                let text: str = wire.encode_request(request)
+                let bytes: Vec<u8> = std.bytes.of_str(text)
+                if append_frame(mut states[i], http.WS_OPCODE_TEXT, bytes.view_of()) {
+                    flush_tx(ref_fd, mut states[i])
+                }
+            }
+        }
         let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(users.to_u32().to_u64() + 8)
+        let ready_count: u64 = 0
+        let auth_failed: bool = false
+        let auth_deadline: u64 = deadline_ns(std.sys.Clock.now(), LOAD_AUTH_TIMEOUT_MS)
+        while ready_count < users && !auth_failed && std.sys.Clock.now() < auth_deadline {
+            let now: u64 = std.sys.Clock.now()
+            let remaining: u64 = if auth_deadline > now { auth_deadline - now } else { 0 }
+            let wait: u64 = if remaining > 100_000_000 { 100_000_000 } else { remaining }
+            let count: u64 = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
+            } catch {
+                std.sys.IoError { .. } => fail Failure.runtime("poll failed during resume"),
+            }
+            if count == 0 && std.sys.Poller.was_interrupted(poller) {
+                continue
+            }
+            for e in 0..count {
+                let token: u64 = events[e].token.raw
+                if token == 0 || token > users { continue }
+                let idx: u64 = token - 1
+                if fds[idx] is .Some(ref_fd) {
+                    read_socket(ref_fd, mut states[idx])
+                    let became_ready: bool = process_auth_frames(mut states[idx])
+                    if became_ready { ready_count += 1 }
+                    if states[idx].auth_failed { auth_failed = true }
+                    if states[idx].closed && !states[idx].ready { auth_failed = true }
+                    flush_tx(ref_fd, mut states[idx])
+                    if states[idx].closed {
+                        let dropped_registration: bool = deregister_quiet(mut poller, ref_fd.borrow())
+                        let _ = dropped_registration
+                        let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .None)
+                        if move prev is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+                    }
+                }
+            }
+        }
+        if auth_failed || ready_count < users {
+            fail Failure.runtime("could not resume all loaded accounts; delete the --accounts file or check the server")
+        }
+        let stats = LoadStats {
+            delivered_unique: 0
+            repeated: 0
+            out_of_order: 0
+            dropped_connections: 0
+            confirmations: 0
+            send_faults: 0
+            delivery_counts: Vec.with_capacity<u32>(total)
+            delivered_latencies: []
+            confirm_latencies: []
+            generator_lateness: []
+        }
+        for _ in 0..total {
+            stats.delivery_counts.push(0)
+        }
+        let pending_confirm: Map<u64, u64> = Map.new()
+        let send_start: u64 = std.sys.Clock.now()
+        let send_span: u64 = seconds * 1_000_000_000
+        let send_end: u64 = add_span(send_start, send_span)
+        let drain_deadline: u64 = deadline_ns(send_end, LOAD_DRAIN_MS)
         let next_index: u64 = 0
-        let next_due: u64 = t0
+        let next_due: u64 = send_start
         let running: bool = true
         while running {
-            let now: u64 = std.sys.Clock.now()
             while next_index < total {
-                let due: u64 = t0 + ((next_index.to_f64() * 1_000_000_000.0) / rate).to_u64()
-                if now < due {
-                    next_due = due
+                let planned_offset: u64 = ((next_index.to_f64() * 1_000_000_000.0) / rate).to_u64()
+                let planned: u64 = add_span(send_start, planned_offset)
+                let now_inner: u64 = std.sys.Clock.now()
+                if now_inner < planned {
+                    next_due = planned
                     break
                 }
-                let n: u64 = next_index + 1
-                let conn_index: u64 = next_index % active
-                if fds[conn_index] is .Some(ref_fd) && !states[conn_index].closed {
-                    let text: str = wire.encode_request(wire.Request { n, op: .Ping })
+                let seq: u64 = next_index + 1
+                let sender_index: u64 = next_index % active
+                let actual: u64 = std.sys.Clock.now()
+                let late: u64 = if actual >= planned { actual - planned } else { 0 }
+                stats.generator_lateness.push(late)
+                if fds[sender_index] is .Some(ref_fd) && !states[sender_index].closed {
+                    let n: u64 = seq + 1
+                    let text: str = build_send_request(n, accounts.channel, seq, planned, mut states[sender_index])
                     let bytes: Vec<u8> = std.bytes.of_str(text)
-                    if append_frame(mut states[conn_index], http.WS_OPCODE_TEXT, bytes.view_of()) {
-                        pending.insert(n, now)
-                        flush_tx(ref_fd, mut states[conn_index])
+                    if append_frame(mut states[sender_index], http.WS_OPCODE_TEXT, bytes.view_of()) {
+                        pending_confirm.insert(n, planned)
+                        flush_tx(ref_fd, mut states[sender_index])
                     }
                 }
                 next_index += 1
             }
             let sending_done: bool = next_index >= total
-            let has_tx: bool = for i in 0..users {
+            let has_tx: bool = for i in 0..active {
                 if states[i].tx.len() > 0 && !states[i].closed { break true }
             } else {
                 false
             }
-            for i in 0..users {
-                if fds[i] is .Some(ref_fd) {
-                    flush_tx(ref_fd, mut states[i])
-                }
-            }
-            if sending_done && pending.len() == 0 {
+            if sending_done && pending_confirm.len() == 0 && stats.delivered_unique >= expected {
                 break
             }
             if sending_done && std.sys.Clock.now() >= drain_deadline {
                 break
             }
-            let now2: u64 = std.sys.Clock.now()
-            let timeout: u64 = timeout_for(now2, next_due, has_tx, drain_deadline, sending_done)
+            let now_wait: u64 = std.sys.Clock.now()
+            let timeout: u64 = timeout_for(now_wait, next_due, has_tx, drain_deadline, sending_done)
             let count: u64 = try {
                 std.sys.Poll.wait(mut poller, mut events, .Some(timeout))?
             } catch {
@@ -535,12 +940,39 @@ pub fn run_load(url: str, users: u64, active: u64, rate: f64, seconds: u64) -> R
                 let idx: u64 = token - 1
                 if fds[idx] is .Some(ref_fd) {
                     read_socket(ref_fd, mut states[idx])
-                    process_frames(mut states[idx], mut pending, mut latencies, mut duplicates, receipt_now)
+                    process_load_frames(mut states[idx], receipt_now, total, mut stats, mut pending_confirm)
                     flush_tx(ref_fd, mut states[idx])
+                    count_dropped(mut states[idx], mut stats)
+                    if states[idx].closed {
+                        let dropped_registration: bool = deregister_quiet(mut poller, ref_fd.borrow())
+                        let _ = dropped_registration
+                        let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .None)
+                        if move prev is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+                    }
                 }
             }
         }
-        let line: str = summarize_load(latencies, total, duplicates)
+        let lost_messages: u64 = stats.delivery_counts.count { count => count == 0 }
+        let partial_messages: u64 = stats.delivery_counts.count { count => count > 0 && count.to_u64() < users }
+        let lost: u64 = if expected > stats.delivered_unique { expected - stats.delivered_unique } else { 0 }
+        let report = LoadReport {
+            sent: total
+            receivers: users
+            delivered: stats.delivered_unique
+            expected
+            lost
+            lost_messages
+            partial_messages
+            repeated: stats.repeated
+            out_of_order: stats.out_of_order
+            dropped_connections: stats.dropped_connections
+            confirmations: stats.confirmations
+            send_faults: stats.send_faults
+            delivered_latencies: std.mem.take(mut stats.delivered_latencies)
+            confirm_latencies: std.mem.take(mut stats.confirm_latencies)
+            generator_lateness: std.mem.take(mut stats.generator_lateness)
+        }
+        let line: str = summarize_report(report)
         let _ = emit_line(line)?
         .Ok(())
     } catch {
