@@ -17,22 +17,28 @@ pub fn apply(mut state: State, frame: wire.Frame) -> Vec<Change> {
             match pending {
                 .Some(.Send { channel, thread, nonce, .. }) => {
                     if mark_send_failed(mut state, nonce, fault) {
-                        changes.push(Change.SendFailed { channel, thread, nonce: nonce.clone(), fault: fault.clone() })
+                        if code is .StaleEpoch {
+                            changes.push(Change.NeedsSealing { nonce: nonce.clone() })
+                        } else {
+                            changes.push(Change.SendFailed { channel, thread, nonce: nonce.clone(), fault })
+                        }
                     } else {
-                        changes.push(Change.Fault { n, fault: fault.clone() })
+                        changes.push(Change.Fault { n, fault })
                     }
                 }
-                _ => changes.push(Change.Fault { n, fault: fault.clone() }),
+                _ => changes.push(Change.Fault { n, fault }),
             }
         }
         .Event { at, event } => {
-            if at > state.cursor {
-                state.cursor = at
+            if at == 0 || at > state.cursor {
+                if at > state.cursor {
+                    state.cursor = at
+                }
+                apply_event(mut state, event, mut changes)
             }
-            apply_event(mut state, event, mut changes)
         }
         .Reset => {
-            reset_state(mut state)
+            reset_synced(mut state)
             changes.push(Change.Reset)
         }
     }
@@ -47,45 +53,36 @@ priv fn apply_answer(
     mut changes: Vec<Change>,
 ) {
     match answer {
-        .Done => (),
+        .Done => {
+            if pending is .Some(.Resume { .. }) {
+                clear_done_state(mut state)
+                changes.push(Change.Done)
+            }
+        }
         .Session { session } => load_session(mut state, session, mut changes),
         .Made { id } => changes.push(Change.Made { id }),
         .Invite { code } => changes.push(Change.Invite { code: code.clone() }),
-        .Sent { message } => {
-            let nonce: str = match pending {
-                .Some(.Send { nonce, .. }) => nonce,
-                _ => "",
-            }
-            let message_id: wire.Id = message.id
-            let root_info: bool = message.thread.is_none() && message.info is .Some
-            if nonce.len() > 0u64 {
-                if take_pending_send(mut state, nonce) is .Some {
-                    changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message_id })
-                }
-            }
-            let key: ThreadKey = put_message(mut state, message)
-            changes.push(Change.Timeline { key })
-            if root_info {
-                changes.push(Change.Thread { key: ThreadKey { channel: key.channel, thread: message_id } })
-            }
-        }
+        .Sent { message } => apply_sent_answer(mut state, pending, message, mut changes),
         .Page { messages, more } => {
             match pending {
-                .Some(.History { channel, thread, before: _, after, limit: _ }) => {
-                    apply_page(mut state, channel, thread, after, more, messages, mut changes)
+                .Some(.History { channel, thread, after, .. }) => {
+                    let owned: Vec<wire.Message> = []
+                    for message in messages {
+                        owned.push(message.clone())
+                    }
+                    let key = ThreadKey { channel, thread }
+                    apply_page(mut state, key, after, more, move owned)
+                    changes.push(Change.Timeline { key })
                 }
                 _ => (),
             }
         }
         .ThreadList { roots, reads } => {
             for root in roots {
-                let key: ThreadKey = put_message(mut state, root)
-                changes.push(Change.Timeline { key })
+                remember_root(mut state, root)
             }
             for mark in reads {
-                let key = ThreadKey { channel: mark.channel, thread: mark.thread }
-                store_read_mark(mut state, key, mark)
-                changes.push(Change.Read { key })
+                replace_read_mark(mut state, mark.clone())
             }
             changes.push(Change.Threads)
         }
@@ -107,95 +104,99 @@ priv fn apply_answer(
     }
 }
 
-priv fn apply_page(
+priv fn apply_sent_answer(
     mut state: State,
-    channel: wire.Id,
-    thread: wire.Id,
-    after: u64,
-    more: bool,
-    messages: Vec<wire.Message>,
+    pending: Option<wire.Op>,
+    message: wire.Message,
     mut changes: Vec<Change>,
 ) {
-    let count: u64 = messages.len()
-    let min_seq: u64 = std.u64.MAX
-    let max_seq: u64 = 0u64
-    for message in messages {
-        let seq: u64 = message.seq
-        if seq < min_seq {
-            min_seq = seq
+    let nonce: str = match pending {
+        .Some(.Send { nonce, .. }) => nonce.clone(),
+        _ => "",
+    }
+    if nonce.len() > 0 {
+        if take_pending_send(mut state, nonce) is .Some {
+            changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message.id })
         }
-        if seq > max_seq {
-            max_seq = seq
-        }
-        let key: ThreadKey = put_message(mut state, message)
+    }
+    let key = message_key(message)
+    if upsert_message(mut state, key, message.clone()) {
         changes.push(Change.Timeline { key })
     }
-    let key = ThreadKey { channel, thread }
-    let timeline: Timeline = match state.timelines.get_cloned(key) {
-        .Some(value) => value,
-        .None => Timeline { messages: [], loaded: [], has_older: false, has_newer: false },
+    sync_root_for_message(mut state, message, mut changes)
+}
+
+priv fn sync_root_for_message(
+    mut state: State,
+    message: wire.Message,
+    mut changes: Vec<Change>,
+) {
+    if !message.thread.is_none() {
+        return
     }
-    if count > 0u64 {
-        timeline.loaded = merge_span(timeline.loaded, min_seq, max_seq)
+    let root_key = ThreadKey { channel: message.channel, thread: message.id }
+    if state.roots.contains(root_key) {
+        state.roots.insert(root_key, message.clone())
     }
-    if after != 0u64 {
-        if more {
-            timeline.has_newer = true
-        }
-    } else {
-        if more {
-            timeline.has_older = true
-        }
+    if message.info is .Some(info) {
+        store_thread_info(mut state, root_key, info)
+        changes.push(Change.Thread { key: root_key })
     }
-    state.timelines.insert(key, timeline)
 }
 
 priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change>) {
     match event {
         .MessageSent { message, nonce } => {
-            let confirmed: bool = if nonce.len() > 0u64 {
-                take_pending_send(mut state, nonce) is .Some
-            } else {
-                false
-            }
-            let key = ThreadKey { channel: message.channel, thread: message.thread }
-            let root_info: bool = key.thread.is_none() && message.info is .Some
-            let root_id: wire.Id = message.id
+            let confirmed: bool = nonce.len() > 0 && take_pending_send(mut state, nonce) is .Some
+            let key = message_key(message)
+            let seq: u64 = message.seq
+            let channel_id: wire.Id = message.channel
             let author: wire.Id = message.author
-            let message_id: wire.Id = message.id
-            let stored_key: ThreadKey = put_message(mut state, message)
-            clear_typing_user(mut state, stored_key, author, mut changes)
-            if confirmed {
-                changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message_id })
+            let _ = state.channels.modify(channel_id, |mut channel: wire.Channel| {
+                if seq > channel.last_seq {
+                    channel.last_seq = seq
+                }
+            })
+            sync_root_for_message(mut state, message, mut changes)
+            if upsert_message(mut state, key, message.clone()) {
+                changes.push(Change.Timeline { key })
             }
-            changes.push(Change.Timeline { key: stored_key })
-            if root_info {
-                changes.push(Change.Thread { key: ThreadKey { channel: key.channel, thread: root_id } })
+            if mark_message_sent(mut state, message) is .Some(mark_key) {
+                changes.push(Change.Read { key: mark_key })
+            }
+            clear_typing_user(mut state, key, author, mut changes)
+            if confirmed {
+                changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message.id })
             }
         }
         .MessageChanged { message } => {
-            let key = ThreadKey { channel: message.channel, thread: message.thread }
-            let root_info: bool = key.thread.is_none() && message.info is .Some
-            let root_id: wire.Id = message.id
-            let stored_key: ThreadKey = put_message(mut state, message)
-            changes.push(Change.Timeline { key: stored_key })
-            if root_info {
-                changes.push(Change.Thread { key: ThreadKey { channel: key.channel, thread: root_id } })
+            let key = message_key(message)
+            sync_root_for_message(mut state, message, mut changes)
+            if replace_message(mut state, key, message) {
+                changes.push(Change.Timeline { key })
+            }
+            if message.thread.is_none() && message.id.is_some() {
+                let root_key = ThreadKey { channel: message.channel, thread: message.id }
+                if replace_message(mut state, root_key, message) {
+                    changes.push(Change.Timeline { key: root_key })
+                }
             }
         }
         .ThreadChanged { channel, root, info } => {
             let key = ThreadKey { channel, thread: root }
-            let canonical: wire.ThreadInfo = store_thread_info(mut state, key, info)
-            let main_key = ThreadKey { channel, thread: wire.NONE }
-            let updated: bool = update_root_info(mut state, main_key, root, canonical)
-            changes.push(Change.Thread { key })
-            if updated {
-                changes.push(Change.Timeline { key: main_key })
+            store_thread_info(mut state, key, info)
+            let _ = state.roots.modify(key, |mut root_message: wire.Message| {
+                root_message.info = .Some(info.clone())
+            })
+            let updated_keys: Vec<ThreadKey> = update_root_message_info(mut state, channel, root, info)
+            for updated in updated_keys {
+                changes.push(Change.Timeline { key: updated })
             }
+            changes.push(Change.Thread { key })
         }
         .ReadMoved { mark } => {
             let key = ThreadKey { channel: mark.channel, thread: mark.thread }
-            store_read_mark(mut state, key, mark)
+            replace_read_mark(mut state, mark.clone())
             changes.push(Change.Read { key })
         }
         .UserChanged { user } => {
@@ -204,27 +205,18 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
             changes.push(Change.User { user: id })
         }
         .PresenceChanged { user, presence } => {
-            update_presence(mut state, user, presence)
+            apply_presence(mut state, user, presence)
             changes.push(Change.Presence { user, presence })
         }
         .CommunityAdded { community } => {
             let id: wire.Id = community.id
-            let old_ids: Vec<wire.Id> = channels_of_community(state, id)
-            for channel_id in old_ids {
-                purge_channel(mut state, channel_id)
-            }
-            for channel in community.channels {
-                state.channels.insert(channel.id, channel.clone())
-            }
-            state.communities.insert(id, community.clone())
+            apply_community_added(mut state, community)
             changes.push(Change.Community { community: id, removed: false })
         }
         .CommunityRemoved { community } => {
-            let ids: Vec<wire.Id> = channels_of_community(state, community)
-            let _ = state.communities.remove(community)
-            for channel_id in ids {
-                purge_channel(mut state, channel_id)
-                changes.push(Change.Channel { channel: channel_id, removed: true })
+            let ids: Vec<wire.Id> = apply_community_removed(mut state, community)
+            for channel in ids {
+                changes.push(Change.Channel { channel, removed: true })
             }
             changes.push(Change.Community { community, removed: true })
         }
@@ -235,7 +227,7 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
         }
         .ChannelRemoved { community, channel } => {
             remove_channel_from_community(mut state, community, channel)
-            purge_channel(mut state, channel)
+            remove_channel_data(mut state, channel)
             changes.push(Change.Channel { channel, removed: true })
         }
         .RoleSet { role } => {
@@ -260,8 +252,7 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
             changes.push(Change.Member { community, user, removed: true })
         }
         .DevicesChanged { user } => {
-            state.devices_changed.insert(user)
-            drop_devices_of(mut state, user)
+            apply_devices_changed(mut state, user)
             changes.push(Change.DevicesChanged { user })
         }
         .LetterCame { letter } => {
@@ -269,575 +260,17 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
             changes.push(Change.Letter { letter: letter.clone() })
         }
         .Typing { channel, thread, user } => {
-            let key = ThreadKey { channel, thread }
-            let list: Vec<TypingUser> = state.typing.get_cloned(key) ?? []
-            let deadline: u64 = typing_deadline(state.now_ms)
-            let found: bool = false
-            for i in 0..list.len() {
-                if list[i].user == user {
-                    list[i].until_ms = deadline
-                    found = true
-                }
-            }
-            if !found {
-                list.push(TypingUser { user, until_ms: deadline })
-            }
-            state.typing.insert(key, list)
-            changes.push(Change.Typing { channel, thread, user, active: true })
+            changes.push(apply_typing(mut state, channel, thread, user))
         }
         .VoiceSet { member } => {
             let channel: wire.Id = member.channel
             let user: wire.Id = member.user
-            store_voice(mut state, member.clone())
+            apply_voice_set(mut state, member)
             changes.push(Change.Voice { channel, user, removed: false })
         }
         .VoiceGone { channel, user } => {
-            remove_voice(mut state, channel, user)
+            apply_voice_gone(mut state, channel, user)
             changes.push(Change.Voice { channel, user, removed: true })
         }
-    }
-}
-
-priv fn load_session(mut state: State, session: wire.Session, mut changes: Vec<Change>) {
-    let user_id: wire.Id = session.user.id
-    clear_synced(mut state)
-    state.session = .Some(Session {
-        user: session.user.clone(),
-        server: session.server.clone(),
-        device: session.device,
-        token: session.token.clone(),
-    })
-    state.cursor = session.cursor
-    for user in session.users {
-        state.users.insert(user.id, user.clone())
-    }
-    state.users.insert(session.user.id, session.user.clone())
-    for community in session.communities {
-        for channel in community.channels {
-            state.channels.insert(channel.id, channel.clone())
-        }
-        state.communities.insert(community.id, community.clone())
-    }
-    for direct in session.directs {
-        state.channels.insert(direct.id, direct.clone())
-    }
-    for mark in session.reads {
-        let key = ThreadKey { channel: mark.channel, thread: mark.thread }
-        state.read_marks.insert(key, mark.clone())
-    }
-    for member in session.voice {
-        store_voice(mut state, member.clone())
-    }
-    state.letters = session.letters.clone()
-    changes.push(Change.Session { user: user_id })
-}
-
-priv fn clear_synced(mut state: State) {
-    state.users.clear()
-    state.communities.clear()
-    state.channels.clear()
-    state.timelines.clear()
-    state.thread_infos.clear()
-    state.read_marks.clear()
-    state.typing.clear()
-    state.voice.clear()
-    state.devices_changed.clear()
-    state.devices.clear()
-    state.letters.clear()
-}
-
-priv fn reset_state(mut state: State) {
-    clear_synced(mut state)
-    state.cursor = 0u64
-    state.pending_requests.clear()
-    state.pending_sends.clear()
-}
-
-priv fn store_user(mut state: State, user: wire.User) {
-    let id: wire.Id = user.id
-    state.users.insert(id, user.clone())
-    match state.session {
-        .Some(session) => {
-            if session.user.id == id {
-                state.session = .Some(Session {
-                    user: user.clone(),
-                    server: session.server.clone(),
-                    device: session.device,
-                    token: session.token.clone(),
-                })
-            }
-        }
-        .None => (),
-    }
-}
-
-priv fn update_presence(mut state: State, user: wire.Id, presence: wire.Presence) {
-    if state.users.get_cloned(user) is .Some(found_user) {
-        found_user.presence = presence
-        store_user(mut state, found_user)
-    }
-}
-
-priv fn store_channel(mut state: State, channel: wire.Channel) {
-    let id: wire.Id = channel.id
-    let community_id: wire.Id = channel.community
-    state.channels.insert(id, channel.clone())
-    if community_id.is_none() {
-        return
-    }
-    let community: Option<wire.Community> = state.communities.get_cloned(community_id)
-    if community is .Some(value) {
-        let found: bool = for i in 0..value.channels.len() {
-            if value.channels[i].id == id {
-                std.mem.replace(mut value.channels[i], move channel.clone())
-                break true
-            }
-        } else {
-            false
-        }
-        if !found {
-            value.channels.push(channel.clone())
-        }
-        state.communities.insert(community_id, value)
-    }
-}
-
-priv fn remove_channel_from_community(mut state: State, community: wire.Id, channel: wire.Id) {
-    if community.is_none() {
-        return
-    }
-    let value: Option<wire.Community> = state.communities.get_cloned(community)
-    if value is .Some(community_value) {
-        for i in 0..community_value.channels.len() {
-            if community_value.channels[i].id == channel {
-                let _ = community_value.channels.try_remove(i)
-                break
-            }
-        }
-        state.communities.insert(community, community_value)
-    }
-}
-
-priv fn purge_channel(mut state: State, channel: wire.Id) {
-    let _ = state.channels.remove(channel)
-    let _ = state.voice.remove(channel)
-    let timeline_keys: Vec<ThreadKey> = state.timelines.keys()
-    for key in timeline_keys {
-        if key.channel == channel {
-            let _ = state.timelines.remove(key)
-        }
-    }
-    let mark_keys: Vec<ThreadKey> = state.read_marks.keys()
-    for key in mark_keys {
-        if key.channel == channel {
-            let _ = state.read_marks.remove(key)
-        }
-    }
-    let typing_keys: Vec<ThreadKey> = state.typing.keys()
-    for key in typing_keys {
-        if key.channel == channel {
-            let _ = state.typing.remove(key)
-        }
-    }
-}
-
-priv fn channels_of_community(state: State, community: wire.Id) -> Vec<wire.Id> {
-    let ids: Vec<wire.Id> = []
-    let channels: Vec<(wire.Id, wire.Channel)> = state.channels.entries()
-    for entry in channels {
-        if entry.1.community == community {
-            ids.push(entry.0)
-        }
-    }
-    ids
-}
-
-priv fn store_role(mut state: State, role: wire.Role) {
-    let community_id: wire.Id = role.community
-    let role_id: wire.Id = role.id
-    let value: Option<wire.Community> = state.communities.get_cloned(community_id)
-    if value is .Some(community) {
-        let found: bool = for i in 0..community.roles.len() {
-            if community.roles[i].id == role_id {
-                std.mem.replace(mut community.roles[i], move role.clone())
-                break true
-            }
-        } else {
-            false
-        }
-        if !found {
-            community.roles.push(role.clone())
-        }
-        state.communities.insert(community_id, community)
-    }
-}
-
-priv fn remove_role(mut state: State, community_id: wire.Id, role: wire.Id) {
-    let value: Option<wire.Community> = state.communities.get_cloned(community_id)
-    if value is .Some(community) {
-        for i in 0..community.roles.len() {
-            if community.roles[i].id == role {
-                let _ = community.roles.try_remove(i)
-                break
-            }
-        }
-        state.communities.insert(community_id, community)
-    }
-}
-
-priv fn store_member(mut state: State, member: wire.Member) {
-    let community_id: wire.Id = member.community
-    let user_id: wire.Id = member.user
-    let value: Option<wire.Community> = state.communities.get_cloned(community_id)
-    if value is .Some(community) {
-        let found: bool = for i in 0..community.members.len() {
-            if community.members[i].user == user_id {
-                std.mem.replace(mut community.members[i], move member.clone())
-                break true
-            }
-        } else {
-            false
-        }
-        if !found {
-            community.members.push(member.clone())
-        }
-        state.communities.insert(community_id, community)
-    }
-}
-
-priv fn remove_member(mut state: State, community_id: wire.Id, user: wire.Id) {
-    let value: Option<wire.Community> = state.communities.get_cloned(community_id)
-    if value is .Some(community) {
-        for i in 0..community.members.len() {
-            if community.members[i].user == user {
-                let _ = community.members.try_remove(i)
-                break
-            }
-        }
-        state.communities.insert(community_id, community)
-    }
-}
-
-priv fn drop_devices_of(mut state: State, user: wire.Id) {
-    let keys: Vec<wire.Id> = state.devices.keys()
-    for key in keys {
-        if state.devices.get_view(key) is .Some(device) && device.user == user {
-            let _ = state.devices.remove(key)
-        }
-    }
-}
-
-priv fn store_letter(mut state: State, letter: wire.Letter) {
-    if letter.id.is_some() {
-        for i in 0..state.letters.len() {
-            if state.letters[i].id == letter.id {
-                std.mem.replace(mut state.letters[i], move letter.clone())
-                return
-            }
-        }
-        state.letters.push(letter.clone())
-    } else {
-        for existing in state.letters {
-            if existing.id == letter.id
-                && existing.to_device == letter.to_device
-                && existing.from_device == letter.from_device
-                && existing.data == letter.data {
-                return
-            }
-        }
-        state.letters.push(letter.clone())
-    }
-}
-
-priv fn store_voice(mut state: State, member: wire.VoiceMember) {
-    let channel: wire.Id = member.channel
-    let user: wire.Id = member.user
-    let list: Vec<wire.VoiceMember> = state.voice.get_cloned(channel) ?? []
-    let found: bool = for i in 0..list.len() {
-        if list[i].user == user {
-            std.mem.replace(mut list[i], move member.clone())
-            break true
-        }
-    } else {
-        false
-    }
-    if !found {
-        list.push(member.clone())
-    }
-    state.voice.insert(channel, list)
-}
-
-priv fn remove_voice(mut state: State, channel: wire.Id, user: wire.Id) {
-    let list: Vec<wire.VoiceMember> = state.voice.get_cloned(channel) ?? []
-    for i in 0..list.len() {
-        if list[i].user == user {
-            let _ = list.try_remove(i)
-            break
-        }
-    }
-    if list.is_empty() {
-        let _ = state.voice.remove(channel)
-    } else {
-        state.voice.insert(channel, list)
-    }
-}
-
-priv fn update_root_info(
-    mut state: State,
-    main_key: ThreadKey,
-    root: wire.Id,
-    info: wire.ThreadInfo,
-) -> bool {
-    let value: Option<Timeline> = state.timelines.get_cloned(main_key)
-    if value is .Some(timeline) {
-        let changed: bool = false
-        for i in 0..timeline.messages.len() {
-            if timeline.messages[i].id == root {
-                timeline.messages[i].info = .Some(info.clone())
-                changed = true
-            }
-        }
-        if changed {
-            state.timelines.insert(main_key, timeline)
-        }
-        return changed
-    }
-    false
-}
-
-priv fn put_message(mut state: State, message: wire.Message) -> ThreadKey {
-    let key = ThreadKey { channel: message.channel, thread: message.thread }
-    let channel_id: wire.Id = message.channel
-    let seq: u64 = message.seq
-    let incoming: wire.Message = message.clone()
-    if incoming.thread.is_none() {
-        let root_key = ThreadKey { channel: incoming.channel, thread: incoming.id }
-        match incoming.info {
-            .Some(info) => {
-                let canonical: wire.ThreadInfo = store_thread_info(mut state, root_key, info)
-                incoming.info = .Some(canonical)
-            }
-            .None => {
-                match state.thread_infos.get_cloned(root_key) {
-                    .Some(canonical) => incoming.info = .Some(canonical),
-                    .None => (),
-                }
-            }
-        }
-    }
-    let timeline: Timeline = match state.timelines.get_cloned(key) {
-        .Some(value) => value,
-        .None => Timeline { messages: [], loaded: [], has_older: false, has_newer: false },
-    }
-    timeline.messages = merge_message_list(timeline.messages, incoming)
-    state.timelines.insert(key, timeline)
-    if state.channels.get_cloned(channel_id) is .Some(channel) {
-        if seq > channel.last_seq {
-            channel.last_seq = seq
-            store_channel(mut state, channel)
-        }
-    }
-    key
-}
-
-priv fn merge_message_list(messages: Vec<wire.Message>, incoming: wire.Message) -> Vec<wire.Message> {
-    let list: Vec<wire.Message> = messages.clone()
-    let at: Option<u64> = .None
-    for i in 0..list.len() {
-        if same_message(list[i], incoming) {
-            at = .Some(i)
-            break
-        }
-    }
-    if at is .Some(index) {
-        let existing: wire.Message = list[index].clone()
-        let merged: wire.Message = merge_message(existing, incoming)
-        std.mem.replace(mut list[index], move merged)
-        return list
-    }
-    list.push(incoming.clone())
-    let i: u64 = list.len() - 1u64
-    while i > 0u64 && message_before(list[i], list[i - 1u64]) {
-        list.swap(i, i - 1u64)
-        i -= 1u64
-    }
-    list
-}
-
-priv fn same_message(a: wire.Message, b: wire.Message) -> bool {
-    if a.id.is_some() || b.id.is_some() {
-        return a.id.is_some() && a.id == b.id
-    }
-    a.seq == b.seq && a.author == b.author
-}
-
-priv fn message_before(a: wire.Message, b: wire.Message) -> bool {
-    if a.seq != b.seq {
-        return a.seq < b.seq
-    }
-    if a.id.raw != b.id.raw {
-        return a.id.raw < b.id.raw
-    }
-    a.author.raw < b.author.raw
-}
-
-priv fn merge_message(existing: wire.Message, incoming: wire.Message) -> wire.Message {
-    let winner: wire.Message = if incoming.edited_at_ms > existing.edited_at_ms {
-        incoming.clone()
-    } else if incoming.edited_at_ms < existing.edited_at_ms {
-        existing.clone()
-    } else {
-        let old_text: str = std.json.encode<wire.Message>(existing)
-        let new_text: str = std.json.encode<wire.Message>(incoming)
-        if new_text > old_text {
-            incoming.clone()
-        } else {
-            existing.clone()
-        }
-    }
-    let deleted: bool = existing.deleted || incoming.deleted
-    winner.deleted = deleted
-    if deleted {
-        winner.body = ""
-        winner.sealed = ""
-    }
-    winner
-}
-
-priv fn merge_info(a: wire.ThreadInfo, b: wire.ThreadInfo) -> wire.ThreadInfo {
-    if b.last_seq != a.last_seq {
-        if b.last_seq > a.last_seq {
-            return b.clone()
-        }
-        return a.clone()
-    }
-    if b.last_at_ms != a.last_at_ms {
-        if b.last_at_ms > a.last_at_ms {
-            return b.clone()
-        }
-        return a.clone()
-    }
-    if b.replies != a.replies {
-        if b.replies > a.replies {
-            return b.clone()
-        }
-        return a.clone()
-    }
-    let old_text: str = std.json.encode<wire.ThreadInfo>(a)
-    let new_text: str = std.json.encode<wire.ThreadInfo>(b)
-    if new_text > old_text {
-        b.clone()
-    } else {
-        a.clone()
-    }
-}
-
-priv fn store_thread_info(mut state: State, key: ThreadKey, info: wire.ThreadInfo) -> wire.ThreadInfo {
-    let merged: wire.ThreadInfo = match state.thread_infos.get_cloned(key) {
-        .Some(old) => merge_info(old, info),
-        .None => info,
-    }
-    state.thread_infos.insert(key, merged.clone())
-    merged
-}
-
-priv fn store_read_mark(mut state: State, key: ThreadKey, mark: wire.ReadMark) {
-    let merged: wire.ReadMark = match state.read_marks.get_cloned(key) {
-        .Some(old) => if mark.seq >= old.seq { mark } else { old },
-        .None => mark,
-    }
-    state.read_marks.insert(key, merged)
-}
-
-priv fn merge_span(spans: Vec<Span>, from: u64, to: u64) -> Vec<Span> {
-    if from > to {
-        return spans.clone()
-    }
-    let merged = Span { from, to }
-    let out: Vec<Span> = []
-    let placed: bool = false
-    for span in spans {
-        let before: bool = span.to < merged.from
-            && !(span.to < std.u64.MAX && span.to + 1u64 == merged.from)
-        let after: bool = span.from > merged.to
-            && !(merged.to < std.u64.MAX && merged.to + 1u64 == span.from)
-        if before {
-            out.push(span)
-        } else if after {
-            if !placed {
-                out.push(merged)
-                placed = true
-            }
-            out.push(span)
-        } else {
-            if span.from < merged.from {
-                merged.from = span.from
-            }
-            if span.to > merged.to {
-                merged.to = span.to
-            }
-        }
-    }
-    if !placed {
-        out.push(merged)
-    }
-    out
-}
-
-priv fn mark_send_failed(mut state: State, nonce: str, fault: FaultInfo) -> bool {
-    for i in 0..state.pending_sends.len() {
-        if state.pending_sends[i].nonce == nonce {
-            state.pending_sends[i].failed = .Some(fault.clone())
-            return true
-        }
-    }
-    false
-}
-
-priv fn take_pending_send(mut state: State, nonce: str) -> Option<PendingSend> {
-    for i in 0..state.pending_sends.len() {
-        if state.pending_sends[i].nonce == nonce {
-            return state.pending_sends.try_remove(i)
-        }
-    }
-    .None
-}
-
-priv fn clear_typing_user(
-    mut state: State,
-    key: ThreadKey,
-    user: wire.Id,
-    mut changes: Vec<Change>,
-) {
-    let list: Option<Vec<TypingUser>> = state.typing.get_cloned(key)
-    if list is .None {
-        return
-    }
-    let current: Vec<TypingUser> = list ?? []
-    let kept: Vec<TypingUser> = []
-    let removed: bool = false
-    for item in current {
-        if item.user == user {
-            removed = true
-        } else {
-            kept.push(item)
-        }
-    }
-    if !removed {
-        return
-    }
-    if kept.is_empty() {
-        let _ = state.typing.remove(key)
-    } else {
-        state.typing.insert(key, kept)
-    }
-    changes.push(Change.Typing { channel: key.channel, thread: key.thread, user, active: false })
-}
-
-priv fn typing_deadline(now_ms: u64) -> u64 {
-    if now_ms > std.u64.MAX - TYPING_MS {
-        std.u64.MAX
-    } else {
-        now_ms + TYPING_MS
     }
 }

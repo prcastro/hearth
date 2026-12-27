@@ -1,0 +1,217 @@
+namespace model
+
+test "send nonces come from the caller rather than a counter" {
+    let state: State = signed_in()
+    state.now_ms = 1000
+    let first: wire.Request = begin(mut state, .Send {
+        channel: id(5),
+        body: "one",
+    }, NONCE_A, "one")
+    assert first.n == 1
+    assert first.op == wire.Op.Send { channel: id(5), body: "one", nonce: NONCE_A }
+    let second: wire.Request = begin(mut state, .Send {
+        channel: id(5),
+        body: "two",
+    }, NONCE_B, "two")
+    assert second.n == 2
+    assert second.op == wire.Op.Send { channel: id(5), body: "two", nonce: NONCE_B }
+    let restarted: State = signed_in()
+    let third: wire.Request = begin(mut restarted, .Send {
+        channel: id(5),
+        body: "three",
+    }, NONCE_B, "three")
+    assert third.n == 1
+    assert third.op == wire.Op.Send { channel: id(5), body: "three", nonce: NONCE_B }
+}
+
+test "a sent reply confirms the optimistic send and clears pending state" {
+    let state: State = signed_in()
+    open_timeline(mut state, key(5, 0))
+    let request: wire.Request = send_request(mut state, 5, 0, "hello", NONCE_A)
+    let message: wire.Message = make_message(77, 5, 0, 10, 1, "hello")
+    let changes: Vec<Change> = apply(mut state, .Reply {
+        n: request.n,
+        answer: .Sent { message },
+    })
+    assert state.pending_sends.is_empty()
+    assert state.pending_requests.is_empty()
+    assert timeline_messages(state, 5, 0).len() == 1
+    assert changes.contains(Change.SendConfirmed { nonce: NONCE_A, message: id(77) })
+}
+
+test "a message event confirms before the reply and replay does not duplicate" {
+    let state: State = signed_in()
+    open_timeline(mut state, key(5, 0))
+    let request: wire.Request = send_request(mut state, 5, 0, "once", NONCE_A)
+    let message: wire.Message = make_message(88, 5, 0, 3, 1, "once")
+    let first: Vec<Change> = apply(mut state, .Event {
+        at: 10,
+        event: .MessageSent { message: message.clone(), nonce: NONCE_A },
+    })
+    assert state.pending_sends.is_empty()
+    assert first.contains(Change.SendConfirmed { nonce: NONCE_A, message: id(88) })
+    let second: Vec<Change> = apply(mut state, .Event {
+        at: 10,
+        event: .MessageSent { message: message.clone(), nonce: NONCE_A },
+    })
+    assert second.is_empty()
+    let reply: Vec<Change> = apply(mut state, .Reply {
+        n: request.n,
+        answer: .Sent { message },
+    })
+    assert !reply.contains(Change.SendConfirmed { nonce: NONCE_A, message: id(88) })
+    assert timeline_messages(state, 5, 0).len() == 1
+}
+
+test "a failure marks the optimistic send and retry keeps its nonce" {
+    let state: State = signed_in()
+    let request: wire.Request = send_request(mut state, 5, 0, "retry me", NONCE_A)
+    let changes: Vec<Change> = apply(mut state, .Fault {
+        n: request.n,
+        code: .Unavailable,
+        message: "busy",
+        retry_ms: 250,
+    })
+    assert changes == [Change.SendFailed {
+        channel: id(5),
+        thread: wire.NONE,
+        nonce: NONCE_A,
+        fault: FaultInfo { code: .Unavailable, message: "busy", retry_ms: 250 },
+    }]
+    assert state.pending_requests.is_empty()
+    assert state.pending_sends[0].failed is .Some
+    let renewed: Option<wire.Request> = retry(mut state, NONCE_A)
+    let .Some(again) = renewed else {
+        assert false
+        return
+    }
+    assert again.n == 2
+    assert again.op == wire.Op.Send { channel: id(5), body: "retry me", nonce: NONCE_A }
+    assert state.pending_sends.len() == 1
+    assert state.pending_sends[0].failed is .None
+    assert retry(mut state, NONCE_A) is .None
+}
+
+test "a stale epoch send reports needs sealing and resealed replaces its ciphertext" {
+    let state: State = signed_in()
+    let request: wire.Request = begin(mut state, .Send {
+        channel: id(5),
+        sealed: "old",
+        epoch: 1,
+    }, NONCE_A, "secret")
+    assert request.op == wire.Op.Send {
+        channel: id(5),
+        body: "",
+        sealed: "old",
+        epoch: 1,
+        nonce: NONCE_A,
+    }
+    let changes: Vec<Change> = apply(mut state, .Fault {
+        n: request.n,
+        code: .StaleEpoch,
+        message: "stale",
+        retry_ms: 0,
+    })
+    assert changes == [Change.NeedsSealing { nonce: NONCE_A }]
+    assert state.pending_sends[0].needs_sealing
+    assert retry(mut state, NONCE_A) is .None
+    assert unsent(mut state).is_empty()
+    let renewed: Option<wire.Request> = resealed(mut state, NONCE_A, "new", 2)
+    let .Some(again) = renewed else {
+        assert false
+        return
+    }
+    assert again.op == wire.Op.Send {
+        channel: id(5),
+        body: "",
+        sealed: "new",
+        epoch: 2,
+        nonce: NONCE_A,
+    }
+    assert state.pending_sends[0].sealed == "new"
+    assert state.pending_sends[0].epoch == 2
+    assert !state.pending_sends[0].needs_sealing
+    assert state.pending_sends[0].failed is .None
+    assert resealed(mut state, NONCE_A, "again", 3) is .None
+}
+
+test "the readable text of a sealed waiting message stays unlocked" {
+    let state: State = signed_in()
+    let request: wire.Request = begin(mut state, .Send {
+        channel: id(5),
+        sealed: "cipher",
+        epoch: 4,
+        nonce: "ignored",
+    }, NONCE_A, "secret text")
+    assert request.op == wire.Op.Send {
+        channel: id(5),
+        body: "",
+        sealed: "cipher",
+        epoch: 4,
+        nonce: NONCE_A,
+    }
+    let pending = state.pending_sends[0].clone()
+    assert pending.text == "secret text"
+    assert pending.message.body == "secret text"
+    assert !locked(pending.message)
+    assert pending.sealed == "cipher" && pending.epoch == 4
+}
+
+test "pending sends survive reset and session while disconnected drops requests" {
+    let state: State = signed_in()
+    let _ = send_request(mut state, 5, 0, "keep me", NONCE_A)
+    let reset_changes: Vec<Change> = apply(mut state, .Reset)
+    assert reset_changes == [Change.Reset]
+    assert state.pending_sends.len() == 1
+    assert state.pending_requests.is_empty()
+    assert state.cursor == 0
+    let first: Vec<wire.Request> = unsent(mut state)
+    assert first.len() == 1
+    assert first[0].op == wire.Op.Send { channel: id(5), body: "keep me", nonce: NONCE_A }
+    assert unsent(mut state).is_empty()
+    disconnected(mut state)
+    assert state.pending_requests.is_empty()
+    let again: Vec<wire.Request> = unsent(mut state)
+    assert again.len() == 1 && again[0].op == first[0].op
+
+    let session = wire.Session {
+        user: make_user(1, "alice"),
+        server: "srv",
+        device: id(9),
+        token: "newtok",
+        cursor: 12,
+        users: [make_user(2, "bob")],
+        communities: [wire.Community {
+            id: id(100),
+            name: "hearth",
+            owner: id(1),
+            channels: [wire.Channel { id: id(5), community: id(100), kind: .Text, name: "general" }],
+        }],
+        reads: [wire.ReadMark { channel: id(5), seq: 3, mentions: 0, following: true, latest: 8 }],
+    }
+    let session_changes: Vec<Change> = apply(mut state, .Reply {
+        n: 99,
+        answer: .Session { session },
+    })
+    assert session_changes.contains(Change.Session { user: id(1) })
+    assert state.pending_sends.len() == 1
+    assert state.pending_requests.is_empty()
+    assert state.cursor == 12
+    assert unsent(mut state).len() == 1
+}
+
+test "resume sends cursor and done clears only resume live state" {
+    let state: State = signed_in()
+    let request: wire.Request = request(mut state, .MarkRead { channel: id(5), seq: 4 })
+    let mark_changes: Vec<Change> = apply(mut state, .Reply { n: request.n, answer: .Done })
+    assert mark_changes.is_empty()
+    state.cursor = 17
+    let resumed: Option<wire.Request> = resume(mut state)
+    let .Some(resume_request) = resumed else {
+        assert false
+        return
+    }
+    assert resume_request.op == wire.Op.Resume { token: "tok", cursor: 17 }
+    let changes: Vec<Change> = apply(mut state, .Reply { n: resume_request.n, answer: .Done })
+    assert changes == [Change.Done]
+}
