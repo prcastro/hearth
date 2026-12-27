@@ -41,3 +41,11 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 ## Limits and faults
 - `RateLimited` carries `retry_ms`. `NotFound` is also the answer for things the user may not see, so that their existence does not leak. `Forbidden` is for things the user can see but not do.
 - A frame that is not valid JSON or too large closes the connection.
+
+## Added while building
+- The author of a root message follows its thread from the first reply on.
+- Joining a community starts every main timeline the newcomer can see as read.
+- `Edit` needs the same right as `Send` in that place, so a timed-out person cannot edit. Deleting one's own message is always possible.
+- `CreateChannel.private` makes a channel that only its maker sees until they let others in.
+- `OpenDirect` needs a shared community with every person, unless the direct channel already exists.
+- `AckLetters` ignores letters that are already gone, so it can be repeated. Letters are never in the event log; waiting ones are sent on resume.
