@@ -39,7 +39,7 @@ priv struct MessagesReactionRow {
     priv user_id: i64,
 }
 
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 priv struct MessagesNonceRow {
     priv message_id: i64,
 }
@@ -156,8 +156,7 @@ priv fn messages_load_reactions(ids: Vec<i64>) -> Map<i64, Vec<wire.Reaction>> n
     let have: bool = false
     for row in rows {
         if have && (row.message_id != current_message || row.emoji != current_emoji) {
-            out.push_entry(current_message, wire.Reaction { emoji: current_emoji, users: users.clone() })
-            users.clear()
+            out.push_entry(current_message, wire.Reaction { emoji: current_emoji, users: std.mem.take(mut users) })
             current_message = row.message_id
             current_emoji = row.emoji.clone()
         } else if !have {
@@ -178,7 +177,7 @@ priv fn messages_children(
 ) -> (Map<i64, Vec<wire.Attachment>>, Map<i64, Vec<wire.Reaction>>) needs { sql.Db } fails { store.Error } {
     let ids: Vec<i64> = []
     for row in messages { ids.push(row.id) }
-    let attachments = messages_load_attachments(ids.clone())?
+    let attachments = messages_load_attachments(ids)?
     let reactions = messages_load_reactions(ids)?
     (attachments, reactions)
 }
@@ -211,7 +210,14 @@ priv fn messages_insert_children(message: wire.Message) needs { sql.Db } fails {
     }
 }
 
-priv fn messages_update_root(channel: wire.Id, reply: wire.Message) -> wire.ThreadInfo needs { sql.Db } fails { store.Error } {
+priv struct MessagesRootPlan {
+    priv seq: u64,
+    priv replies: u32,
+    priv recent_text: str,
+    priv info: wire.ThreadInfo,
+}
+
+priv fn messages_plan_root(channel: wire.Id, reply: wire.Message) -> MessagesRootPlan needs { sql.Db } fails { store.Error } {
     let channel_id = messages_id_to_i64(channel)
     let root_id = messages_id_to_i64(reply.thread)
     let found = sql"SELECT seq, reply_count, last_reply_seq, last_reply_at_ms, recent FROM messages WHERE channel_id = $channel_id AND thread_id = 0 AND id = $root_id".query_opt<MessagesRootRow>() catch { e => fail messages_map_error(e) }
@@ -224,18 +230,31 @@ priv fn messages_update_root(channel: wire.Id, reply: wire.Message) -> wire.Thre
             recent_ids.push(id)
         }
     }
-    let recent = messages_encode_ids(recent_ids)
-    let _ = sql"UPDATE messages SET reply_count = $replies, last_reply_seq = ${reply.seq}, last_reply_at_ms = ${reply.sent_at_ms}, recent = $recent WHERE channel_id = $channel_id AND thread_id = 0 AND seq = ${root.seq}".exec() catch { e => fail messages_map_error(e) }
-    wire.ThreadInfo {
+    MessagesRootPlan {
+        seq: root.seq,
         replies,
-        last_seq: reply.seq,
-        last_at_ms: reply.sent_at_ms,
-        recent: recent_ids,
+        recent_text: messages_encode_ids(recent_ids),
+        info: wire.ThreadInfo {
+            replies,
+            last_seq: reply.seq,
+            last_at_ms: reply.sent_at_ms,
+            recent: recent_ids,
+        },
     }
+}
+
+priv fn messages_apply_root(channel: wire.Id, reply: wire.Message, plan: MessagesRootPlan) needs { sql.Db } fails { store.Error } {
+    let channel_id = messages_id_to_i64(channel)
+    let _ = sql"UPDATE messages SET reply_count = ${plan.replies}, last_reply_seq = ${reply.seq}, last_reply_at_ms = ${reply.sent_at_ms}, recent = ${plan.recent_text} WHERE channel_id = $channel_id AND thread_id = 0 AND seq = ${plan.seq}".exec() catch { e => fail messages_map_error(e) }
 }
 
 pub layer Messages.Sql: Messages needs { sql.Db } {
     fn add(message: wire.Message) -> Option<wire.ThreadInfo> fails { store.Error } {
+        let root_plan: Option<MessagesRootPlan> = if message.thread.is_some() {
+            .Some(messages_plan_root(message.channel, message)?)
+        } else {
+            .None
+        }
         let channel_id = messages_id_to_i64(message.channel)
         let thread_id = messages_id_to_i64(message.thread)
         let id = messages_id_to_i64(message.id)
@@ -261,10 +280,13 @@ pub layer Messages.Sql: Messages needs { sql.Db } {
         }
         let _ = sql"INSERT INTO messages(channel_id, thread_id, seq, id, author_id, sent_at_ms, edited_at_ms, deleted, body, sealed, device_id, mentions, quote_id, reply_count, last_reply_seq, last_reply_at_ms, recent) VALUES($channel_id, $thread_id, ${message.seq}, $id, $author_id, ${message.sent_at_ms}, ${message.edited_at_ms}, ${message.deleted}, ${message.body}, ${message.sealed}, $device_id, $mentions, $quote_id, $replies, $last_reply_seq, $last_reply_at_ms, $recent)".exec() catch { e => fail messages_map_error(e) }
         messages_insert_children(message)?
-        if message.thread.is_some() {
-            .Some(messages_update_root(message.channel, message)?)
-        } else {
-            .None
+        match root_plan {
+            .Some(plan) => {
+                let info = plan.info.clone()
+                messages_apply_root(message.channel, message, plan)?
+                .Some(info)
+            },
+            .None => .None,
         }
     }
 
@@ -274,7 +296,7 @@ pub layer Messages.Sql: Messages needs { sql.Db } {
         let row = sql"SELECT id, channel_id, thread_id, seq, author_id, sent_at_ms, edited_at_ms, deleted, body, sealed, device_id, mentions, quote_id, reply_count, last_reply_seq, last_reply_at_ms, recent FROM messages WHERE channel_id = $channel_id AND id = $id".query_opt<MessagesRow>() catch { e => fail messages_map_error(e) }
         let .Some(found) = row else { return .None }
         let ids: Vec<i64> = [found.id]
-        let attachments = messages_load_attachments(ids.clone())?
+        let attachments = messages_load_attachments(ids)?
         let reactions = messages_load_reactions(ids)?
         let attachment_list = attachments.lookup(found.id) ?? []
         let reaction_list = reactions.lookup(found.id) ?? []
@@ -320,8 +342,8 @@ pub layer Messages.Sql: Messages needs { sql.Db } {
     fn react(channel: wire.Id, message: wire.Id, user: wire.Id, emoji: str, on: bool) fails { store.Error } {
         let channel_id = messages_id_to_i64(channel)
         let id = messages_id_to_i64(message)
-        let exists = sql"SELECT id FROM messages WHERE channel_id = $channel_id AND id = $id".query_opt<MessagesRow>() catch { e => fail messages_map_error(e) }
-        if exists.is_none() { fail .Missing }
+        let count = sql"SELECT count(*) FROM messages WHERE channel_id = $channel_id AND id = $id".scalar<i64>() catch { e => fail messages_map_error(e) }
+        if count == 0i64 { fail .Missing }
         let user_id = messages_id_to_i64(user)
         if on {
             let _ = sql"INSERT OR IGNORE INTO reactions(message_id, emoji, user_id) VALUES($id, $emoji, $user_id)".exec() catch { e => fail messages_map_error(e) }
@@ -331,7 +353,6 @@ pub layer Messages.Sql: Messages needs { sql.Db } {
     }
 
     fn sent_with(user: wire.Id, nonce: str) -> Option<wire.Id> fails { store.Error } {
-        if nonce.is_empty() { return .None }
         let user_id = messages_id_to_i64(user)
         let found = sql"SELECT message_id FROM nonces WHERE user_id = $user_id AND nonce = $nonce".query_opt<MessagesNonceRow>() catch { e => fail messages_map_error(e) }
         match found {
