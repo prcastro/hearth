@@ -1,0 +1,441 @@
+/// Pure text editing: caret, selection, words, lines, undo and redo. No view, no clock, no I/O.
+namespace editing
+
+pub const MAX_BYTES: u64 = 16_384u64
+const HISTORY_LIMIT: u64 = 100u64
+const MENTION_LIMIT: u64 = 64u64
+
+@derive(Eq, Show)
+struct Snapshot { text: str, caret: u64, anchor: u64 }
+
+@derive(Eq, Show)
+pub struct Text {
+    pub text: str
+    pub caret: u64
+    pub anchor: u64
+    undo: Vec<Snapshot>
+    redo: Vec<Snapshot>
+    joining: bool
+}
+
+@derive(Eq, Show)
+pub enum Op {
+    Insert { text: str }
+    Paste { text: str }
+    Backspace { word: bool }
+    Delete { word: bool }
+    Left { word: bool, extend: bool }
+    Right { word: bool, extend: bool }
+    Up { extend: bool }
+    Down { extend: bool }
+    Home { extend: bool }
+    End { extend: bool }
+    SelectAll
+    Copy
+    Cut
+    Undo
+    Redo
+    MoveTo { offset: u64, extend: bool }
+    WordAt { offset: u64 }
+    LineAt { offset: u64 }
+    Clear
+}
+
+@derive(Eq, Show)
+pub struct Outcome {
+    pub changed: bool,
+    pub clipboard: Option<str>
+}
+
+@derive(Eq, Show, Copy)
+pub enum Class { Space, Word, Symbol }
+
+pub fn Text.new() -> Text {
+    Text { text: "", caret: 0, anchor: 0, undo: [], redo: [], joining: false }
+}
+
+pub fn Text.from(text: str) -> Text {
+    let at = text.len()
+    Text { text: text.clone(), caret: at, anchor: at, undo: [], redo: [], joining: false }
+}
+
+pub fn Text.lo(t: Text) -> u64 { if t.anchor < t.caret { t.anchor } else { t.caret } }
+
+pub fn Text.hi(t: Text) -> u64 { if t.anchor < t.caret { t.caret } else { t.anchor } }
+
+pub fn Text.has_selection(t: Text) -> bool { t.anchor != t.caret }
+
+pub fn Text.selected(t: Text) -> str {
+    let lo = t.lo()
+    let hi = t.hi()
+    if hi <= lo { return "" }
+    t.text[lo..hi].clone()
+}
+
+pub fn Text.is_empty(t: Text) -> bool { t.text.is_empty() }
+
+priv fn class_at(s: str, at: u64) -> Class {
+    let c = std.text.decode_char(s, at).c
+    if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || (c >= 0x2000u32 && c <= 0x200bu32) || c == 0x3000u32 {
+        return .Space
+    }
+    if c < 128u32 {
+        let b = c.to_u8()
+        if std.text.is_ascii_alnum(b) || b == 95u8 || b == 39u8 { return .Word }
+        return .Symbol
+    }
+    .Word
+}
+
+pub fn prev_scalar(s: str, at: u64) -> u64 {
+    if at == 0u64 { return 0u64 }
+    let capped = if at > s.len() { s.len() } else { at }
+    if capped == 0u64 { return 0u64 }
+    s.floor_char_boundary(capped - 1u64)
+}
+
+pub fn next_scalar(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    let safe = s.floor_char_boundary(at)
+    safe + std.text.decode_char(s, safe).len
+}
+
+priv fn prev_class(s: str, at: u64, want: Class) -> u64 {
+    let p = at
+    while p > 0u64 && class_at(s, prev_scalar(s, p)) == want { p = prev_scalar(s, p) }
+    p
+}
+
+priv fn next_class(s: str, at: u64, want: Class) -> u64 {
+    let p = at
+    while p < s.len() && class_at(s, p) == want { p = next_scalar(s, p) }
+    p
+}
+
+pub fn prev_word(s: str, at: u64) -> u64 {
+    let p = if at > s.len() { s.len() } else { s.floor_char_boundary(at) }
+    if p == 0u64 { return 0u64 }
+    p = prev_class(s, p, .Space)
+    if p == 0u64 { return 0u64 }
+    let kind = class_at(s, prev_scalar(s, p))
+    prev_class(s, p, kind)
+}
+
+pub fn next_word(s: str, at: u64) -> u64 {
+    let p = if at > s.len() { s.len() } else { s.floor_char_boundary(at) }
+    if p >= s.len() { return s.len() }
+    p = next_class(s, p, class_at(s, p))
+    next_class(s, p, .Space)
+}
+
+priv fn line_start(s: str, at: u64) -> u64 {
+    let p = if at > s.len() { s.len() } else { at }
+    while p > 0u64 {
+        let prev = prev_scalar(s, p)
+        if s.byte(prev) == 10u8 { return prev + 1u64 }
+        p = prev
+    }
+    0u64
+}
+
+priv fn line_end(s: str, at: u64) -> u64 {
+    let p = if at > s.len() { s.len() } else { at }
+    while p < s.len() && s.byte(p) != 10u8 { p += 1u64 }
+    p
+}
+
+priv fn line_starts(s: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    for i in 0..s.len() {
+        if s.byte(i) == 10u8 { starts.push(i + 1u64) }
+    }
+    starts
+}
+
+priv fn line_end_at(s: str, starts: [u64], index: u64) -> u64 {
+    if index + 1u64 < starts.len() { starts[index + 1u64] - 1u64 } else { s.len() }
+}
+
+priv fn scalar_column(s: str, start: u64, at: u64) -> u64 {
+    let n: u64 = 0u64
+    let p = start
+    while p < at && p < s.len() {
+        p = next_scalar(s, p)
+        n += 1u64
+    }
+    n
+}
+
+priv fn offset_at_column(s: str, start: u64, end: u64, column: u64) -> u64 {
+    let n: u64 = 0u64
+    let p = start
+    while n < column && p < end {
+        p = next_scalar(s, p)
+        n += 1u64
+    }
+    if p > end { end } else { p }
+}
+
+pub fn in_code_fence(text: str, caret: u64) -> bool {
+    let at = line_start(text, caret)
+    let starts = line_starts(text)
+    let fences: u64 = 0u64
+    for i in 0..starts.len() {
+        let start = starts[i]
+        if start > at { break }
+        let end = line_end_at(text, starts.view_of(), i)
+        let line = text[start..end].trim()
+        if line.starts_with("```") { fences += 1u64 }
+    }
+    fences % 2u64 == 1u64
+}
+
+pub fn mentions(text: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let n: u64 = 0u64
+    while n < text.len() && found.len() < MENTION_LIMIT {
+        if text.byte(n) == 60u8 && n + 2u64 < text.len() && text.byte(n + 1u64) == 64u8 {
+            let i = n + 2u64
+            let digits: u64 = 0u64
+            let p = i
+            while p < text.len() && digits < 20u64 {
+                let b = text.byte(p)
+                if b < 48u8 || b > 57u8 { break }
+                p += 1u64
+                digits += 1u64
+            }
+            if digits > 0u64 && p < text.len() && text.byte(p) == 62u8 {
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(text[i..p])?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None }
+                if parsed is .Some(raw) {
+                    if raw != 0u64 && !found.contains(raw) { found.push(raw) }
+                }
+                n = p + 1u64
+                continue
+            }
+        }
+        n += 1u64
+    }
+    found
+}
+
+priv fn save_undo(mut t: Text) {
+    if t.undo.len() >= HISTORY_LIMIT { let _ = t.undo.try_remove(0u64) }
+    t.undo.push(Snapshot { text: t.text.clone(), caret: t.caret, anchor: t.anchor })
+    t.redo.clear()
+}
+
+priv fn restore(mut t: Text, move snap: Snapshot) {
+    t.text = move snap.text
+    t.caret = snap.caret
+    t.anchor = snap.anchor
+    t.joining = false
+}
+
+priv fn clamp(t: Text, at: u64) -> u64 {
+    if at >= t.text.len() { return t.text.len() }
+    t.text.floor_char_boundary(at)
+}
+
+priv fn set_caret(mut t: Text, at: u64, extend: bool) {
+    let safe = clamp(t, at)
+    t.caret = safe
+    if !extend { t.anchor = safe }
+    t.joining = false
+}
+
+priv fn delete_range(mut t: Text, lo: u64, hi: u64) -> bool {
+    if hi <= lo { return false }
+    save_undo(mut t)
+    t.text = "${t.text[0..lo]}${t.text[hi..]}"
+    t.caret = lo
+    t.anchor = lo
+    t.joining = false
+    true
+}
+
+priv fn clean_input(text: str) -> str {
+    if !text.contains("\r") { return text.clone() }
+    let out: str = ""
+    let p: u64 = 0u64
+    while p < text.len() {
+        let next = next_scalar(text, p)
+        if text.byte(p) != 13u8 { out = "${out}${text[p..next]}" }
+        p = next
+    }
+    out
+}
+
+pub fn Text.insert(mut t: Text, move raw: str) -> bool {
+    let clean = clean_input(raw)
+    if clean.is_empty() { return false }
+    let lo = t.lo()
+    let hi = t.hi()
+    let room = if t.text.len() >= MAX_BYTES { 0u64 } else { MAX_BYTES - (t.text.len() - (hi - lo)) }
+    if room == 0u64 { return false }
+    let piece = if clean.len() > room { clean[0..clean.floor_char_boundary(room)].clone() } else { clean.clone() }
+    if piece.is_empty() { return false }
+    if !t.joining || t.has_selection() { save_undo(mut t) }
+    t.text = "${t.text[0..lo]}${piece}${t.text[hi..]}"
+    t.caret = lo + piece.len()
+    t.anchor = t.caret
+    t.joining = !piece.contains("\n")
+    true
+}
+
+pub fn Text.apply(mut t: Text, move op: Op) -> Outcome {
+    let changed = false
+    let clipboard: Option<str> = .None
+    match op {
+        .Insert { text } => { changed = t.insert(move text) }
+        .Paste { text } => {
+            let saved = t.joining
+            t.joining = false
+            changed = t.insert(move text)
+            if changed { t.joining = false } else { t.joining = saved }
+        }
+        .Backspace { word } => {
+            t.joining = false
+            if t.has_selection() { changed = delete_range(mut t, t.lo(), t.hi()) }
+            else if t.caret > 0u64 {
+                let dest = if word { prev_word(t.text, t.caret) } else { prev_scalar(t.text, t.caret) }
+                changed = delete_range(mut t, dest, t.caret)
+            }
+        }
+        .Delete { word } => {
+            t.joining = false
+            if t.has_selection() { changed = delete_range(mut t, t.lo(), t.hi()) }
+            else if t.caret < t.text.len() {
+                let dest = if word { next_word(t.text, t.caret) } else { next_scalar(t.text, t.caret) }
+                changed = delete_range(mut t, t.caret, dest)
+            }
+        }
+        .Left { word, extend } => {
+            if t.has_selection() && !extend {
+                set_caret(mut t, t.lo(), false)
+            } else {
+                let dest = if word { prev_word(t.text, t.caret) } else { prev_scalar(t.text, t.caret) }
+                set_caret(mut t, dest, extend)
+            }
+        }
+        .Right { word, extend } => {
+            if t.has_selection() && !extend {
+                set_caret(mut t, t.hi(), false)
+            } else {
+                let dest = if word { next_word(t.text, t.caret) } else { next_scalar(t.text, t.caret) }
+                set_caret(mut t, dest, extend)
+            }
+        }
+        .Up { extend } => { move_vertical(mut t, true, extend) }
+        .Down { extend } => { move_vertical(mut t, false, extend) }
+        .Home { extend } => { set_caret(mut t, line_start(t.text, t.caret), extend) }
+        .End { extend } => { set_caret(mut t, line_end(t.text, t.caret), extend) }
+        .SelectAll => {
+            t.anchor = 0u64
+            t.caret = t.text.len()
+            t.joining = false
+        }
+        .Copy => { if t.has_selection() { clipboard = .Some(t.selected()) } }
+        .Cut => {
+            if t.has_selection() {
+                clipboard = .Some(t.selected())
+                changed = delete_range(mut t, t.lo(), t.hi())
+            }
+        }
+        .Undo => {
+            if t.undo.len() > 0u64 {
+                let at = t.undo.len() - 1u64
+                if t.undo.get_cloned(at) is .Some(snap) {
+                    if t.redo.len() >= HISTORY_LIMIT { let _ = t.redo.try_remove(0u64) }
+                    t.redo.push(Snapshot { text: t.text.clone(), caret: t.caret, anchor: t.anchor })
+                    t.undo.truncate(at)
+                    restore(mut t, snap)
+                    changed = true
+                }
+            }
+        }
+        .Redo => {
+            if t.redo.len() > 0u64 {
+                let at = t.redo.len() - 1u64
+                if t.redo.get_cloned(at) is .Some(snap) {
+                    if t.undo.len() >= HISTORY_LIMIT { let _ = t.undo.try_remove(0u64) }
+                    t.undo.push(Snapshot { text: t.text.clone(), caret: t.caret, anchor: t.anchor })
+                    t.redo.truncate(at)
+                    restore(mut t, snap)
+                    changed = true
+                }
+            }
+        }
+        .MoveTo { offset, extend } => {
+            let before = t.caret
+            let anchor_before = t.anchor
+            set_caret(mut t, offset, extend)
+            changed = t.caret != before || t.anchor != anchor_before
+        }
+        .WordAt { offset } => {
+            let at = clamp(t, offset)
+            let (lo, hi) = word_run(t.text, at, false)
+            t.anchor = lo
+            t.caret = hi
+            t.joining = false
+            changed = hi > lo
+        }
+        .LineAt { offset } => {
+            let at = clamp(t, offset)
+            let lo = line_start(t.text, at)
+            let hi = line_end(t.text, at)
+            t.anchor = lo
+            t.caret = hi
+            t.joining = false
+            changed = hi > lo
+        }
+        .Clear => {
+            if !t.text.is_empty() {
+                save_undo(mut t)
+                t.text = ""
+                t.caret = 0u64
+                t.anchor = 0u64
+                t.joining = false
+                changed = true
+            }
+        }
+    }
+    Outcome { changed, clipboard }
+}
+
+priv fn word_run(s: str, at: u64, line_only: bool) -> (u64, u64) {
+    if s.is_empty() { return (0u64, 0u64) }
+    let p = if at >= s.len() { prev_scalar(s, s.len()) } else { s.floor_char_boundary(at) }
+    if line_only {
+        let lo = line_start(s, p)
+        let hi = line_end(s, p)
+        return (lo, hi)
+    }
+    let kind = class_at(s, p)
+    let lo = prev_class(s, p, kind)
+    let hi = next_class(s, p, kind)
+    (lo, hi)
+}
+
+priv fn move_vertical(mut t: Text, up: bool, extend: bool) {
+    let starts = line_starts(t.text)
+    let index: u64 = 0u64
+    for i in 0..starts.len() {
+        if starts[i] <= t.caret { index = i } else { break }
+    }
+    let current_end = line_end_at(t.text, starts.view_of(), index)
+    let column = scalar_column(t.text, starts[index], t.caret)
+    let target: u64 = if up {
+        if index == 0u64 { starts[0] } else {
+            let prev_index = index - 1u64
+            let prev_end = line_end_at(t.text, starts.view_of(), prev_index)
+            offset_at_column(t.text, starts[prev_index], prev_end, column)
+        }
+    } else {
+        if index + 1u64 >= starts.len() { current_end } else {
+            let next_index = index + 1u64
+            let next_end = line_end_at(t.text, starts.view_of(), next_index)
+            offset_at_column(t.text, starts[next_index], next_end, column)
+        }
+    }
+    set_caret(mut t, target, extend)
+}
