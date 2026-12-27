@@ -18,7 +18,7 @@ Modelled on Google Chat's in-line threads.
 - Bots and agents can answer in a thread, which is their default for long exchanges.
 
 ## Server
-- One binary with modes `solo` (default), `node` and `hub`. Nodes dial out. Each channel has exactly one owning server. Local use continues when the hub is down.
+- One binary with modes `solo` (default), `node` and `hub`. Nodes dial out. How a fleet works is in `docs/FLEET.md`. Each channel has exactly one owning server. Local use continues when the hub is down.
 - SQLite through `bsqlite`, behind a storage port. One writer, WAL, `synchronous=FULL`, group commit. Persist before broadcast. Postgres is a later adapter.
 - Durable event log with client cursors for resume, trimmed, with `resync_required`. Replay re-checks permissions.
 - IDs: 64-bit snowflake plus per-channel `seq`. IDs are strings in JSON.
