@@ -8,3 +8,10 @@
   - Drop `limits.upload_bytes`: uploads are not in v1. `limits.message_bytes` must not exceed `wire.MAX_FRAME`; drop it too unless something uses it.
   - Default `data_dir` is `/var/lib/hearth`, which fails for a normal user. "Runs with no file at all" needs `./hearth-data`; the systemd unit sets the system path.
   - `hub_token` appears in `Show` output and is visible in the process list as a flag. Accept it only from the file and the environment, and wrap it in `std.Redacted` or keep it out of `Show`.
+- `tools/Dockerfile` cannot work as written:
+  - it listens on 0.0.0.0 without `allow_plain` or a trusted proxy, which the server refuses;
+  - a non-root user cannot write the root-owned `/data` volume in a scratch image;
+  - `build.sh` also builds the desktop client, which needs wgpu;
+  - the UDP media port is not exposed.
+- `tools/Dockerfile` and CI pipe an install script from a moving branch into a shell. Pin it to a release.
+- `vault` and `sender`: helper functions that only copy byte arrays may have a std equivalent.
