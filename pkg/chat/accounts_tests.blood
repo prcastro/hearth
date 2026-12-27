@@ -1,0 +1,645 @@
+namespace chat
+
+priv fn e1_repeat(text: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+priv fn e1_code(byte: u8) -> str {
+    let raw = Vec.filled(16, byte)
+    vault.base64url_encode(raw.view_of())
+}
+
+priv fn e1_send(mut world: World, peer: Peer, op: wire.Op) -> u64 needs { Ports } fails { Problem } {
+    let n = world.next_n
+    world.next_n += 1
+    let _ = world.take(peer.conn)
+    world.give(.Text { conn: peer.conn, text: wire.encode_request(wire.Request { n, op: op.clone() }) })?
+    n
+}
+
+priv fn e1_answer(world: World, peer: Peer, n: u64) -> wire.Frame fails { Problem } {
+    for frame in world.inbox.get_cloned(peer.conn) ?? [] {
+        match frame {
+            .Reply { n: got, .. } if got == n => return frame.clone(),
+            .Fault { n: got, .. } if got == n => return frame.clone(),
+            .Reset => return frame.clone(),
+            _ => ()
+        }
+    }
+    fail .Broken { reason: "no answer" }
+}
+
+priv fn e1_session(frame: wire.Frame) -> wire.Session fails { Problem } {
+    match frame {
+        .Reply { answer, .. } => {
+            match answer {
+                .Session { session } => session.clone(),
+                _ => fail .Broken { reason: "expected session" }
+            }
+        }
+        _ => fail .Broken { reason: "expected session reply" }
+    }
+}
+
+priv fn e1_fault_code(frame: wire.Frame) -> wire.FaultCode fails { Problem } {
+    match frame {
+        .Fault { code, .. } => code,
+        _ => fail .Broken { reason: "expected fault" }
+    }
+}
+
+priv fn e1_fault_message(frame: wire.Frame) -> str fails { Problem } {
+    match frame {
+        .Fault { message, .. } => message.clone(),
+        _ => fail .Broken { reason: "expected fault" }
+    }
+}
+
+priv fn e1_register_start(mut world: World, peer: Peer, invite: str, name: str, password: str) -> (u64, u64)
+    needs { Ports } fails { Problem } {
+    let n = e1_send(mut world, peer, .Register {
+        invite: invite.clone()
+        name: name.clone()
+        password: password.clone()
+        device: "test device"
+    })?
+    let ticket: u64 = 0
+    for output in std.mem.take(mut world.work) {
+        match output {
+            .Hash { ticket: got, .. } => ticket = got,
+            _ => ()
+        }
+    }
+    (n, ticket)
+}
+
+priv fn e1_register(mut world: World, peer: Peer, invite: str, name: str, password: str) -> wire.Frame
+    needs { Ports } fails { Problem } {
+    let (n, ticket) = e1_register_start(mut world, peer, invite, name, password)?
+    if ticket == 0 { return e1_answer(world, peer, n)? }
+    world.give(.Hashed { ticket, hash: "hashed-password" })?
+    e1_answer(world, peer, n)?
+}
+
+priv fn e1_login_start(mut world: World, peer: Peer, name: str, password: str) -> (u64, u64, str)
+    needs { Ports } fails { Problem } {
+    let n = e1_send(mut world, peer, .Login {
+        name: name.clone()
+        password: password.clone()
+        device: "test device"
+    })?
+    let ticket: u64 = 0
+    let stored: str = ""
+    for output in std.mem.take(mut world.work) {
+        match output {
+            .Check { ticket: got, stored: hash, .. } => {
+                ticket = got
+                stored = hash.clone()
+            }
+            _ => ()
+        }
+    }
+    (n, ticket, stored)
+}
+
+priv fn e1_login(mut world: World, peer: Peer, name: str, password: str, matches: bool) -> (wire.Frame, str)
+    needs { Ports } fails { Problem } {
+    let (n, ticket, stored) = e1_login_start(mut world, peer, name, password)?
+    if ticket == 0 { return (e1_answer(world, peer, n)?, stored) }
+    world.give(.Checked { ticket, matches })?
+    (e1_answer(world, peer, n)?, stored)
+}
+
+priv fn e1_add_invite(world: World, code: str, community: wire.Id) needs { Ports } fails { Problem } {
+    let invite = store.Invite {
+        code_hash: vault.token_hash(code)
+        community
+        made_by: wire.NONE
+        uses_left: 1
+        expires_at_ms: world.engine.now_ms + 60_000
+        admin: false
+    }
+    store.Accounts.add_invite(invite) catch { e => fail broken(e) }
+}
+
+priv fn e1_open_from(mut world: World, address: str) -> u64 needs { Ports } fails { Problem } {
+    let conn = world.next_conn
+    world.next_conn += 1
+    world.give(.Opened { conn, address: address.clone() })?
+    conn
+}
+
+priv fn e1_address(index: u64) -> str {
+    let text: str = "10.0.0."
+    std.text.push_u64(mut text, index)
+    text
+}
+
+priv fn e1_peer(conn: u64) -> Peer {
+    Peer { conn, address: "192.0.2.1", opened_at_ms: 0 }
+}
+
+test "first invite registers an admin and a used invite cannot be reused" {
+    provide { Memory } {
+        let world = World.new()?
+        let .Some(code) = world.engine.first_invite()? else { assert false; return }
+        assert code.len() == 22
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+        let session = e1_session(e1_register(mut world, peer, code.clone(), "Alice", "password123")?)?
+        assert session.user.name == "alice"
+        assert session.user.display == "alice"
+        assert session.token.len() > 0
+        assert session.device.is_some()
+        assert world.engine.first_invite()? == .None
+
+        let stored = store.Accounts.by_name("alice") catch { e => fail broken(e) }
+        let .Some(account) = stored else { assert false; return }
+        assert account.admin
+        assert account.password == "hashed-password"
+        assert !account.disabled
+        assert world.engine.names.contains("alice")
+
+        let other_conn = world.open()?
+        let other = e1_peer(other_conn)
+        let reused = e1_register(mut world, other, code.clone(), "bob", "password123")?
+        match reused {
+            .Fault { code: fault, .. } => assert fault == .NotFound,
+            _ => assert false
+        }
+        assert !world.engine.names.contains("bob")
+        let missing = store.Accounts.by_name("bob") catch { e => fail broken(e) }
+        assert missing == .None
+
+        let loaded = Engine.load(world.engine.settings.clone(), wire.NONE, world.clock_ms) catch { e => fail broken(e) }
+        assert loaded.names.contains("alice")
+        let found = loaded.people.get_cloned(session.user.id) ?? account
+        assert found.admin
+        assert found.password == "hashed-password"
+    }
+}
+
+test "registration enforces name, password and invite shapes before hashing" {
+    provide { Memory } {
+        let world = World.new()?
+        let invite = e1_code(1)
+        e1_add_invite(world, invite.clone(), wire.NONE)?
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+
+        let (n1, ticket1) = e1_register_start(mut world, peer, invite.clone(), "alice", "1234567")?
+        assert ticket1 == 0
+        match e1_answer(world, peer, n1)? {
+            .Fault { code, .. } => assert code == .BadRequest,
+            _ => assert false
+        }
+
+        let long_password = e1_repeat("a", 257)
+        let (n2, ticket2) = e1_register_start(mut world, peer, invite.clone(), "alice", long_password)?
+        assert ticket2 == 0
+        match e1_answer(world, peer, n2)? {
+            .Fault { code, .. } => assert code == .BadRequest,
+            _ => assert false
+        }
+
+        let (n3, ticket3) = e1_register_start(mut world, peer, invite.clone(), "a", "password123")?
+        assert ticket3 == 0
+        match e1_answer(world, peer, n3)? {
+            .Fault { code, .. } => assert code == .BadRequest,
+            _ => assert false
+        }
+
+        let (n4, ticket4) = e1_register_start(mut world, peer, "not-an-invite", "alice", "password123")?
+        assert ticket4 == 0
+        match e1_answer(world, peer, n4)? {
+            .Fault { code, .. } => assert code == .BadRequest,
+            _ => assert false
+        }
+
+        let session = e1_session(e1_register(mut world, peer, invite.clone(), "alice", "password123")?)?
+        assert session.user.name == "alice"
+
+        let again_conn = world.open()?
+        let again = e1_peer(again_conn)
+        let (n5, ticket5) = e1_register_start(mut world, again, invite.clone(), "ALICE", "password123")?
+        assert ticket5 == 0
+        match e1_answer(world, again, n5)? {
+            .Fault { code, .. } => assert code == .NotFound,
+            _ => assert false
+        }
+
+        let fresh = e1_code(77)
+        e1_add_invite(world, fresh.clone(), wire.NONE)?
+        let (n6, ticket6) = e1_register_start(mut world, again, fresh, "ALICE", "password123")?
+        assert ticket6 == 0
+        match e1_answer(world, again, n6)? {
+            .Fault { code, .. } => assert code == .Conflict,
+            _ => assert false
+        }
+    }
+}
+
+test "passwords of eight and two hundred and fifty-six characters work at the limits" {
+    provide { Memory } {
+        let world = World.new()?
+        let first_code = e1_code(2)
+        let second_code = e1_code(3)
+        e1_add_invite(world, first_code.clone(), wire.NONE)?
+        e1_add_invite(world, second_code.clone(), wire.NONE)?
+        let first_conn = world.open()?
+        let first = e1_peer(first_conn)
+        let small = e1_session(e1_register(mut world, first, first_code, "small", "12345678")?)?
+        assert small.user.name == "small"
+        let second_conn = world.open()?
+        let second = e1_peer(second_conn)
+        let long_password = e1_repeat("x", 256)
+        let large = e1_session(e1_register(mut world, second, second_code, "large", long_password)?)?
+        assert large.user.name == "large"
+    }
+}
+
+test "two people racing for one name leave one account and one unused invite" {
+    provide { Memory } {
+        let world = World.new()?
+        let first_code = e1_code(4)
+        let second_code = e1_code(5)
+        e1_add_invite(world, first_code.clone(), wire.NONE)?
+        e1_add_invite(world, second_code.clone(), wire.NONE)?
+        let first_conn = world.open()?
+        let first = e1_peer(first_conn)
+        let second_conn = world.open()?
+        let second = e1_peer(second_conn)
+        let (n1, ticket1) = e1_register_start(mut world, first, first_code, "same", "password123")?
+        let (n2, ticket2) = e1_register_start(mut world, second, second_code.clone(), "SAME", "password123")?
+        assert ticket1 > 0 && ticket2 > 0
+        world.give(.Hashed { ticket: ticket1, hash: "hash-one" })?
+        let winner = e1_session(e1_answer(world, first, n1)?)?
+        assert winner.user.name == "same"
+        world.give(.Hashed { ticket: ticket2, hash: "hash-two" })?
+        match e1_answer(world, second, n2)? {
+            .Fault { code, .. } => assert code == .Conflict,
+            _ => assert false
+        }
+        let third_conn = world.open()?
+        let third = e1_peer(third_conn)
+        let session = e1_session(e1_register(mut world, third, second_code, "late", "password123")?)?
+        assert session.user.name == "late"
+    }
+}
+
+test "two people racing for one invite let only the first finish" {
+    provide { Memory } {
+        let world = World.new()?
+        let invite = e1_code(6)
+        e1_add_invite(world, invite.clone(), wire.NONE)?
+        let first_conn = world.open()?
+        let first = e1_peer(first_conn)
+        let second_conn = world.open()?
+        let second = e1_peer(second_conn)
+        let (n1, ticket1) = e1_register_start(mut world, first, invite.clone(), "first", "password123")?
+        let (n2, ticket2) = e1_register_start(mut world, second, invite.clone(), "second", "password123")?
+        assert ticket1 > 0 && ticket2 > 0
+        world.give(.Hashed { ticket: ticket1, hash: "hash-one" })?
+        let session = e1_session(e1_answer(world, first, n1)?)?
+        assert session.user.name == "first"
+        world.give(.Hashed { ticket: ticket2, hash: "hash-two" })?
+        match e1_answer(world, second, n2)? {
+            .Fault { code, .. } => assert code == .NotFound,
+            _ => assert false
+        }
+        assert !world.engine.names.contains("second")
+        let stored = store.Accounts.by_name("second") catch { e => fail broken(e) }
+        assert stored == .None
+    }
+}
+
+test "closing a connection while its password is hashed leaves the invite unused" {
+    provide { Memory } {
+        let world = World.new()?
+        let invite = e1_code(7)
+        e1_add_invite(world, invite.clone(), wire.NONE)?
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+        let (n, ticket) = e1_register_start(mut world, peer, invite.clone(), "alice", "password123")?
+        assert ticket > 0
+        world.give(.Closed { conn })?
+        world.give(.Hashed { ticket, hash: "hashed-password" })?
+        assert world.take(conn).is_empty()
+        assert !world.engine.names.contains("alice")
+        assert world.engine.waiting.is_empty()
+        let next_conn = world.open()?
+        let next = e1_peer(next_conn)
+        let session = e1_session(e1_register(mut world, next, invite, "alice", "password123")?)?
+        assert session.user.name == "alice"
+        assert !world.take(conn).any({ frame => frame is .Reply { .. } })
+        assert n > 0
+    }
+}
+
+test "a failed hash refuses the attempt without using the invite" {
+    provide { Memory } {
+        let world = World.new()?
+        let invite = e1_code(8)
+        e1_add_invite(world, invite.clone(), wire.NONE)?
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+        let (n, ticket) = e1_register_start(mut world, peer, invite.clone(), "alice", "password123")?
+        world.give(.Hashed { ticket, hash: "" })?
+        match e1_answer(world, peer, n)? {
+            .Fault { code, .. } => assert code == .Internal,
+            _ => assert false
+        }
+        assert !world.engine.names.contains("alice")
+        let session = e1_session(e1_register(mut world, peer, invite, "alice", "password123")?)?
+        assert session.user.name == "alice"
+    }
+}
+
+test "a connection closing during login check does not create a login" {
+    provide { Memory } {
+        let world = World.new()?
+        let invite = e1_code(9)
+        e1_add_invite(world, invite.clone(), wire.NONE)?
+        let first_conn = world.open()?
+        let first = e1_peer(first_conn)
+        let _ = e1_session(e1_register(mut world, first, invite, "alice", "password123")?)?
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+        let (n, ticket, stored) = e1_login_start(mut world, peer, "alice", "password123")?
+        assert ticket > 0 && stored == "hashed-password"
+        world.give(.Closed { conn })?
+        world.give(.Checked { ticket, matches: true })?
+        assert world.take(conn).is_empty()
+        assert world.engine.peers.get_view(conn) is .None
+        assert world.engine.waiting.is_empty()
+        assert n > 0
+    }
+}
+
+test "login gives an unknown name the same check and fault as a wrong password" {
+    provide { Memory } {
+        let world = World.new()?
+        let invite = e1_code(10)
+        e1_add_invite(world, invite.clone(), wire.NONE)?
+        let owner_conn = world.open()?
+        let owner = e1_peer(owner_conn)
+        let _ = e1_session(e1_register(mut world, owner, invite, "alice", "hashed-password")?)?
+
+        let unknown_conn = world.open()?
+        let unknown = e1_peer(unknown_conn)
+        let (unknown_frame, unknown_stored) = e1_login(mut world, unknown, "nobody", "password123", false)?
+        assert unknown_stored.starts_with(r"$argon2id$")
+        assert unknown_stored != "hashed-password"
+        let (unknown_frame2, unknown_stored2) = e1_login(mut world, unknown, "ghost", "password123", false)?
+        assert unknown_stored2 == unknown_stored
+        assert e1_fault_code(unknown_frame2)? == .Unauthenticated
+
+        let wrong_conn = world.open()?
+        let wrong = e1_peer(wrong_conn)
+        let (wrong_frame, known_stored) = e1_login(mut world, wrong, "alice", "wrong-password", false)?
+        assert known_stored == "hashed-password"
+
+        let first_code = e1_fault_code(unknown_frame)?
+        let second_code = e1_fault_code(wrong_frame)?
+        assert first_code == .Unauthenticated
+        assert second_code == first_code
+        let unknown_message = e1_fault_message(unknown_frame)?
+        let wrong_message = e1_fault_message(wrong_frame)?
+        assert unknown_message == wrong_message
+    }
+}
+
+test "login creates a device token and a disabled account is refused" {
+    provide { Memory } {
+        let world = World.new()?
+        let invite = e1_code(11)
+        e1_add_invite(world, invite.clone(), wire.NONE)?
+        let owner_conn = world.open()?
+        let owner = e1_peer(owner_conn)
+        let _ = e1_session(e1_register(mut world, owner, invite, "alice", "hashed-password")?)?
+
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+        let (frame, stored) = e1_login(mut world, peer, "alice", "password123", true)?
+        assert stored == "hashed-password"
+        let session = e1_session(frame)?
+        assert session.user.name == "alice"
+        assert session.token.len() > 0
+
+        let disabled_conn = world.open()?
+        let disabled_peer = e1_peer(disabled_conn)
+        let id = world.engine.new_id()
+        let account = store.Account {
+            user: wire.User { id, name: "bob", display: "bob" }
+            password: "bob-hash"
+            disabled: true
+        }
+        store.Accounts.add(account.clone()) catch { e => fail broken(e) }
+        world.engine.names.insert("bob", id)
+        world.engine.people.insert(id, account)
+        let (disabled_frame, disabled_stored) = e1_login(mut world, disabled_peer, "bob", "password123", true)?
+        assert disabled_stored == "bob-hash"
+        match disabled_frame {
+            .Fault { code, .. } => assert code == .Forbidden,
+            _ => assert false
+        }
+        assert world.engine.online.get_cloned(id) is .None
+    }
+}
+
+test "login attempts are limited per address and refill after ten seconds" {
+    provide { Memory } {
+        let world = World.new()?
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+        for index in 0..10 {
+            let (n, ticket, _) = e1_login_start(mut world, peer, "ghost", "password123")?
+            assert ticket > 0
+            world.give(.Checked { ticket, matches: false })?
+            match e1_answer(world, peer, n)? {
+                .Fault { code, .. } => assert code == .Unauthenticated,
+                _ => assert false
+            }
+        }
+        let (limited_n, limited_ticket, _) = e1_login_start(mut world, peer, "other", "password123")?
+        assert limited_ticket == 0
+        match e1_answer(world, peer, limited_n)? {
+            .Fault { code, retry_ms, .. } => {
+                assert code == .RateLimited
+                assert retry_ms > 0
+            }
+            _ => assert false
+        }
+        world.wait(9_999)?
+        let (early_n, early_ticket, _) = e1_login_start(mut world, peer, "early", "password123")?
+        assert early_ticket == 0
+        match e1_answer(world, peer, early_n)? {
+            .Fault { code, .. } => assert code == .RateLimited,
+            _ => assert false
+        }
+        world.wait(1)?
+        let (allowed_n, allowed_ticket, _) = e1_login_start(mut world, peer, "allowed", "password123")?
+        assert allowed_ticket > 0
+        assert allowed_n > 0
+    }
+}
+
+test "login attempts are limited per name across addresses" {
+    provide { Memory } {
+        let world = World.new()?
+        for index in 0..10 {
+            let conn = e1_open_from(mut world, e1_address(index))?
+            let peer = e1_peer(conn)
+            let (n, ticket, _) = e1_login_start(mut world, peer, "ghost", "password123")?
+            assert ticket > 0
+            world.give(.Checked { ticket, matches: false })?
+            match e1_answer(world, peer, n)? {
+                .Fault { code, .. } => assert code == .Unauthenticated,
+                _ => assert false
+            }
+        }
+        let conn = e1_open_from(mut world, e1_address(10))?
+        let peer = e1_peer(conn)
+        let (n, ticket, _) = e1_login_start(mut world, peer, "ghost", "password123")?
+        assert ticket == 0
+        match e1_answer(world, peer, n)? {
+            .Fault { code, .. } => assert code == .RateLimited,
+            _ => assert false
+        }
+    }
+}
+
+test "logout closes the connection and the token cannot be resumed again" {
+    provide { Memory } {
+        let world = World.new()?
+        let invite = e1_code(12)
+        e1_add_invite(world, invite.clone(), wire.NONE)?
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+        let session = e1_session(e1_register(mut world, peer, invite, "alice", "password123")?)?
+        let token = session.token.clone()
+        assert token.len() > 0
+        let logout = world.ask(peer, .Logout)?
+        match logout {
+            .Reply { answer, .. } => assert answer == .Done,
+            _ => assert false
+        }
+        assert world.closed.contains(conn)
+        assert world.engine.peers.get_view(conn) is .None
+        let remaining = store.Accounts.login(vault.token_hash(token.clone())) catch { e => fail broken(e) }
+        assert remaining == .None
+
+        let next_conn = world.open()?
+        let next = e1_peer(next_conn)
+        let refused = world.refusal(next, .Resume { token, cursor: 0 })?
+        assert refused == .Unauthenticated
+    }
+}
+
+test "set profile updates shared people and survives a reload" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let carol = world.person("carol")?
+        let _ = world.community([ann.clone(), ben.clone()])?
+        let _ = world.take(ann.conn)
+        let _ = world.take(ben.conn)
+        let _ = world.take(carol.conn)
+        let answer = world.answer(ann, .SetProfile { display: " Ann B " })?
+        assert answer == .Done
+        let ann_events = world.events(ann.conn)
+        assert ann_events.any({ event => event is .UserChanged { .. } })
+        let ben_events = world.events(ben.conn)
+        let saw = ben_events.any({ event =>
+            match event {
+                .UserChanged { user } => user.id == ann.user && user.display == "Ann B",
+                _ => false
+            }
+        })
+        assert saw
+        assert world.events(carol.conn).is_empty()
+        let stored = store.Accounts.by_name("ann") catch { e => fail broken(e) }
+        let .Some(account) = stored else { assert false; return }
+        assert account.user.display == "Ann B"
+
+        let too_long = e1_repeat("a", 65)
+        assert world.refusal(ann, .SetProfile { display: too_long })? == .BadRequest
+        assert world.refusal(ann, .SetProfile { display: "" })? == .BadRequest
+
+        let loaded = Engine.load(world.engine.settings.clone(), wire.NONE, world.clock_ms) catch { e => fail broken(e) }
+        let found = loaded.people.get_cloned(ann.user) ?? account
+        assert found.user.display == "Ann B"
+    }
+}
+
+test "an invite with a community joins the new account to it" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let community = world.community([ann.clone()])?
+        let code = e1_code(13)
+        e1_add_invite(world, code.clone(), community.id)?
+        let _ = world.take(ann.conn)
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+        let session = e1_session(e1_register(mut world, peer, code, "bob", "password123")?)?
+        assert session.user.name == "bob"
+        assert session.communities.any({ item => item.id == community.id })
+        let stored = world.engine.communities.get_cloned(community.id) ?? community
+        assert stored.members.any({ member => member.user == session.user.id })
+        let events = world.events(ann.conn)
+        let saw = events.any({ event =>
+            match event {
+                .MemberSet { member, .. } => member.user == session.user.id,
+                _ => false
+            }
+        })
+        assert saw
+        let loaded = Engine.load(world.engine.settings.clone(), wire.NONE, world.clock_ms) catch { e => fail broken(e) }
+        let loaded_community = loaded.communities.get_cloned(community.id) ?? community
+        assert loaded_community.members.any({ member => member.user == session.user.id })
+    }
+}
+
+test "ending a device closes its connections with four thousand one" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let conn = world.open()?
+        let device = world.engine.new_id()
+        let token_hash = "device-token"
+        let login = store.Login {
+            token_hash
+            user: ann.user
+            device
+            scopes: access.ALL
+            created_at_ms: world.clock_ms
+            seen_at_ms: world.clock_ms
+        }
+        store.Accounts.add_login(login) catch { e => fail broken(e) }
+        world.engine.sign_on(conn, login)
+        world.collect()?
+        world.engine.end_device(device)
+        let outputs = world.engine.take_outbox()
+        let saw = outputs.any({ output =>
+            match output {
+                .Close { conn: closed, code } => closed == conn && code == 4001,
+                _ => false
+            }
+        })
+        assert saw
+        assert world.engine.peers.get_view(conn) is .None
+    }
+}
+
+test "new password length accepts exactly eight to two hundred and fifty-six characters" {
+    verify.property(name: "password_length_window", seed: 105u64, trials: 200u64) { mut t =>
+        let length: u64 = t.uint_span(0, 300)
+        let password = e1_repeat("a", length)
+        let expected: bool = length >= 8 && length <= 256
+        valid_new_password(password) == expected
+    }
+}
