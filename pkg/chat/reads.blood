@@ -1,11 +1,12 @@
 namespace chat
 
 priv const MENTION_PAGE: u32 = 100
-priv const MENTION_PAGE_CAP: u64 = 100
+priv const MENTION_PAGE_CAP: u64 = 20
 
-priv struct ThreadRow {
-    priv mark: wire.ReadMark,
-    priv root: wire.Message,
+priv struct MarkChange {
+    pub user: wire.Id,
+    pub mark: wire.ReadMark,
+    pub announce: bool,
 }
 
 priv fn mark_default(channel: wire.Id, thread: wire.Id, latest: u64) -> wire.ReadMark {
@@ -54,50 +55,125 @@ priv fn count_mentions_after(channel: wire.Channel, thread: wire.Id, user: wire.
     count
 }
 
-priv fn plan_send_marks(engine: Engine, channel: wire.Channel, message: wire.Message) -> Vec<(wire.Id, wire.ReadMark, bool)>
+priv fn mark_mentions(channel: wire.Channel, thread: wire.Id, user: wire.Id, seq: u64, latest: u64) -> u32
+    needs { store.Messages }
+    fails { Problem } {
+    if seq >= latest { return 0 }
+    count_mentions_after(channel, thread, user, seq)?
+}
+
+priv fn join_users(first: Vec<wire.Id>, second: Vec<wire.Id>) -> Vec<wire.Id> {
+    let out: Vec<wire.Id> = []
+    for id in first {
+        if !out.contains(id) { out.push(id) }
+    }
+    for id in second {
+        if !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+priv fn plan_send_marks(engine: Engine, channel: wire.Channel, message: wire.Message, root: Option<wire.Message>) -> Vec<MarkChange>
     needs { store.Reads }
     fails { Problem } {
-    let updates: Vec<(wire.Id, wire.ReadMark, bool)> = []
+    let updates: Vec<MarkChange> = []
     let author = message.author
     let announce = message.thread.is_some()
     let old_loaded = mark_get(author, channel.id, message.thread)?
     let old_author = match old_loaded { .Some(mark) => mark, .None => mark_default(channel.id, message.thread, 0) }
     let author_seq = if old_author.seq < message.seq { message.seq } else { old_author.seq }
-    updates.push((author, wire.ReadMark {
-        channel: channel.id,
-        thread: message.thread,
-        seq: author_seq,
-        mentions: old_author.mentions,
-        following: true,
-        latest: message.seq,
-    }, announce))
-    for target in mention_targets(engine, channel, message.mentions, author) {
-        let loaded = mark_get(target, channel.id, message.thread)?
-        let old = match loaded { .Some(mark) => mark, .None => mark_default(channel.id, message.thread, 0) }
-        let mentions = if old.mentions < std.u32.MAX { old.mentions + 1 } else { old.mentions }
-        updates.push((target, wire.ReadMark {
+    updates.push(MarkChange {
+        user: author,
+        mark: wire.ReadMark {
             channel: channel.id,
             thread: message.thread,
-            seq: old.seq,
-            mentions,
+            seq: author_seq,
+            mentions: old_author.mentions,
             following: true,
             latest: message.seq,
-        }, announce))
+        },
+        announce,
+    })
+    if root is .Some(root_message) && root_message.author != author {
+        let root_author = mark_get(root_message.author, channel.id, message.thread)?
+        if root_author is .None {
+            updates.push(MarkChange {
+                user: root_message.author,
+                mark: mark_default(channel.id, message.thread, message.seq),
+                announce: true,
+            })
+        }
+    }
+    for target in mention_targets(engine, channel, message.mentions.view_of(), author) {
+        if updates.find_index({ change => change.user == target }) is .Some(index) {
+            let current = updates[index].mark
+            let mentions = if current.mentions < std.u32.MAX { current.mentions + 1 } else { current.mentions }
+            updates[index].mark = wire.ReadMark { mentions, following: true, latest: message.seq, ..current }
+        } else {
+            let loaded = mark_get(target, channel.id, message.thread)?
+            let old = match loaded { .Some(mark) => mark, .None => mark_default(channel.id, message.thread, 0) }
+            let mentions = if old.mentions < std.u32.MAX { old.mentions + 1 } else { old.mentions }
+            updates.push(MarkChange {
+                user: target,
+                mark: wire.ReadMark {
+                    channel: channel.id,
+                    thread: message.thread,
+                    seq: old.seq,
+                    mentions,
+                    following: true,
+                    latest: message.seq,
+                },
+                announce,
+            })
+        }
     }
     updates
 }
 
-priv fn plan_delete_marks(engine: Engine, channel: wire.Channel, message: wire.Message) -> Vec<(wire.Id, wire.ReadMark)>
-    needs { store.Reads }
+priv fn recount_marks(channel: wire.Channel, thread: wire.Id, targets: Vec<wire.Id>, joining: Vec<wire.Id>) -> Vec<MarkChange>
+    needs { store.Messages, store.Reads }
     fails { Problem } {
-    let updates: Vec<(wire.Id, wire.ReadMark)> = []
-    if message.mentions.is_empty() { return updates }
-    for target in mention_targets(engine, channel, message.mentions, message.author) {
-        let found = mark_get(target, channel.id, message.thread)?
-        let .Some(mark) = found else { continue () }
-        if mark.seq < message.seq && mark.mentions > 0 {
-            mark.mentions -= 1
-            updates.push((target, mark))
+    let updates: Vec<MarkChange> = []
+    if targets.is_empty() { return updates }
+    let latest = mark_latest(channel.id, thread)?
+    for target in targets {
+        let existing = mark_get(target, channel.id, thread)?
+        let is_joining = joining.contains(target)
+        match existing {
+            .Some(old) => {
+                let following = if thread.is_none() { true } else if old.following { true } else { is_joining }
+                let mentions = mark_mentions(channel, thread, target, old.seq, latest)?
+                if old.mentions != mentions || old.following != following {
+                    updates.push(MarkChange {
+                        user: target,
+                        mark: wire.ReadMark {
+                            channel: channel.id,
+                            thread,
+                            seq: old.seq,
+                            mentions,
+                            following,
+                            latest,
+                        },
+                        announce: true,
+                    })
+                }
+            },
+            .None => {
+                if !is_joining { continue () }
+                let mentions = mark_mentions(channel, thread, target, 0, latest)?
+                updates.push(MarkChange {
+                    user: target,
+                    mark: wire.ReadMark {
+                        channel: channel.id,
+                        thread,
+                        seq: 0,
+                        mentions,
+                        following: true,
+                        latest,
+                    },
+                    announce: true,
+                })
+            },
         }
     }
     updates
@@ -159,7 +235,7 @@ fn Engine.mark_read(mut engine: Engine, peer: Peer, channel: wire.Id, thread: wi
     let capped = if seq < latest { seq } else { latest }
     let old_seq = if existing is .Some(mark) { mark.seq } else { 0 }
     if capped <= old_seq { return .Done }
-    let mentions = count_mentions_after(found, thread_id, peer.user, capped)?
+    let mentions = if capped >= latest { 0 } else { count_mentions_after(found, thread_id, peer.user, capped)? }
     let mark = wire.ReadMark {
         channel: found.id,
         thread: thread_id,
@@ -202,13 +278,15 @@ fn Engine.follow(mut engine: Engine, peer: Peer, channel: wire.Id, thread: wire.
     .Done
 }
 
-priv fn thread_before(a: ThreadRow, b: ThreadRow) -> bool {
-    let a_unread = a.mark.latest > a.mark.seq || a.mark.mentions > 0
-    let b_unread = b.mark.latest > b.mark.seq || b.mark.mentions > 0
-    if a_unread != b_unread { return a_unread }
-    if a.mark.latest != b.mark.latest { return a.mark.latest > b.mark.latest }
-    if a.mark.channel.raw != b.mark.channel.raw { return a.mark.channel.raw < b.mark.channel.raw }
-    a.mark.thread.raw < b.mark.thread.raw
+priv fn thread_order(a: wire.ReadMark, b: wire.ReadMark) -> std.Ordering {
+    let a_unread = a.latest > a.seq || a.mentions > 0
+    let b_unread = b.latest > b.seq || b.mentions > 0
+    if a_unread != b_unread { return if a_unread { .Less } else { .Greater } }
+    if a.latest != b.latest { return if a.latest > b.latest { .Less } else { .Greater } }
+    if a.channel.raw != b.channel.raw { return if a.channel.raw < b.channel.raw { .Less } else { .Greater } }
+    if a.thread.raw < b.thread.raw { return .Less }
+    if a.thread.raw > b.thread.raw { return .Greater }
+    .Equal
 }
 
 fn Engine.threads(mut engine: Engine, peer: Peer, limit: u32) -> wire.Answer
@@ -217,29 +295,20 @@ fn Engine.threads(mut engine: Engine, peer: Peer, limit: u32) -> wire.Answer
     if limit == 0 { return .ThreadList { roots: [], reads: [] } }
     let capped: u64 = if limit > wire.MAX_PAGE { wire.MAX_PAGE.to_u64() } else { limit.to_u64() }
     let marks = Engine.marks_for(engine, peer.user)?
-    let ordered: Vec<ThreadRow> = []
+    let followed: Vec<wire.ReadMark> = []
     for mark in marks {
-        if mark.thread.is_none() { continue () }
-        let root = store.Messages.get(mark.channel, mark.thread) catch { e => fail broken(e) }
-        let .Some(found) = root else { continue () }
-        let entry = ThreadRow { mark, root: found }
-        let at = ordered.len()
-        ordered.push(entry)
-        let j = at
-        while j > 0 && thread_before(ordered[j], ordered[j - 1]) {
-            let current = ordered[j].clone()
-            let previous = ordered[j - 1].clone()
-            ordered[j] = previous
-            ordered[j - 1] = current
-            j -= 1
-        }
+        if mark.thread.is_some() { followed.push(mark.clone()) }
     }
-    let take = if ordered.len() < capped { ordered.len() } else { capped }
+    followed.sort_by { a, b => thread_order(a, b) }
+    let take = if followed.len() < capped { followed.len() } else { capped }
     let roots: Vec<wire.Message> = Vec.with_capacity(take)
     let reads: Vec<wire.ReadMark> = Vec.with_capacity(take)
-    for i in 0..take {
-        roots.push(ordered[i].root.clone())
-        reads.push(ordered[i].mark.clone())
+    for mark in followed.view_of()[0..take] {
+        let root = store.Messages.get(mark.channel, mark.thread) catch { e => fail broken(e) }
+        if root is .Some(found) {
+            roots.push(found)
+            reads.push(mark.clone())
+        }
     }
     .ThreadList { roots, reads }
 }

@@ -419,6 +419,103 @@ test "a history page never exceeds the protocol maximum" {
     }
 }
 
+test "the root author follows the thread unread from the first reply" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let cara = world.person("cara")?
+        let community = world.community([ann.clone(), ben.clone(), cara.clone()])?
+        let channel = community.channels[0].id
+        let root = msg_send(mut world, ann, channel, wire.NONE, "root", "rf1")?
+        let _ = world.take(ann.conn)
+        let reply = msg_send(mut world, ben, channel, root.id, "reply", "rf2")?
+        let expected = wire.ReadMark { channel, thread: root.id, seq: 0, mentions: 0, following: true, latest: reply.seq }
+        assert world.events(ann.conn).contains(.ReadMoved { mark: expected.clone() })
+        let marks = world.engine.marks_for(ann.user)?
+        assert msg_mark_of(marks, channel, root.id) == .Some(expected.clone())
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let saved = loaded.marks_for(ann.user)?
+        assert msg_mark_of(saved, channel, root.id) == .Some(expected)
+    }
+}
+
+test "a timed-out author cannot edit but can delete their own message" {
+    provide { Memory } {
+        let world = World.new()?
+        let ben = world.person("ben")?
+        let ann = world.person("ann")?
+        let community = world.community([ben.clone(), ann.clone()])?
+        let channel = community.channels[0].id
+        let message = msg_send(mut world, ann, channel, wire.NONE, "before", "te1")?
+        assert world.answer(ben, .Timeout { community: community.id, user: ann.user, until_ms: world.clock_ms + 60_000 }) ? == .Done
+        assert world.refusal(ann, .Edit { channel, message: message.id, body: "after" })? == .Forbidden
+        assert world.answer(ann, .Delete { channel, message: message.id }) ? == .Done
+    }
+}
+
+test "edits and deletes recount unread mentions for the people concerned" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let first = msg_send(mut world, ann, channel, wire.NONE, "plain", "mc1")?
+        let token: str = "hello <@"
+        std.text.push_u64(mut token, ben.user.raw)
+        token.push(">")
+        let second = world.answer(ann, .Send { channel, body: token.clone(), nonce: "mc2", mentions: [ben.user] })?
+        let .Sent { message: second_message } = second else { fail Problem.Broken { reason: "send failed" } }
+        let initial = world.engine.marks_for(ben.user)?
+        let .Some(before) = msg_mark_of(initial, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert before.mentions == 1
+        let _ = world.take(ben.conn)
+        assert world.answer(ann, .Edit { channel, message: first.id, body: token.clone(), mentions: [ben.user] }) ? == .Done
+        let after_add = world.engine.marks_for(ben.user)?
+        let .Some(added) = msg_mark_of(after_add, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert added.mentions == 2
+        assert world.events(ben.conn).contains(.ReadMoved { mark: added.clone() })
+        assert world.answer(ann, .Delete { channel, message: first.id }) ? == .Done
+        let after_delete = world.engine.marks_for(ben.user)?
+        let .Some(deleted_one) = msg_mark_of(after_delete, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert deleted_one.mentions == 1
+        assert world.answer(ann, .Edit { channel, message: second_message.id, body: "plain again", mentions: [] }) ? == .Done
+        let after_remove = world.engine.marks_for(ben.user)?
+        let .Some(removed) = msg_mark_of(after_remove, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert removed.mentions == 0
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let saved = loaded.marks_for(ben.user)?
+        let .Some(final_mark) = msg_mark_of(saved, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert final_mark.mentions == 0
+    }
+}
+
+test "nonces are forgotten after a day by tick at most once an hour" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let first = msg_send(mut world, ann, channel, wire.NONE, "one", "old-nonce")?
+        world.wait(24 * 60 * 60 * 1000 - 600_000)?
+        let repeat = world.answer(ann, .Send { channel, body: "retry", nonce: "old-nonce" })?
+        let .Sent { message: kept } = repeat else { fail Problem.Broken { reason: "repeat failed" } }
+        assert kept.id == first.id
+        world.wait(900_000)?
+        let repeat = world.answer(ann, .Send { channel, body: "retry", nonce: "old-nonce" })?
+        let .Sent { message: late_kept } = repeat else { fail Problem.Broken { reason: "repeat failed" } }
+        assert late_kept.id == first.id
+        world.wait(3_000_000)?
+        let fresh = world.answer(ann, .Send { channel, body: "fresh", nonce: "old-nonce" })?
+        let .Sent { message: fresh_message } = fresh else { fail Problem.Broken { reason: "send failed" } }
+        assert fresh_message.id != first.id && fresh_message.seq == 2u64
+        let (page, _) = msg_history(mut world, ben, channel, wire.NONE, 10)?
+        assert page.len() == 2u64
+    }
+}
+
 priv struct MirrorMessage {
     priv id: wire.Id,
     priv thread: wire.Id,
@@ -707,6 +804,17 @@ priv fn mirror_run(mut tape: std.Tape) -> bool
                     following: true,
                     latest: mirror.next_seq,
                 })
+                let root_author = mirror.messages[index].author
+                if root_author != actor.user && mirror.marks.get_view(mirror_key(root_author, thread)) is .None {
+                    mirror_save_mark(mut mirror, root_author, wire.ReadMark {
+                        channel,
+                        thread,
+                        seq: 0,
+                        mentions: 0,
+                        following: true,
+                        latest: mirror.next_seq,
+                    })
+                }
             } else {
                 let old_mark = mirror_mark(mirror, actor.user, channel, wire.NONE)
                 let seq = if old_mark.seq < mirror.next_seq { mirror.next_seq } else { old_mark.seq }
@@ -827,4 +935,5 @@ test "random sends, replies, edits, deletes, reactions and reads match a simple 
         held
     }
 }
+
 
