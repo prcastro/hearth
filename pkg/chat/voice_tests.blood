@@ -1,0 +1,390 @@
+namespace chat
+
+priv struct Room {
+    community: wire.Community
+    voice: wire.Channel
+    text: wire.Channel
+}
+
+priv fn make_room(mut world: World, people: Vec<Peer>, allow: u64) -> Room needs { store.Spaces } fails { Problem } {
+    let .Some(first) = people.get_view(0) else { fail .Broken { reason: "room needs a person" } }
+    let owner = first.user
+    let id = world.engine.new_id()
+    let everyone = wire.Role { id, community: id, name: "everyone", rank: 0, allow: wire.Id { raw: allow } }
+    let text = wire.Channel { id: world.engine.new_id(), community: id, kind: .Text, name: "general" }
+    let voice = wire.Channel { id: world.engine.new_id(), community: id, kind: .Voice, name: "voice" }
+    let community = wire.Community { id, name: "Test", owner, roles: [everyone.clone()], channels: [text.clone(), voice.clone()] }
+    try {
+        store.Spaces.put_community(community)?
+        store.Spaces.put_role(everyone)?
+        store.Spaces.put_channel(text)?
+        store.Spaces.put_channel(voice)?
+        for person in people {
+            let member = wire.Member { community: id, user: person.user }
+            store.Spaces.put_member(member)?
+            community.members.push(member)
+        }
+    } catch { e => fail broken(e) }
+    world.engine.index_community(community)
+    Room { community, voice, text }
+}
+
+priv fn with_allow(community: wire.Community, allow: u64) -> wire.Community {
+    let changed = community.clone()
+    let id = changed.id
+    for role in mut changed.roles {
+        if role.id == id { role.allow = wire.Id { raw: allow } }
+    }
+    changed
+}
+
+priv fn timeout_member(community: wire.Community, user: wire.Id, until_ms: u64) -> wire.Community {
+    let changed = community.clone()
+    for member in mut changed.members {
+        if member.user == user { member.timeout_until_ms = until_ms }
+    }
+    changed
+}
+
+priv fn with_deny(community: wire.Community, channel_id: wire.Id, user: wire.Id, bits: u64) -> wire.Community {
+    let changed = community.clone()
+    for channel in mut changed.channels {
+        if channel.id == channel_id {
+            channel.overwrites.push(wire.Overwrite { kind: .Member, subject: user, allow: wire.NONE, deny: wire.Id { raw: bits } })
+        }
+    }
+    changed
+}
+
+priv fn without_channel(community: wire.Community, channel_id: wire.Id) -> wire.Community {
+    let changed = community.clone()
+    let kept: Vec<wire.Channel> = []
+    for channel in changed.channels {
+        if channel.id != channel_id { kept.push(channel.clone()) }
+    }
+    changed.channels = kept
+    changed
+}
+
+priv fn take_work(mut world: World) -> Vec<Output> {
+    std.mem.take(mut world.work)
+}
+
+priv fn clear_inboxes(mut world: World, people: Vec<Peer>) {
+    for person in people { let _ = world.take(person.conn) }
+}
+
+priv fn reshape_room(mut world: World, changed: wire.Community) fails { Problem } {
+    world.engine.reshape(changed)
+    world.collect()?
+}
+
+priv fn grant_of(answer: wire.Answer) -> wire.MediaGrant fails { Problem } {
+    let .Media { grant } = answer else { fail .Broken { reason: "expected a media grant" } }
+    grant.clone()
+}
+
+test "joining a voice channel opens media and tells viewers but never shows the key" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let dave = world.person("dave")?
+        let room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let grant = grant_of(world.answer(ann, .JoinVoice { channel: room.voice.id })?)?
+        assert grant.channel == room.voice.id
+        assert grant.host == ""
+        assert grant.port == 0
+        assert grant.source > 0
+        assert grant.key.len() == 64 && std.enc.is_lower_hex(grant.key)
+        assert take_work(mut world) == [.OpenMedia { source: grant.source, channel: room.voice.id, key: grant.key.clone() }]
+        let member = wire.VoiceMember { channel: room.voice.id, user: ann.user, source: grant.source, muted: false, deafened: false }
+        let ann_events = world.events(ann.conn)
+        assert ann_events == [.VoiceSet { member: member.clone() }]
+        let ben_events = world.events(ben.conn)
+        assert ben_events == [.VoiceSet { member }]
+        assert world.events(dave.conn).is_empty()
+        let .Some(viewed) = ben_events.get_cloned(0) else { fail Problem.Broken { reason: "missing event" } }
+        assert !wire.encode_frame(.Event { at: 0, event: viewed.clone() }).contains(grant.key)
+        let reloaded = Engine.load(world.engine.settings, wire.NONE, world.clock_ms) catch { e => fail broken(e) }
+        assert reloaded.speakers.is_empty()
+    }
+}
+
+test "a member without speak joins muted and cannot unmute" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE & ~access.SPEAK)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone()])
+        let grant = grant_of(world.answer(ben, .JoinVoice { channel: room.voice.id })?)?
+        assert take_work(mut world) == [.OpenMedia { source: grant.source, channel: room.voice.id, key: grant.key.clone() }]
+        let member = wire.VoiceMember { channel: room.voice.id, user: ben.user, source: grant.source, muted: true, deafened: false }
+        assert world.events(ann.conn) == [.VoiceSet { member: member.clone() }]
+        let _ = world.events(ben.conn)
+        let _ = world.answer(ben, .SetVoice { muted: false, deafened: true })?
+        assert take_work(mut world) == [.MuteMedia { source: grant.source, muted: true }]
+        let changed = wire.VoiceMember { channel: room.voice.id, user: ben.user, source: grant.source, muted: true, deafened: true }
+        assert world.events(ann.conn) == [.VoiceSet { member: changed.clone() }]
+        assert world.events(ben.conn) == [.VoiceSet { member: changed }]
+        let _ = world.answer(ben, .SetVoice { muted: false, deafened: true })?
+        assert take_work(mut world) == [.MuteMedia { source: grant.source, muted: true }]
+        assert world.events(ann.conn).is_empty()
+        assert world.engine.speakers.len() == 1
+        assert world.engine.speakers.get_view(grant.source) is .Some(speaker) && speaker.member.muted
+    }
+}
+
+test "losing speak during a call mutes the member and keeps the call" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone()])
+        let grant = grant_of(world.answer(ben, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone()])
+        let _ = take_work(mut world)
+        reshape_room(mut world, with_allow(room.community, access.DEFAULT_EVERYONE & ~access.SPEAK))?
+        assert take_work(mut world) == [.MuteMedia { source: grant.source, muted: true }]
+        let member = wire.VoiceMember { channel: room.voice.id, user: ben.user, source: grant.source, muted: true, deafened: false }
+        assert world.events(ann.conn) == [.VoiceSet { member: member.clone() }]
+        assert world.events(ben.conn) == [.VoiceSet { member }]
+        assert world.engine.speakers.len() == 1
+    }
+}
+
+test "a new join leaves the old call for the connection and the user" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone()])
+        let first = grant_of(world.answer(ann, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone()])
+        let _ = take_work(mut world)
+        let second = grant_of(world.answer(ann, .JoinVoice { channel: room.voice.id })?)?
+        assert second.source != first.source
+        assert second.key != first.key
+        assert take_work(mut world) == [
+            .CloseMedia { source: first.source },
+            .OpenMedia { source: second.source, channel: room.voice.id, key: second.key.clone() },
+        ]
+        let member = wire.VoiceMember { channel: room.voice.id, user: ann.user, source: second.source, muted: false, deafened: false }
+        assert world.events(ann.conn) == [
+            .VoiceGone { channel: room.voice.id, user: ann.user },
+            .VoiceSet { member: member.clone() },
+        ]
+        assert world.events(ben.conn) == [
+            .VoiceGone { channel: room.voice.id, user: ann.user },
+            .VoiceSet { member },
+        ]
+        let other = world.device_of(ann.user)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), other.clone()])
+        let _ = take_work(mut world)
+        let third = grant_of(world.answer(other, .JoinVoice { channel: room.voice.id })?)?
+        assert third.source != second.source
+        assert third.key != second.key
+        assert take_work(mut world) == [
+            .CloseMedia { source: second.source },
+            .OpenMedia { source: third.source, channel: room.voice.id, key: third.key.clone() },
+        ]
+        let _ = world.answer(ann, .LeaveVoice)?
+        assert take_work(mut world).is_empty()
+        let _ = world.answer(other, .LeaveVoice)?
+        assert take_work(mut world) == [.CloseMedia { source: third.source }]
+        assert world.engine.speakers.is_empty()
+    }
+}
+
+test "set voice emits mute media and tells viewers when values change" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let dave = world.person("dave")?
+        let room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let grant = grant_of(world.answer(ann, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let _ = take_work(mut world)
+        let _ = world.answer(ann, .SetVoice { muted: true, deafened: true })?
+        assert take_work(mut world) == [.MuteMedia { source: grant.source, muted: true }]
+        let member = wire.VoiceMember { channel: room.voice.id, user: ann.user, source: grant.source, muted: true, deafened: true }
+        assert world.events(ann.conn) == [.VoiceSet { member: member.clone() }]
+        assert world.events(ben.conn) == [.VoiceSet { member: member.clone() }]
+        assert world.events(dave.conn).is_empty()
+        let _ = world.answer(ann, .SetVoice { muted: false, deafened: true })?
+        assert take_work(mut world) == [.MuteMedia { source: grant.source, muted: false }]
+        let unmatched = wire.VoiceMember { muted: false, ..member.clone() }
+        assert world.events(ann.conn) == [.VoiceSet { member: unmatched.clone() }]
+        assert world.events(ben.conn) == [.VoiceSet { member: unmatched }]
+        let _ = world.answer(ann, .SetVoice { muted: false, deafened: true })?
+        assert take_work(mut world) == [.MuteMedia { source: grant.source, muted: false }]
+        assert world.events(ann.conn).is_empty()
+        assert world.events(ben.conn).is_empty()
+    }
+}
+
+test "joining refuses hidden channels, other kinds and missing join permission" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let dave = world.person("dave")?
+        let room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE & ~access.JOIN_VOICE)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        assert world.refusal(dave, .JoinVoice { channel: room.voice.id })? == .NotFound
+        assert world.refusal(ben, .JoinVoice { channel: room.voice.id })? == .Forbidden
+        assert world.refusal(ann, .JoinVoice { channel: room.text.id })? == .NotFound
+        assert world.refusal(ann, .JoinVoice { channel: wire.Id { raw: 999_999 } })? == .NotFound
+        assert take_work(mut world).is_empty()
+        assert world.engine.speakers.is_empty()
+    }
+}
+
+test "set voice without a call is refused and leave without a call is harmless" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let _room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone()])
+        assert world.refusal(ann, .SetVoice { muted: true, deafened: false })? == .BadRequest
+        let _ = world.answer(ann, .LeaveVoice)?
+        assert take_work(mut world).is_empty()
+        assert world.engine.speakers.is_empty()
+    }
+}
+
+test "a voice channel holds at most twenty-five people" {
+    provide { Memory } {
+        let world = World.new()?
+        let people: Vec<Peer> = []
+        for i in 0..26 {
+            let name = "p"
+            std.text.push_u64(mut name, i)
+            people.push(world.person(name)?)
+        }
+        let room = make_room(mut world, people, access.DEFAULT_EVERYONE)?
+        let joined: Set<u32> = Set.new()
+        for i in 0..25 {
+            let .Some(person) = people.get_view(i) else { fail Problem.Broken { reason: "missing person" } }
+            let grant = grant_of(world.answer(person, .JoinVoice { channel: room.voice.id })?)?
+            let _ = joined.insert(grant.source)
+            let _ = take_work(mut world)
+        }
+        assert joined.len() == 25
+        let .Some(last) = people.get_view(25) else { fail Problem.Broken { reason: "missing person" } }
+        assert world.refusal(last, .JoinVoice { channel: room.voice.id })? == .Conflict
+        assert take_work(mut world).is_empty()
+        let .Some(first) = people.get_view(0) else { fail Problem.Broken { reason: "missing person" } }
+        let _ = world.answer(first, .LeaveVoice)?
+        let _ = take_work(mut world)
+        let _ = grant_of(world.answer(last, .JoinVoice { channel: room.voice.id })?)?
+        assert world.engine.speakers.len() == 25
+    }
+}
+
+test "losing the right to join ends the call and tells viewers" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let dave = world.person("dave")?
+        let room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let ann_grant = grant_of(world.answer(ann, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let ben_grant = grant_of(world.answer(ben, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let _ = take_work(mut world)
+        reshape_room(mut world, timeout_member(room.community, ben.user, world.clock_ms + 60_000))?
+        assert take_work(mut world) == [.CloseMedia { source: ben_grant.source }]
+        assert world.events(ann.conn) == [.VoiceGone { channel: room.voice.id, user: ben.user }]
+        assert world.events(ben.conn) == [.VoiceGone { channel: room.voice.id, user: ben.user }]
+        assert world.events(dave.conn).is_empty()
+        assert world.engine.speakers.len() == 1
+        assert world.engine.speakers.get_view(ann_grant.source) is .Some(_)
+        let _ = world.events(ann.conn)
+        let _ = world.answer(ben, .LeaveVoice)?
+        assert take_work(mut world).is_empty()
+    }
+}
+
+test "losing the right to see a channel ends the call and hides it" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let dave = world.person("dave")?
+        let room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let _ = grant_of(world.answer(ann, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let ben_grant = grant_of(world.answer(ben, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let _ = take_work(mut world)
+        reshape_room(mut world, with_deny(room.community, room.voice.id, ben.user, access.VIEW))?
+        assert take_work(mut world) == [.CloseMedia { source: ben_grant.source }]
+        assert world.events(ben.conn) == [.ChannelRemoved { community: room.community.id, channel: room.voice.id }]
+        assert world.events(ann.conn) == [.VoiceGone { channel: room.voice.id, user: ben.user }]
+        assert world.events(dave.conn).is_empty()
+        assert world.engine.speakers.len() == 1
+        assert world.refusal(ben, .JoinVoice { channel: room.voice.id })? == .NotFound
+    }
+}
+
+test "deleting a voice channel ends its calls" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone()])
+        let ann_grant = grant_of(world.answer(ann, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone()])
+        let ben_grant = grant_of(world.answer(ben, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone()])
+        let _ = take_work(mut world)
+        reshape_room(mut world, without_channel(room.community, room.voice.id))?
+        let work = take_work(mut world)
+        assert work.contains(.CloseMedia { source: ann_grant.source })
+        assert work.contains(.CloseMedia { source: ben_grant.source })
+        assert world.engine.speakers.is_empty()
+        assert world.events(ann.conn) == [.ChannelRemoved { community: room.community.id, channel: room.voice.id }]
+        assert world.events(ben.conn) == [.ChannelRemoved { community: room.community.id, channel: room.voice.id }]
+    }
+}
+
+test "leaving and closing emit close media and voice gone to viewers only" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let dave = world.person("dave")?
+        let room = make_room(mut world, [ann.clone(), ben.clone()], access.DEFAULT_EVERYONE)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let ann_grant = grant_of(world.answer(ann, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let ben_grant = grant_of(world.answer(ben, .JoinVoice { channel: room.voice.id })?)?
+        clear_inboxes(mut world, [ann.clone(), ben.clone(), dave.clone()])
+        let _ = take_work(mut world)
+        let _ = world.answer(ann, .LeaveVoice)?
+        assert take_work(mut world) == [.CloseMedia { source: ann_grant.source }]
+        assert world.events(ben.conn) == [.VoiceGone { channel: room.voice.id, user: ann.user }]
+        assert world.events(ann.conn) == [.VoiceGone { channel: room.voice.id, user: ann.user }]
+        assert world.events(dave.conn).is_empty()
+        world.give(.Closed { conn: ben.conn })?
+        assert take_work(mut world) == [.CloseMedia { source: ben_grant.source }]
+        assert world.events(ann.conn) == [
+            .VoiceGone { channel: room.voice.id, user: ben.user },
+            .PresenceChanged { user: ben.user, presence: .Offline },
+        ]
+        assert world.events(ben.conn).is_empty()
+        assert world.engine.speakers.is_empty()
+    }
+}
