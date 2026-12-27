@@ -1,31 +1,353 @@
 namespace chat
 
-fn Engine.send(mut _engine: Engine, _peer: Peer, _op: wire.Op) -> wire.Answer
-    needs { Ports }
+priv const MAX_REACTIONS: u64 = 20
+priv const MAX_EMOJI_BYTES: u64 = 256
+priv const MAX_NONCE_BYTES: u64 = 128
+
+priv fn require_thread_root(channel: wire.Id, thread: wire.Id) -> wire.Message
+    needs { store.Messages }
     fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+    let found = store.Messages.get(channel, thread) catch { e => fail broken(e) }
+    let .Some(root) = found else { fail refuse(.NotFound, "no such message") }
+    if root.thread.is_some() { fail refuse(.BadRequest, "a thread starts at a top-level message") }
+    root
 }
 
-fn Engine.edit(mut _engine: Engine, _peer: Peer, _op: wire.Op) -> wire.Answer
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn channel_shows(engine: Engine, channel: wire.Channel, user: wire.Id) -> bool {
+    if channel.community.is_none() { return channel.members.contains(user) }
+    let .Some(community) = engine.communities.get_view(channel.community) else { return false }
+    access.effective(community, .Some(channel.clone()), user, engine.now_ms) & access.VIEW != 0
 }
 
-fn Engine.delete(mut _engine: Engine, _peer: Peer, _channel: wire.Id, _message: wire.Id) -> wire.Answer
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn mention_targets(engine: Engine, channel: wire.Channel, mentions: [wire.Id], author: wire.Id) -> Vec<wire.Id> {
+    let targets: Vec<wire.Id> = []
+    let seen: Set<wire.Id> = Set.new()
+    for id in mentions {
+        if channel.community.is_some() && id == channel.community {
+            let .Some(community) = engine.communities.get_view(channel.community) else { continue () }
+            for member in community.members {
+                if member.user != author && seen.insert(member.user) && channel_shows(engine, channel, member.user) {
+                    targets.push(member.user)
+                }
+            }
+        } else if id != author && seen.insert(id) && channel_shows(engine, channel, id) {
+            targets.push(id)
+        }
+    }
+    targets
 }
 
-fn Engine.react(mut _engine: Engine, _peer: Peer, _channel: wire.Id, _message: wire.Id, _emoji: str, _on: bool) -> wire.Answer
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn check_content(channel: wire.Channel, body: str, sealed: str, epoch: u64) fails { Problem } {
+    if channel.privacy == .Sealed {
+        if !body.is_empty() { fail refuse(.BadRequest, "sealed channels carry ciphertext only") }
+        if sealed.is_empty() { fail refuse(.BadRequest, "sealed channels need ciphertext") }
+        if sealed.len() > wire.MAX_FRAME { fail refuse(.TooLarge, "ciphertext is too large") }
+        if epoch != channel.epoch { fail refuse(.StaleEpoch, "the channel epoch changed") }
+        return
+    }
+    if !sealed.is_empty() { fail refuse(.BadRequest, "open channels carry text only") }
+    match text.check_body(body) {
+        .Ok(()) => ()
+        .Err(.TooLarge) => fail refuse(.TooLarge, "text is too large")
+        .Err(.Nul) => fail refuse(.BadRequest, "text has a nul byte")
+        .Err(.Blank) => fail refuse(.BadRequest, "text is empty")
+    }
 }
 
-fn Engine.history(mut _engine: Engine, _peer: Peer, _query: store.PageQuery) -> wire.Answer
+priv fn message_mentions(engine: Engine, peer: Peer, channel: wire.Channel, body: str, claimed: Vec<wire.Id>) -> Vec<wire.Id> {
+    let kept: Vec<wire.Id> = []
+    if channel.privacy == .Sealed {
+        for id in claimed {
+            if kept.len() >= text.MAX_MENTIONS { break }
+            if !kept.contains(id) && channel_shows(engine, channel, id) { kept.push(id) }
+        }
+        return kept
+    }
+    let community = if channel.community.is_some() { channel.community } else { wire.NONE }
+    let found = text.mentions(body, claimed, community)
+    for id in found {
+        if community.is_some() && id == community {
+            let bits = engine.powers(peer, channel.community, .Some(channel.clone()))
+            if bits & access.MENTION_ALL != 0 { kept.push(id) }
+        } else if channel_shows(engine, channel, id) {
+            kept.push(id)
+        }
+    }
+    kept
+}
+
+priv fn apply_channel_seq(mut engine: Engine, moved: wire.Channel) {
+    if moved.community.is_none() {
+        let directs = engine.directs.values_view_mut()
+        for i in 0..directs.len() {
+            if directs[i].id == moved.id { directs[i].last_seq = moved.last_seq }
+        }
+        return
+    }
+    let communities = engine.communities.values_view_mut()
+    for i in 0..communities.len() {
+        if communities[i].id == moved.community {
+            let channels = communities[i].channels.view_of_mut()
+            for j in 0..channels.len() {
+                if channels[j].id == moved.id { channels[j].last_seq = moved.last_seq }
+            }
+        }
+    }
+}
+
+priv fn add_reaction_user(users: Vec<wire.Id>, user: wire.Id) -> Vec<wire.Id> {
+    let out: Vec<wire.Id> = Vec.with_capacity(users.len() + 1)
+    let placed = false
+    for existing in users {
+        if !placed && user.raw < existing.raw {
+            out.push(user)
+            placed = true
+        }
+        out.push(existing)
+    }
+    if !placed { out.push(user) }
+    out
+}
+
+priv fn without_reaction_user(users: Vec<wire.Id>, user: wire.Id) -> Vec<wire.Id> {
+    let out: Vec<wire.Id> = []
+    for existing in users {
+        if existing != user { out.push(existing) }
+    }
+    out
+}
+
+fn Engine.send(mut engine: Engine, peer: Peer, op: wire.Op) -> wire.Answer
     needs { Ports }
     fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+    let .Send { channel, thread, nonce, body, sealed, epoch, mentions, quote } = op else {
+        fail refuse(.BadRequest, "not a send")
+    }
+    let found = engine.visible_channel(peer, channel)?
+    if nonce.len() > MAX_NONCE_BYTES { fail refuse(.TooLarge, "nonce is too large") }
+    if nonce.len() > 0 {
+        let sent = store.Messages.sent_with(peer.user, nonce) catch { e => fail broken(e) }
+        if sent is .Some(message_id) {
+            let existing = store.Messages.get(found.id, message_id) catch { e => fail broken(e) }
+            if existing is .Some(original) { return .Sent { message: original } }
+            fail refuse(.Conflict, "nonce was already used")
+        }
+    }
+    let bits = engine.powers(peer, found.community, .Some(found.clone()))
+    let needed = if thread.is_none() { access.SEND } else { access.REPLY_IN_THREADS }
+    if bits & needed == 0 { fail refuse(.Forbidden, "cannot send here") }
+    check_content(found, body, sealed, epoch)?
+    if thread.is_some() { let _ = require_thread_root(found.id, thread)? }
+    if quote.is_some() {
+        let quoted = store.Messages.get(found.id, quote) catch { e => fail broken(e) }
+        if quoted.is_none() { fail refuse(.NotFound, "no such message") }
+    }
+    let kept = message_mentions(engine, peer, found, body, mentions)
+    if found.last_seq == std.u64.MAX { fail .Broken { reason: "sequence exhausted" } }
+    let seq = found.last_seq + 1
+    let id = engine.new_id()
+    let message = wire.Message {
+        id,
+        channel: found.id,
+        thread,
+        seq,
+        author: peer.user,
+        sent_at_ms: engine.now_ms,
+        body: body.clone(),
+        sealed: sealed.clone(),
+        device: peer.device,
+        mentions: kept,
+        quote,
+        info: .None,
+    }
+    let updates = plan_send_marks(engine, found, message)?
+    let moved = found.clone()
+    moved.last_seq = seq
+    let info = store.Messages.add(message) catch { e => fail broken(e) }
+    if nonce.len() > 0 {
+        store.Messages.remember_nonce(peer.user, nonce, id, engine.now_ms) catch { e => fail broken(e) }
+    }
+    store.Spaces.put_channel(moved) catch { e => fail broken(e) }
+    for i in 0..updates.len() { mark_put(updates[i].0, updates[i].1)? }
+    apply_channel_seq(mut engine, moved)
+    engine.publish(.Channel(found.id), .MessageSent { message: message.clone(), nonce: nonce.clone() })?
+    if thread.is_some() {
+        let .Some(thread_info) = info else { fail .Broken { reason: "reply has no thread info" } }
+        engine.publish(.Channel(found.id), .ThreadChanged { channel: found.id, root: thread, info: thread_info })?
+    }
+    for i in 0..updates.len() {
+        if updates[i].2 {
+            engine.publish(.User(updates[i].0), .ReadMoved { mark: updates[i].1.clone() })?
+        }
+    }
+    .Sent { message }
+}
+
+fn Engine.edit(mut engine: Engine, peer: Peer, op: wire.Op) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    let .Edit { channel, message, body, sealed, epoch, mentions } = op else {
+        fail refuse(.BadRequest, "not an edit")
+    }
+    let found = engine.visible_channel(peer, channel)?
+    let existing = store.Messages.get(found.id, message) catch { e => fail broken(e) }
+    let .Some(original) = existing else { fail refuse(.NotFound, "no such message") }
+    if original.deleted { fail refuse(.BadRequest, "message is deleted") }
+    if original.author != peer.user { fail refuse(.Forbidden, "only the author edits") }
+    check_content(found, body, sealed, epoch)?
+    let kept = message_mentions(engine, peer, found, body, mentions)
+    let changed = original.clone()
+    changed.body = body.clone()
+    changed.sealed = sealed.clone()
+    changed.mentions = kept
+    changed.edited_at_ms = engine.now_ms
+    store.Messages.change(changed) catch { e => fail broken(e) }
+    engine.publish(.Channel(found.id), .MessageChanged { message: changed })?
+    .Done
+}
+
+fn Engine.delete(mut engine: Engine, peer: Peer, channel: wire.Id, message: wire.Id) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    let found = engine.visible_channel(peer, channel)?
+    let existing = store.Messages.get(found.id, message) catch { e => fail broken(e) }
+    let .Some(original) = existing else { fail refuse(.NotFound, "no such message") }
+    if original.author != peer.user {
+        let bits = engine.powers(peer, found.community, .Some(found.clone()))
+        if bits & access.DELETE_OTHERS == 0 { fail refuse(.Forbidden, "cannot delete this message") }
+    }
+    if original.deleted { return .Done }
+    let updates = plan_delete_marks(engine, found, original)?
+    let changed = original.clone()
+    changed.deleted = true
+    changed.body = ""
+    changed.sealed = ""
+    changed.mentions = []
+    changed.reactions = []
+    changed.attachments = []
+    changed.edited_at_ms = engine.now_ms
+    for reaction in original.reactions {
+        for user in reaction.users {
+            store.Messages.react(found.id, original.id, user, reaction.emoji, false) catch { e => fail broken(e) }
+        }
+    }
+    store.Messages.change(changed) catch { e => fail broken(e) }
+    for i in 0..updates.len() { mark_put(updates[i].0, updates[i].1)? }
+    engine.publish(.Channel(found.id), .MessageChanged { message: changed })?
+    for i in 0..updates.len() {
+        engine.publish(.User(updates[i].0), .ReadMoved { mark: updates[i].1.clone() })?
+    }
+    .Done
+}
+
+fn Engine.react(mut engine: Engine, peer: Peer, channel: wire.Id, message: wire.Id, emoji: str, on: bool) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    let found = engine.visible_channel(peer, channel)?
+    let existing = store.Messages.get(found.id, message) catch { e => fail broken(e) }
+    let .Some(original) = existing else { fail refuse(.NotFound, "no such message") }
+    if original.deleted { fail refuse(.BadRequest, "message is deleted") }
+    let bits = engine.powers(peer, found.community, .Some(found.clone()))
+    if bits & access.REACT == 0 { fail refuse(.Forbidden, "cannot react here") }
+    if emoji.is_empty() { fail refuse(.BadRequest, "emoji is empty") }
+    if emoji.len() > MAX_EMOJI_BYTES { fail refuse(.TooLarge, "emoji is too large") }
+    let at: Option<u64> = for i in 0..original.reactions.len() {
+        if original.reactions[i].emoji == emoji { break .Some(i) }
+    } else {
+        .None
+    }
+    let changed = false
+    let updated_reactions: Vec<wire.Reaction> = []
+    if on {
+        if at is .Some(index) {
+            let reaction = original.reactions[index].clone()
+            if reaction.users.contains(peer.user) { return .Done }
+            changed = true
+            let users = add_reaction_user(reaction.users, peer.user)
+            for i in 0..original.reactions.len() {
+                if i == index {
+                    updated_reactions.push(wire.Reaction { emoji: reaction.emoji.clone(), users: users.clone() })
+                } else {
+                    updated_reactions.push(original.reactions[i].clone())
+                }
+            }
+        } else {
+            if original.reactions.len() >= MAX_REACTIONS { fail refuse(.BadRequest, "too many reactions") }
+            changed = true
+            let reaction = wire.Reaction { emoji: emoji.clone(), users: [peer.user] }
+            let placed = false
+            for known in original.reactions {
+                if !placed && std.text.cmp(emoji, known.emoji) is .Less {
+                    updated_reactions.push(reaction.clone())
+                    placed = true
+                }
+                updated_reactions.push(known.clone())
+            }
+            if !placed { updated_reactions.push(reaction) }
+        }
+    } else {
+        let .Some(index) = at else { return .Done }
+        let reaction = original.reactions[index].clone()
+        if !reaction.users.contains(peer.user) { return .Done }
+        changed = true
+        let users = without_reaction_user(reaction.users, peer.user)
+        for i in 0..original.reactions.len() {
+            if i == index {
+                if !users.is_empty() {
+                    updated_reactions.push(wire.Reaction { emoji: reaction.emoji.clone(), users: users.clone() })
+                }
+            } else {
+                updated_reactions.push(original.reactions[i].clone())
+            }
+        }
+    }
+    if !changed { return .Done }
+    let updated = original.clone()
+    updated.reactions = updated_reactions
+    store.Messages.react(found.id, original.id, peer.user, emoji, on) catch { e => fail broken(e) }
+    engine.publish(.Channel(found.id), .MessageChanged { message: updated })?
+    .Done
+}
+
+fn Engine.history(mut engine: Engine, peer: Peer, query: store.PageQuery) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    let found = engine.visible_channel(peer, query.channel)?
+    let root_message: Option<wire.Message> = if query.thread.is_some() {
+        .Some(require_thread_root(found.id, query.thread)?)
+    } else {
+        .None
+    }
+    if query.limit == 0 { return .Page { messages: [], more: false } }
+    let limit: u32 = if query.limit > wire.MAX_PAGE { wire.MAX_PAGE } else { query.limit }
+    let page = store.Messages.page(store.PageQuery {
+        channel: found.id,
+        thread: query.thread,
+        before: query.before,
+        after: query.after,
+        limit,
+    }) catch { e => fail broken(e) }
+    let more: bool = if page.len() < limit.to_u64() {
+        false
+    } else if query.after > 0 {
+        let last_seq = page[page.len() - 1].seq
+        let probe = store.Messages.page(store.PageQuery { channel: found.id, thread: query.thread, before: 0, after: last_seq, limit: 1 }) catch { e => fail broken(e) }
+        !probe.is_empty()
+    } else if page.is_empty() {
+        false
+    } else {
+        let first_seq = page[0].seq
+        let probe = store.Messages.page(store.PageQuery { channel: found.id, thread: query.thread, before: first_seq, after: 0, limit: 1 }) catch { e => fail broken(e) }
+        !probe.is_empty()
+    }
+    let result = page
+    if query.thread.is_some() && query.after == 0 && !more {
+        if root_message is .Some(root) {
+            let full: Vec<wire.Message> = Vec.with_capacity(result.len() + 1)
+            full.push(root)
+            for item in result { full.push(item.clone()) }
+            result = full
+        }
+    }
+    .Page { messages: result, more }
 }

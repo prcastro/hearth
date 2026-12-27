@@ -1,0 +1,211 @@
+namespace chat
+
+priv fn reads_mark_of(marks: Vec<wire.ReadMark>, channel: wire.Id, thread: wire.Id) -> Option<wire.ReadMark> {
+    for mark in marks {
+        if mark.channel == channel && mark.thread == thread { return .Some(mark) }
+    }
+    .None
+}
+
+priv fn reads_send(mut world: World, peer: Peer, channel: wire.Id, thread: wire.Id, body: str, nonce: str) -> wire.Message
+    needs { Ports }
+    fails { Problem } {
+    let answer = world.answer(peer, .Send { channel, thread, body: body.clone(), nonce: nonce.clone() })? 
+    let .Sent { message } = answer else { fail Problem.Broken { reason: "send failed" } }
+    message
+}
+
+priv fn reads_direct(mut world: World, people: Vec<Peer>) -> wire.Channel
+    needs { Ports }
+    fails { Problem } {
+    let id = world.engine.new_id()
+    let members: Vec<wire.Id> = []
+    for person in people { members.push(person.user) }
+    let channel = wire.Channel {
+        id,
+        community: wire.NONE,
+        kind: .Group,
+        name: "group",
+        privacy: .Sealed,
+        members,
+    }
+    store.Spaces.put_channel(channel) catch { e => fail broken(e) }
+    world.engine.directs.insert(id, channel.clone())
+    channel
+}
+
+test "marks_for covers every visible main timeline and hides channels from outsiders" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let direct = reads_direct(mut world, [ann.clone(), ben.clone()])?
+        let ann_marks = world.engine.marks_for(ann.user)?
+        assert ann_marks.len() == 2u64
+        let .Some(main) = reads_mark_of(ann_marks, channel, wire.NONE) else { fail Problem.Broken { reason: "missing main mark" } }
+        assert main.seq == 0u64 && main.latest == 0u64 && main.following
+        let .Some(direct_mark) = reads_mark_of(ann_marks, direct.id, wire.NONE) else { fail Problem.Broken { reason: "missing direct mark" } }
+        assert direct_mark.latest == 0u64
+        assert world.engine.marks_for(eve.user)?.is_empty()
+        let message = reads_send(mut world, ann, channel, wire.NONE, "hello", "r1")?
+        assert message.seq == 1u64
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let ben_marks = loaded.marks_for(ben.user)?
+        assert ben_marks.len() == 2u64
+        let .Some(main_now) = reads_mark_of(ben_marks, channel, wire.NONE) else { fail Problem.Broken { reason: "missing main mark" } }
+        assert main_now.latest == 1u64 && main_now.seq == 0u64
+        let ann_marks = loaded.marks_for(ann.user)?
+        let .Some(own) = reads_mark_of(ann_marks, channel, wire.NONE) else { fail Problem.Broken { reason: "missing own mark" } }
+        assert own.seq == 1u64 && own.latest == 1u64
+        assert loaded.marks_for(eve.user)?.is_empty()
+    }
+}
+
+test "mark_read moves forward only, clears mentions and tells every device" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let body: str = "hi <@"
+        std.text.push_u64(mut body, ben.user.raw)
+        body.push(">")
+        let _ = world.answer(ann, .Send { channel, body: body.clone(), nonce: "m1", mentions: [ben.user] })?
+        let initial = world.engine.marks_for(ben.user)?
+        let .Some(unread) = reads_mark_of(initial, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert unread.latest == 1u64 && unread.seq == 0u64 && unread.mentions == 1
+        let _ = world.take(ben.conn)
+        assert world.refusal(eve, .MarkRead { channel, seq: 1 })? == .NotFound
+        assert world.answer(ben, .MarkRead { channel, seq: 1 }) ? == .Done
+        let moved = world.events(ben.conn)
+        assert moved == [.ReadMoved { mark: wire.ReadMark { channel, thread: wire.NONE, seq: 1, mentions: 0, following: true, latest: 1 } }]
+        assert world.answer(ben, .MarkRead { channel, seq: 0 }) ? == .Done
+        assert world.events(ben.conn).is_empty()
+        let after_back = world.engine.marks_for(ben.user)?
+        let .Some(kept) = reads_mark_of(after_back, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert kept.seq == 1u64 && kept.mentions == 0
+        let _ = world.answer(ann, .Send { channel, body: body.clone(), nonce: "m2", mentions: [ben.user] })?
+        let _ = world.answer(ben, .MarkRead { channel, seq: 1 })?
+        assert world.events(ben.conn).is_empty()
+        let still = world.engine.marks_for(ben.user)?
+        let .Some(still_mark) = reads_mark_of(still, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert still_mark.mentions == 1 && still_mark.latest == 2u64
+        assert world.answer(ben, .MarkRead { channel, seq: 2 }) ? == .Done
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let saved = loaded.marks_for(ben.user)?
+        let .Some(done) = reads_mark_of(saved, channel, wire.NONE) else { fail Problem.Broken { reason: "missing mark" } }
+        assert done.seq == 2u64 && done.mentions == 0 && done.latest == 2u64
+    }
+}
+
+test "follow and unfollow move the thread mark and reach all devices" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let root = reads_send(mut world, ann, channel, wire.NONE, "root", "f1")?
+        let reply = reads_send(mut world, ben, channel, root.id, "reply", "f2")?
+        let ann_initial = world.engine.marks_for(ann.user)?
+        assert reads_mark_of(ann_initial, channel, root.id).is_none()
+        let _ = world.take(ann.conn)
+        assert world.refusal(ann, .Follow { channel, thread: wire.NONE, on: true })? == .BadRequest
+        assert world.refusal(ann, .Follow { channel, thread: reply.id, on: true })? == .BadRequest
+        assert world.refusal(ann, .Follow { channel, thread: wire.Id { raw: 999_999 }, on: true })? == .NotFound
+        assert world.refusal(eve, .Follow { channel, thread: root.id, on: true })? == .NotFound
+        assert world.answer(ann, .Follow { channel, thread: root.id, on: true }) ? == .Done
+        let expected = wire.ReadMark { channel, thread: root.id, seq: 0, mentions: 0, following: true, latest: reply.seq }
+        assert world.events(ann.conn) == [.ReadMoved { mark: expected.clone() }]
+        let followed = world.engine.marks_for(ann.user)?
+        assert reads_mark_of(followed, channel, root.id) == .Some(expected.clone())
+        assert world.answer(ann, .Follow { channel, thread: root.id, on: true }) ? == .Done
+        assert world.events(ann.conn).is_empty()
+        let list = world.answer(ann, .Threads { limit: 10 })?
+        let .ThreadList { roots, reads } = list else { fail Problem.Broken { reason: "not a thread list" } }
+        assert roots.len() == 1u64 && roots[0].id == root.id
+        assert reads.len() == 1u64 && reads[0].seq == 0u64 && reads[0].latest == reply.seq
+        assert world.answer(ben, .Follow { channel, thread: root.id, on: false }) ? == .Done
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let saved = loaded.marks_for(ann.user)?
+        let .Some(kept) = reads_mark_of(saved, channel, root.id) else { fail Problem.Broken { reason: "follow was not saved" } }
+        assert kept.following && kept.latest == reply.seq
+    }
+}
+
+test "threads lists followed threads unread first and keeps deleted roots as tombstones" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let first = reads_send(mut world, ann, channel, wire.NONE, "first", "t1")?
+        let second = reads_send(mut world, ann, channel, wire.NONE, "second", "t2")?
+        let _ = reads_send(mut world, ben, channel, first.id, "reply one", "t3")?
+        let _ = reads_send(mut world, ben, channel, second.id, "reply two", "t4")?
+        let _ = reads_send(mut world, ann, channel, first.id, "unread reply", "t5")?
+        let list = world.answer(ben, .Threads { limit: 10 })?
+        let .ThreadList { roots, reads } = list else { fail Problem.Broken { reason: "not a thread list" } }
+        assert roots.len() == 2u64 && roots[0].id == first.id && roots[1].id == second.id
+        assert reads[0].channel == channel && reads[0].thread == first.id && reads[0].latest == 5u64
+        assert reads[0].seq == 3u64 && reads[0].following
+        assert reads[1].thread == second.id && reads[1].latest == 4u64 && reads[1].seq == 4u64
+        let limited = world.answer(ben, .Threads { limit: 1 })?
+        let .ThreadList { roots: one_root, reads: one_read } = limited else { fail Problem.Broken { reason: "not a thread list" } }
+        assert one_root.len() == 1u64 && one_root[0].id == first.id && one_read.len() == 1u64
+        let empty = world.answer(ben, .Threads { limit: 0 })?
+        assert empty == .ThreadList { roots: [], reads: [] }
+        assert world.answer(eve, .Threads { limit: 10 }) ? == .ThreadList { roots: [], reads: [] }
+        let _ = world.answer(ann, .Delete { channel, message: second.id })?
+        let list = world.answer(ben, .Threads { limit: 10 })?
+        let .ThreadList { roots: after_delete, reads: after_reads } = list else { fail Problem.Broken { reason: "not a thread list" } }
+        assert after_delete.len() == 2u64
+        assert after_delete[1].id == second.id && after_delete[1].deleted && after_delete[1].body.is_empty()
+        assert after_delete[1].info is .Some && after_reads.len() == 2u64
+        assert world.answer(ben, .Follow { channel, thread: first.id, on: false }) ? == .Done
+        let tombstone = world.answer(ben, .Threads { limit: 10 })?
+        let .ThreadList { roots: left_roots, reads: left_reads } = tombstone else { fail Problem.Broken { reason: "not a thread list" } }
+        assert left_roots.len() == 1u64 && left_roots[0].id == second.id && left_roots[0].deleted
+        assert left_reads.len() == 1u64 && left_reads[0].thread == second.id
+        assert world.answer(ben, .Follow { channel, thread: second.id, on: false }) ? == .Done
+        let gone = world.answer(ben, .Threads { limit: 10 })?
+        assert gone == .ThreadList { roots: [], reads: [] }
+    }
+}
+
+test "typing is live only and reaches viewers but not outsiders" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let root = reads_send(mut world, ann, channel, wire.NONE, "root", "y1")?
+        let _ = world.take(ann.conn)
+        let _ = world.take(ben.conn)
+        let _ = world.take(eve.conn)
+        let log_before = store.Log.newest()?
+        assert world.answer(ann, .Typing { channel, thread: wire.NONE }) ? == .Done
+        let ben_events = world.events(ben.conn)
+        assert ben_events == [.Typing { channel, thread: wire.NONE, user: ann.user }]
+        assert world.events(ann.conn) == [.Typing { channel, thread: wire.NONE, user: ann.user }]
+        assert world.events(eve.conn).is_empty()
+        assert store.Log.newest()? == log_before
+        assert world.refusal(eve, .Typing { channel, thread: wire.NONE })? == .NotFound
+        assert world.refusal(ann, .Typing { channel, thread: wire.Id { raw: 123_456 } })? == .NotFound
+        assert world.answer(ann, .Typing { channel, thread: root.id }) ? == .Done
+        assert world.events(ben.conn) == [.Typing { channel, thread: root.id, user: ann.user }]
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS)?
+        let _ = loaded
+        assert store.Log.newest()? == log_before
+    }
+}
