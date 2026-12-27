@@ -1,37 +1,331 @@
 namespace chat
 
-fn Engine.publish_keys(mut _engine: Engine, _peer: Peer, _identity: str, _agreement: str, _signature: str, _one_time: Vec<wire.OneTimeKey>) -> wire.Answer
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+const KEYS_ONE_TIME_MAX: u64 = 256
+const KEYS_LETTERS_MAX: u64 = 2_000
+const KEYS_DEVICES_MAX: u64 = 200
+const KEYS_LETTER_DATA_MAX: u64 = 11_092
+const KEYS_DEVICE_DOMAIN: [u8; 16] = b"hearth-device-v1"
+
+priv fn keys_decode_hex(text: str, chars: u64) -> Option<Vec<u8>> {
+    if text.len() != chars || !std.enc.is_lower_hex(text) { return .None }
+    let raw = try {
+        vault.hex_decode(text)?
+    } catch {
+        vault.Error.Malformed
+        | vault.Error.TooLarge
+        | vault.Error.Authentication
+        | vault.Error.Entropy
+        | vault.Error.Crypto => return .None
+    }
+    if raw.len() * 2u64 != chars { return .None }
+    .Some(raw)
 }
 
-fn Engine.list_devices(mut _engine: Engine, _peer: Peer, _users: Vec<wire.Id>) -> wire.Answer
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn keys_valid_hex(text: str, chars: u64) -> bool {
+    text.len() == chars && std.enc.is_lower_hex(text)
 }
 
-fn Engine.claim_keys(mut _engine: Engine, _peer: Peer, _devices: Vec<wire.Id>) -> wire.Answer
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn keys_valid_device(user: wire.Id, identity: str, agreement: str, signature: str) -> bool {
+    let .Some(identity_bytes) = keys_decode_hex(identity, 64) else { return false }
+    let .Some(agreement_bytes) = keys_decode_hex(agreement, 64) else { return false }
+    let .Some(signature_bytes) = keys_decode_hex(signature, 128) else { return false }
+    if identity_bytes.len() != 32 || agreement_bytes.len() != 32 || signature_bytes.len() != 64 { return false }
+    let message: Vec<u8> = Vec.with_capacity(56)
+    message.push_bytes(KEYS_DEVICE_DOMAIN)
+    message.push_u64_le(user.raw)
+    message.push_bytes(agreement_bytes.view_of())
+    vault.verify(identity_bytes.view_of(), message.view_of(), signature_bytes.view_of())
 }
 
-fn Engine.remove_device(mut _engine: Engine, _peer: Peer, _device: wire.Id) -> wire.Answer
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn keys_shares_community(engine: Engine, a: wire.Id, b: wire.Id) -> bool {
+    if a == b { return true }
+    for community in engine.communities.values() {
+        let a_in = community.members.any({ member => member.user == a })
+        let b_in = community.members.any({ member => member.user == b })
+        if a_in && b_in { return true }
+    }
+    false
 }
 
-fn Engine.post_letters(mut _engine: Engine, _peer: Peer, _letters: Vec<wire.Letter>) -> wire.Answer
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn keys_shares_sealed(engine: Engine, a: wire.Id, b: wire.Id) -> bool {
+    if a == b { return true }
+    for channel in engine.directs.values() {
+        if channel.privacy == .Sealed && channel.members.contains(a) && channel.members.contains(b) {
+            return true
+        }
+    }
+    false
 }
 
-fn Engine.ack_letters(mut _engine: Engine, _peer: Peer, _letters: Vec<wire.Id>) -> wire.Answer
+priv fn keys_allowed(engine: Engine, viewer: wire.Id, owner: wire.Id) -> bool {
+    keys_shares_community(engine, viewer, owner) || keys_shares_sealed(engine, viewer, owner)
+}
+
+priv fn keys_letter_allowed(engine: Engine, from: wire.Id, to: wire.Id) -> bool {
+    from == to || keys_shares_sealed(engine, from, to)
+}
+
+priv fn keys_sealed_peers(engine: Engine, user: wire.Id) -> Vec<wire.Id> {
+    let found: Set<wire.Id> = Set.new()
+    found.insert(user)
+    for channel in engine.directs.values() {
+        if channel.privacy == .Sealed && channel.members.contains(user) {
+            for member in channel.members { found.insert(member) }
+        }
+    }
+    found.items()
+}
+
+priv fn keys_device_conns(engine: Engine, owner: wire.Id, device: wire.Id) -> Vec<u64> {
+    let conns: Vec<u64> = []
+    for peer in engine.peers.values() {
+        if peer.user == owner && peer.device == device { conns.push(peer.conn) }
+    }
+    conns
+}
+
+priv fn Engine.keys_deliver_letter(mut engine: Engine, owner: wire.Id, move letter: wire.Letter) needs { Ports } fails { Problem } {
+    let conns = keys_device_conns(engine, owner, letter.to_device)
+    let event = wire.Event.LetterCame { letter: letter }
+    let encoded = std.json.encode<wire.Event>(event)
+    let at = store.Log.append(.User(owner), encoded, engine.now_ms) catch { e => fail broken(e) }
+    engine.log_at = at
+    engine.send_frame(conns, .Event { at, event: event })
+}
+
+fn Engine.devices_changed(mut engine: Engine, user: wire.Id) needs { Ports } fails { Problem } {
+    let affected: Vec<wire.Id> = []
+    for channel in engine.directs.values() {
+        if channel.privacy == .Sealed && channel.members.contains(user) {
+            affected.push(channel.id)
+        }
+    }
+    let changed: Vec<wire.Channel> = Vec.with_capacity<wire.Channel>(affected.len())
+    for id in affected {
+        let .Some(channel) = engine.directs.get_cloned(id) else { continue }
+        channel.epoch += 1u64
+        changed.push(channel)
+    }
+    for channel in changed {
+        store.Spaces.put_channel(channel) catch { e => fail broken(e) }
+    }
+    for channel in changed {
+        engine.directs.insert(channel.id, channel.clone())
+    }
+    for channel in changed {
+        engine.publish(.Channel(channel.id), .ChannelSet { channel: channel.clone() })?
+    }
+    let people = keys_sealed_peers(engine, user)
+    for person in people {
+        engine.publish(.User(person), .DevicesChanged { user })? 
+    }
+}
+
+fn Engine.publish_keys(mut engine: Engine, peer: Peer, identity: str, agreement: str, signature: str, one_time: Vec<wire.OneTimeKey>) -> wire.Answer
     needs { Ports }
     fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+    if peer.user.is_none() || peer.device.is_none() { fail refuse(.Unauthenticated, "log in first") }
+    if !keys_valid_device(peer.user, identity, agreement, signature) {
+        fail refuse(.BadRequest, "bad device keys")
+    }
+    if one_time.len() > KEYS_ONE_TIME_MAX {
+        fail refuse(.TooLarge, "too many one time keys")
+    }
+    let seen: Set<u32> = Set.new()
+    for i in 0..one_time.len() {
+        let .Some(key) = one_time.get_view(i) else { continue }
+        if key.id == 0u32 || !seen.insert(key.id) || !keys_valid_hex(key.key, 64) {
+            fail refuse(.BadRequest, "bad one time key")
+        }
+    }
+    let existing = store.Keys.device(peer.device) catch { e => fail broken(e) }
+    let changed = false
+    let name: str = ""
+    match existing {
+        .Some(found) => {
+            if found.user != peer.user { fail refuse(.Conflict, "device belongs to someone else") }
+            if found.identity != identity { fail refuse(.Conflict, "device identity cannot change") }
+            changed = found.agreement != agreement || found.signature != signature
+            name = found.name.clone()
+        }
+        .None => {
+            changed = true
+        }
+    }
+    let record = wire.Device {
+        id: peer.device
+        user: peer.user
+        name: name
+        identity: identity.clone()
+        agreement: agreement.clone()
+        signature: signature.clone()
+    }
+    if changed {
+        store.Keys.put_device(record) catch { e => fail broken(e) }
+    }
+    if one_time.len() > 0u64 {
+        store.Keys.add_one_time(peer.device, one_time) catch { e => fail broken(e) }
+    }
+    if changed { engine.devices_changed(peer.user)? }
+    .Done
+}
+
+fn Engine.list_devices(mut engine: Engine, peer: Peer, users: Vec<wire.Id>) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    if users.len() > KEYS_DEVICES_MAX {
+        fail refuse(.TooLarge, "too many users")
+    }
+    let unique: Vec<wire.Id> = []
+    let seen: Set<wire.Id> = Set.new()
+    for user in users {
+        if user.is_none() { fail refuse(.BadRequest, "bad user") }
+        if !seen.insert(user) { continue }
+        if !engine.people.contains(user) { fail refuse(.NotFound, "no such user") }
+        if !keys_allowed(engine, peer.user, user) { fail refuse(.NotFound, "no such user") }
+        unique.push(user)
+    }
+    let devices: Vec<wire.Device> = []
+    for user in unique {
+        let found = store.Keys.devices(user) catch { e => fail broken(e) }
+        for device in found {
+            if devices.len() >= KEYS_DEVICES_MAX { fail refuse(.TooLarge, "too many devices") }
+            devices.push(device.clone())
+        }
+    }
+    .Devices { devices }
+}
+
+fn Engine.claim_keys(mut engine: Engine, peer: Peer, devices: Vec<wire.Id>) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    if devices.len() > KEYS_DEVICES_MAX {
+        fail refuse(.TooLarge, "too many devices")
+    }
+    let seen: Set<wire.Id> = Set.new()
+    let targets: Vec<wire.Device> = Vec.with_capacity<wire.Device>(devices.len())
+    for device in devices {
+        if device.is_none() || !seen.insert(device) {
+            fail refuse(.BadRequest, "bad device list")
+        }
+        let found = store.Keys.device(device) catch { e => fail broken(e) }
+        let .Some(target) = found else { fail refuse(.NotFound, "no such device") }
+        if !keys_allowed(engine, peer.user, target.user) {
+            fail refuse(.NotFound, "no such device")
+        }
+        targets.push(target)
+    }
+    let bundles: Vec<wire.KeyBundle> = Vec.with_capacity<wire.KeyBundle>(targets.len())
+    for target in targets {
+        let one_time = store.Keys.claim_one_time(target.id) catch { e => fail broken(e) }
+        bundles.push(wire.KeyBundle { device: target.clone(), one_time })
+    }
+    .Bundles { bundles }
+}
+
+fn Engine.remove_device(mut engine: Engine, peer: Peer, device: wire.Id) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    if device.is_none() { fail refuse(.BadRequest, "bad device") }
+    let existing = store.Keys.device(device) catch { e => fail broken(e) }
+    let published = false
+    match existing {
+        .Some(found) => {
+            if found.user != peer.user { fail refuse(.NotFound, "no such device") }
+            published = true
+        }
+        .None => {
+            let known = peer.device.is_some() && device == peer.device
+            for other in engine.peers.values() {
+                if other.user == peer.user && other.device == device { known = true }
+            }
+            if !known { fail refuse(.NotFound, "no such device") }
+        }
+    }
+    if published {
+        store.Keys.drop_device(device) catch { e => fail broken(e) }
+    }
+    store.Accounts.drop_device_logins(device) catch { e => fail broken(e) }
+    let targets: Vec<u64> = []
+    for p in engine.peers.values() {
+        if p.device == device && p.user == peer.user { targets.push(p.conn) }
+    }
+    for conn in targets {
+        engine.hang_up(conn)
+        engine.outbox.push(.Close { conn, code: 4001 })
+    }
+    engine.devices_changed(peer.user)?
+    .Done
+}
+
+fn Engine.post_letters(mut engine: Engine, peer: Peer, letters: Vec<wire.Letter>) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    if peer.user.is_none() || peer.device.is_none() { fail refuse(.Unauthenticated, "log in first") }
+    if letters.len() > KEYS_LETTERS_MAX {
+        fail refuse(.TooLarge, "too many letters")
+    }
+    let owners: Vec<wire.Id> = Vec.with_capacity<wire.Id>(letters.len())
+    let counts: Map<wire.Id, u64> = Map.new()
+    for i in 0..letters.len() {
+        let .Some(letter) = letters.get_view(i) else { continue }
+        if letter.to_device.is_none() { fail refuse(.BadRequest, "bad device") }
+        if letter.data.len() == 0u64 { fail refuse(.BadRequest, "empty letter") }
+        if letter.data.len() > KEYS_LETTER_DATA_MAX { fail refuse(.TooLarge, "letter too large") }
+        let found = store.Keys.device(letter.to_device) catch { e => fail broken(e) }
+        let .Some(target) = found else { fail refuse(.NotFound, "no such device") }
+        if !keys_letter_allowed(engine, peer.user, target.user) {
+            fail refuse(.NotFound, "no such device")
+        }
+        let base = if counts.get_cloned(letter.to_device) is .Some(known) {
+            known
+        } else {
+            let waiting = store.Keys.letters(letter.to_device) catch { e => fail broken(e) }
+            waiting.len()
+        }
+        if base >= KEYS_LETTERS_MAX { fail refuse(.TooLarge, "mailbox full") }
+        counts.insert(letter.to_device, base + 1u64)
+        owners.push(target.user)
+    }
+    let pending: Vec<wire.Letter> = Vec.with_capacity<wire.Letter>(letters.len())
+    for i in 0..letters.len() {
+        let .Some(letter) = letters.get_cloned(i) else { continue }
+        let id = engine.new_id()
+        let outgoing = wire.Letter {
+            id: id
+            from_user: peer.user
+            from_device: peer.device
+            to_device: letter.to_device
+            data: letter.data
+        }
+        store.Keys.add_letter(outgoing) catch { e => fail broken(e) }
+        pending.push(outgoing)
+    }
+    for i in 0..pending.len() {
+        let .Some(letter) = pending.get_cloned(i) else { continue }
+        let .Some(owner) = owners.get_cloned(i) else { continue }
+        engine.keys_deliver_letter(owner, letter)?
+    }
+    .Done
+}
+
+fn Engine.ack_letters(mut engine: Engine, peer: Peer, letters: Vec<wire.Id>) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    if peer.user.is_none() || peer.device.is_none() { fail refuse(.Unauthenticated, "log in first") }
+    if letters.len() > KEYS_LETTERS_MAX {
+        fail refuse(.TooLarge, "too many letters")
+    }
+    let waiting = store.Keys.letters(peer.device) catch { e => fail broken(e) }
+    let known: Set<wire.Id> = Set.new()
+    for letter in waiting { known.insert(letter.id) }
+    let drop: Vec<wire.Id> = []
+    let seen: Set<wire.Id> = Set.new()
+    for id in letters {
+        if id.is_none() { fail refuse(.BadRequest, "bad letter") }
+        if !known.contains(id) { fail refuse(.NotFound, "no such letter") }
+        if seen.insert(id) { drop.push(id) }
+    }
+    store.Keys.drop_letters(peer.device, drop) catch { e => fail broken(e) }
+    .Done
 }
