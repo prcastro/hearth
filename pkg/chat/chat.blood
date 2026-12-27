@@ -1,0 +1,231 @@
+/// The chat server's rules and live state, without any network, disk or clock of its own. One thread
+/// owns the `Engine`. Everything enters through `step` and leaves as `Output`.
+namespace chat
+
+@derive(Eq, Show)
+pub struct Settings {
+    pub server: str
+    pub node: u16 = 0
+    pub media_host: str = ""
+    pub media_port: u16 = 0
+}
+
+@derive(Eq, Show)
+pub enum Input {
+    Opened { conn: u64, address: str }
+    Text { conn: u64, text: str }
+    Closed { conn: u64 }
+    /// `hash` is empty when hashing failed.
+    Hashed { ticket: u64, hash: str }
+    Checked { ticket: u64, matches: bool }
+    Tick
+}
+
+/// Password work leaves as `Hash` and `Check`, because it takes tens of milliseconds and must not
+/// hold up the thread. The answer comes back as `Hashed` or `Checked`.
+@derive(Eq, Show)
+pub enum Output {
+    Send { conns: Vec<u64>, text: str }
+    Close { conn: u64, code: u16 }
+    Hash { ticket: u64, password: str }
+    Check { ticket: u64, password: str, stored: str }
+    OpenMedia { source: u32, channel: wire.Id, key: str }
+    CloseMedia { source: u32 }
+    MuteMedia { source: u32, muted: bool }
+}
+
+/// A refusal found before anything was written. A handler checks everything first and writes
+/// afterwards, so a refused request never leaves half a change behind.
+@derive(Eq, Show)
+pub struct Refused {
+    pub code: wire.FaultCode
+    pub message: str
+    pub retry_ms: u64 = 0
+}
+
+/// `Broken` means storage failed. The batch must be rolled back and the server must stop, because
+/// the state in memory may already be ahead of the disk.
+@derive(Eq, Show)
+pub enum Problem {
+    Refused(Refused)
+    Broken { reason: str }
+}
+
+/// One live connection. `user` is `NONE` until it has registered, logged in or resumed.
+@derive(Eq, Show)
+pub struct Peer {
+    pub conn: u64
+    pub address: str
+    pub opened_at_ms: u64
+    pub user: wire.Id = wire.NONE
+    pub device: wire.Id = wire.NONE
+    pub token_hash: str = ""
+    pub scopes: u64 = 0
+    pub paused: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Waiting {
+    Register { conn: u64, n: u64, invite: str, name: str, device: str }
+    Login { conn: u64, n: u64, name: str, device: str }
+}
+
+@derive(Eq, Show)
+pub struct Speaker {
+    pub conn: u64
+    pub member: wire.VoiceMember
+}
+
+pub struct Engine {
+    pub settings: Settings
+    pub mint: base.Mint
+    pub now_ms: u64
+    pub people: Map<wire.Id, store.Account>
+    pub names: Map<str, wire.Id>
+    pub communities: Map<wire.Id, wire.Community>
+    pub directs: Map<wire.Id, wire.Channel>
+    /// Which community a channel or role belongs to.
+    pub homes: Map<wire.Id, wire.Id>
+    pub peers: Map<u64, Peer>
+    pub online: Map<wire.Id, Vec<u64>>
+    pub viewers: Map<wire.Id, Vec<u64>>
+    pub speakers: Map<u32, Speaker>
+    pub waiting: Map<u64, Waiting>
+    pub buckets: Map<str, base.Bucket>
+    pub next_ticket: u64
+    pub next_source: u32
+    pub log_at: u64
+    pub outbox: Vec<Output>
+}
+
+/// Loads everything the engine keeps in memory.
+pub fn Engine.load(settings: Settings, highest: wire.Id, now_ms: u64) -> Engine
+    needs { store.Accounts, store.Spaces, store.Log } fails { store.Error } {
+    let engine = Engine {
+        settings: settings.clone()
+        mint: base.Mint.resume(settings.node, highest)
+        now_ms
+        people: Map.new()
+        names: Map.new()
+        communities: Map.new()
+        directs: Map.new()
+        homes: Map.new()
+        peers: Map.new()
+        online: Map.new()
+        viewers: Map.new()
+        speakers: Map.new()
+        waiting: Map.new()
+        buckets: Map.new()
+        next_ticket: 1
+        next_source: 1
+        log_at: store.Log.newest()?
+        outbox: []
+    }
+    for account in store.Accounts.all()? {
+        engine.names.insert(account.user.name.clone(), account.user.id)
+        engine.people.insert(account.user.id, account.clone())
+    }
+    for community in store.Spaces.load()? { engine.index_community(community) }
+    for direct in store.Spaces.load_directs()? { engine.directs.insert(direct.id, direct.clone()) }
+    engine
+}
+
+/// Handles one input inside the open write batch and queues what must be sent once it is committed.
+pub fn Engine.step(mut engine: Engine, input: Input, now_ms: u64)
+    needs { store.Accounts, store.Spaces, store.Messages, store.Reads, store.Keys, store.Log, std.sys.Random }
+    fails { Problem } {
+    if now_ms > engine.now_ms { engine.now_ms = now_ms }
+    match input {
+        .Opened { conn, address } => engine.opened(conn, address)
+        .Text { conn, text } => engine.received(conn, text)?
+        .Closed { conn } => engine.closed(conn)
+        .Hashed { ticket, hash } => engine.hashed(ticket, hash)?
+        .Checked { ticket, matches } => engine.checked(ticket, matches)?
+        .Tick => engine.tick()?
+    }
+}
+
+pub fn Engine.take_outbox(mut engine: Engine) -> Vec<Output> { std.mem.take(mut engine.outbox) }
+
+priv fn Engine.received(mut engine: Engine, conn: u64, text: str)
+    needs { store.Accounts, store.Spaces, store.Messages, store.Reads, store.Keys, store.Log, std.sys.Random }
+    fails { Problem } {
+    let .Some(peer) = engine.peers.get_cloned(conn) else { return }
+    let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { _ => .None }
+    let .Some(request) = decoded else {
+        engine.outbox.push(.Close { conn, code: 1007 })
+        return
+    }
+    let answer: Result<Option<wire.Answer>, Problem> = try engine.dispatch(peer, request.n, request.op)
+    match answer {
+        .Ok(.Some(answer)) => engine.reply(conn, request.n, answer)
+        .Ok(.None) => ()
+        .Err(.Refused(refused)) => engine.fault(conn, request.n, refused)
+        .Err(problem) => fail problem
+    }
+}
+
+/// `None` means the answer comes later, or was already sent.
+priv fn Engine.dispatch(mut engine: Engine, peer: Peer, n: u64, op: wire.Op) -> Option<wire.Answer>
+    needs { store.Accounts, store.Spaces, store.Messages, store.Reads, store.Keys, store.Log, std.sys.Random }
+    fails { Problem } {
+    match op {
+        .Register { invite, name, password, device } => return engine.register(peer, n, invite, name, password, device)?
+        .Login { name, password, device } => return engine.login(peer, n, name, password, device)?
+        .Resume { token, cursor } => return engine.resume(peer, n, token, cursor)?
+        .Ping => return .Some(.Done)
+        _ => ()
+    }
+    if peer.user.is_none() { fail refuse(.Unauthenticated, "log in first") }
+    engine.spend(peer, op)?
+    let answer: wire.Answer = match op {
+        .Register { .. } | .Login { .. } | .Resume { .. } | .Ping => .Done
+        .Logout => engine.logout(peer)?
+        .SetProfile { display } => engine.set_profile(peer, display)?
+
+        .CreateCommunity { name } => engine.create_community(peer, name)?
+        .CreateInvite { community, uses, ttl_s } => engine.create_invite(peer, community, uses, ttl_s)?
+        .JoinCommunity { invite } => engine.join_community(peer, invite)?
+        .LeaveCommunity { community } => engine.leave_community(peer, community)?
+
+        .CreateChannel { community, name, kind, topic } => engine.create_channel(peer, community, name, kind, topic)?
+        .UpdateChannel { channel, name, topic, position } => engine.update_channel(peer, channel, name, topic, position)?
+        .DeleteChannel { channel } => engine.delete_channel(peer, channel)?
+        .SetOverwrite { channel, overwrite } => engine.set_overwrite(peer, channel, overwrite)?
+        .ClearOverwrite { channel, kind, subject } => engine.clear_overwrite(peer, channel, kind, subject)?
+        .OpenDirect { users, name } => engine.open_direct(peer, users, name)?
+
+        .CreateRole { community, name, allow, color } => engine.create_role(peer, community, name, allow, color)?
+        .UpdateRole { role, name, allow, rank, color } => engine.update_role(peer, role, name, allow, rank, color)?
+        .DeleteRole { role } => engine.delete_role(peer, role)?
+        .GrantRole { user, role } => engine.grant_role(peer, user, role)?
+        .RevokeRole { user, role } => engine.revoke_role(peer, user, role)?
+        .Kick { community, user } => engine.kick(peer, community, user)?
+        .Ban { community, user } => engine.ban(peer, community, user)?
+        .Timeout { community, user, until_ms } => engine.time_out(peer, community, user, until_ms)?
+
+        .Send { .. } => engine.send(peer, op)?
+        .Edit { .. } => engine.edit(peer, op)?
+        .Delete { channel, message } => engine.delete(peer, channel, message)?
+        .React { channel, message, emoji, on } => engine.react(peer, channel, message, emoji, on)?
+        .History { channel, thread, before, after, limit } => engine.history(peer, store.PageQuery { channel, thread, before, after, limit })?
+        .MarkRead { channel, thread, seq } => engine.mark_read(peer, channel, thread, seq)?
+        .Follow { channel, thread, on } => engine.follow(peer, channel, thread, on)?
+        .Threads { limit } => engine.threads(peer, limit)?
+        .Typing { channel, thread } => engine.typing(peer, channel, thread)?
+
+        .PublishKeys { identity, agreement, signature, one_time } => engine.publish_keys(peer, identity, agreement, signature, one_time)?
+        .ListDevices { users } => engine.list_devices(peer, users)?
+        .ClaimKeys { devices } => engine.claim_keys(peer, devices)?
+        .RemoveDevice { device } => engine.remove_device(peer, device)?
+        .PostLetters { letters } => engine.post_letters(peer, letters)?
+        .AckLetters { letters } => engine.ack_letters(peer, letters)?
+
+        .JoinVoice { channel } => engine.join_voice(peer, channel)?
+        .LeaveVoice => engine.leave_voice(peer)?
+        .SetVoice { muted, deafened } => engine.set_voice(peer, muted, deafened)?
+
+        .CreateBot { community, name, scopes } => engine.create_bot(peer, community, name, scopes)?
+    }
+    .Some(answer)
+}
