@@ -1,1 +1,666 @@
 namespace video
+
+pub const MAX_SOURCE_LEN: u64 = 4096
+pub const MAX_SIDE: u32 = 8192
+pub const MAX_PIXELS: u64 = 16_777_216
+pub const MAX_DURATION_MS: u64 = 31_536_000_000
+
+priv const MAX_PROBE_BYTES: u64 = 1_048_576
+priv const MAX_STREAMS: u64 = 256
+priv const PROTOCOLS: str = "http,https,tls,tcp,file"
+priv const TOOL_TIMEOUT_NS: u64 = 5_000_000_000
+priv const PROBE_TIMEOUT_NS: u64 = 15_000_000_000
+priv const POSTER_TIMEOUT_NS: u64 = 30_000_000_000
+
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Eq, Show)
+pub struct Info {
+    pub duration_ms: u64
+    pub width: u32
+    pub height: u32
+    pub frame_rate_num: u32
+    pub frame_rate_den: u32
+    pub video_codec: str
+    pub pixel_format: str
+    pub audio_codec: str
+}
+
+pub fn Info.has_audio(info: Info) -> bool { info.audio_codec.len() > 0 }
+
+@derive(Eq, Show)
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    MissingFfmpeg
+    MissingFfprobe
+    BadSource
+    BadBox
+    TooLarge
+    Timeout
+    ProbeFailed
+    DecodeFailed
+    Io { kind: std.sys.IoKind, path: str }
+}
+
+pub struct Player {
+    priv source: str
+    priv size: Size
+    priv frame_bytes: u64
+    priv pending: std.bytes.Bytes
+    priv child: Option<std.sys.IoChild>
+    priv paused: bool
+    priv ended: bool
+    priv frames: u64
+}
+
+pub fn probe(source: str) -> Info needs { std.sys.Process } fails { Error } {
+    Player.probe(source)?
+}
+
+pub fn poster(source: str, size: Size, at_ms: u64) -> Picture needs { std.sys.Process } fails { Error } {
+    Player.poster(source, size, at_ms)?
+}
+
+pub fn Player.probe(source: str) -> Info needs { std.sys.Process } fails { Error } {
+    if !source_allowed(source) {
+        fail Error.BadSource
+    };
+    ensure_tool("ffprobe")?
+    let cmd = probe_command(source)
+    let out = capture("ffprobe", cmd, MAX_PROBE_BYTES)?
+    if out.timed_out {
+        fail Error.Timeout
+    };
+    if out.truncated || !exit_zero(out.status) {
+        fail Error.ProbeFailed
+    };
+    let info = match parse_probe(out.stdout.view_of()) {
+        .Some(value) => value,
+        .None => fail Error.ProbeFailed,
+    }
+    let pixels = info.width.to_u64() * info.height.to_u64()
+    if info.width > MAX_SIDE || info.height > MAX_SIDE || pixels > MAX_PIXELS {
+        fail Error.TooLarge
+    }
+    info
+}
+
+pub fn Player.poster(source: str, size: Size, at_ms: u64) -> Picture needs { std.sys.Process } fails { Error } {
+    if !source_allowed(source) {
+        fail Error.BadSource
+    };
+    let box = check_size(size)?
+    ensure_tool("ffmpeg")?
+    let info = Player.probe(source)?
+    let target = match fit_size(info.width, info.height, box.width, box.height) {
+        .Some(value) => value,
+        .None => fail Error.TooLarge,
+    }
+    let expected = target.width.to_u64() * target.height.to_u64() * 4
+    let cmd = poster_command(source, target, at_ms)
+    let out = capture("ffmpeg", cmd, expected + 1)?
+    if out.timed_out {
+        fail Error.Timeout
+    };
+    if out.truncated {
+        fail Error.TooLarge
+    };
+    if !exit_zero(out.status) || out.stdout.len() != expected {
+        fail Error.DecodeFailed
+    }
+    let rgba = out.stdout
+    swap_bgra_to_rgba(mut rgba)
+    Picture { width: target.width, height: target.height, rgba }
+}
+
+pub fn Player.open(source: str, size: Size) -> Player needs { std.sys.Process } fails { Error } {
+    if !source_allowed(source) {
+        fail Error.BadSource
+    };
+    let box = check_size(size)?
+    ensure_tool("ffmpeg")?
+    let info = Player.probe(source)?
+    let target = match fit_size(info.width, info.height, box.width, box.height) {
+        .Some(value) => value,
+        .None => fail Error.TooLarge,
+    }
+    let frame_bytes = target.width.to_u64() * target.height.to_u64() * 4
+    let pending = std.bytes.Bytes.with_capacity(frame_bytes + std.sys.READ_SPARE)
+    let child = spawn_child(source, target, 0)?
+    Player {
+        source: source.clone()
+        size: target
+        frame_bytes
+        pending
+        child: .Some(child)
+        paused: false
+        ended: false
+        frames: 0
+    }
+}
+
+pub fn Player.size(player: Player) -> Size { player.size }
+
+pub fn Player.pid(player: Player) -> u32 {
+    match player.child {
+        .Some(child) => std.sys.IoChild.pid(child),
+        .None => 0u32,
+    }
+}
+
+pub fn Player.next_frame(mut player: Player, mut buffer: Vec<u8>) -> bool needs { std.sys.Process } fails { Error } {
+    buffer.clear()
+    if player.paused || player.ended {
+        return false
+    };
+    let slot = std.mem.replace<Option<std.sys.IoChild>>(mut player.child, .None)
+    match move slot {
+        .None => {
+            player.ended = true
+            return false
+        },
+        .Some(child) => {
+            let failure: Option<Error> = .None
+            let eof: bool = false
+            while player.pending.len() < player.frame_bytes && !eof && failure is .None {
+                match read_step(mut child, mut player.pending) {
+                    .Ok(n) => if n == 0u64 { eof = true } else {},
+                    .Err(err) => failure = .Some(err),
+                }
+            }
+            match failure {
+                .Some(err) => {
+                    std.sys.IoChild.abort(move child)
+                    player.ended = true
+                    fail err
+                },
+                .None => {
+                    if player.pending.len() >= player.frame_bytes {
+                        buffer.push_bytes(player.pending.view_range(0, player.frame_bytes))
+                        player.pending.consume(player.frame_bytes)
+                        player.frames += 1
+                        install_child(mut player, move child)
+                        return true
+                    };
+                    if player.pending.len() > 0 {
+                        std.sys.IoChild.abort(move child)
+                        player.ended = true
+                        fail Error.DecodeFailed
+                    };
+                    let closed: Result<std.sys.Output, Error> = try {
+                        Result.Ok(std.sys.IoChild.close(move child)?)
+                    } catch {
+                        std.sys.IoError { kind, path } => Result.Err(io_error("ffmpeg", kind, path)),
+                    }
+                    player.ended = true
+                    match closed {
+                        .Err(err) => fail err,
+                        .Ok(out) => {
+                            if out.timed_out {
+                                fail Error.Timeout
+                            };
+                            if !exit_zero(out.status) {
+                                fail Error.DecodeFailed
+                            };
+                            false
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub fn Player.seek(mut player: Player, at_ms: u64) needs { std.sys.Process } fails { Error } {
+    if !source_allowed(player.source) {
+        fail Error.BadSource
+    };
+    stop_child(mut player)
+    player.ended = true
+    player.frames = 0
+    ensure_tool("ffmpeg")?
+    let child = spawn_child(player.source, player.size, at_ms)?
+    player.pending.clear()
+    install_child(mut player, move child)
+    player.ended = false
+}
+
+pub fn Player.pause(mut player: Player, on: bool) {
+    player.paused = on
+}
+
+pub fn Player.close(move player: Player) needs { std.sys.Process } {
+    let Player {
+        source: _, size: _, frame_bytes: _, pending: _, child, paused: _, ended: _, frames: _,
+    } = move player
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => (),
+    }
+}
+
+priv fn install_child(mut player: Player, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace<Option<std.sys.IoChild>>(mut player.child, .Some(move child))
+    match move old {
+        .Some(previous) => std.sys.IoChild.abort(move previous),
+        .None => (),
+    }
+}
+
+priv fn stop_child(mut player: Player) needs { std.sys.Process } {
+    let old = std.mem.replace<Option<std.sys.IoChild>>(mut player.child, .None)
+    match move old {
+        .Some(child) => std.sys.IoChild.abort(move child),
+        .None => (),
+    };
+    player.pending.clear()
+}
+
+priv fn read_step(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes) -> Result<u64, Error> {
+    let res: Result<u64, Error> = try {
+        let n = std.sys.IoChild.read_stdout_some(mut child, mut pending)?
+        Result.Ok(n)
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(read_error(kind, path)),
+    }
+    res
+}
+
+priv fn read_error(kind: std.sys.IoKind, path: str) -> Error {
+    match kind {
+        .TimedOut => Error.Timeout,
+        _ => Error.Io { kind, path: path.clone() },
+    }
+}
+
+priv fn io_error(program: str, kind: std.sys.IoKind, path: str) -> Error {
+    match kind {
+        .NotFound => if program == "ffmpeg" { Error.MissingFfmpeg } else { Error.MissingFfprobe },
+        .TimedOut => Error.Timeout,
+        _ => Error.Io { kind, path: path.clone() },
+    }
+}
+
+priv fn ensure_tool(program: str) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "-version")
+    std.sys.timeout(mut cmd, TOOL_TIMEOUT_NS)
+    try {
+        let _ = std.sys.Process.run_status(cmd)?
+        ()
+    } catch {
+        std.sys.IoError { kind, path } => fail io_error(program, kind, path),
+    }
+}
+
+priv fn capture(program: str, cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { Error } {
+    try {
+        std.sys.run_bytes(cmd, limit)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_error(program, kind, path),
+    }
+}
+
+priv fn spawn_child(source: str, target: Size, start_ms: u64) -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    let cmd = frame_command(source, target, start_ms)
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_error("ffmpeg", kind, path),
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    child
+}
+
+priv fn probe_command(source: str) -> std.sys.Command {
+    let cmd = std.sys.command("ffprobe")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-protocol_whitelist")
+    std.sys.arg(mut cmd, PROTOCOLS)
+    std.sys.arg(mut cmd, "-print_format")
+    std.sys.arg(mut cmd, "json")
+    std.sys.arg(mut cmd, "-show_format")
+    std.sys.arg(mut cmd, "-show_streams")
+    std.sys.arg(mut cmd, source)
+    std.sys.timeout(mut cmd, PROBE_TIMEOUT_NS)
+    cmd
+}
+
+priv fn poster_command(source: str, target: Size, at_ms: u64) -> std.sys.Command {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-protocol_whitelist")
+    std.sys.arg(mut cmd, PROTOCOLS)
+    if at_ms > 0u64 {
+        std.sys.arg(mut cmd, "-ss")
+        std.sys.arg(mut cmd, seconds_text(at_ms))
+    };
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, source)
+    std.sys.arg(mut cmd, "-an")
+    std.sys.arg(mut cmd, "-sn")
+    std.sys.arg(mut cmd, "-dn")
+    std.sys.arg(mut cmd, "-frames:v")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "-vf")
+    std.sys.arg(mut cmd, scale_text(target))
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "rawvideo")
+    std.sys.arg(mut cmd, "-pix_fmt")
+    std.sys.arg(mut cmd, "bgra")
+    std.sys.arg(mut cmd, "pipe:1")
+    std.sys.timeout(mut cmd, POSTER_TIMEOUT_NS)
+    cmd
+}
+
+priv fn frame_command(source: str, target: Size, start_ms: u64) -> std.sys.Command {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-protocol_whitelist")
+    std.sys.arg(mut cmd, PROTOCOLS)
+    if start_ms > 0u64 {
+        std.sys.arg(mut cmd, "-ss")
+        std.sys.arg(mut cmd, seconds_text(start_ms))
+    };
+    std.sys.arg(mut cmd, "-re")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, source)
+    std.sys.arg(mut cmd, "-an")
+    std.sys.arg(mut cmd, "-sn")
+    std.sys.arg(mut cmd, "-dn")
+    std.sys.arg(mut cmd, "-map")
+    std.sys.arg(mut cmd, "0:v:0")
+    std.sys.arg(mut cmd, "-vf")
+    std.sys.arg(mut cmd, scale_text(target))
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "rawvideo")
+    std.sys.arg(mut cmd, "-pix_fmt")
+    std.sys.arg(mut cmd, "bgra")
+    std.sys.arg(mut cmd, "pipe:1")
+    cmd
+}
+
+priv fn scale_text(target: Size) -> str {
+    let text: str = "scale="
+    std.text.push_u64(mut text, target.width.to_u64())
+    text.push(":")
+    std.text.push_u64(mut text, target.height.to_u64())
+    text
+}
+
+priv fn seconds_text(ms: u64) -> str {
+    let text: str = ""
+    let secs = ms / 1000u64
+    let frac = ms % 1000u64
+    std.text.push_u64(mut text, secs)
+    text.push(".")
+    if frac < 100u64 { text.push("0") };
+    if frac < 10u64 { text.push("0") };
+    std.text.push_u64(mut text, frac)
+    text
+}
+
+priv fn check_size(size: Size) -> Size fails { Error } {
+    if size.width == 0u32 || size.height == 0u32 {
+        fail Error.BadBox
+    };
+    let pixels = size.width.to_u64() * size.height.to_u64()
+    if size.width > MAX_SIDE || size.height > MAX_SIDE || pixels > MAX_PIXELS {
+        fail Error.TooLarge
+    };
+    size
+}
+
+priv fn fit_size(source_width: u32, source_height: u32, max_width: u32, max_height: u32) -> Option<Size> {
+    if source_width == 0u32 || source_height == 0u32 || max_width == 0u32 || max_height == 0u32 {
+        return .None
+    };
+    let sw = source_width.to_u64()
+    let sh = source_height.to_u64()
+    let mw = max_width.to_u64()
+    let mh = max_height.to_u64()
+    let width = sw
+    let height = sh
+    if sw > mw || sh > mh {
+        if sw * mh >= sh * mw {
+            width = mw
+            height = (sh * mw + sw / 2u64) / sw
+            if height > mh { height = mh }
+        } else {
+            height = mh
+            width = (sw * mh + sh / 2u64) / sh
+            if width > mw { width = mw }
+        }
+    };
+    if width == 0u64 { width = 1u64 };
+    if height == 0u64 { height = 1u64 };
+    if width > mw || height > mh || width > MAX_SIDE.to_u64() || height > MAX_SIDE.to_u64() {
+        return .None
+    };
+    if width * height > MAX_PIXELS {
+        return .None
+    };
+    .Some(Size { width: width.to_u32(), height: height.to_u32() })
+}
+
+priv fn swap_bgra_to_rgba(mut pixels: Vec<u8>) {
+    let count = pixels.len() / 4u64
+    for i in 0..count {
+        let at = i * 4u64
+        let blue = pixels[at]
+        let red = pixels[at + 2u64]
+        pixels[at] = red
+        pixels[at + 2u64] = blue
+    };
+}
+
+priv fn exit_zero(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn find_byte(text: str, needle: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        if text.byte(i) == needle {
+            return .Some(i)
+        };
+        i += 1
+    };
+    .None
+}
+
+priv fn equals_lower_ascii(text: str, lower: str) -> bool {
+    if text.len() != lower.len() {
+        return false
+    };
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            c = c - 'A' + 'a'
+        };
+        if c != lower.byte(i) {
+            return false
+        };
+        i += 1
+    };
+    true
+}
+
+priv fn source_allowed(source: str) -> bool {
+    let n = source.len()
+    if n == 0u64 || n > MAX_SOURCE_LEN {
+        return false
+    };
+    if source.byte(0) == '-' {
+        return false
+    };
+    for i in 0..n {
+        if source.byte(i) == 0u8 {
+            return false
+        }
+    };
+    let colon = match find_byte(source, ':', 0u64) {
+        .Some(value) => value,
+        .None => return true,
+    }
+    let slash = find_byte(source, '/', 0u64)
+    if slash is .Some(index) && index < colon {
+        return true
+    };
+    let scheme: view str = source[0..colon]
+    if equals_lower_ascii(scheme, "file") {
+        return true
+    };
+    let network = equals_lower_ascii(scheme, "http")
+        || equals_lower_ascii(scheme, "https")
+        || equals_lower_ascii(scheme, "tls")
+        || equals_lower_ascii(scheme, "tcp")
+    if !network {
+        return false
+    };
+    n >= colon + 3u64 && source.byte(colon + 1u64) == '/' && source.byte(colon + 2u64) == '/'
+}
+
+priv fn parse_u32(text: str) -> Option<u32> {
+    let value: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if value > std.u32.MAX.to_u64() {
+        return .None
+    };
+    .Some(value.to_u32())
+}
+
+priv fn parse_seconds_ms(text: str) -> Option<u64> {
+    let seconds: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if seconds.is_nan() || seconds < 0.0 {
+        return .None
+    };
+    if seconds >= MAX_DURATION_MS.to_f64() / 1000.0 {
+        return .Some(MAX_DURATION_MS)
+    };
+    .Some((seconds * 1000.0 + 0.5).to_u64())
+}
+
+priv fn parse_rational(text: str) -> (u32, u32) {
+    match find_byte(text, '/', 0u64) {
+        .Some(slash) => {
+            let num: view str = text[0..slash]
+            let den: view str = text[slash + 1u64..]
+            match (parse_u32(num), parse_u32(den)) {
+                (.Some(n), .Some(d)) if d > 0u32 => (n, d),
+                _ => (0u32, 1u32),
+            }
+        },
+        .None => match parse_u32(text) {
+            .Some(n) => (n, 1u32),
+            .None => (0u32, 1u32),
+        },
+    }
+}
+
+priv fn parse_probe(bytes: [u8]) -> Option<Info> {
+    try {
+        parse_probe_json(bytes)?
+    } catch {
+        std.json.Bad { .. } => Option<Info>.None,
+    }
+}
+
+priv fn parse_probe_json(bytes: [u8]) -> Option<Info> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    if !(root.kind()? is .Object) {
+        return Option<Info>.None
+    };
+    let streams_node = root.field("streams")?
+    if !(streams_node.kind()? is .Array) {
+        return Option<Info>.None
+    };
+    let format_node = root.opt_field("format")?
+    let format_duration: Option<str> = match format_node {
+        .Some(node) => node.opt_str("duration")?,
+        .None => .None,
+    }
+    let scan = streams_node
+    let count: u64 = 0
+    let found = false
+    let width: u64 = 0
+    let height: u64 = 0
+    let codec: str = ""
+    let pixel_format: str = ""
+    let frame_rate: str = ""
+    let stream_duration: Option<str> = .None
+    let audio_codec: str = ""
+    while (scan.next_elem()?) is .Some(stream) {
+        count += 1
+        if count > MAX_STREAMS {
+            return Option<Info>.None
+        };
+        let kind = stream.opt_str("codec_type")? ?? ""
+        if kind == "video" && !found {
+            let w = stream.opt_u64("width")? ?? 0u64
+            let h = stream.opt_u64("height")? ?? 0u64
+            if w > 0u64 && h > 0u64 && w <= std.u32.MAX.to_u64() && h <= std.u32.MAX.to_u64() {
+                width = w
+                height = h
+                found = true
+                codec = stream.opt_str("codec_name")? ?? ""
+                pixel_format = stream.opt_str("pix_fmt")? ?? ""
+                frame_rate = stream.opt_str("avg_frame_rate")? ?? ""
+                if frame_rate == "0/0" || frame_rate.len() == 0 {
+                    frame_rate = stream.opt_str("r_frame_rate")? ?? ""
+                };
+                stream_duration = stream.opt_str("duration")?
+            }
+        } else if kind == "audio" && audio_codec.len() == 0 {
+            audio_codec = stream.opt_str("codec_name")? ?? ""
+        }
+    }
+    if !found {
+        return Option<Info>.None
+    };
+    let duration_ms = match format_duration {
+        .Some(text) => parse_seconds_ms(text) ?? 0u64,
+        .None => match stream_duration {
+            .Some(text) => parse_seconds_ms(text) ?? 0u64,
+            .None => 0u64,
+        },
+    }
+    let (rate_num, rate_den) = parse_rational(frame_rate)
+    .Some(Info {
+        duration_ms
+        width: width.to_u32()
+        height: height.to_u32()
+        frame_rate_num: rate_num
+        frame_rate_den: rate_den
+        video_codec: codec
+        pixel_format
+        audio_codec
+    })
+}
