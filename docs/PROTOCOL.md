@@ -29,6 +29,8 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 - Unread means `latest > seq`. The interface shows a dot for unread and a number for mentions, never a message count.
 - `Session.reads` holds a mark for every main timeline the user can see and every followed thread.
 - For each `MessageSent` the client updates its own marks: `latest` becomes the message's `seq`; `mentions` grows by one when the message mentions the user (or everyone) and is by someone else; the user's own message also moves `seq`. For a thread this happens only when a followed mark exists.
+- A mention of everyone is a broadcast, kept separately from per-user marks (the newest 100 per timeline). A mark stored on the server counts direct mentions only; what the client receives in `Session.reads`, `ReadMoved` and `ThreadList` also adds broadcasts above the mark by someone else. In a thread a broadcast counts only for its followers and makes nobody follow it.
+- An edit that adds or removes an everyone mention, or a delete, adds or drops the broadcast. Online clients learn it from `MessageChanged`.
 - Starting a thread by replying, replying, or being mentioned in a thread makes the user follow it. The server then sends that user `ReadMoved` with the new mark. `ReadMoved` always replaces the client's mark, and it goes to all devices of the user.
 - `MarkRead` never moves backwards.
 

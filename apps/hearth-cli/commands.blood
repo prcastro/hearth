@@ -1,0 +1,516 @@
+namespace hearth_cli
+
+pub const DIRECT_UNAVAILABLE: str = "private messages require encryption; hearth-cli cannot send them until pkg/client can encrypt";
+
+@derive(Copy, std.Json)
+priv struct MadeLine {
+    id: wire.Id,
+}
+
+@derive(std.Json)
+priv struct InviteLine {
+    code: str,
+}
+
+@derive(Copy, std.Json)
+priv struct JoinedLine {
+    joined: bool,
+}
+
+@derive(Copy, std.Json)
+priv struct ThreadLine {
+    channel: wire.Id,
+    root: wire.Id,
+    community: wire.Id,
+    replies: u32,
+    last_seq: u64,
+    unread: bool,
+    mentions: u32,
+}
+
+priv fn parse_id(text: str) -> Option<wire.Id> {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    match parsed {
+        .Some(raw) => .Some(wire.Id { raw }),
+        .None => .None,
+    }
+}
+
+priv fn resolve_channel(state: model.State, raw: str) -> wire.Id fails { Failure } {
+    let name: str = if raw.starts_with("#") { raw[1..].clone() } else { raw.clone() }
+    match parse_id(name) {
+        .Some(id) if id.is_some() => return id,
+        _ => (),
+    }
+    let matches: Vec<wire.Id> = []
+    for entry in state.channels.entries() {
+        if entry.1.name == name {
+            matches.push(entry.0)
+        }
+    }
+    if matches.len() == 1 {
+        return matches[0]
+    }
+    if matches.len() > 1 {
+        fail Failure.runtime("more than one channel is named ${raw}; use its id")
+    }
+    fail Failure.runtime("no channel named ${raw}")
+}
+
+priv fn resolve_community(state: model.State, raw: str) -> wire.Id fails { Failure } {
+    match parse_id(raw) {
+        .Some(id) if id.is_some() => return id,
+        _ => (),
+    }
+    let matches: Vec<wire.Id> = []
+    for entry in state.communities.entries() {
+        if entry.1.name == raw {
+            matches.push(entry.0)
+        }
+    }
+    if matches.len() == 1 {
+        return matches[0]
+    }
+    if matches.len() > 1 {
+        fail Failure.runtime("more than one community is named ${raw}; use its id")
+    }
+    fail Failure.runtime("no community named ${raw}")
+}
+
+priv fn resolve_root(raw: str) -> wire.Id fails { Failure } {
+    match parse_id(raw) {
+        .Some(id) if id.is_some() => id,
+        _ => fail Failure.runtime("ROOT must be a message id"),
+    }
+}
+
+priv fn find_sent_message(frames: [wire.Frame]) -> Option<wire.Message> {
+    for frame in frames {
+        match frame {
+            .Reply { answer: .Sent { message }, .. } => return .Some(message.clone()),
+            .Event { event: .MessageSent { message, .. }, .. } => return .Some(message.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn find_timeline_message(state: model.State, key: model.ThreadKey, id: wire.Id) -> Option<wire.Message> {
+    match state.timelines.get_view(key) {
+        .Some(timeline) => {
+            for message in timeline.messages {
+                if message.id == id {
+                    return .Some(message.clone())
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Message
+    needs { std.sys.Clock, std.sys.Net, std.sys.Random }
+    fails { Failure } {
+    model.open_timeline(mut conn.client.state, key)
+    clear_events(mut conn)
+    conn.client.say(key, body, [], wire.NONE)
+    flush_outbox(mut conn)?
+    let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
+    loop {
+        for change in conn.changes {
+            match change {
+                .SendConfirmed { message: id, .. } => {
+                    match find_sent_message(conn.inbox.view_of()) {
+                        .Some(message) => return message,
+                        .None => match find_timeline_message(conn.client.state, key, id) {
+                            .Some(message) => return message,
+                            .None => return wire.Message {
+                                id: id
+                                channel: key.channel
+                                thread: key.thread
+                                seq: 0
+                                author: model.connected_id(conn.client.state)
+                                sent_at_ms: wall_ms()
+                                body: body.clone()
+                                info: .None
+                            },
+                        },
+                    }
+                }
+                .SendFailed { fault, .. } => fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
+                .NeedsSealing { .. } => fail Failure.runtime("this channel is sealed; encrypted sending is not available yet"),
+                .Fault { fault, .. } => fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
+                .Reset => fail Failure.runtime("the server reset the session"),
+                _ => (),
+            }
+        }
+        if conn.down is .Some(reason) {
+            fail Failure.runtime("connection closed: ${reason}")
+        }
+        let now: u64 = now_ns()
+        if now >= deadline {
+            fail Failure.runtime("timed out waiting for the message to be confirmed")
+        }
+        let left_ms: u64 = clamp_pump((deadline - now) / 1_000_000)
+        let _ = pump(mut conn, left_ms)?
+    }
+}
+
+priv fn ask_answer(mut conn: Conn, op: wire.Op) -> wire.Answer
+    needs { std.sys.Clock, std.sys.Net }
+    fails { Failure } {
+    clear_events(mut conn)
+    let n: u64 = conn.client.ask(op)
+    wait_answer(mut conn, n, IO_TIMEOUT_MS)?
+}
+
+priv fn emit_channels(conn: Conn) needs { std.sys.Stdio } fails { Failure } {
+    let rows: Vec<wire.Channel> = []
+    for entry in conn.client.state.channels.entries() {
+        rows.push(entry.1.clone())
+    }
+    rows.sort_by { a, b =>
+        if a.community.raw != b.community.raw {
+            if a.community.raw < b.community.raw { .Less } else { .Greater }
+        } else if a.position != b.position {
+            if a.position < b.position { .Less } else { .Greater }
+        } else if a.name != b.name {
+            if a.name < b.name { .Less } else { .Greater }
+        } else if a.id.raw < b.id.raw {
+            .Less
+        } else if a.id.raw > b.id.raw {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for channel in rows {
+        emit_json<wire.Channel>(channel)?
+    }
+}
+
+priv fn emit_threads(conn: Conn) needs { std.sys.Stdio } fails { Failure } {
+    for item in model.followed_threads(conn.client.state) {
+        let replies: u32 = match item.info {
+            .Some(info) => info.replies,
+            .None => 0,
+        }
+        let line = ThreadLine {
+            channel: item.channel
+            root: item.root
+            community: item.community
+            replies
+            last_seq: item.last_seq
+            unread: item.unread.unread
+            mentions: item.unread.mentions
+        }
+        emit_json<ThreadLine>(line)?
+    }
+}
+
+priv fn watch_loop(mut conn: Conn) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { Failure } {
+    loop {
+        let _ = pump(mut conn, PUMP_MS)?
+        let frames: Vec<wire.Frame> = std.mem.take(mut conn.inbox)
+        for frame in move frames {
+            match frame {
+                .Event { .. } => {
+                    if !emit_line(wire.encode_frame(frame))? {
+                        return ()
+                    }
+                }
+                _ => (),
+            }
+        }
+        if conn.down is .Some(reason) {
+            if reason == "closed" {
+                return ()
+            }
+            fail Failure.runtime("connection closed: ${reason}")
+        }
+    }
+}
+
+priv fn execute_prepared(
+    mut conn: Conn,
+    command: Command,
+    password: str,
+    body: str,
+    raw_n: u64,
+    state_path: str,
+    auto_resume: bool,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { Failure } {
+    wait_online(mut conn, IO_TIMEOUT_MS)?
+    if auto_resume {
+        wait_resumed(mut conn, IO_TIMEOUT_MS)?
+        clear_events(mut conn)
+    } else {
+        wait_hello(mut conn, IO_TIMEOUT_MS)?
+        clear_events(mut conn)
+    }
+    match command.kind {
+        .Register { name, invite, device } => {
+            let n: u64 = conn.client.ask(.Register {
+                invite: invite.clone()
+                name: name.clone()
+                password: password.clone()
+                device: device.clone()
+            })
+            let answer: wire.Answer = wait_answer(mut conn, n, IO_TIMEOUT_MS)?
+            match answer {
+                .Session { session } => {
+                    if session.token.len() == 0 {
+                        fail Failure.runtime("the server returned no token")
+                    }
+                    save_token(state_path, session.token)?
+                    emit_json<wire.User>(session.user)?
+                }
+                _ => fail Failure.runtime("unexpected answer to register"),
+            }
+        }
+        .Login { name, device } => {
+            let n: u64 = conn.client.ask(.Login {
+                name: name.clone()
+                password: password.clone()
+                device: device.clone()
+            })
+            let answer: wire.Answer = wait_answer(mut conn, n, IO_TIMEOUT_MS)?
+            match answer {
+                .Session { session } => {
+                    if session.token.len() == 0 {
+                        fail Failure.runtime("the server returned no token")
+                    }
+                    save_token(state_path, session.token)?
+                    emit_json<wire.User>(session.user)?
+                }
+                _ => fail Failure.runtime("unexpected answer to login"),
+            }
+        }
+        .WhoAmI => {
+            match conn.client.state.session {
+                .Some(session) => emit_json<wire.User>(session.user)?
+                .None => fail Failure.runtime("not signed in"),
+            }
+        }
+        .Channels => emit_channels(conn)?,
+        .Send { channel, .. } => {
+            let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
+            let message: wire.Message = send_body(mut conn, model.ThreadKey { channel: channel_id, thread: wire.NONE }, body)?
+            emit_json<wire.Message>(message)?
+        }
+        .Reply { channel, root, .. } => {
+            let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
+            let root_id: wire.Id = resolve_root(root)?
+            let message: wire.Message = send_body(mut conn, model.ThreadKey { channel: channel_id, thread: root_id }, body)?
+            emit_json<wire.Message>(message)?
+        }
+        .Read { channel, limit } => {
+            let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
+            let answer: wire.Answer = ask_answer(mut conn, .History { channel: channel_id, before: 0, after: 0, limit })?
+            match answer {
+                .Page { messages, .. } => {
+                    for message in move messages {
+                        emit_json<wire.Message>(message)?
+                    }
+                }
+                _ => fail Failure.runtime("unexpected answer to read"),
+            }
+        }
+        .Watch => watch_loop(mut conn)?,
+        .CreateCommunity { name } => {
+            let answer: wire.Answer = ask_answer(mut conn, .CreateCommunity { name: name.clone() })?
+            match answer {
+                .Made { id } => emit_json<MadeLine>(MadeLine { id })?
+                _ => fail Failure.runtime("unexpected answer to create-community"),
+            }
+        }
+        .Invite { community, uses, ttl_s } => {
+            let community_id: wire.Id = resolve_community(conn.client.state, community)?
+            let answer: wire.Answer = ask_answer(mut conn, .CreateInvite { community: community_id, uses, ttl_s })?
+            match answer {
+                .Invite { code } => emit_json<InviteLine>(InviteLine { code: code.clone() })?
+                _ => fail Failure.runtime("unexpected answer to invite"),
+            }
+        }
+        .Join { invite } => {
+            let answer: wire.Answer = ask_answer(mut conn, .JoinCommunity { invite: invite.clone() })?
+            match answer {
+                .Done => emit_json<JoinedLine>(JoinedLine { joined: true })?
+                _ => fail Failure.runtime("unexpected answer to join"),
+            }
+        }
+        .CreateChannel { community, name, kind, topic, private } => {
+            let community_id: wire.Id = resolve_community(conn.client.state, community)?
+            let answer: wire.Answer = ask_answer(mut conn, .CreateChannel {
+                community: community_id
+                name: name.clone()
+                kind
+                topic: topic.clone()
+                private
+            })?
+            match answer {
+                .Made { id } => emit_json<MadeLine>(MadeLine { id })?
+                _ => fail Failure.runtime("unexpected answer to create-channel"),
+            }
+        }
+        .Direct { .. } => fail Failure.runtime(DIRECT_UNAVAILABLE),
+        .Threads { limit } => {
+            let answer: wire.Answer = ask_answer(mut conn, .Threads { limit })?
+            match answer {
+                .ThreadList { .. } => emit_threads(conn)?
+                _ => fail Failure.runtime("unexpected answer to threads"),
+            }
+        }
+        .Raw { json } => {
+            clear_events(mut conn)
+            if !conn.net.send_text(conn.conn, json) {
+                fail Failure.runtime("connection send queue is full")
+            }
+            let frame: wire.Frame = wait_reply_frame(mut conn, raw_n, IO_TIMEOUT_MS)?
+            emit_frame(frame)?
+        }
+        .Help => (),
+        .Load { .. } => fail Failure.runtime("load is handled separately"),
+    }
+}
+
+priv fn raw_request_info(kind: Kind) -> (u64, bool) fails { Failure } {
+    match kind {
+        .Raw { json } => {
+            let request: wire.Request = try {
+                wire.decode_request(json)?
+            } catch {
+                std.json.Bad { .. } => fail Failure.usage("raw needs a valid wire request JSON object"),
+            }
+            let auth: bool = match request.op {
+                .Register { .. } | .Login { .. } | .Resume { .. } => true,
+                _ => false,
+            };
+            (request.n, auth)
+        }
+        _ => (0, false),
+    }
+}
+
+pub fn client_main(command: Command) -> Result<(), Failure>
+    needs {
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Unix,
+        std.sys.Poll,
+        std.sys.TlsRoots,
+        std.tasks.Tasks,
+        http.HostLookup,
+    } {
+    let result: Result<(), Failure> = try {
+        if command.kind is .Direct { fail Failure.runtime(DIRECT_UNAVAILABLE) }
+        let state_path: str = match command.state {
+            .Some(path) => path.clone(),
+            .None => default_state_path(),
+        }
+        let raw_info: (u64, bool) = raw_request_info(command.kind)?
+        let raw_n: u64 = raw_info.0
+        let raw_auth: bool = raw_info.1
+        let password: str = match command.kind {
+            .Register { .. } | .Login { .. } => read_password(command.password)?,
+            _ => "",
+        };
+        let body: str = match command.kind {
+            .Send { body, .. } | .Reply { body, .. } | .Direct { body, .. } => read_body(body)?,
+            _ => "",
+        };
+        let requires_session: bool = match command.kind {
+            .Register { .. } | .Login { .. } | .Raw { .. } | .Help | .Load { .. } => false,
+            _ => true,
+        };
+        let saved: Option<str> = load_token(state_path)?
+        if requires_session && saved is .None {
+            fail Failure.runtime("no saved token in ${state_path}; run login or register first")
+        }
+        let auto_resume: bool = match saved {
+            .Some(_) => match command.kind {
+                .Register { .. } | .Login { .. } | .Help | .Load { .. } => false,
+                .Raw { .. } => !raw_auth,
+                _ => true,
+            },
+            .None => false,
+        };
+        let saved_token: str = match saved {
+            .Some(token) => token.clone(),
+            .None => "",
+        }
+        let conn_token: str = if auto_resume { saved_token.clone() } else { "" }
+        let opened: Result<(link.Client, link.Worker, link.Wake), std.sys.IoError> = try {
+            .Ok(link.open()?)
+        } catch {
+            std.sys.IoError { .. } => fail Failure.runtime("cannot create the connection worker"),
+        }
+        let pair: (link.Client, link.Worker, link.Wake) = match move opened {
+            .Ok(value) => value,
+            .Err(_) => fail Failure.runtime("cannot create the connection worker"),
+        }
+        let net_client: link.Client = pair.0
+        let worker: link.Worker = pair.1
+        let wake_handle: link.Wake = pair.2
+        let conn = Conn {
+            net: net_client
+            wake: wake_handle
+            client: client.Client.new()
+            token: conn_token.clone()
+            conn: 0
+            online: false
+            down: .None
+            inbox: []
+            changes: []
+        }
+        if auto_resume {
+            conn.client.state.session = .Some(model.Session {
+                user: wire.User { id: wire.NONE, name: "", display: "" }
+                server: ""
+                device: wire.NONE
+                token: conn_token.clone()
+            })
+        }
+        let config: link.Config = link.Config {
+            url: command.url.clone()
+            allow_insecure: true
+            allow_private_ips: true
+            connect_timeout_ms: 8_000
+            reconnect_min_ms: 100
+            reconnect_max_ms: 1_000
+        }
+        let outcome: Result<(), Failure> = .Ok(())
+        scope {
+            let network = fork { link.run(config, worker) }
+            let inner: Result<(), Failure> = try {
+                execute_prepared(mut conn, command.clone(), password.clone(), body.clone(), raw_n, state_path.clone(), auto_resume)?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            outcome = inner
+            let _ = conn.net.close_connection()
+            let _ = std.tasks.Task.join(move network)
+        }
+        link.release_worker(move worker)
+        let Conn { net: finished_net, wake: finished_wake, .. } = conn
+        finished_net.deinit()
+        finished_wake.close()
+        outcome
+    } catch {
+        err => .Err(err),
+    }
+    result
+}
