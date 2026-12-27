@@ -1,0 +1,378 @@
+namespace seal.letter
+
+pub const MAX_PLAIN: u64 = 8192
+pub const MAX_ONE_TIME: u64 = 256
+pub const ONE_TIME_COUNT: u64 = 32
+
+const VERSION: u8 = 1
+const HEADER_BASE: u64 = 42
+const HEADER_ONE_TIME: u64 = 46
+const TAG: u64 = 16
+const SIGNATURE: u64 = 64
+const MAX_RAW: u64 = MAX_PLAIN + HEADER_ONE_TIME + TAG + SIGNATURE
+const MAX_DATA: u64 = ((MAX_RAW + 2u64) / 3u64) * 4u64
+const DOMAIN: [u8; 16] = b"hearth-letter-v1"
+const RANDOM_CHUNK_SECRETS: u64 = 128
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Random
+    Malformed
+    UnsupportedVersion
+    BadDevice
+    BadSignature
+    BadCiphertext
+    UnknownOneTimeKey
+    TooLarge
+}
+
+@derive(Copy, Eq)
+pub struct OneTimeSecret {
+    pub id: u32
+    pub secret: [u8; 32]
+}
+
+pub struct DeviceKeys {
+    pub identity_seed: [u8; 32]
+    pub agreement_secret: [u8; 32]
+    pub one_time: Vec<OneTimeSecret>
+    pub next_one_time: u32
+}
+
+@derive(Eq)
+pub struct Letter {
+    pub plain: Vec<u8>
+    /// SHA-256 of the decoded letter bytes.
+    pub digest: [u8; 32]
+}
+
+@derive(Copy)
+priv struct Header {
+    header_len: u64
+    ephemeral: [u8; 32]
+    one_time_id: Option<u32>
+}
+
+priv fn map_vault(error: vault.Error) -> Error {
+    match error {
+        vault.Error.Malformed => Error.Malformed
+        vault.Error.TooLarge => Error.TooLarge
+        vault.Error.Authentication => Error.BadCiphertext
+        vault.Error.Entropy => Error.Random
+        vault.Error.Crypto => Error.BadDevice
+    }
+}
+
+priv fn array12(src: [u8]) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    let _ = std.slice.copy_bytes(mut out, src)
+    out
+}
+
+priv fn build_header(to_device: u64, ephemeral: [u8; 32], one_time_id: Option<u32>) -> Vec<u8> {
+    let header: Vec<u8> = Vec.with_capacity(HEADER_ONE_TIME)
+    header.push(VERSION)
+    header.push_u64_le(to_device)
+    header.push_bytes(ephemeral)
+    if one_time_id is .Some(id) {
+        header.push(1)
+        header.push_u32_le(id)
+    } else {
+        header.push(0)
+    }
+    header
+}
+
+priv fn parse_header(raw: [u8]) -> Header fails { Error } {
+    if raw.len() < HEADER_BASE { fail Error.Malformed }
+    if raw[0] != VERSION { fail Error.UnsupportedVersion }
+    let ephemeral = array32(raw[9..41])
+    let flag = raw[41]
+    if flag == 0 {
+        return Header { header_len: HEADER_BASE, ephemeral, one_time_id: .None }
+    }
+    if flag != 1 || raw.len() < HEADER_ONE_TIME { fail Error.Malformed }
+    let id = std.bytes.load_u32_le(raw, 42)
+    Header { header_len: HEADER_ONE_TIME, ephemeral, one_time_id: .Some(id) }
+}
+
+priv fn aad(
+    sender_identity: [u8; 32],
+    sender_agreement: [u8; 32],
+    recipient_agreement: [u8; 32],
+    header: [u8],
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(DOMAIN.len() + 96 + header.len())
+    out.push_bytes(DOMAIN)
+    out.push_bytes(sender_identity)
+    out.push_bytes(sender_agreement)
+    out.push_bytes(recipient_agreement)
+    out.push_bytes(header)
+    out
+}
+
+priv fn join(first: [u8], second: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(first.len() + second.len())
+    out.push_bytes(first)
+    out.push_bytes(second)
+    out
+}
+
+priv fn find_one_time(keys: DeviceKeys, id: u32) -> Option<u64> {
+    for i in 0..keys.one_time.len() {
+        if keys.one_time[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn drop_added(mut keys: DeviceKeys, keep: u64) {
+    for i in keep..keys.one_time.len() {
+        std.mem.volatile_zero_slice(mut keys.one_time[i].secret)
+    }
+    keys.one_time.truncate(keep)
+}
+
+pub fn DeviceKeys.new() -> DeviceKeys needs { std.sys.Random } fails { Error } {
+    let raw = vault.random(64) catch { error => fail map_vault(error) }
+    defer std.mem.volatile_zero_slice(mut raw)
+    let identity_seed = array32(raw.view_of()[0..32])
+    defer std.mem.volatile_zero_slice(mut identity_seed)
+    let agreement_secret = array32(raw.view_of()[32..64])
+    defer std.mem.volatile_zero_slice(mut agreement_secret)
+    let keys = DeviceKeys {
+        identity_seed,
+        agreement_secret,
+        one_time: [],
+        next_one_time: 1,
+    }
+    let _ = keys.refill(ONE_TIME_COUNT) catch { error => {
+        std.mem.volatile_zero_slice(mut keys.identity_seed)
+        std.mem.volatile_zero_slice(mut keys.agreement_secret)
+        fail error
+    } }
+    keys
+}
+
+pub fn DeviceKeys.public(keys: DeviceKeys, id: wire.Id, user: wire.Id, name: str) -> wire.Device {
+    let identity = vault.sign_public(keys.identity_seed)
+    let agreement = vault.agree_public(keys.agreement_secret)
+    let message = device_message(user, agreement)
+    let signature = vault.sign(keys.identity_seed, message.view_of())
+    wire.Device {
+        id,
+        user,
+        name: name.clone(),
+        identity: vault.hex_encode(identity),
+        agreement: vault.hex_encode(agreement),
+        signature: vault.hex_encode(signature),
+    }
+}
+
+pub fn DeviceKeys.one_time_keys(keys: DeviceKeys) -> Vec<wire.OneTimeKey> {
+    let out: Vec<wire.OneTimeKey> = Vec.with_capacity<wire.OneTimeKey>(keys.one_time.len())
+    for i in 0..keys.one_time.len() {
+        let secret = keys.one_time[i].secret
+        defer std.mem.volatile_zero_slice(mut secret)
+        let public_key = vault.agree_public(secret)
+        out.push(wire.OneTimeKey { id: keys.one_time[i].id, key: vault.hex_encode(public_key) })
+    }
+    out
+}
+
+pub fn DeviceKeys.refill(mut keys: DeviceKeys, target: u64) -> Vec<wire.OneTimeKey> needs { std.sys.Random } fails { Error } {
+    let current: u64 = keys.one_time.len()
+    if target <= current { return Vec.new<wire.OneTimeKey>() }
+    let limit: u64 = current + MAX_ONE_TIME
+    let desired: u64 = if target > limit { limit } else { target }
+    let add: u64 = desired - current
+    let first: u64 = keys.next_one_time.to_u64()
+    let max_id: u64 = 4_294_967_295u64
+    if first == 0u64 || add > max_id - first { fail Error.TooLarge }
+    let old_len: u64 = current
+    let out: Vec<wire.OneTimeKey> = Vec.with_capacity<wire.OneTimeKey>(add)
+    let done: u64 = 0
+    while done < add {
+        let remaining: u64 = add - done
+        let chunk: u64 = if remaining > RANDOM_CHUNK_SECRETS { RANDOM_CHUNK_SECRETS } else { remaining }
+        let raw = vault.random(chunk * 32u64) catch { error => {
+            drop_added(mut keys, old_len)
+            fail map_vault(error)
+        } }
+        defer std.mem.volatile_zero_slice(mut raw)
+        for j in 0..chunk {
+            let at: u64 = j * 32u64
+            let secret = array32(raw.view_of()[at..at + 32u64])
+            defer std.mem.volatile_zero_slice(mut secret)
+            let id: u32 = (first + done + j).to_u32()
+            keys.one_time.push(OneTimeSecret { id, secret })
+            let public_key = vault.agree_public(secret)
+            out.push(wire.OneTimeKey { id, key: vault.hex_encode(public_key) })
+        }
+        done += chunk
+        keys.next_one_time = (first + done).to_u32()
+    }
+    if keys.one_time.len() > MAX_ONE_TIME {
+        let overflow: u64 = keys.one_time.len() - MAX_ONE_TIME
+        let kept: Vec<OneTimeSecret> = Vec.with_capacity<OneTimeSecret>(MAX_ONE_TIME)
+        for i in overflow..keys.one_time.len() {
+            kept.push(keys.one_time[i])
+        }
+        for i in 0..keys.one_time.len() {
+            std.mem.volatile_zero_slice(mut keys.one_time[i].secret)
+        }
+        keys.one_time = kept
+    }
+    out
+}
+
+pub fn DeviceKeys.write_letter(
+    keys: DeviceKeys,
+    bundle: wire.KeyBundle,
+    plain: [u8],
+) -> str needs { std.sys.Random } fails { Error } {
+    if plain.len() > MAX_PLAIN { fail Error.TooLarge }
+    if !verify_device(bundle.device) { fail Error.BadDevice }
+    let .Some(recipient) = parse_device(bundle.device) else { fail Error.BadDevice }
+    let one_time_id: Option<u32> = .None
+    let one_time_key: Option<[u8; 32]> = .None
+    if bundle.one_time is .Some(otk) {
+        let .Some(key) = parse_hex32(otk.key) else { fail Error.BadDevice }
+        one_time_id = .Some(otk.id)
+        one_time_key = .Some(key)
+    }
+    let ephemeral_raw = vault.random(32) catch { error => fail map_vault(error) }
+    defer std.mem.volatile_zero_slice(mut ephemeral_raw)
+    let ephemeral_secret = array32(ephemeral_raw.view_of())
+    defer std.mem.volatile_zero_slice(mut ephemeral_secret)
+    let ephemeral_public = vault.agree_public(ephemeral_secret)
+    let sender_identity = vault.sign_public(keys.identity_seed)
+    let sender_agreement = vault.agree_public(keys.agreement_secret)
+    let header = build_header(bundle.device.id.raw, ephemeral_public, one_time_id)
+    let aad_bytes = aad(sender_identity, sender_agreement, recipient.agreement, header.view_of())
+    let dh1 = vault.agree(keys.agreement_secret, recipient.agreement) catch { error => fail map_vault(error) }
+    defer std.mem.volatile_zero_slice(mut dh1)
+    let dh2 = vault.agree(ephemeral_secret, recipient.agreement) catch { error => fail map_vault(error) }
+    defer std.mem.volatile_zero_slice(mut dh2)
+    let ikm: Vec<u8> = Vec.with_capacity(96)
+    defer std.mem.volatile_zero_slice(mut ikm)
+    ikm.push_bytes(dh1)
+    ikm.push_bytes(dh2)
+    if one_time_key is .Some(otk_key) {
+        let dh3 = vault.agree(ephemeral_secret, otk_key) catch { error => fail map_vault(error) }
+        defer std.mem.volatile_zero_slice(mut dh3)
+        ikm.push_bytes(dh3)
+    }
+    let derived = vault.hkdf(ephemeral_public, ikm.view_of(), DOMAIN, 44) catch { error => fail map_vault(error) }
+    defer std.mem.volatile_zero_slice(mut derived)
+    let derived_key = array32(derived.view_of()[0..32])
+    defer std.mem.volatile_zero_slice(mut derived_key)
+    let nonce = array12(derived.view_of()[32..44])
+    let ciphertext = vault.seal(derived_key, nonce, aad_bytes.view_of(), plain) catch { error => fail map_vault(error) }
+    let signed = join(aad_bytes.view_of(), ciphertext.view_of())
+    let signature = vault.sign(keys.identity_seed, signed.view_of())
+    let out: Vec<u8> = Vec.with_capacity(header.len() + ciphertext.len() + SIGNATURE)
+    out.push_bytes(header.view_of())
+    out.push_bytes(ciphertext.view_of())
+    out.push_bytes(signature)
+    vault.base64url_encode(out.view_of())
+}
+
+pub fn DeviceKeys.read_letter(
+    mut keys: DeviceKeys,
+    from: wire.Device,
+    data: str,
+) -> Letter fails { Error } {
+    if data.len() == 0 || data.len() > MAX_DATA { fail Error.Malformed }
+    let raw = vault.base64url_decode(data) catch { error => fail map_vault(error) }
+    if raw.len() > MAX_RAW { fail Error.Malformed }
+    let raw_view: [u8] = raw.view_of()
+    let header = parse_header(raw_view)?
+    if raw.len() < header.header_len + TAG + SIGNATURE { fail Error.Malformed }
+    if !verify_device(from) { fail Error.BadDevice }
+    let .Some(sender) = parse_device(from) else { fail Error.BadDevice }
+    let cipher_len: u64 = raw.len() - header.header_len - SIGNATURE
+    if cipher_len > MAX_PLAIN + TAG { fail Error.TooLarge }
+    let ciphertext = raw_view[header.header_len .. header.header_len + cipher_len]
+    let signature = array64(raw_view[header.header_len + cipher_len .. raw.len()])
+    let recipient_agreement = vault.agree_public(keys.agreement_secret)
+    let aad_bytes = aad(sender.identity, sender.agreement, recipient_agreement, raw_view[0..header.header_len])
+    let signed = join(aad_bytes.view_of(), ciphertext)
+    if !vault.verify(sender.identity, signed.view_of(), signature) { fail Error.BadSignature }
+    let used_index: Option<u64> = .None
+    if header.one_time_id is .Some(id) {
+        let .Some(index) = find_one_time(keys, id) else { fail Error.UnknownOneTimeKey }
+        used_index = .Some(index)
+    }
+    let dh1 = vault.agree(keys.agreement_secret, sender.agreement) catch { error => fail map_vault(error) }
+    defer std.mem.volatile_zero_slice(mut dh1)
+    let dh2 = vault.agree(keys.agreement_secret, header.ephemeral) catch { error => fail map_vault(error) }
+    defer std.mem.volatile_zero_slice(mut dh2)
+    let ikm: Vec<u8> = Vec.with_capacity(96)
+    defer std.mem.volatile_zero_slice(mut ikm)
+    ikm.push_bytes(dh1)
+    ikm.push_bytes(dh2)
+    if used_index is .Some(index) {
+        let secret = keys.one_time[index].secret
+        defer std.mem.volatile_zero_slice(mut secret)
+        let dh3 = vault.agree(secret, header.ephemeral) catch { error => fail map_vault(error) }
+        defer std.mem.volatile_zero_slice(mut dh3)
+        ikm.push_bytes(dh3)
+    }
+    let derived = vault.hkdf(header.ephemeral, ikm.view_of(), DOMAIN, 44) catch { error => fail map_vault(error) }
+    defer std.mem.volatile_zero_slice(mut derived)
+    let derived_key = array32(derived.view_of()[0..32])
+    defer std.mem.volatile_zero_slice(mut derived_key)
+    let nonce = array12(derived.view_of()[32..44])
+    let plain = vault.open(derived_key, nonce, aad_bytes.view_of(), ciphertext) catch { error => fail map_vault(error) }
+    if plain.len() > MAX_PLAIN { fail Error.TooLarge }
+    if used_index is .Some(index) {
+        let removed: OneTimeSecret = try { keys.one_time.remove(index)? } catch {
+            std.NotFound { .. } => fail Error.UnknownOneTimeKey
+        }
+        std.mem.volatile_zero_slice(mut removed.secret)
+    }
+    let digest = vault.sha256(raw_view)
+    Letter { plain, digest }
+}
+
+pub fn DeviceKeys.export(keys: DeviceKeys) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(1 + 64 + 8 + keys.one_time.len() * 36)
+    out.push(VERSION)
+    out.push_bytes(keys.identity_seed)
+    out.push_bytes(keys.agreement_secret)
+    out.push_u32_le(keys.next_one_time)
+    out.push_u32_le(keys.one_time.len().to_u32())
+    for entry in keys.one_time {
+        out.push_u32_le(entry.id)
+        out.push_bytes(entry.secret)
+    }
+    out
+}
+
+pub fn DeviceKeys.import(bytes: [u8]) -> DeviceKeys fails { Error } {
+    if bytes.len() < 1 + 64 + 8 { fail Error.Malformed }
+    if bytes[0] != VERSION { fail Error.UnsupportedVersion }
+    let next_one_time = std.bytes.load_u32_le(bytes, 65)
+    if next_one_time == 0 { fail Error.Malformed }
+    let count_raw = std.bytes.load_u32_le(bytes, 69).to_u64()
+    if count_raw > MAX_ONE_TIME { fail Error.Malformed }
+    let expected: u64 = 73 + count_raw * 36
+    if bytes.len() != expected { fail Error.Malformed }
+    let identity_seed = array32(bytes[1..33])
+    defer std.mem.volatile_zero_slice(mut identity_seed)
+    let agreement_secret = array32(bytes[33..65])
+    defer std.mem.volatile_zero_slice(mut agreement_secret)
+    let one_time: Vec<OneTimeSecret> = Vec.with_capacity<OneTimeSecret>(count_raw)
+    for i in 0..count_raw {
+        let at: u64 = 73 + i * 36
+        let id = std.bytes.load_u32_le(bytes, at)
+        if id == 0 || id >= next_one_time { fail Error.Malformed }
+        for j in 0..one_time.len() {
+            if one_time[j].id == id { fail Error.Malformed }
+        }
+        let secret = array32(bytes[at + 4 .. at + 36])
+        defer std.mem.volatile_zero_slice(mut secret)
+        one_time.push(OneTimeSecret { id, secret })
+    }
+    DeviceKeys { identity_seed, agreement_secret, one_time, next_one_time }
+}
