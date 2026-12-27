@@ -1,1 +1,443 @@
 namespace sound
+
+pub const RATE_HZ: u32 = 48000
+pub const CHANNELS: u32 = 1
+pub const FRAMES_PER_PACKET: u64 = 960
+pub const BYTES_PER_PACKET: u64 = 1920
+
+priv const MAX_RECOVER_ATTEMPTS: u64 = 8
+priv const ALSA_FORMAT_S16_LE: i32 = 2
+priv const ALSA_ACCESS_RW_INTERLEAVED: i32 = 3
+priv const ALSA_STREAM_PLAYBACK: i32 = 0
+priv const ALSA_STREAM_CAPTURE: i32 = 1
+priv const ALSA_LATENCY_US: u32 = 20_000
+
+@derive(Eq, Show)
+pub struct Config {
+    pub capture: str = ""
+    pub playback: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    MissingLibrary,
+    MissingSymbol,
+    Device { code: i32 },
+    Io { error: std.sys.IoError },
+    InvalidConfig,
+    InvalidFrame { samples: u64 },
+    NotOpen,
+    Unavailable,
+}
+
+pub extern service Dl {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn dlclose(handle: u64) -> i32 = "dlclose";
+    fn dlerror() -> std.ffi.CStr = "dlerror";
+}
+
+pub extern service AlsaDyn {
+    @indirect fn pcm_open(fp: u64, @ptr mut pcm: [u64], name: std.ffi.CStr, stream: i32, mode: i32) -> i32;
+    @indirect fn pcm_close(fp: u64, pcm: u64) -> i32;
+    @indirect fn pcm_set_params(fp: u64, pcm: u64, format: i32, access: i32, channels: u32, rate: u32, soft_resample: i32, latency_us: u32) -> i32;
+    @indirect fn pcm_writei(fp: u64, pcm: u64, @ptr buffer: [u8], frames: u64) -> i64;
+    @indirect fn pcm_readi(fp: u64, pcm: u64, @ptr mut buffer: [u8], frames: u64) -> i64;
+    @indirect fn pcm_recover(fp: u64, pcm: u64, err: i32, silent: i32) -> i32;
+}
+
+pub service Device default sound.Null {
+    fn open(config: Config) fails { Error };
+    /// Fills samples with one 20 ms frame and returns how many samples were real input.
+    fn read(mut samples: [i16]) -> u64 fails { Error };
+    fn write(samples: [i16]) fails { Error };
+    fn close();
+}
+
+pub layer Null: Device {
+    let opened: std.cell.Cell<bool> = std.cell.Cell.new<bool>(false)
+
+    fn open(_config: Config) fails { Error } {
+        opened.set(true)
+    }
+
+    fn read(mut samples: [i16]) -> u64 fails { Error } {
+        if !opened.get() { fail .NotOpen }
+        if samples.len() != FRAMES_PER_PACKET { fail .InvalidFrame { samples: samples.len() } }
+        for i in 0..samples.len() { samples[i] = 0 }
+        FRAMES_PER_PACKET
+    }
+
+    fn write(samples: [i16]) fails { Error } {
+        if !opened.get() { fail .NotOpen }
+        if samples.len() != FRAMES_PER_PACKET { fail .InvalidFrame { samples: samples.len() } }
+    }
+
+    fn close() {
+        opened.set(false)
+    }
+}
+
+priv struct FileState {
+    capture: i32
+    playback: i32
+    input: std.bytes.Bytes
+}
+
+priv fn file_state_empty() -> FileState {
+    FileState { capture: -1, playback: -1, input: std.bytes.Bytes.new() }
+}
+
+priv fn file_close(mut st: FileState) needs { std.sys.Fs } {
+    if st.capture >= 0 {
+        let fd = std.os.from_raw(st.capture)
+        std.sys.Fs.close_quiet(move fd)
+        st.capture = -1
+    }
+    if st.playback >= 0 {
+        let fd = std.os.from_raw(st.playback)
+        std.sys.Fs.close_quiet(move fd)
+        st.playback = -1
+    }
+}
+
+priv fn file_open_read(path: str) -> i32 needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        e => fail .Io(e)
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn file_open_write(path: str) -> i32 needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    } catch {
+        e => fail .Io(e)
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn file_open(mut st: FileState, config: Config) needs { std.sys.Fs } fails { Error } {
+    file_close(mut st)
+    if config.capture.len() == 0 && config.playback.len() == 0 { fail .InvalidConfig }
+    st.input = std.bytes.Bytes.with_capacity(BYTES_PER_PACKET)
+    errdefer file_close(mut st)
+    if config.capture.len() > 0 {
+        st.capture = file_open_read(config.capture)?
+    }
+    if config.playback.len() > 0 {
+        st.playback = file_open_write(config.playback)?
+    }
+}
+
+priv fn encode_frame(samples: [i16]) -> [u8; 1920] {
+    let out: [u8; 1920] = [0; 1920]
+    for i in 0..FRAMES_PER_PACKET {
+        let u: u16 = samples[i].to_u16()
+        let at = i * 2
+        out[at] = (u & 0xFF).to_u8()
+        out[at + 1] = (u >> 8).to_u8()
+    }
+    out
+}
+
+priv fn file_read_frame(mut st: FileState) -> (u64, [u8; 1920]) needs { std.sys.Fs } fails { Error } {
+    st.input.clear()
+    while st.input.len() < BYTES_PER_PACKET {
+        let fd = std.os.from_raw(st.capture)
+        let n = try {
+            std.sys.Fs.read_some(fd, mut st.input)?
+        } catch {
+            e => {
+                let _ = std.os.into_raw(fd)
+                fail .Io(e)
+            }
+        }
+        let _ = std.os.into_raw(fd)
+        if n == 0 { break }
+    }
+    let view = st.input.view_of()
+    let raw: [u8; 1920] = [0; 1920]
+    let bytes = view.len()
+    let copied = if bytes < BYTES_PER_PACKET { bytes } else { BYTES_PER_PACKET }
+    for i in 0..copied { raw[i] = view[i] }
+    let full = copied / 2
+    (full, raw)
+}
+
+priv fn file_write_bytes(raw_fd: i32, bytes: [u8; 1920]) needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw_fd)
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        e => {
+            let _ = std.os.into_raw(fd)
+            fail .Io(e)
+        }
+    }
+    let _ = std.os.into_raw(fd)
+}
+
+pub layer File: Device needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<FileState>> =
+        std.sync.Shared.new_mutex<FileState>(file_state_empty())
+
+    fn open(config: Config) fails { Error } {
+        std.sync.Shared.with_mutex<FileState, ()>(state, |mut st: FileState| {
+            file_open(mut st, config)?
+        })
+    }
+
+    fn read(mut samples: [i16]) -> u64 fails { Error } {
+        if samples.len() != FRAMES_PER_PACKET { fail .InvalidFrame { samples: samples.len() } }
+        let (limit, raw) = std.sync.Shared.with_mutex<FileState, (u64, [u8; 1920])>(state, |mut st: FileState| -> (u64, [u8; 1920]) {
+            if st.capture < 0 {
+                if st.playback < 0 { fail .NotOpen }
+                fail .Unavailable
+            }
+            file_read_frame(mut st)?
+        })
+        for i in 0..FRAMES_PER_PACKET {
+            if i < limit {
+                samples[i] = std.bytes.load_i16_le(raw, i * 2)
+            } else {
+                samples[i] = 0
+            }
+        }
+        limit
+    }
+
+    fn write(samples: [i16]) fails { Error } {
+        if samples.len() != FRAMES_PER_PACKET { fail .InvalidFrame { samples: samples.len() } }
+        let bytes = encode_frame(samples)
+        std.sync.Shared.with_mutex<FileState, ()>(state, |mut st: FileState| {
+            if st.playback < 0 {
+                if st.capture < 0 { fail .NotOpen }
+                fail .Unavailable
+            }
+            file_write_bytes(st.playback, bytes)?
+        })
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<FileState, ()>(state, |mut st: FileState| {
+            file_close(mut st)
+        })
+    }
+}
+
+@derive(Copy)
+priv struct AlsaFunctions {
+    lib: u64
+    f_open: u64
+    f_close: u64
+    f_params: u64
+    f_read: u64
+    f_write: u64
+    f_recover: u64
+}
+
+@derive(Copy)
+priv struct AlsaPcms {
+    capture: u64
+    playback: u64
+}
+
+priv fn alsa_functions_empty() -> AlsaFunctions {
+    AlsaFunctions {
+        lib: 0, f_open: 0, f_close: 0, f_params: 0, f_read: 0, f_write: 0, f_recover: 0,
+    }
+}
+
+priv fn alsa_pcms_empty() -> AlsaPcms {
+    AlsaPcms { capture: 0, playback: 0 }
+}
+
+priv fn alsa_load(library: str) -> AlsaFunctions needs { sound.Dl, sound.AlsaDyn } fails { Error } {
+    provide { std.mem.Arena } {
+        let path: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(library)?
+        } catch {
+            std.Malformed { .. } => fail .InvalidConfig
+        }
+        let lib = Dl.dlopen(path, 2)
+        if lib == 0 { fail .MissingLibrary }
+        let f_open = Dl.dlsym(lib, std.ffi.cstr_static("snd_pcm_open"))
+        let f_close = Dl.dlsym(lib, std.ffi.cstr_static("snd_pcm_close"))
+        let f_params = Dl.dlsym(lib, std.ffi.cstr_static("snd_pcm_set_params"))
+        let f_read = Dl.dlsym(lib, std.ffi.cstr_static("snd_pcm_readi"))
+        let f_write = Dl.dlsym(lib, std.ffi.cstr_static("snd_pcm_writei"))
+        let f_recover = Dl.dlsym(lib, std.ffi.cstr_static("snd_pcm_recover"))
+        let missing = f_open == 0 || f_close == 0 || f_params == 0 || f_read == 0 || f_write == 0 || f_recover == 0
+        if missing {
+            let _ = Dl.dlclose(lib)
+            fail .MissingSymbol
+        }
+        AlsaFunctions { lib, f_open, f_close, f_params, f_read, f_write, f_recover }
+    }
+}
+
+priv fn alsa_close_pcms(fns: AlsaFunctions, pcms: AlsaPcms) needs { sound.Dl, sound.AlsaDyn } {
+    if pcms.capture != 0 { let _ = AlsaDyn.pcm_close(fns.f_close, pcms.capture) }
+    if pcms.playback != 0 { let _ = AlsaDyn.pcm_close(fns.f_close, pcms.playback) }
+}
+
+priv fn alsa_close_devices(fns: AlsaFunctions, pcms: AlsaPcms) needs { sound.Dl, sound.AlsaDyn } {
+    alsa_close_pcms(fns, pcms)
+    if fns.lib != 0 { let _ = Dl.dlclose(fns.lib) }
+}
+
+priv fn alsa_open_direction(fns: AlsaFunctions, name: str, stream: i32) -> u64 needs { sound.Dl, sound.AlsaDyn } fails { Error } {
+    provide { std.mem.Arena } {
+        let cname: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(name)?
+        } catch {
+            std.Malformed { .. } => fail .InvalidConfig
+        }
+        let holder: [u64; 1] = [0; 1]
+        let rc = AlsaDyn.pcm_open(fns.f_open, mut holder, cname, stream, 0)
+        if rc < 0 { fail .Device { code: rc } }
+        let pcm = holder[0]
+        let pr = AlsaDyn.pcm_set_params(fns.f_params, pcm, ALSA_FORMAT_S16_LE, ALSA_ACCESS_RW_INTERLEAVED, CHANNELS, RATE_HZ, 1, ALSA_LATENCY_US)
+        if pr < 0 {
+            let _ = AlsaDyn.pcm_close(fns.f_close, pcm)
+            fail .Device { code: pr }
+        }
+        pcm
+    }
+}
+
+priv fn alsa_open_pcms(fns: AlsaFunctions, config: Config) -> AlsaPcms needs { sound.Dl, sound.AlsaDyn } fails { Error } {
+    let pcms = alsa_pcms_empty()
+    if config.capture.len() > 0 {
+        pcms.capture = try {
+            alsa_open_direction(fns, config.capture, ALSA_STREAM_CAPTURE)?
+        } catch {
+            e => {
+                alsa_close_pcms(fns, pcms)
+                fail e
+            }
+        }
+    }
+    if config.playback.len() > 0 {
+        pcms.playback = try {
+            alsa_open_direction(fns, config.playback, ALSA_STREAM_PLAYBACK)?
+        } catch {
+            e => {
+                alsa_close_pcms(fns, pcms)
+                fail e
+            }
+        }
+    }
+    pcms
+}
+
+priv fn alsa_open(config: Config) -> (AlsaFunctions, AlsaPcms) needs { sound.Dl, sound.AlsaDyn } fails { Error } {
+    if config.capture.len() == 0 && config.playback.len() == 0 { fail .InvalidConfig }
+    let fns = alsa_load("libasound.so.2")?
+    let pcms = try {
+        alsa_open_pcms(fns, config)?
+    } catch {
+        e => {
+            alsa_close_devices(fns, alsa_pcms_empty())
+            fail e
+        }
+    }
+    (fns, pcms)
+}
+
+priv fn alsa_recover(fns: AlsaFunctions, pcm: u64, code: i32) -> i32 needs { sound.Dl, sound.AlsaDyn } {
+    AlsaDyn.pcm_recover(fns.f_recover, pcm, code, 0)
+}
+
+pub layer Alsa: Device needs { sound.Dl, sound.AlsaDyn } {
+    let functions: std.cell.Cell<AlsaFunctions> = std.cell.Cell.new<AlsaFunctions>(alsa_functions_empty())
+    let pcms: std.cell.Cell<AlsaPcms> = std.cell.Cell.new<AlsaPcms>(alsa_pcms_empty())
+
+    fn open(config: Config) fails { Error } {
+        alsa_close_devices(functions.get(), pcms.get())
+        functions.set(alsa_functions_empty())
+        pcms.set(alsa_pcms_empty())
+        let (next_fns, next_pcms) = alsa_open(config)?
+        functions.set(next_fns)
+        pcms.set(next_pcms)
+    }
+
+    fn read(mut samples: [i16]) -> u64 fails { Error } {
+        if samples.len() != FRAMES_PER_PACKET { fail .InvalidFrame { samples: samples.len() } }
+        let fns = functions.get()
+        let open = pcms.get()
+        if fns.lib == 0 { fail .NotOpen }
+        if open.capture == 0 { fail .Unavailable }
+        let bytes: [u8; 1920] = [0; 1920]
+        let filled: u64 = 0
+        let attempts: u64 = 0
+        while filled < FRAMES_PER_PACKET {
+            let remain = FRAMES_PER_PACKET - filled
+            let chunk: [u8; 1920] = [0; 1920]
+            let got = AlsaDyn.pcm_readi(fns.f_read, open.capture, mut chunk, remain)
+            if got < 0 {
+                let code = got.to_i32()
+                let recovered = alsa_recover(fns, open.capture, code)
+                if recovered < 0 { fail .Device { code: recovered } }
+                attempts += 1
+                if attempts >= MAX_RECOVER_ATTEMPTS { fail .Device { code } }
+            } else if got == 0 {
+                attempts += 1
+                if attempts >= MAX_RECOVER_ATTEMPTS { fail .Device { code: 0 } }
+            } else {
+                let n = got.to_u64()
+                let take = if n > remain { remain } else { n }
+                let copy_bytes = take * 2
+                let base = filled * 2
+                for i in 0..copy_bytes { bytes[base + i] = chunk[i] }
+                filled += take
+            }
+        }
+        for i in 0..FRAMES_PER_PACKET {
+            samples[i] = std.bytes.load_i16_le(bytes, i * 2)
+        }
+        FRAMES_PER_PACKET
+    }
+
+    fn write(samples: [i16]) fails { Error } {
+        if samples.len() != FRAMES_PER_PACKET { fail .InvalidFrame { samples: samples.len() } }
+        let fns = functions.get()
+        let open = pcms.get()
+        if fns.lib == 0 { fail .NotOpen }
+        if open.playback == 0 { fail .Unavailable }
+        let bytes = encode_frame(samples)
+        let sent: u64 = 0
+        let attempts: u64 = 0
+        while sent < FRAMES_PER_PACKET {
+            let remain = FRAMES_PER_PACKET - sent
+            let chunk: [u8; 1920] = [0; 1920]
+            let copy_bytes = remain * 2
+            let base = sent * 2
+            for i in 0..copy_bytes { chunk[i] = bytes[base + i] }
+            let wrote = AlsaDyn.pcm_writei(fns.f_write, open.playback, chunk, remain)
+            if wrote < 0 {
+                let code = wrote.to_i32()
+                let recovered = alsa_recover(fns, open.playback, code)
+                if recovered < 0 { fail .Device { code: recovered } }
+                attempts += 1
+                if attempts >= MAX_RECOVER_ATTEMPTS { fail .Device { code } }
+            } else if wrote == 0 {
+                attempts += 1
+                if attempts >= MAX_RECOVER_ATTEMPTS { fail .Device { code: 0 } }
+            } else {
+                let n = wrote.to_u64()
+                let take = if n > remain { remain } else { n }
+                sent += take
+            }
+        }
+    }
+
+    fn close() {
+        alsa_close_devices(functions.get(), pcms.get())
+        functions.set(alsa_functions_empty())
+        pcms.set(alsa_pcms_empty())
+    }
+}
