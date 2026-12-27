@@ -1,0 +1,278 @@
+namespace voice
+
+pub const VERSION: u8 = 1
+pub const HEADER_LEN: u64 = 14
+pub const COUNTER_LEN: u64 = 8
+pub const TAG_LEN: u64 = 16
+pub const OVERHEAD: u64 = HEADER_LEN + COUNTER_LEN + TAG_LEN
+pub const MAX_PACKET: u64 = 1200
+pub const MAX_PAYLOAD: u64 = MAX_PACKET - OVERHEAD
+pub const FLAG_KEEPALIVE: u8 = 1
+pub const WINDOW: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum StreamKind { Audio, Video, GameAudio, Input, Control }
+
+@derive(Copy, Eq, Show)
+pub enum Codec { Raw, G722, Opus }
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub version: u8 = VERSION
+    pub stream: StreamKind
+    pub codec: Codec
+    pub source: u32
+    pub sequence: u16
+    pub timestamp: u32
+    pub flags: u8 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum PacketError {
+    TooSmall
+    TooLarge
+    BadVersion
+    BadStream
+    BadCodec
+    Truncated
+    Authentication
+    Replay
+    CounterExhausted
+    Crypto
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction { ClientToServer, ServerToClient }
+
+@derive(Copy, Eq, Show)
+pub struct Opened {
+    pub header: Header
+    pub counter: u64
+    pub len: u64
+}
+
+pub struct MediaKey {
+    priv cipher: vault.AeadKey
+    pub direction: Direction
+    priv next_counter: u64
+    priv exhausted: bool
+}
+
+pub struct ReplayWindow {
+    priv highest: u64
+    priv seen: [u64; 16]
+    priv active: bool
+}
+
+pub fn keepalive(source: u32, sequence: u16) -> Header {
+    Header {
+        version: VERSION
+        stream: .Control
+        codec: .Raw
+        source: source
+        sequence: sequence
+        timestamp: 0
+        flags: FLAG_KEEPALIVE
+    }
+}
+
+pub fn Header.is_keepalive(header: Header) -> bool {
+    header.stream is .Control && (header.flags & FLAG_KEEPALIVE) != 0
+}
+
+priv fn stream_tag(stream: StreamKind) -> u8 {
+    match stream {
+        .Audio => 0
+        .Video => 1
+        .GameAudio => 2
+        .Input => 3
+        .Control => 4
+    }
+}
+
+priv fn stream_of(tag: u8) -> StreamKind fails { PacketError } {
+    if tag == 0 { return .Audio }
+    if tag == 1 { return .Video }
+    if tag == 2 { return .GameAudio }
+    if tag == 3 { return .Input }
+    if tag == 4 { return .Control }
+    fail .BadStream
+}
+
+priv fn codec_tag(codec: Codec) -> u8 {
+    match codec {
+        .Raw => 0
+        .G722 => 1
+        .Opus => 2
+    }
+}
+
+priv fn codec_of(tag: u8) -> Codec fails { PacketError } {
+    if tag == 0 { return .Raw }
+    if tag == 1 { return .G722 }
+    if tag == 2 { return .Opus }
+    fail .BadCodec
+}
+
+pub fn encode_into(header: Header, mut out: [u8]) -> u64 fails { PacketError } {
+    if header.version != VERSION { fail .BadVersion }
+    if out.len < HEADER_LEN { fail .TooSmall }
+    out[0] = header.version
+    out[1] = stream_tag(header.stream)
+    out[2] = codec_tag(header.codec)
+    out[3] = header.flags
+    std.bytes.store_u32_be_slice(mut out, 4, header.source)
+    std.bytes.store_u16_be_slice(mut out, 8, header.sequence)
+    std.bytes.store_u32_be_slice(mut out, 10, header.timestamp)
+    HEADER_LEN
+}
+
+pub fn decode(input: [u8]) -> Header fails { PacketError } {
+    if input.len < HEADER_LEN { fail .Truncated }
+    let version = input[0]
+    if version != VERSION { fail .BadVersion }
+    let stream = stream_of(input[1])?
+    let codec = codec_of(input[2])?
+    Header {
+        version: version
+        stream: stream
+        codec: codec
+        source: std.bytes.load_u32_be(input, 4)
+        sequence: std.bytes.load_u16_be(input, 8)
+        timestamp: std.bytes.load_u32_be(input, 10)
+        flags: input[3]
+    }
+}
+
+priv fn flip(direction: Direction) -> Direction {
+    match direction {
+        .ClientToServer => .ServerToClient
+        .ServerToClient => .ClientToServer
+    }
+}
+
+priv fn direction_tag(direction: Direction) -> u8 {
+    match direction {
+        .ClientToServer => 1
+        .ServerToClient => 2
+    }
+}
+
+priv fn nonce_for(direction: Direction, counter: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0u8; 12]
+    std.bytes.store_u64_be_slice(mut nonce, 0, counter)
+    nonce[8] = direction_tag(direction)
+    nonce
+}
+
+/// Seals with `direction`; `open_into` authenticates packets sealed in the opposite direction.
+pub fn MediaKey.new(key: [u8; 32], direction: Direction) -> MediaKey fails { PacketError } {
+    let cipher = vault.AeadKey.new(key) catch { _ => fail .Crypto }
+    MediaKey { cipher: cipher, direction: direction, next_counter: 0, exhausted: false }
+}
+
+pub fn MediaKey.seal_into(
+    mut key: MediaKey,
+    header: Header,
+    plain: [u8],
+    mut out: [u8],
+) -> u64 fails { PacketError } {
+    if plain.len > MAX_PAYLOAD { fail .TooLarge }
+    let total = OVERHEAD + plain.len
+    if out.len < total { fail .TooSmall }
+    if key.exhausted { fail .CounterExhausted }
+    let counter = key.next_counter
+    let aad: [u8; 14] = [0u8; 14]
+    let _ = encode_into(header, mut aad)?
+    for i in 0..HEADER_LEN { out[i] = aad[i] }
+    std.bytes.store_u64_be_slice(mut out, HEADER_LEN, counter)
+    let nonce = nonce_for(key.direction, counter)
+    vault.seal_into(key.cipher, nonce, aad, plain, mut out[HEADER_LEN + COUNTER_LEN..total]) catch {
+        _ => fail .Crypto
+    }
+    if counter == std.u64.MAX {
+        key.exhausted = true
+    } else {
+        key.next_counter = counter + 1
+    }
+    total
+}
+
+pub fn MediaKey.open_into(
+    key: MediaKey,
+    input: [u8],
+    mut replay: ReplayWindow,
+    mut out: [u8],
+) -> Opened fails { PacketError } {
+    if input.len < OVERHEAD { fail .Truncated }
+    if input.len > MAX_PACKET { fail .TooLarge }
+    let payload_len = input.len - OVERHEAD
+    if out.len < payload_len { fail .TooSmall }
+    let header = decode(input[0..HEADER_LEN])?
+    let counter = std.bytes.load_u64_be(input, HEADER_LEN)
+    let nonce = nonce_for(flip(key.direction), counter)
+    let sealed = input[HEADER_LEN + COUNTER_LEN..input.len]
+    vault.open_into(key.cipher, nonce, input[0..HEADER_LEN], sealed, mut out[0..payload_len]) catch {
+        _ => fail .Authentication
+    }
+    if !replay.accept(counter) {
+        for i in 0..payload_len { out[i] = 0u8 }
+        fail .Replay
+    }
+    Opened { header: header, counter: counter, len: payload_len }
+}
+
+pub fn MediaKey.keepalive_into(
+    mut key: MediaKey,
+    source: u32,
+    sequence: u16,
+    mut out: [u8],
+) -> u64 fails { PacketError } {
+    key.seal_into(keepalive(source, sequence), [], mut out)?
+}
+
+pub fn ReplayWindow.new() -> ReplayWindow {
+    ReplayWindow { highest: 0, seen: [0u64; 16], active: false }
+}
+
+pub fn ReplayWindow.accept(mut window: ReplayWindow, counter: u64) -> bool {
+    if !window.active {
+        window.active = true
+        window.highest = counter
+        for i in 0..16u64 { window.seen[i] = 0u64 }
+        window.seen[0] = 1
+        return true
+    }
+    if counter > window.highest {
+        let delta = counter - window.highest
+        if delta >= WINDOW {
+            for i in 0..16u64 { window.seen[i] = 0u64 }
+        } else {
+            let word_shift = delta / 64
+            let bit_shift = delta % 64
+            for step in 0..16u64 {
+                let dst = 15 - step
+                let value: u64 = 0
+                if dst >= word_shift {
+                    let src = dst - word_shift
+                    value = window.seen[src] << bit_shift.to_u32()
+                    if bit_shift != 0 && src > 0 {
+                        value |= window.seen[src - 1] >> (64 - bit_shift).to_u32()
+                    }
+                }
+                window.seen[dst] = value
+            }
+        }
+        window.seen[0] |= 1
+        window.highest = counter
+        return true
+    }
+    let age = window.highest - counter
+    if age >= WINDOW { return false }
+    let word = age / 64
+    let bit = age % 64
+    let mask = 1u64 << bit.to_u32()
+    if (window.seen[word] & mask) != 0 { return false }
+    window.seen[word] |= mask
+    true
+}
