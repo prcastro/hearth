@@ -4,7 +4,7 @@ pub const VERSION: u8 = 1
 pub const MAX_SKIP: u64 = 512
 pub const ROTATE_MESSAGES: u64 = 500
 pub const ROTATE_MS: u64 = 604_800_000
-pub const MAX_PLAINTEXT: u64 = 65_536
+pub const MAX_PLAINTEXT: u64 = wire.MAX_BODY + 1_024
 
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -13,7 +13,7 @@ pub enum Error {
     Version,
     WrongKey,
     WrongEpoch,
-    Replayed,
+    BeforeStart,
     TooFar,
     BadSignature,
     Decrypt,
@@ -22,12 +22,20 @@ pub enum Error {
 }
 
 @derive(Copy, Eq, Show)
+pub enum Purpose {
+    Message,
+    Edit,
+    Reaction,
+}
+
+@derive(Copy, Eq, Show)
 pub struct Context {
     pub channel: wire.Id
     pub thread: wire.Id = wire.NONE
     pub author: wire.Id
     pub device: wire.Id
-    pub edit: wire.Id = wire.NONE
+    pub purpose: Purpose
+    pub target: wire.Id = wire.NONE
 }
 
 pub struct SenderKey {
@@ -39,17 +47,21 @@ pub struct SenderKey {
 }
 
 @derive(Copy)
-priv struct SkippedKey {
-    index: u64
-    message_key: [u8; 32]
-}
-
 pub struct ReceiverKey {
     pub key_id: [u8; 16]
     pub epoch: u64
     pub chain_key: [u8; 32]
     pub index: u64
-    priv skipped: Vec<SkippedKey>
+}
+
+pub struct Opened {
+    pub plain: Vec<u8>
+    pub key_id: [u8; 16]
+    pub index: u64
+}
+
+pub struct Slots {
+    priv claims: std.SecureMap<Vec<u8>, wire.Id>,
 }
 
 priv const KEY_ID_LEN: u64 = 16
@@ -59,9 +71,8 @@ priv const SIG_LEN: u64 = 64
 priv const HEADER_LEN: u64 = 33
 priv const MAX_RAW: u64 = HEADER_LEN + MAX_PLAINTEXT + TAG_LEN + SIG_LEN
 priv const MAX_SEALED_CHARS: u64 = (MAX_RAW / 3 + 1) * 4
-priv const EXPORT_HEADER: u64 = 73
-priv const EXPORT_SKIP: u64 = 40
-priv const MAX_EXPORT_RAW: u64 = EXPORT_HEADER + MAX_SKIP * EXPORT_SKIP
+priv const EXPORT_HEADER: u64 = 65
+priv const MAX_EXPORT_RAW: u64 = EXPORT_HEADER
 priv const MAX_EXPORT_CHARS: u64 = (MAX_EXPORT_RAW / 3 + 1) * 4
 
 priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
@@ -98,47 +109,44 @@ priv fn open_aead(key: [u8; 32], nonce: [u8; 12], aad: [u8], sealed_bytes: [u8])
     }
 }
 
-priv fn put_array_16(mut out: [u8], at: u64, value: [u8; 16]) {
-    for i in 0..16 {
-        out[at + i] = value[i]
-    }
-}
-
 priv fn get_array_16(src: [u8], at: u64) -> [u8; 16] {
     let out: [u8; 16] = [0; 16]
-    for i in 0..16 {
-        out[i] = src[at + i]
-    }
+    let _ = std.slice.copy_bytes(mut out, src[at..at + 16])
     out
 }
 
 priv fn get_array_32(src: [u8], at: u64) -> [u8; 32] {
     let out: [u8; 32] = [0; 32]
-    for i in 0..32 {
-        out[i] = src[at + i]
-    }
+    let _ = std.slice.copy_bytes(mut out, src[at..at + 32])
     out
 }
 
 priv fn get_array_12(src: [u8]) -> [u8; 12] {
     let out: [u8; 12] = [0; 12]
-    for i in 0..12 {
-        out[i] = src[i]
-    }
+    let _ = std.slice.copy_bytes(mut out, src)
     out
 }
 
-priv fn build_aad(version: u8, key_id: [u8; 16], epoch: u64, index: u64, context: Context) -> [u8; 73] {
-    let out: [u8; 73] = [0; 73]
+priv fn purpose_byte(purpose: Purpose) -> u8 {
+    match purpose {
+        .Message => 0u8
+        .Edit => 1u8
+        .Reaction => 2u8
+    }
+}
+
+priv fn build_aad(version: u8, key_id: [u8; 16], epoch: u64, index: u64, context: Context) -> [u8; 74] {
+    let out: [u8; 74] = [0; 74]
     out[0] = version
-    put_array_16(mut out, 1, key_id)
+    let _ = std.slice.copy_bytes(mut out[1..17], key_id)
     std.bytes.store_u64_be_slice(mut out, 17, epoch)
     std.bytes.store_u64_be_slice(mut out, 25, index)
     std.bytes.store_u64_be_slice(mut out, 33, context.channel.raw)
     std.bytes.store_u64_be_slice(mut out, 41, context.thread.raw)
     std.bytes.store_u64_be_slice(mut out, 49, context.author.raw)
     std.bytes.store_u64_be_slice(mut out, 57, context.device.raw)
-    std.bytes.store_u64_be_slice(mut out, 65, context.edit.raw)
+    out[65] = purpose_byte(context.purpose)
+    std.bytes.store_u64_be_slice(mut out, 66, context.target.raw)
     out
 }
 
@@ -148,18 +156,29 @@ priv fn step_chain(chain_key: [u8; 32], key_id: [u8; 16], epoch: u64, index: u64
     info.push_u64_be(epoch)
     info.push_u64_be(index)
     let material: Vec<u8> = hkdf(b"hearth sender chain v1", chain_key, info.view_of(), 64)?
-    let message_key: [u8; 32] = [0; 32]
-    let next_chain: [u8; 32] = [0; 32]
-    for i in 0..32 {
-        message_key[i] = material[i]
-        next_chain[i] = material[32 + i]
-    }
+    if material.len() < 64u64 { fail Error.Crypto }
+    let source: [u8] = material.view_of()
+    let message_key: [u8; 32] = get_array_32(source, 0)
+    let next_chain: [u8; 32] = get_array_32(source, 32)
     (message_key, next_chain)
 }
 
 priv fn message_nonce(message_key: [u8; 32]) -> [u8; 12] fails { Error } {
     let bytes: Vec<u8> = hkdf(b"hearth sender nonce v1", message_key, b"", 12)?
+    if bytes.len() < 12u64 { fail Error.Crypto }
     get_array_12(bytes.view_of())
+}
+
+priv fn derive_message_key(key: ReceiverKey, index: u64) -> [u8; 32] fails { Error } {
+    let chain: [u8; 32] = key.chain_key
+    let at: u64 = key.index
+    while at < index {
+        let (_, next_chain) = step_chain(chain, key.key_id, key.epoch, at)?
+        chain = next_chain
+        at += 1
+    }
+    let (message_key, _) = step_chain(chain, key.key_id, key.epoch, index)?
+    message_key
 }
 
 pub fn SenderKey.new(epoch: u64, now_ms: u64) -> SenderKey needs { std.sys.Random } fails { Error } {
@@ -176,7 +195,7 @@ pub fn SenderKey.encrypt(mut key: SenderKey, signing_seed: [u8; 32], context: Co
     if key.index == std.u64.MAX { fail Error.TooFar }
     let (message_key, next_chain) = step_chain(key.chain_key, key.key_id, key.epoch, key.index)?
     let nonce: [u8; 12] = message_nonce(message_key)?
-    let aad: [u8; 73] = build_aad(VERSION, key.key_id, key.epoch, key.index, context)
+    let aad: [u8; 74] = build_aad(VERSION, key.key_id, key.epoch, key.index, context)
     let ciphertext: Vec<u8> = seal_aead(message_key, nonce, aad, plain)?
     let signed: std.bytes.Bytes = std.bytes.Bytes.new()
     signed.push_bytes(aad)
@@ -196,24 +215,14 @@ pub fn SenderKey.encrypt(mut key: SenderKey, signing_seed: [u8; 32], context: Co
 }
 
 pub fn ReceiverKey.new(key_id: [u8; 16], epoch: u64, chain_key: [u8; 32], index: u64) -> ReceiverKey {
-    let skipped: Vec<SkippedKey> = Vec.new()
-    ReceiverKey { key_id, epoch, chain_key, index, skipped }
+    ReceiverKey { key_id, epoch, chain_key, index }
 }
 
 pub fn ReceiverKey.from_sender(key: SenderKey) -> ReceiverKey {
     ReceiverKey.new(key.key_id, key.epoch, key.chain_key, key.index)
 }
 
-priv fn find_skipped(skipped: Vec<SkippedKey>, index: u64) -> Option<u64> {
-    for i in 0..skipped.len() {
-        if skipped[i].index == index {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-pub fn ReceiverKey.decrypt(mut key: ReceiverKey, sender_identity: [u8; 32], context: Context, sealed: str) -> Vec<u8> fails { Error } {
+pub fn ReceiverKey.decrypt(mut key: ReceiverKey, sender_identity: [u8; 32], context: Context, sealed: str) -> Opened fails { Error } {
     let raw: Vec<u8> = decode_base64(sealed, MAX_SEALED_CHARS)?
     if raw.len() < HEADER_LEN + TAG_LEN + SIG_LEN { fail Error.Malformed }
     if raw.len() > MAX_RAW { fail Error.TooLarge }
@@ -230,39 +239,18 @@ pub fn ReceiverKey.decrypt(mut key: ReceiverKey, sender_identity: [u8; 32], cont
     let signature: [u8] = source[ciphertext_end..raw.len()]
     if key_id != key.key_id { fail Error.WrongKey }
     if epoch != key.epoch { fail Error.WrongEpoch }
-    let aad: [u8; 73] = build_aad(VERSION, key_id, epoch, index, context)
+    let aad: [u8; 74] = build_aad(VERSION, key_id, epoch, index, context)
     let signed: std.bytes.Bytes = std.bytes.Bytes.new()
     signed.push_bytes(aad)
     signed.push_bytes(ciphertext)
     if !vault.verify(sender_identity, signed.view_of(), signature) { fail Error.BadSignature }
-    if index == std.u64.MAX { fail Error.TooFar }
-    if index < key.index {
-        let .Some(position) = find_skipped(key.skipped, index) else { fail Error.Replayed }
-        let entry: SkippedKey = key.skipped[position]
-        let nonce: [u8; 12] = message_nonce(entry.message_key)?
-        let plain: Vec<u8> = open_aead(entry.message_key, nonce, aad, ciphertext)?
-        let _ = key.skipped.try_remove(position)
-        return plain
-    }
+    if index < key.index { fail Error.BeforeStart }
     let gap: u64 = index - key.index
     if gap > MAX_SKIP { fail Error.TooFar }
-    if key.skipped.len() > MAX_SKIP - gap { fail Error.TooFar }
-    let pending: Vec<SkippedKey> = key.skipped.clone()
-    let chain: [u8; 32] = key.chain_key
-    let at: u64 = key.index
-    while at < index {
-        let (skipped_key, next_chain) = step_chain(chain, key_id, epoch, at)?
-        pending.push(SkippedKey { index: at, message_key: skipped_key })
-        chain = next_chain
-        at += 1
-    }
-    let (message_key, next_chain) = step_chain(chain, key_id, epoch, index)?
+    let message_key: [u8; 32] = derive_message_key(key, index)?
     let nonce: [u8; 12] = message_nonce(message_key)?
     let plain: Vec<u8> = open_aead(message_key, nonce, aad, ciphertext)?
-    key.chain_key = next_chain
-    key.index = index + 1
-    key.skipped = pending
-    plain
+    Opened { plain, key_id, index }
 }
 
 pub fn needs_rotation(key: SenderKey, epoch: u64, now_ms: u64) -> bool {
@@ -278,11 +266,6 @@ pub fn ReceiverKey.export(key: ReceiverKey) -> str {
     raw.push_u64_be(key.epoch)
     raw.push_bytes(key.chain_key)
     raw.push_u64_be(key.index)
-    raw.push_u64_be(key.skipped.len())
-    for i in 0..key.skipped.len() {
-        raw.push_u64_be(key.skipped[i].index)
-        raw.push_bytes(key.skipped[i].message_key)
-    }
     encode_base64(raw.view_of())
 }
 
@@ -296,19 +279,27 @@ pub fn ReceiverKey.import(text: str) -> ReceiverKey fails { Error } {
     let epoch: u64 = std.bytes.load_u64_be(source, 17)
     let chain_key: [u8; 32] = get_array_32(source, 25)
     let index: u64 = std.bytes.load_u64_be(source, 57)
-    let count: u64 = std.bytes.load_u64_be(source, 65)
-    if count > MAX_SKIP { fail Error.TooFar }
-    if raw.len() != EXPORT_HEADER + count * EXPORT_SKIP { fail Error.Malformed }
-    let skipped: Vec<SkippedKey> = Vec.with_capacity(count)
-    let previous: u64 = 0
-    for i in 0..count {
-        let at: u64 = EXPORT_HEADER + i * EXPORT_SKIP
-        let skipped_index: u64 = std.bytes.load_u64_be(source, at)
-        if skipped_index >= index { fail Error.Malformed }
-        if i > 0 && skipped_index <= previous { fail Error.Malformed }
-        let message_key: [u8; 32] = get_array_32(source, at + 8)
-        skipped.push(SkippedKey { index: skipped_index, message_key })
-        previous = skipped_index
+    ReceiverKey { key_id, epoch, chain_key, index }
+}
+
+pub fn Slots.new() -> Slots needs { std.sys.Random } fails { Error } {
+    let claims: std.SecureMap<Vec<u8>, wire.Id> = std.SecureMap.new() catch { _ => fail Error.Random }
+    Slots { claims }
+}
+
+priv fn slot_key(key_id: [u8; 16], index: u64) -> [u8; 24] {
+    let out: [u8; 24] = [0; 24]
+    let _ = std.slice.copy_bytes(mut out[0..16], key_id)
+    std.bytes.store_u64_be_slice(mut out, 16, index)
+    out
+}
+
+pub fn Slots.claim(mut slots: Slots, key_id: [u8; 16], index: u64, message: wire.Id) -> bool {
+    let key_bytes: [u8; 24] = slot_key(key_id, index)
+    if slots.claims.index_of_slice_opt(key_bytes) is .Some(position) {
+        return slots.claims.values_view()[position] == message
     }
-    ReceiverKey { key_id, epoch, chain_key, index, skipped }
+    let owned: Vec<u8> = std.slice.to_vec(key_bytes)
+    slots.claims.insert(move owned, message)
+    true
 }
