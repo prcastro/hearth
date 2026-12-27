@@ -1,0 +1,288 @@
+namespace chat
+
+priv const RESUME_CHUNK: u32 = 500
+
+fn Engine.is_member_community(engine: Engine, community: wire.Id, user: wire.Id) -> bool {
+    let .Some(found) = engine.communities.get_view(community) else { return false }
+    found.owner == user || found.members.any({ member => member.user == user })
+}
+
+fn Engine.session_user_ids(engine: Engine, user: wire.Id) -> Vec<wire.Id> {
+    let found: Vec<wire.Id> = []
+    for community in engine.communities.values() {
+        let member = community.owner == user || community.members.any({ item => item.user == user })
+        if member {
+            for item in community.members {
+                if item.user != user && !found.contains(item.user) { found.push(item.user) }
+            }
+        }
+    }
+    for direct in engine.directs.values() {
+        if direct.members.contains(user) {
+            for id in direct.members {
+                if id != user && !found.contains(id) { found.push(id) }
+            }
+        }
+    }
+    found
+}
+
+fn Engine.session_users(engine: Engine, user: wire.Id) -> Vec<wire.User> {
+    let people: Vec<wire.User> = []
+    for id in engine.session_user_ids(user) {
+        if engine.people.get_view(id) is .Some(account) { people.push(account.user.clone()) }
+    }
+    people
+}
+
+fn Engine.session_communities(engine: Engine, user: wire.Id) -> Vec<wire.Community> {
+    let list: Vec<wire.Community> = []
+    for community in engine.communities.values() {
+        let member = community.owner == user || community.members.any({ item => item.user == user })
+        if member { list.push(engine.community_for(community, user)) }
+    }
+    list
+}
+
+fn Engine.session_directs(engine: Engine, user: wire.Id) -> Vec<wire.Channel> {
+    let list: Vec<wire.Channel> = []
+    for direct in engine.directs.values() {
+        if direct.members.contains(user) { list.push(direct.clone()) }
+    }
+    list
+}
+
+fn Engine.can_see_channel(engine: Engine, peer: Peer, id: wire.Id) -> bool {
+    let .Some(channel) = engine.find_channel(id) else { return false }
+    engine.powers(peer, channel.community, .Some(channel.clone())) & access.VIEW != 0
+}
+
+fn Engine.session_voice(engine: Engine, peer: Peer) -> Vec<wire.VoiceMember> {
+    let list: Vec<wire.VoiceMember> = []
+    for speaker in engine.speakers.values() {
+        if engine.can_see_channel(peer, speaker.member.channel) {
+            list.push(speaker.member.clone())
+        }
+    }
+    list
+}
+
+fn Engine.session(engine: Engine, peer: Peer) -> wire.Session
+    needs { Ports }
+    fails { Problem } {
+    let .Some(account) = engine.people.get_cloned(peer.user) else {
+        fail refuse(.Unauthenticated, "log in first")
+    }
+    let cursor = store.Log.newest() catch { e => fail broken(e) }
+    let letters = store.Keys.letters(peer.device) catch { e => fail broken(e) }
+    wire.Session {
+        user: account.user.clone()
+        server: engine.settings.server.clone()
+        device: peer.device
+        token: ""
+        cursor
+        users: engine.session_users(peer.user)
+        communities: engine.session_communities(peer.user)
+        directs: engine.session_directs(peer.user)
+        reads: engine.marks_for(peer.user)?
+        voice: engine.session_voice(peer)
+        letters
+    }
+}
+
+fn Engine.attach_peer(mut engine: Engine, conn: u64, login: store.Login) -> Option<Peer> {
+    let .Some(peer) = engine.peers.get_cloned(conn) else { return .None }
+    if peer.user.is_some() && peer.user != login.user {
+        engine.sign_off(peer)
+    }
+    let updated = peer.clone()
+    updated.user = login.user
+    updated.device = login.device
+    updated.token_hash = login.token_hash.clone()
+    updated.scopes = login.scopes
+    engine.peers.insert(conn, updated.clone())
+    .Some(updated)
+}
+
+fn Engine.set_account_presence(mut engine: Engine, user: wire.Id, presence: wire.Presence) {
+    if engine.people.get_cloned(user) is .Some(account) {
+        account.user.presence = presence
+        engine.people.insert(user, account)
+    }
+}
+
+fn Engine.broadcast_presence(mut engine: Engine, user: wire.Id, presence: wire.Presence) {
+    engine.show(engine.acquaintances(user), .PresenceChanged { user, presence })
+}
+
+fn Engine.add_online(mut engine: Engine, conn: u64, user: wire.Id) {
+    let conns = engine.online.get_cloned(user) ?? []
+    if !conns.contains(conn) {
+        conns.push(conn)
+        engine.online.insert(user, conns)
+        engine.forget_viewers_of(user)
+    }
+}
+
+fn Engine.disconnect(mut engine: Engine, conn: u64, code: u16) {
+    let .Some(peer) = engine.peers.get_cloned(conn) else { return }
+    engine.hang_up(conn)
+    engine.outbox.push(.Close { conn, code })
+    if peer.user.is_some() { engine.sign_off(peer) }
+    let _ = engine.peers.remove(conn)
+}
+
+pub fn Engine.end_device(mut engine: Engine, device: wire.Id) {
+    let closing: Vec<u64> = []
+    for peer in engine.peers.values() {
+        if peer.device == device { closing.push(peer.conn) }
+    }
+    for conn in closing { engine.disconnect(conn, 4001) }
+}
+
+fn Engine.publish_profile(mut engine: Engine, user: wire.Id, changed: wire.User)
+    needs { Ports }
+    fails { Problem } {
+    let event = wire.Event.UserChanged { user: changed.clone() }
+    let audiences: Vec<store.Audience> = []
+    for community in engine.communities.values() {
+        if community.owner == user || community.members.any({ member => member.user == user }) {
+            audiences.push(.Community(community.id))
+        }
+    }
+    for direct in engine.directs.values() {
+        if direct.members.contains(user) { audiences.push(.Channel(direct.id)) }
+    }
+    if audiences.is_empty() {
+        engine.publish(.User(user), event)?
+    } else {
+        engine.publish_profile_rest(audiences, 0, event)?
+    }
+}
+
+priv fn Engine.publish_profile_rest(mut engine: Engine, audiences: Vec<store.Audience>, index: u64, event: wire.Event)
+    needs { Ports }
+    fails { Problem } {
+    if index >= audiences.len() { return }
+    let audience = audiences[index]
+    engine.publish(audience, event)?
+    engine.publish_profile_rest(audiences, index + 1, event)?
+}
+
+fn user_audience(audience: store.Audience, user: wire.Id) -> bool {
+    match audience {
+        .User(id) => id == user,
+        _ => false,
+    }
+}
+
+fn Engine.event_changes_access(engine: Engine, user: wire.Id, audience: store.Audience, event: wire.Event) -> bool {
+    match event {
+        .CommunityAdded { community } => {
+            user_audience(audience, user) || engine.is_member_community(community.id, user)
+        }
+        .CommunityRemoved { .. } => user_audience(audience, user),
+        .MemberSet { member, .. } => member.user == user,
+        .MemberRemoved { user: removed, .. } => removed == user,
+        .RoleSet { role } => user_audience(audience, user) || engine.is_member_community(role.community, user),
+        .RoleRemoved { community, .. } => user_audience(audience, user) || engine.is_member_community(community, user),
+        .ChannelSet { channel } => {
+            if channel.community.is_none() {
+                channel.members.contains(user) || user_audience(audience, user)
+            } else {
+                user_audience(audience, user) || engine.is_member_community(channel.community, user)
+            }
+        }
+        .ChannelRemoved { community, .. } => user_audience(audience, user) || engine.is_member_community(community, user),
+        _ => false,
+    }
+}
+
+fn decode_logged(entry: store.Entry) -> wire.Event fails { Problem } {
+    let event = std.json.decode<wire.Event>(entry.event) catch {
+        _ => fail .Broken { reason: "event log is corrupt" }
+    }
+    event
+}
+
+fn Engine.replay_needs_reset(engine: Engine, user: wire.Id, cursor: u64) -> bool needs { store.Log } fails { Problem } {
+    let oldest = store.Log.oldest() catch { e => fail broken(e) }
+    let newest = store.Log.newest() catch { e => fail broken(e) }
+    if oldest == 0 || cursor > newest { return true }
+    if oldest > 1 && cursor < oldest - 1 { return true }
+    let at = cursor
+    let continue_scan = true
+    while continue_scan {
+        let entries = store.Log.since(at, RESUME_CHUNK) catch { e => fail broken(e) }
+        let count = entries.len()
+        if count == 0 { break }
+        for entry in move entries {
+            let event = decode_logged(entry)?
+            if engine.event_changes_access(user, entry.audience, event) { return true }
+            at = entry.at
+        }
+        if count < RESUME_CHUNK.to_u64() { break }
+    }
+    false
+}
+
+fn Engine.audience_visible(engine: Engine, peer: Peer, audience: store.Audience) -> bool {
+    match audience {
+        .Everyone => true,
+        .User(id) => id == peer.user,
+        .Community(id) => engine.is_member_community(id, peer.user),
+        .Channel(id) => engine.can_see_channel(peer, id),
+    }
+}
+
+fn Engine.event_visible(engine: Engine, peer: Peer, audience: store.Audience, event: wire.Event) -> bool {
+    if !engine.audience_visible(peer, audience) { return false }
+    match event {
+        .ChannelSet { channel } => engine.can_see_channel(peer, channel.id),
+        _ => true,
+    }
+}
+
+fn Engine.replay_events(mut engine: Engine, peer: Peer, cursor: u64) needs { store.Log } fails { Problem } {
+    let at = cursor
+    let scanning = true
+    while scanning {
+        let entries = store.Log.since(at, RESUME_CHUNK) catch { e => fail broken(e) }
+        let count = entries.len()
+        if count == 0 { break }
+        for entry in move entries {
+            let event = decode_logged(entry)?
+            if engine.event_visible(peer, entry.audience, event) {
+                engine.send_frame([peer.conn], .Event { at: entry.at, event })
+            }
+            at = entry.at
+        }
+        if count < RESUME_CHUNK.to_u64() { break }
+    }
+}
+
+fn Engine.send_live_state(mut engine: Engine, peer: Peer) needs { store.Keys } fails { Problem } {
+    let present: Vec<wire.Id> = [peer.user]
+    for id in engine.session_user_ids(peer.user) {
+        if !present.contains(id) { present.push(id) }
+    }
+    for id in present {
+        if engine.people.get_view(id) is .Some(account) {
+            if account.user.presence != .Offline {
+                engine.send_frame([peer.conn], .Event {
+                    at: 0
+                    event: .PresenceChanged { user: id, presence: account.user.presence }
+                })
+            }
+        }
+    }
+    for speaker in engine.speakers.values() {
+        if engine.can_see_channel(peer, speaker.member.channel) {
+            engine.send_frame([peer.conn], .Event { at: 0, event: .VoiceSet { member: speaker.member.clone() } })
+        }
+    }
+    let letters = store.Keys.letters(peer.device) catch { e => fail broken(e) }
+    for letter in letters {
+        engine.send_frame([peer.conn], .Event { at: 0, event: .LetterCame { letter: letter.clone() } })
+    }
+}
