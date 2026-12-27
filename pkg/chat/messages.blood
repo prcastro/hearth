@@ -25,18 +25,49 @@ priv fn mention_targets(engine: Engine, channel: wire.Channel, mentions: [wire.I
     let targets: Vec<wire.Id> = []
     let seen: Set<wire.Id> = Set.new()
     for id in mentions {
-        if channel.community.is_some() && id == channel.community {
-            let .Some(community) = engine.communities.get_view(channel.community) else { continue () }
-            for member in community.members {
-                if member.user != author && seen.insert(member.user) && channel_shows(engine, channel, member.user) {
-                    targets.push(member.user)
-                }
-            }
-        } else if id != author && seen.insert(id) && channel_shows(engine, channel, id) {
+        if channel.community.is_some() && id == channel.community { continue () }
+        if id != author && seen.insert(id) && channel_shows(engine, channel, id) {
             targets.push(id)
         }
     }
     targets
+}
+
+priv fn mentions_everyone(channel: wire.Channel, mentions: [wire.Id]) -> bool {
+    if channel.community.is_none() { return false }
+    for id in mentions {
+        if id == channel.community { return true }
+    }
+    false
+}
+
+priv fn broadcast_remember(mut engine: Engine, item: store.Broadcast) {
+    let key = (item.channel, item.thread)
+    let list = engine.broadcasts.get_cloned(key) ?? []
+    let kept: Vec<store.Broadcast> = []
+    for old in list {
+        if old.seq != item.seq { kept.push(old) }
+    }
+    kept.push(item)
+    kept.sort_by { a, b =>
+        if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal }
+    }
+    if kept.len() > store.BROADCAST_MAX { kept.drop_front(kept.len() - store.BROADCAST_MAX) }
+    engine.broadcasts.insert(key, kept)
+}
+
+priv fn broadcast_forget(mut engine: Engine, channel: wire.Id, thread: wire.Id, seq: u64) {
+    let key = (channel, thread)
+    let .Some(list) = engine.broadcasts.get_cloned(key) else { return }
+    let kept: Vec<store.Broadcast> = []
+    for old in list {
+        if old.seq != seq { kept.push(old) }
+    }
+    if kept.is_empty() {
+        let _ = engine.broadcasts.remove(key)
+    } else {
+        engine.broadcasts.insert(key, kept)
+    }
 }
 
 priv fn check_content(channel: wire.Channel, body: str, sealed: str, epoch: u64) fails { Problem } {
@@ -193,6 +224,7 @@ fn Engine.send(mut engine: Engine, peer: Peer, op: wire.Op) -> wire.Answer
         if quoted.is_none() { fail refuse(.NotFound, "no such message") }
     }
     let kept = message_mentions(engine, peer, found, body, mentions)
+    let broadcast = mentions_everyone(found, kept.view_of())
     if found.last_seq == std.u64.MAX { fail .Broken { reason: "sequence exhausted" } }
     let seq = found.last_seq + 1
     let id = engine.new_id()
@@ -215,7 +247,13 @@ fn Engine.send(mut engine: Engine, peer: Peer, op: wire.Op) -> wire.Answer
     if nonce.len() > 0 {
         store.Messages.remember_nonce(peer.user, nonce, id, engine.now_ms) catch { e => fail broken(e) }
     }
+    if broadcast {
+        store.Messages.add_broadcast(found.id, thread, seq, peer.user) catch { e => fail broken(e) }
+    }
     for change in updates { mark_put(change.user, change.mark)? }
+    if broadcast {
+        broadcast_remember(mut engine, store.Broadcast { channel: found.id, thread, seq, author: peer.user })
+    }
     apply_channel_seq(mut engine, found.id, seq)
     engine.publish(.Channel(found.id), .MessageSent { message: message.clone(), nonce: nonce.clone() })?
     if thread.is_some() {
@@ -224,7 +262,8 @@ fn Engine.send(mut engine: Engine, peer: Peer, op: wire.Op) -> wire.Answer
     }
     for change in updates {
         if change.announce {
-            engine.publish(.User(change.user), .ReadMoved { mark: change.mark.clone() })?
+            let shown = with_broadcasts(engine, change.mark.clone(), change.user)
+            engine.publish(.User(change.user), .ReadMoved { mark: shown })?
         }
     }
     .Sent { message }
@@ -249,18 +288,38 @@ fn Engine.edit(mut engine: Engine, peer: Peer, op: wire.Op) -> wire.Answer
     let new_targets = mention_targets(engine, found, kept.view_of(), original.author)
     let old_targets = mention_targets(engine, found, original.mentions.view_of(), original.author)
     let affected = join_users(old_targets, new_targets)
+    let old_broadcast = mentions_everyone(found, original.mentions.view_of())
+    let new_broadcast = mentions_everyone(found, kept.view_of())
     let changed = original.clone()
     changed.body = body.clone()
     changed.sealed = sealed.clone()
     changed.mentions = kept
     changed.edited_at_ms = engine.now_ms
     store.Messages.change(changed) catch { e => fail broken(e) }
+    if old_broadcast && !new_broadcast {
+        store.Messages.drop_broadcast(found.id, original.seq) catch { e => fail broken(e) }
+    }
+    if !old_broadcast && new_broadcast {
+        store.Messages.add_broadcast(found.id, original.thread, original.seq, original.author) catch { e => fail broken(e) }
+    }
     let updates = recount_marks(found, original.thread, affected, new_targets)?
     for change in updates { mark_put(change.user, change.mark)? }
+    if old_broadcast && !new_broadcast {
+        broadcast_forget(mut engine, found.id, original.thread, original.seq)
+    }
+    if !old_broadcast && new_broadcast {
+        broadcast_remember(mut engine, store.Broadcast {
+            channel: found.id,
+            thread: original.thread,
+            seq: original.seq,
+            author: original.author,
+        })
+    }
     engine.publish(.Channel(found.id), .MessageChanged { message: changed })?
     for change in updates {
         if change.announce {
-            engine.publish(.User(change.user), .ReadMoved { mark: change.mark.clone() })?
+            let shown = with_broadcasts(engine, change.mark.clone(), change.user)
+            engine.publish(.User(change.user), .ReadMoved { mark: shown })?
         }
     }
     .Done
@@ -278,6 +337,7 @@ fn Engine.delete(mut engine: Engine, peer: Peer, channel: wire.Id, message: wire
     }
     if original.deleted { return .Done }
     let affected = mention_targets(engine, found, original.mentions.view_of(), original.author)
+    let was_broadcast = mentions_everyone(found, original.mentions.view_of())
     let changed = original.clone()
     changed.deleted = true
     changed.body = ""
@@ -292,12 +352,19 @@ fn Engine.delete(mut engine: Engine, peer: Peer, channel: wire.Id, message: wire
         }
     }
     store.Messages.change(changed) catch { e => fail broken(e) }
+    if was_broadcast {
+        store.Messages.drop_broadcast(found.id, original.seq) catch { e => fail broken(e) }
+    }
     let updates = recount_marks(found, original.thread, affected, [])?
     for change in updates { mark_put(change.user, change.mark)? }
+    if was_broadcast {
+        broadcast_forget(mut engine, found.id, original.thread, original.seq)
+    }
     engine.publish(.Channel(found.id), .MessageChanged { message: changed })?
     for change in updates {
         if change.announce {
-            engine.publish(.User(change.user), .ReadMoved { mark: change.mark.clone() })?
+            let shown = with_broadcasts(engine, change.mark.clone(), change.user)
+            engine.publish(.User(change.user), .ReadMoved { mark: shown })?
         }
     }
     .Done
