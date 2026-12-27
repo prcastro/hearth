@@ -1,0 +1,266 @@
+namespace hearth_cli
+
+pub struct Conn {
+    pub net: link.Client,
+    pub wake: link.Wake,
+    pub client: client.Client,
+    pub token: str,
+    pub conn: u64,
+    pub online: bool,
+    pub down: Option<str>,
+    pub inbox: Vec<wire.Frame>,
+    pub changes: Vec<model.Change>,
+}
+
+const IO_TIMEOUT_MS: u64 = 10_000;
+const PUMP_MS: u64 = 50;
+
+priv fn sat_add_ms(now_ns: u64, ms: u64) -> u64 {
+    let span: u64 = ms * 1_000_000
+    if span > std.u64.MAX - now_ns { std.u64.MAX } else { now_ns + span }
+}
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+pub fn emit_line(text: str) -> bool needs { std.sys.Stdio } fails { Failure } {
+    let line: str = "${text}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail Failure.runtime("cannot write to standard output"),
+    }
+}
+
+pub fn emit_frame(frame: wire.Frame) needs { std.sys.Stdio } fails { Failure } {
+    let text: str = wire.encode_frame(frame)
+    let _ = emit_line(text)?
+}
+
+pub fn emit_json<T: std.Json>(value: T) needs { std.sys.Stdio } fails { Failure } {
+    let text: str = std.json.encode<T>(value)
+    let _ = emit_line(text)?
+}
+
+pub fn fault_text(code: wire.FaultCode, message: str, retry_ms: u64) -> str {
+    let out: str = "${std.text.show(code)}: ${message}"
+    if retry_ms > 0 {
+        out.push(" (retry in ${retry_ms} ms)")
+    }
+    out
+}
+
+priv fn restore_token(mut conn: Conn) {
+    if conn.token.len() == 0 {
+        return
+    }
+    if conn.client.state.session is .Some(session) {
+        conn.client.state.session = .Some(model.Session {
+            user: session.user.clone()
+            server: session.server.clone()
+            device: session.device
+            token: conn.token.clone()
+        })
+    }
+}
+
+priv fn clamp_pump(ms: u64) -> u64 {
+    if ms < 1 { 1 } else if ms > PUMP_MS { PUMP_MS } else { ms }
+}
+
+priv fn flush_outbox(mut conn: Conn) needs { std.sys.Net } fails { Failure } {
+    let texts: Vec<str> = conn.client.take_outbox()
+    for text in texts {
+        if conn.conn == 0 || !conn.online {
+            fail Failure.runtime("not connected")
+        }
+        if !conn.net.send_text(conn.conn, text) {
+            fail Failure.runtime("connection send queue is full")
+        }
+    }
+}
+
+priv fn process_text(mut conn: Conn, text: str) needs { std.sys.Clock, std.sys.Net } fails { Failure } {
+    let decoded: Option<wire.Frame> = try {
+        .Some(wire.decode_frame(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let now_ms: u64 = wall_ms()
+    let changes: Vec<model.Change> = conn.client.receive(text, now_ms)
+    let fresh_token: str = match conn.client.state.session {
+        .Some(session) => session.token.clone(),
+        .None => "",
+    }
+    if fresh_token.len() > 0 {
+        conn.token = fresh_token
+    } else {
+        restore_token(mut conn)
+    }
+    if decoded is .Some(frame) {
+        conn.inbox.push(frame)
+    }
+    for change in move changes {
+        conn.changes.push(change)
+    }
+    flush_outbox(mut conn)?
+}
+
+priv fn handle_event(mut conn: Conn, move event: link.Event) needs { std.sys.Clock, std.sys.Net } fails { Failure } {
+    match move event {
+        .Up { conn: id } => {
+            conn.conn = id
+            conn.online = true
+            conn.down = .None
+            conn.client.link_up(id)
+            flush_outbox(mut conn)?
+        }
+        .Text(text) => process_text(mut conn, text)?,
+        .Down { reason } => {
+            conn.online = false
+            conn.down = .Some(reason.clone())
+            conn.client.link_down(wall_ms())
+        }
+        .Retry { in_ms } => {
+            conn.client.link_down(wall_ms() + in_ms)
+        }
+    }
+}
+
+pub fn pump(mut conn: Conn, timeout_ms: u64) -> bool needs { std.sys.Clock, std.sys.Net } fails { Failure } {
+    if conn.online {
+        flush_outbox(mut conn)?
+    }
+    let event: Option<link.Event> = conn.net.next_timeout(timeout_ms)
+    match move event {
+        .None => false,
+        .Some(ev) => {
+            handle_event(mut conn, move ev)?
+            true
+        }
+    }
+}
+
+pub fn wait_online(mut conn: Conn, timeout_ms: u64) needs { std.sys.Clock, std.sys.Net } fails { Failure } {
+    let deadline: u64 = sat_add_ms(now_ns(), timeout_ms)
+    while !conn.online {
+        if conn.down is .Some(reason) {
+            fail Failure.runtime("cannot connect: ${reason}")
+        }
+        let now: u64 = now_ns()
+        if now >= deadline {
+            fail Failure.runtime("timed out connecting to the server")
+        }
+        let left_ms: u64 = clamp_pump((deadline - now) / 1_000_000)
+        let _ = pump(mut conn, left_ms)?
+    }
+}
+
+pub fn wait_hello(mut conn: Conn, timeout_ms: u64) needs { std.sys.Clock, std.sys.Net } fails { Failure } {
+    let deadline: u64 = sat_add_ms(now_ns(), timeout_ms)
+    while conn.client.state.hello is .None {
+        if conn.down is .Some(reason) {
+            fail Failure.runtime("connection closed: ${reason}")
+        }
+        let now: u64 = now_ns()
+        if now >= deadline {
+            fail Failure.runtime("timed out waiting for the server welcome")
+        }
+        let left_ms: u64 = clamp_pump((deadline - now) / 1_000_000)
+        let _ = pump(mut conn, left_ms)?
+    }
+}
+
+pub fn clear_events(mut conn: Conn) {
+    conn.inbox.clear()
+    conn.changes.clear()
+}
+
+priv fn answer_or_fault(frame: wire.Frame) -> wire.Answer fails { Failure } {
+    match frame {
+        .Fault { code, message, retry_ms, .. } => fail Failure.runtime(fault_text(code, message, retry_ms)),
+        .Reply { answer, .. } => answer.clone(),
+        .Reset => fail Failure.runtime("the server asked the client to reset"),
+        .Welcome { .. } | .Event { .. } => fail Failure.runtime("unexpected frame from the server"),
+    }
+}
+
+pub fn wait_answer(mut conn: Conn, n: u64, timeout_ms: u64) -> wire.Answer needs { std.sys.Clock, std.sys.Net } fails { Failure } {
+    let deadline: u64 = sat_add_ms(now_ns(), timeout_ms)
+    loop {
+        let frames: Vec<wire.Frame> = conn.inbox.clone()
+        for frame in frames {
+            match frame {
+                .Reply { n: got, .. } if got == n => return answer_or_fault(frame)?,
+                .Fault { n: got, .. } if got == n => return answer_or_fault(frame)?,
+                _ => (),
+            }
+        }
+        if conn.down is .Some(reason) && !conn.online {
+            fail Failure.runtime("connection closed: ${reason}")
+        }
+        if conn.online && conn.down is .Some(reason) {
+            fail Failure.runtime("connection closed: ${reason}")
+        }
+        let now: u64 = now_ns()
+        if now >= deadline {
+            fail Failure.runtime("timed out waiting for the server reply")
+        }
+        let left_ms: u64 = clamp_pump((deadline - now) / 1_000_000)
+        let _ = pump(mut conn, left_ms)?
+    }
+}
+
+pub fn wait_reply_frame(mut conn: Conn, n: u64, timeout_ms: u64) -> wire.Frame needs { std.sys.Clock, std.sys.Net } fails { Failure } {
+    let deadline: u64 = sat_add_ms(now_ns(), timeout_ms)
+    loop {
+        let frames: Vec<wire.Frame> = conn.inbox.clone()
+        for frame in frames {
+            match frame {
+                .Reply { n: got, .. } if got == n => return frame.clone(),
+                .Fault { n: got, .. } if got == n => return frame.clone(),
+                _ => (),
+            }
+        }
+        if conn.down is .Some(reason) {
+            fail Failure.runtime("connection closed: ${reason}")
+        }
+        let now: u64 = now_ns()
+        if now >= deadline {
+            fail Failure.runtime("timed out waiting for the server reply")
+        }
+        let left_ms: u64 = clamp_pump((deadline - now) / 1_000_000)
+        let _ = pump(mut conn, left_ms)?
+    }
+}
+
+pub fn wait_resumed(mut conn: Conn, timeout_ms: u64) needs { std.sys.Clock, std.sys.Net } fails { Failure } {
+    let deadline: u64 = sat_add_ms(now_ns(), timeout_ms)
+    loop {
+        for change in conn.changes {
+            match change {
+                .Session { .. } => return (),
+                .Fault { fault, .. } => fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
+                .Reset => fail Failure.runtime("the server reset the session; sign in again"),
+                _ => (),
+            }
+        }
+        if conn.down is .Some(reason) {
+            fail Failure.runtime("connection closed: ${reason}")
+        }
+        let now: u64 = now_ns()
+        if now >= deadline {
+            fail Failure.runtime("timed out resuming the session")
+        }
+        let left_ms: u64 = clamp_pump((deadline - now) / 1_000_000)
+        let _ = pump(mut conn, left_ms)?
+    }
+}
+

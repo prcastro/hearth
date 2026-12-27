@@ -1,43 +1,356 @@
 namespace chat
 
-fn Engine.register(mut _engine: Engine, _peer: Peer, _n: u64, _invite: str, _name: str, _password: str, _device: str) -> Option<wire.Answer>
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv const MIN_PASSWORD_CHARS: u64 = 8
+priv const MAX_PASSWORD_CHARS: u64 = 256
+priv const MAX_PASSWORD_BYTES: u64 = 1_024
+priv const MAX_DEVICE_LABEL: u64 = 64
+priv const MAX_DISPLAY: u64 = 64
+priv const INVITE_BYTES: u64 = 16
+priv const INVITE_CODE_LENGTH: u64 = 22
+priv const LOGIN_TRIES: u64 = 10
+priv const LOGIN_TRIES_PER_MIN: u64 = 6
+priv const FIRST_INVITE_TTL_MS: u64 = 86_400_000
+priv const DUMMY_HASH: str = r"$argon2id$v=19$m=19456,t=2,p=1$4iCoOXsdza9ueJ5qobll9A$nuZYC86SEqx9f0LUeZCE4e5KSBSAaEzSsJE7w0+CNZY"
+
+priv fn password_chars(password: str) -> u64 {
+    let count: u64 = 0
+    for _ in password.chars() { count += 1 }
+    count
 }
 
-fn Engine.login(mut _engine: Engine, _peer: Peer, _n: u64, _name: str, _password: str, _device: str) -> Option<wire.Answer>
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn valid_new_password(password: str) -> bool {
+    if password.len() > MAX_PASSWORD_BYTES { return false }
+    let count = password_chars(password)
+    count >= MIN_PASSWORD_CHARS && count <= MAX_PASSWORD_CHARS
 }
 
-fn Engine.resume(mut _engine: Engine, _peer: Peer, _n: u64, _token: str, _cursor: u64) -> Option<wire.Answer>
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn valid_invite_code(invite: str) -> bool {
+    if invite.len() != INVITE_CODE_LENGTH { return false }
+    let decoded: Option<Vec<u8>> = try { .Some(vault.base64url_decode(invite)?) } catch {
+        vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => .None
+    }
+    match decoded {
+        .Some(raw) => raw.len() == INVITE_BYTES,
+        .None => false,
+    }
 }
 
-fn Engine.logout(mut _engine: Engine, _peer: Peer) -> wire.Answer
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn device_label(device: str) -> str fails { Problem } {
+    if device.is_empty() { return "" }
+    let .Some(label) = base.check_label(device, MAX_DEVICE_LABEL) else {
+        fail refuse(.BadRequest, "device label is not valid")
+    }
+    label
 }
 
-fn Engine.set_profile(mut _engine: Engine, _peer: Peer, _display: str) -> wire.Answer
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn auth_bucket_key(prefix: str, value: str) -> str {
+    let key: str = prefix.clone()
+    key.push(vault.token_hash(value))
+    key
 }
 
-fn Engine.hashed(mut _engine: Engine, _ticket: u64, _hash: str)
-    needs { Ports }
-    fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+priv fn Engine.auth_limit(mut engine: Engine, address: str, name: str) fails { Problem } {
+    engine.take(auth_bucket_key("auth:address:", address), LOGIN_TRIES, LOGIN_TRIES_PER_MIN, 1)?
+    engine.take(auth_bucket_key("auth:name:", name), LOGIN_TRIES, LOGIN_TRIES_PER_MIN, 1)?
 }
 
-fn Engine.checked(mut _engine: Engine, _ticket: u64, _matches: bool)
+fn Engine.cancel_waiting(mut engine: Engine, conn: u64) {
+    let stale: Vec<u64> = []
+    for ticket in engine.waiting.keys_view() {
+        if engine.waiting.get_view(ticket) is .Some(waiting) {
+            let waiting_conn: u64 = match waiting {
+                .Register { conn: owner, .. } => owner,
+                .Login { conn: owner, .. } => owner,
+            }
+            if waiting_conn == conn { stale.push(ticket) }
+        }
+    }
+    for ticket in stale { let _ = engine.waiting.remove(ticket) }
+}
+
+/// A one-time invite for the very first account, which administers the server.
+pub fn Engine.first_invite(mut engine: Engine) -> Option<str>
+    needs { store.Accounts, std.sys.Random } fails { Problem } {
+    if !engine.people.is_empty() { return .None }
+    let raw = vault.random(INVITE_BYTES) catch { _ => fail .Broken { reason: "random" } }
+    let code = vault.base64url_encode(raw.view_of())
+    let invite = store.Invite {
+        code_hash: vault.token_hash(code)
+        uses_left: 1
+        expires_at_ms: engine.now_ms.saturating_add(FIRST_INVITE_TTL_MS)
+        admin: true
+    }
+    store.Accounts.add_invite(invite) catch { e => fail broken(e) }
+    .Some(code)
+}
+
+fn Engine.register(mut engine: Engine, peer: Peer, n: u64, invite: str, name: str, password: str, device: str) -> Option<wire.Answer>
     needs { Ports }
     fails { Problem } {
-    fail refuse(.Unavailable, "not built yet")
+    if peer.user.is_some() { fail refuse(.BadRequest, "already signed in") }
+    if !valid_new_password(password) { fail refuse(.BadRequest, "password must have 8 to 256 characters") }
+    let .Some(canonical) = base.check_name(name) else {
+        fail refuse(.BadRequest, "name is not valid")
+    }
+    if !valid_invite_code(invite) { fail refuse(.BadRequest, "invite is not valid") }
+    let label = device_label(device)?
+    engine.auth_limit(peer.address, canonical)?
+    let known = store.Accounts.invite(vault.token_hash(invite)) catch { e => fail broken(e) }
+    let usable = known is .Some(found) && found.uses_left > 0 && found.expires_at_ms > engine.now_ms
+    if !usable { fail refuse(.NotFound, "no such invite") }
+    if engine.names.contains(canonical) { fail refuse(.Conflict, "name is taken") }
+    engine.cancel_waiting(peer.conn)
+    let ticket = engine.next_ticket
+    engine.next_ticket += 1
+    engine.waiting.insert(ticket, .Register {
+        conn: peer.conn
+        n
+        invite: invite.clone()
+        name: canonical
+        device: label
+    })
+    engine.outbox.push(.Hash { ticket, password: password.clone() })
+    .None
+}
+
+fn Engine.login(mut engine: Engine, peer: Peer, n: u64, name: str, password: str, device: str) -> Option<wire.Answer>
+    needs { Ports }
+    fails { Problem } {
+    if peer.user.is_some() { fail refuse(.BadRequest, "already signed in") }
+    if password.len() > MAX_PASSWORD_BYTES { fail refuse(.Unauthenticated, "wrong name or password") }
+    let label = device_label(device)?
+    let trimmed: str = name.trim()
+    let canonical: Option<str> = base.check_name(name)
+    let name_key: str = if canonical is .Some(found) { found.clone() } else { trimmed.clone() }
+    engine.auth_limit(peer.address, name_key)?
+    let account: Option<store.Account> = if canonical is .Some(found) {
+        if engine.names.get_cloned(found) is .Some(user_id) {
+            engine.people.get_cloned(user_id)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let stored: str = match account {
+        .Some(found) => found.password.clone(),
+        .None => DUMMY_HASH.clone(),
+    }
+    let stored_name: str = if canonical is .Some(found) { found } else { "" }
+    engine.cancel_waiting(peer.conn)
+    let ticket = engine.next_ticket
+    engine.next_ticket += 1
+    engine.waiting.insert(ticket, .Login {
+        conn: peer.conn
+        n
+        name: stored_name
+        device: label
+    })
+    engine.outbox.push(.Check { ticket, password: password.clone(), stored })
+    .None
+}
+
+fn Engine.resume(mut engine: Engine, peer: Peer, n: u64, token: str, cursor: u64) -> Option<wire.Answer>
+    needs { Ports }
+    fails { Problem } {
+    if token.is_empty() || token.len() > 1_024 { fail refuse(.Unauthenticated, "log in first") }
+    let token_hash = vault.token_hash(token)
+    let found = store.Accounts.login(token_hash) catch { e => fail broken(e) }
+    let .Some(login) = found else { fail refuse(.Unauthenticated, "log in first") }
+    let .Some(account) = engine.people.get_cloned(login.user) else {
+        fail refuse(.Unauthenticated, "log in first")
+    }
+    if account.disabled { fail refuse(.Forbidden, "account is disabled") }
+    let .Some(bound) = engine.attach_peer(peer.conn, login) else {
+        fail refuse(.Unauthenticated, "log in first")
+    }
+    let existing = engine.online.get_cloned(login.user) ?? []
+    let first = existing.is_empty()
+    if cursor == 0 {
+        let active = bound.clone()
+        active.paused = false
+        engine.peers.insert(peer.conn, active.clone())
+        if first {
+            engine.set_account_presence(login.user, .Online)
+            engine.broadcast_presence(login.user, .Online)
+        }
+        engine.add_online(peer.conn, login.user)
+        let session = engine.session(active)?
+        return .Some(.Session { session })
+    }
+    if bound.paused {
+        engine.send_frame([peer.conn], .Reset)
+        return .None
+    }
+    let needs_reset = engine.replay_needs_reset(login.user, cursor)?
+    if needs_reset {
+        let paused = bound.clone()
+        paused.paused = true
+        engine.peers.insert(peer.conn, paused)
+        engine.send_frame([peer.conn], .Reset)
+        if first {
+            engine.set_account_presence(login.user, .Online)
+            engine.broadcast_presence(login.user, .Online)
+        }
+        engine.add_online(peer.conn, login.user)
+        return .None
+    }
+    let active = bound.clone()
+    active.paused = false
+    engine.peers.insert(peer.conn, active.clone())
+    if first { engine.set_account_presence(login.user, .Online) }
+    engine.reply(peer.conn, n, .Done)
+    engine.replay_events(active.clone(), cursor)?
+    engine.send_live_state(active)?
+    if first { engine.broadcast_presence(login.user, .Online) }
+    engine.add_online(peer.conn, login.user)
+    .None
+}
+
+fn Engine.logout(mut engine: Engine, peer: Peer) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    store.Accounts.drop_login(peer.token_hash) catch { e => fail broken(e) }
+    engine.forget_device(peer.user, peer.device)?
+    let closing: Vec<u64> = []
+    for other in engine.peers.values() {
+        if other.token_hash == peer.token_hash && !other.token_hash.is_empty() {
+            closing.push(other.conn)
+        }
+    }
+    for conn in closing { engine.disconnect(conn, 4001) }
+    .Done
+}
+
+fn Engine.set_profile(mut engine: Engine, peer: Peer, display: str) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    let .Some(label) = base.check_label(display, MAX_DISPLAY) else {
+        fail refuse(.BadRequest, "display name is not valid")
+    }
+    let .Some(account) = engine.people.get_cloned(peer.user) else {
+        fail refuse(.Unauthenticated, "log in first")
+    }
+    let updated = account.clone()
+    updated.user.display = label
+    store.Accounts.update(updated.user) catch { e => fail broken(e) }
+    let changed = updated.user.clone()
+    engine.people.insert(peer.user, updated)
+    engine.publish_profile(peer.user, changed)?
+    .Done
+}
+
+fn Engine.hashed(mut engine: Engine, ticket: u64, hash: str)
+    needs { Ports }
+    fails { Problem } {
+    let .Some(waiting) = engine.waiting.remove(ticket) else { return }
+    let .Register { conn, n, invite, name, device } = waiting else { return }
+    if hash.is_empty() {
+        if engine.peers.get_view(conn) is .Some(peer) && peer.user.is_none() {
+            engine.fault(conn, n, Refused { code: .Internal, message: "password hashing failed" })
+        }
+        return
+    }
+    let .Some(peer) = engine.peers.get_cloned(conn) else { return }
+    if peer.user.is_some() { return }
+    if engine.names.contains(name.clone()) {
+        engine.fault(conn, n, Refused { code: .Conflict, message: "name is taken" })
+        return
+    }
+    let .Some(canonical) = base.check_name(name) else {
+        engine.fault(conn, n, Refused { code: .BadRequest, message: "name is not valid" })
+        return
+    }
+    if engine.names.contains(canonical.clone()) {
+        engine.fault(conn, n, Refused { code: .Conflict, message: "name is taken" })
+        return
+    }
+    let user_id = engine.new_id()
+    let device_id = engine.new_id()
+    let token = vault.new_token() catch { _ => fail .Broken { reason: "random" } }
+    let login = store.Login {
+        token_hash: vault.token_hash(token)
+        user: user_id
+        device: device_id
+        label: device.clone()
+        scopes: access.ALL
+        created_at_ms: engine.now_ms
+        seen_at_ms: engine.now_ms
+    }
+    let invitation = store.Accounts.use_invite(vault.token_hash(invite), engine.now_ms) catch { e => fail broken(e) }
+    let .Some(invite_record) = invitation else {
+        engine.fault(conn, n, Refused { code: .NotFound, message: "no such invite" })
+        return
+    }
+    if invite_record.community.is_some() && engine.communities.get_view(invite_record.community) is .None {
+        fail .Broken { reason: "invite names a missing community" }
+    }
+    let account = store.Account {
+        user: wire.User { id: user_id, name: canonical.clone(), display: canonical.clone() }
+        password: hash.clone()
+        admin: invite_record.admin
+    }
+    store.Accounts.add(account) catch { e => fail broken(e) }
+    store.Accounts.add_login(login) catch { e => fail broken(e) }
+    engine.names.insert(canonical, user_id)
+    engine.people.insert(user_id, account)
+    if invite_record.community.is_some() {
+        engine.add_member(invite_record.community, user_id)?
+    }
+    engine.sign_on(conn, login)
+    let .Some(bound) = engine.peers.get_cloned(conn) else {
+        fail .Broken { reason: "registering connection vanished" }
+    }
+    let session = engine.session(bound)?
+    let answered = session
+    answered.token = token
+    engine.reply(conn, n, .Session { session: answered })
+}
+
+fn Engine.checked(mut engine: Engine, ticket: u64, matches: bool)
+    needs { Ports }
+    fails { Problem } {
+    let .Some(waiting) = engine.waiting.remove(ticket) else { return }
+    let .Login { conn, n, name, device } = waiting else { return }
+    let .Some(peer) = engine.peers.get_cloned(conn) else { return }
+    if peer.user.is_some() { return }
+    if !matches {
+        engine.fault(conn, n, Refused { code: .Unauthenticated, message: "wrong name or password" })
+        return
+    }
+    let account: Option<store.Account> = if name.is_empty() {
+        .None
+    } else if engine.names.get_cloned(name) is .Some(user_id) {
+        engine.people.get_cloned(user_id)
+    } else {
+        .None
+    }
+    let .Some(found) = account else {
+        engine.fault(conn, n, Refused { code: .Unauthenticated, message: "wrong name or password" })
+        return
+    }
+    if found.disabled {
+        engine.fault(conn, n, Refused { code: .Forbidden, message: "account is disabled" })
+        return
+    }
+    let device_id = engine.new_id()
+    let token = vault.new_token() catch { _ => fail .Broken { reason: "random" } }
+    let login = store.Login {
+        token_hash: vault.token_hash(token)
+        user: found.user.id
+        device: device_id
+        label: device
+        scopes: access.ALL
+        created_at_ms: engine.now_ms
+        seen_at_ms: engine.now_ms
+    }
+    store.Accounts.add_login(login) catch { e => fail broken(e) }
+    engine.sign_on(conn, login)
+    let .Some(bound) = engine.peers.get_cloned(conn) else {
+        fail .Broken { reason: "logged-in connection vanished" }
+    }
+    let session = engine.session(bound)?
+    let answered = session
+    answered.token = token
+    engine.reply(conn, n, .Session { session: answered })
 }
