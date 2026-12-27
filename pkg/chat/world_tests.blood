@@ -1,0 +1,158 @@
+namespace chat
+
+const START_MS: u64 = 1_800_000_000_000
+
+/// An empty in-memory database behind every storage port. A test provides this, calls `World.new`
+/// and talks to the engine only through requests.
+bundle Memory = {
+    std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory,
+    store.Accounts.Sql, store.Spaces.Sql, store.Messages.Sql, store.Reads.Sql, store.Keys.Sql, store.Log.Sql,
+}
+
+struct World {
+    engine: Engine
+    inbox: Map<u64, Vec<wire.Frame>>
+    work: Vec<Output>
+    closed: Vec<u64>
+    clock_ms: u64
+    next_conn: u64
+    next_n: u64
+}
+
+fn World.new() -> World needs { Ports, sql.Db } fails { Problem } {
+    let _ = store_sql.migrate() catch { _ => fail .Broken { reason: "migrate" } }
+    let engine = Engine.load(Settings { server: "Test" }, wire.NONE, START_MS) catch { e => fail broken(e) }
+    World { engine, inbox: Map.new(), work: [], closed: [], clock_ms: START_MS, next_conn: 1, next_n: 1 }
+}
+
+/// Creates an account and one connection that is already logged in on its own device.
+fn World.person(mut world: World, name: str) -> Peer needs { Ports } fails { Problem } {
+    let id = world.engine.new_id()
+    let account = store.Account { user: wire.User { id, name: name.clone(), display: name.clone() } }
+    store.Accounts.add(account) catch { e => fail broken(e) }
+    world.engine.names.insert(name.clone(), id)
+    world.engine.people.insert(id, account)
+    world.device_of(id)?
+}
+
+/// Another logged-in device of the same user.
+fn World.device_of(mut world: World, user: wire.Id) -> Peer needs { Ports } fails { Problem } {
+    let conn = world.open()?
+    let device = world.engine.new_id()
+    let token_hash = "token-"
+    std.text.push_u64(mut token_hash, device.raw)
+    let login = store.Login { token_hash, user, device, scopes: access.ALL, created_at_ms: world.clock_ms, seen_at_ms: world.clock_ms }
+    store.Accounts.add_login(login) catch { e => fail broken(e) }
+    world.engine.sign_on(conn, login)
+    world.collect()?
+    world.engine.peers.get_cloned(conn) ?? Peer { conn, address: "", opened_at_ms: 0 }
+}
+
+/// A connection that has not logged in.
+fn World.open(mut world: World) -> u64 needs { Ports } fails { Problem } {
+    let conn = world.next_conn
+    world.next_conn += 1
+    world.give(.Opened { conn, address: "192.0.2.1" })?
+    conn
+}
+
+fn World.give(mut world: World, input: Input) needs { Ports } fails { Problem } {
+    world.engine.step(input, world.clock_ms)?
+    world.collect()?
+}
+
+fn World.wait(mut world: World, ms: u64) needs { Ports } fails { Problem } {
+    world.clock_ms += ms
+    world.give(.Tick)?
+}
+
+/// Sends a request and returns the direct answer: a `Reply`, `Fault` or `Reset`.
+fn World.ask(mut world: World, peer: Peer, op: wire.Op) -> wire.Frame needs { Ports } fails { Problem } {
+    let n = world.next_n
+    world.next_n += 1
+    let _ = world.take(peer.conn)
+    world.give(.Text { conn: peer.conn, text: wire.encode_request(wire.Request { n, op: op.clone() }) })?
+    for frame in world.inbox.get_cloned(peer.conn) ?? [] {
+        match frame {
+            .Reply { n: got, .. } if got == n => return frame.clone()
+            .Fault { n: got, .. } if got == n => return frame.clone()
+            .Reset => return .Reset
+            _ => ()
+        }
+    }
+    fail .Broken { reason: "the request got no answer" }
+}
+
+/// The answer of a request that must succeed.
+fn World.answer(mut world: World, peer: Peer, op: wire.Op) -> wire.Answer needs { Ports } fails { Problem } {
+    match world.ask(peer, op)? {
+        .Reply { answer, .. } => answer
+        other => {
+            dbg(other)
+            fail .Broken { reason: "the request was refused" }
+        }
+    }
+}
+
+/// The ID made by a request that must succeed.
+fn World.made(mut world: World, peer: Peer, op: wire.Op) -> wire.Id needs { Ports } fails { Problem } {
+    let answer = world.answer(peer, op)?
+    let .Made { id } = answer else { fail .Broken { reason: "the answer has no ID" } }
+    id
+}
+
+/// The fault code of a request that must be refused.
+fn World.refusal(mut world: World, peer: Peer, op: wire.Op) -> wire.FaultCode needs { Ports } fails { Problem } {
+    let frame = world.ask(peer, op)?
+    let .Fault { code, .. } = frame else { fail .Broken { reason: "the request was not refused" } }
+    code
+}
+
+/// Everything received on a connection since the last call or request, and forgets it.
+fn World.take(mut world: World, conn: u64) -> Vec<wire.Frame> { world.inbox.remove(conn) ?? [] }
+
+fn World.events(mut world: World, conn: u64) -> Vec<wire.Event> {
+    let events: Vec<wire.Event> = []
+    for frame in world.take(conn) {
+        if frame is .Event { event, .. } { events.push(event.clone()) }
+    }
+    events
+}
+
+fn World.collect(mut world: World) fails { Problem } {
+    for output in world.engine.take_outbox() {
+        match output {
+            .Send { conns, text } => {
+                let decoded: Option<wire.Frame> = try { .Some(wire.decode_frame(text)?) } catch { _ => .None }
+                let .Some(frame) = decoded else { fail .Broken { reason: "the engine sent a frame that does not decode" } }
+                for conn in conns {
+                    let frames = world.inbox.remove(conn) ?? []
+                    frames.push(frame.clone())
+                    world.inbox.insert(conn, frames)
+                }
+            }
+            .Close { conn, .. } => world.closed.push(conn)
+            other => world.work.push(other.clone())
+        }
+    }
+}
+
+/// Puts a community with one text channel straight into the engine and storage. The first person owns it.
+fn World.community(mut world: World, people: Vec<Peer>) -> wire.Community needs { Ports } fails { Problem } {
+    let id = world.engine.new_id()
+    let everyone = wire.Role { id, community: id, name: "everyone", rank: 0, allow: wire.Id { raw: access.DEFAULT_EVERYONE } }
+    let channel = wire.Channel { id: world.engine.new_id(), community: id, kind: .Text, name: "general" }
+    let community = wire.Community { id, name: "Test", owner: people[0].user, roles: [everyone.clone()], channels: [channel.clone()] }
+    try {
+        store.Spaces.put_community(community)?
+        store.Spaces.put_role(everyone)?
+        store.Spaces.put_channel(channel)?
+        for person in people {
+            let member = wire.Member { community: id, user: person.user }
+            store.Spaces.put_member(member)?
+            community.members.push(member)
+        }
+    } catch { e => fail broken(e) }
+    world.engine.index_community(community)
+    community
+}
