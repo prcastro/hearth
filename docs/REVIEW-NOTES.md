@@ -15,3 +15,4 @@
   - the UDP media port is not exposed.
 - `tools/Dockerfile` and CI pipe an install script from a moving branch into a shell. Pin it to a release.
 - `vault` and `sender`: helper functions that only copy byte arrays may have a std equivalent.
+- `pkg/timeline`: `remove` rebuilds everything, so dropping old rows one by one at the 20,000 row cap is quadratic. The client needs one call that drops a run of rows from either end.

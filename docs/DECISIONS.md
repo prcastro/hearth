@@ -59,8 +59,8 @@ Modelled on Google Chat's in-line threads.
 Applies to every DM and group. Community channels stay readable by the server. Blood's unaudited crypto is accepted because this is a prototype.
 - Method: sender keys, which is how WhatsApp encrypts groups. One mechanism serves DMs and groups. Payloads carry a version byte so MLS can replace it.
 - Each device has an Ed25519 identity key, a signed X25519 agreement key and one-time X25519 keys. Private keys never leave the device.
-- For each sealed channel, each sending device makes a sender key: a random chain key that steps forward with HKDF for every message, plus its Ed25519 signature. It hands the key to each other device through an encrypted letter (X25519 with the agreement key and a one-time key, HKDF, AES-256-GCM).
-- Messages: AES-256-GCM, signed by the device. Associated data binds channel, thread, author, device, key ID and chain index, and for edits the message ID, so the server cannot move or replay text.
+- For each sealed channel, each sending device makes a sender key: a random chain key that steps forward with HKDF for every message, plus its Ed25519 signature. It hands the key to each other device through an encrypted letter (X25519 with the agreement key and a one-time key, HKDF, ChaCha20-Poly1305).
+- Messages: ChaCha20-Poly1305, signed by the device. Associated data binds channel, thread, author, device, key ID and chain index, and for edits the message ID, so the server cannot move or replay text.
 - Channel `epoch` grows when members or their devices change. The server refuses a sealed message with an old epoch (`StaleEpoch`), so a removed person never receives a usable key. Senders make a new key at every epoch, and also after 500 messages or 7 days.
 - New members cannot read earlier messages. A new device of the same person gets the stored sender keys from one of that person's online devices, then reads history from the server's ciphertext.
 - The client stores sender keys, not a message database. Someone who steals an unlocked device can read what it could read, as with any messenger that keeps history. Losing every device loses the history. A recovery key comes later.
@@ -76,3 +76,6 @@ Applies to every DM and group. Community channels stay readable by the server. B
 - Replay is refused by the reader, not by deleting keys: each `(key ID, index)` belongs to exactly one message ID. If the server shows the same pair under a second message ID, the client marks the second one as invalid.
 - Associated data also binds a purpose (message, edit, reaction) and, for edits and reactions, the target message ID, so one kind cannot be passed off as another.
 - The mention list and quote ID that matter to the reader are inside the encrypted payload. The outer copies only drive server notifications and are not trusted by the client.
+
+### One cipher
+ChaCha20-Poly1305 everywhere: messages, letters and voice. `std.crypto` can open it without allocating, which it cannot do for AES-GCM, and it runs in constant time without special hardware. Hearth never contains its own cipher code; `pkg/vault` only calls `std.crypto`.
