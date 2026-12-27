@@ -1,0 +1,546 @@
+namespace gate
+
+@derive(Copy)
+priv enum Phase {
+    Handshake
+    Open
+    Closing
+}
+
+priv struct Conn {
+    id: u64,
+    gen: u32,
+    active: bool,
+    opened: bool,
+    addressed: bool,
+    peer: str,
+    address: str,
+    phase: Phase,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    frag: std.bytes.Bytes,
+    frag_active: bool,
+    scan: u64,
+    last_in_ms: u64,
+    deadline_ms: u64,
+    last_ping_ms: u64,
+    rate_units: u64,
+    rate_ms: u64,
+    want_write: bool,
+}
+
+priv fn Conn.init(id: u64, gen: u32, peer: str, addressed: bool, now: u64, config: Config) -> Conn {
+    Conn {
+        id,
+        gen,
+        active: true,
+        opened: false,
+        addressed,
+        peer: peer.clone(),
+        address: peer.clone(),
+        phase: .Handshake,
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        frag: std.bytes.Bytes.new(),
+        frag_active: false,
+        scan: 0,
+        last_in_ms: now,
+        deadline_ms: now + config.handshake_timeout_ms,
+        last_ping_ms: now,
+        rate_units: RATE_MAX,
+        rate_ms: now,
+        want_write: false,
+    }
+}
+
+priv fn Gate.find_slot(g: Gate, conn: u64) -> Option<u64> {
+    let slot: u64 = conn & 0xffff_ffff
+    let gen: u64 = conn >> 32
+    if slot >= g.slots.len() || !g.slots[slot].active {
+        return .None
+    }
+    if g.slots[slot].gen.to_u64() != gen {
+        return .None
+    }
+    .Some(slot)
+}
+
+priv fn Gate.pause_poll(mut g: Gate) needs { std.sys.Poll } {
+    if g.polling_paused {
+        return
+    }
+    g.polling_paused = true
+    let _ = std.sys.Poll.deregister_fd(mut g.poller, g.listener.borrow()) ?? ()
+    for i in 0..g.slots.len() {
+        if g.slots[i].active {
+            if g.fds[i] is .Some(fd) {
+                let _ = std.sys.Poll.deregister_fd(mut g.poller, fd.borrow()) ?? ()
+            }
+        }
+    }
+}
+
+priv fn Gate.resume_poll(mut g: Gate) needs { std.sys.Net, std.sys.Poll } {
+    if !g.polling_paused {
+        return
+    }
+    g.polling_paused = false
+    let listener_ok: bool = try {
+        std.sys.Poll.register_fd(
+            mut g.poller,
+            g.listener.borrow(),
+            std.sys.Token { raw: LISTENER_TOKEN },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !listener_ok {
+        return
+    }
+    for i in 0..g.slots.len() {
+        if !g.slots[i].active {
+            continue
+        }
+        let interest: std.sys.Interest = if g.slots[i].want_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let ok: bool = try {
+            if g.fds[i] is .Some(fd) {
+                std.sys.Poll.register_fd(
+                    mut g.poller,
+                    fd.borrow(),
+                    std.sys.Token { raw: i + 1 },
+                    interest,
+                )?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            g.close_slot(i)
+            if g.polling_paused {
+                return
+            }
+        }
+    }
+}
+
+pub fn Gate.deliver(mut g: Gate, move event: Inbound) needs { std.sys.Poll } {
+    if g.pending.len() > 0 {
+        g.pending.push_back(move event)
+        g.pause_poll()
+        return
+    }
+    match g.inbound.try_send(move event) {
+        .Ok(()) => (),
+        .Err(err) => match move err {
+            .Full { item } => {
+                g.pending.push_back(move item)
+                g.pause_poll()
+            }
+            .Closed { item: _ } => (),
+        },
+    }
+}
+
+pub fn Gate.flush_inbound(mut g: Gate) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        match g.pending.pop_front() {
+            .Some(event) => match g.inbound.try_send(move event) {
+                .Ok(()) => (),
+                .Err(err) => match move err {
+                    .Full { item } => {
+                        g.pending.push_front(move item)
+                        return
+                    }
+                    .Closed { item: _ } => (),
+                },
+            },
+            .None => break,
+        }
+    }
+    if g.polling_paused {
+        g.resume_poll()
+        g.process_buffered()
+    }
+}
+
+priv fn Gate.process_buffered(mut g: Gate) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..g.slots.len() {
+        if g.pending.len() > 0 {
+            g.pause_poll()
+            return
+        }
+        if !g.slots[i].active || g.slots[i].rx.len() == 0 {
+            continue
+        }
+        if g.slots[i].phase is .Handshake {
+            g.process_handshake(i)
+        } else if g.slots[i].phase is .Open {
+            g.process_frames(i)
+        }
+    }
+}
+
+pub fn Gate.flush_pending_blocking(mut g: Gate) {
+    loop {
+        match g.pending.pop_front() {
+            .Some(event) => match g.inbound.send(move event) {
+                .Ok(()) => (),
+                .Err(err) => match move err {
+                    .Closed { item: _ } => (),
+                    .Full { item } => {
+                        g.pending.push_front(move item)
+                        return
+                    }
+                },
+            },
+            .None => return,
+        }
+    }
+}
+
+pub fn Gate.close_slot(mut g: Gate, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if slot >= g.slots.len() || !g.slots[slot].active {
+        return
+    }
+    let conn_id: u64 = g.slots[slot].id
+    let opened: bool = g.slots[slot].opened
+    let counted: bool = g.slots[slot].addressed
+    let previous = std.mem.replace<Option<std.os.Fd>>(mut g.fds[slot], .None)
+    if move previous is .Some(fd) {
+        let _ = std.sys.Poll.deregister_fd(mut g.poller, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    if counted {
+        let address: str = g.slots[slot].address.clone()
+        let count: u64 = g.counts.get_cloned_str(address) ?? 0
+        if count <= 1 {
+            let _ = g.counts.remove(address)
+        } else {
+            g.counts.insert(address, count - 1)
+        }
+    }
+    if g.open_total > 0 {
+        g.open_total -= 1
+    }
+    g.slots[slot].active = false
+    g.slots[slot].opened = false
+    g.slots[slot].addressed = false
+    g.slots[slot].peer = ""
+    g.slots[slot].address = ""
+    g.slots[slot].phase = .Handshake
+    g.slots[slot].rx = std.bytes.Bytes.new()
+    g.slots[slot].tx = std.bytes.Bytes.new()
+    g.slots[slot].frag = std.bytes.Bytes.new()
+    g.slots[slot].frag_active = false
+    g.slots[slot].scan = 0
+    g.slots[slot].want_write = false
+    g.slots[slot].deadline_ms = 0
+    g.free.push(slot)
+    if opened {
+        g.deliver(Inbound.Closed { conn: conn_id })
+    }
+}
+
+priv fn Gate.set_writable(mut g: Gate, slot: u64, want: bool) -> bool needs { std.sys.Poll } {
+    if g.polling_paused {
+        g.slots[slot].want_write = want
+        return true
+    }
+    let interest: std.sys.Interest = if want {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let ok: bool = try {
+        if g.fds[slot] is .Some(fd) {
+            std.sys.Poll.modify_fd(mut g.poller, fd.borrow(), std.sys.Token { raw: slot + 1 }, interest)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        g.slots[slot].want_write = want
+    }
+    ok
+}
+
+pub fn Gate.flush_slot(mut g: Gate, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !g.slots[slot].active {
+        return false
+    }
+    while g.slots[slot].tx.len() > 0 {
+        let result: Result<u64, std.sys.IoError> = if g.fds[slot] is .Some(fd) {
+            try std.sys.Net.send_from(fd, g.slots[slot].tx, 0)
+        } else {
+            .Err(std.sys.io(std.sys.IoKind.Invalid, ""))
+        }
+        match result {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                g.slots[slot].tx.consume(n)
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if g.slots[slot].want_write {
+                        return true
+                    }
+                    return g.set_writable(slot, true)
+                }
+                return false
+            }
+        }
+    }
+    if g.slots[slot].want_write {
+        return g.set_writable(slot, false)
+    }
+    true
+}
+
+pub fn Gate.enqueue_frame(mut g: Gate, slot: u64, wire: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !g.slots[slot].active || g.slots[slot].phase is .Handshake {
+        return false
+    }
+    if g.slots[slot].tx.len() > UNSENT_CAP {
+        g.close_slot(slot)
+        return false
+    }
+    g.slots[slot].tx.push_bytes(wire)
+    let alive: bool = g.flush_slot(slot)
+    if !alive {
+        g.close_slot(slot)
+        return false
+    }
+    if g.slots[slot].phase is .Closing && g.slots[slot].tx.len() == 0 {
+        g.close_slot(slot)
+        return false
+    }
+    true
+}
+
+pub fn Gate.allow_message(mut g: Gate, slot: u64) -> bool {
+    let now: u64 = now_ms()
+    let elapsed: u64 = if now >= g.slots[slot].rate_ms { now - g.slots[slot].rate_ms } else { 0 }
+    if elapsed >= 4000 {
+        g.slots[slot].rate_units = RATE_MAX
+    } else {
+        let added: u64 = elapsed * RATE_PER_SEC
+        let next: u64 = g.slots[slot].rate_units + added
+        g.slots[slot].rate_units = if next > RATE_MAX { RATE_MAX } else { next }
+    }
+    g.slots[slot].rate_ms = now
+    if g.slots[slot].rate_units < RATE_UNITS {
+        return false
+    }
+    g.slots[slot].rate_units -= RATE_UNITS
+    true
+}
+
+priv fn Gate.allocate_conn(mut g: Gate, move fd: std.os.Fd, peer: str, addressed: bool) needs { std.sys.Net, std.sys.Poll } {
+    let slot: u64 = match (try g.free.pop()) {
+        .Ok(index) => {
+            let previous = std.mem.replace<Option<std.os.Fd>>(mut g.fds[index], .Some(move fd))
+            if move previous is .Some(old) {
+                std.sys.Net.close_quiet(move old)
+            }
+            index
+        }
+        .Err(_) => {
+            let index: u64 = g.fds.len_linear()
+            g.fds.push_linear(.Some(move fd))
+            index
+        }
+    }
+    let gen: u32 = g.next_gen
+    if g.next_gen == std.u32.MAX {
+        g.next_gen = 1
+    } else {
+        g.next_gen += 1
+    }
+    let conn_id: u64 = (gen.to_u64() << 32) | slot
+    let now: u64 = now_ms()
+    let conn: Conn = Conn.init(conn_id, gen, peer, addressed, now, g.config)
+    if slot < g.slots.len() {
+        let old: Conn = std.mem.replace<Conn>(mut g.slots[slot], conn)
+        let _ = old
+    } else {
+        g.slots.push(conn)
+    }
+    if addressed {
+        let count: u64 = g.counts.get_cloned_str(peer) ?? 0
+        g.counts.insert(peer.clone(), count + 1)
+    }
+    g.open_total += 1
+    if g.polling_paused {
+        return
+    }
+    let registered: bool = try {
+        if g.fds[slot] is .Some(bound_fd) {
+            std.sys.Poll.register_fd(
+                mut g.poller,
+                bound_fd.borrow(),
+                std.sys.Token { raw: slot + 1 },
+                std.sys.Interest.of(.Readable),
+            )?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        g.close_slot(slot)
+    }
+}
+
+pub fn Gate.accept_all(mut g: Gate) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    loop {
+        let accepted: Option<std.os.Fd> = match (try std.sys.Net.accept_nonblocking(g.listener)) {
+            .Ok(fd) => .Some(fd),
+            .Err(_) => .None,
+        }
+        let .Some(cfd) = move accepted else {
+            return
+        }
+        if g.open_total >= g.config.max_connections {
+            std.sys.Net.close_quiet(move cfd)
+            continue
+        }
+        let peer: str = peer_text(cfd)
+        let trusted: bool = match g.config.trusted_proxy {
+            .Some(proxy) => peer.len > 0 && peer == proxy,
+            .None => false,
+        }
+        if !trusted {
+            let count: u64 = g.counts.get_cloned_str(peer) ?? 0
+            if count >= g.config.max_per_address {
+                std.sys.Net.close_quiet(move cfd)
+                continue
+            }
+        }
+        g.allocate_conn(move cfd, peer, !trusted)
+    }
+}
+
+pub fn Gate.read_slot(mut g: Gate, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let reads: u64 = 0
+    while reads < MAX_READS_PER_TURN {
+        if !g.slots[slot].active || g.slots[slot].phase is .Closing || g.pending.len() > 0 {
+            return
+        }
+        let result: Result<u64, std.sys.IoError> = if g.fds[slot] is .Some(fd) {
+            try std.sys.Net.recv_upto(fd, mut g.slots[slot].rx, READ_CHUNK)
+        } else {
+            .Err(std.sys.io(std.sys.IoKind.Invalid, ""))
+        }
+        match result {
+            .Ok(n) => {
+                if n == 0 {
+                    g.close_slot(slot)
+                    return
+                }
+                if g.slots[slot].phase is .Handshake {
+                    g.process_handshake(slot)
+                    if !g.slots[slot].active {
+                        return
+                    }
+                }
+                if g.slots[slot].phase is .Open {
+                    g.process_frames(slot)
+                }
+                if g.pending.len() > 0 {
+                    return
+                }
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    return
+                }
+                g.close_slot(slot)
+                return
+            }
+        }
+        reads += 1
+    }
+}
+
+priv fn Gate.handle_outbound(mut g: Gate, move command: Outbound) needs { std.sys.Net, std.sys.Poll } {
+    match move command {
+        .Stop => (),
+        .Send { conn, bytes } => {
+            let slot: Option<u64> = g.find_slot(conn)
+            if slot is .Some(index) {
+                if g.slots[index].active && g.slots[index].phase is .Open {
+                    if bytes.len() > MAX_OUTGOING {
+                        g.send_close_code(index, 1009)
+                    } else {
+                        let wire: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bytes.view_of(), Option.None)
+                        let _ = g.enqueue_frame(index, wire.view_of())
+                    }
+                }
+            }
+        }
+        .Broadcast { conns, bytes } => {
+            if bytes.len() > MAX_OUTGOING {
+                for conn in conns {
+                    match g.find_slot(conn) {
+                        .Some(index) => g.send_close_code(index, 1009),
+                        .None => (),
+                    }
+                }
+            } else {
+                let wire: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bytes.view_of(), Option.None)
+                for conn in conns {
+                    match g.find_slot(conn) {
+                        .Some(index) => {
+                            if g.slots[index].active && g.slots[index].phase is .Open {
+                                let _ = g.enqueue_frame(index, wire.view_of())
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+        }
+        .Close { conn, code } => {
+            match g.find_slot(conn) {
+                .Some(index) => {
+                    if g.slots[index].active && g.slots[index].phase is .Open {
+                        g.send_close_code(index, code)
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+}
+
+pub fn Gate.drain_outbound(mut g: Gate) -> bool needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        match g.outbound.try_recv() {
+            .Ok(command) => match move command {
+                .Stop => return true,
+                .Send { conn, bytes } => g.handle_outbound(.Send { conn, bytes }),
+                .Broadcast { conns, bytes } => g.handle_outbound(.Broadcast { conns, bytes }),
+                .Close { conn, code } => g.handle_outbound(.Close { conn, code }),
+            },
+            .Err(_) => return false,
+        }
+    }
+}
+
+pub fn Gate.close_all(mut g: Gate) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..g.slots.len() {
+        if g.slots[i].active {
+            g.close_slot(i)
+        }
+    }
+}
