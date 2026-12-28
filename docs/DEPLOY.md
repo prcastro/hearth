@@ -56,3 +56,5 @@ The log contains the single-use admin invite. The server address is `wss://your-
 - Keep one machine. The database lives on its volume.
 - Everyone arrives from Fly's proxy, so `limits.connections_per_address` applies to all users together. Raise it for more than a few dozen people.
 - `fly apps destroy "$APP"` stops the charges and deletes the data.
+
+Checked on Fly on 28 December 2026: chat over `wss://`, and a two-way voice call between two desktop apps on one machine in São Paulo to a server in `iad`. Fly no longer accepts new servers in `gru` (São Paulo).
