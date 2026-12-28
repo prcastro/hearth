@@ -107,7 +107,11 @@ test "two messages of one sender in swapped order are not both shown as normal" 
         deliver(mut p)
         let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: wire.Message { seq: 20, ..two.clone() }, nonce: "" } })
         let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: wire.Message { seq: 21, ..one.clone() }, nonce: "" } })
-        assert !(shown(p.b, 20) == "second" && shown(p.b, 21) == "first")
+        let row20 = model.message_at(p.b.state, DMKEY, 20) ?? return
+        let row21 = model.message_at(p.b.state, DMKEY, 21) ?? return
+        assert shown(p.b, 20) == "second" && shown(p.b, 21) == "first"
+        assert !model.message_order_confirmed(p.b.state, DMKEY, row20.id)
+        assert !model.message_order_confirmed(p.b.state, DMKEY, row21.id)
     }
 }
 
@@ -574,9 +578,9 @@ test "sealed order numbers survive a key change and a restart and warn without h
         let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: wire.Message { seq: 21, ..one.clone() }, nonce: "" } })
         let at20 = model.message_at(p.b.state, DMKEY, 20) ?? return
         let at21 = model.message_at(p.b.state, DMKEY, 21) ?? return
-        assert at20.body.contains("second words") && at21.body.contains("first words")
-        assert at20.body.contains("The order of these messages can't be confirmed")
-        assert at21.body.contains("The order of these messages can't be confirmed")
+        assert at20.body == "second words" && at21.body == "first words"
+        assert !model.message_order_confirmed(p.b.state, DMKEY, at20.id)
+        assert !model.message_order_confirmed(p.b.state, DMKEY, at21.id)
         assert p.b.persist()
         let again = Client.new_for_server("ws://b")
         assert again.restore()
@@ -588,8 +592,9 @@ test "sealed order numbers survive a key change and a restart and warn without h
         let _ = feed(mut p.b, .Reply { n, answer: .Page { messages: [wire.Message { seq: 20, ..two.clone() }, wire.Message { seq: 21, ..one.clone() }], users: [], more: false } })
         let kept20 = model.message_at(p.b.state, DMKEY, 20) ?? return
         let kept21 = model.message_at(p.b.state, DMKEY, 21) ?? return
-        assert kept20.body.contains("second words") && kept21.body.contains("first words")
-        assert kept20.body.contains("The order of these messages can't be confirmed")
+        assert kept20.body == "second words" && kept21.body == "first words"
+        assert !model.message_order_confirmed(p.b.state, DMKEY, kept20.id)
+        assert !model.message_order_confirmed(p.b.state, DMKEY, kept21.id)
     }
 }
 
@@ -604,7 +609,7 @@ test "the send gate refuses anything while the sealed record is broken and refus
         let p = ready_pair()
         let m = talk(mut p, "warm")
         let event_sealed: str = m.sealed.clone()
-        let send_op = wire.Op.Send { channel: DM, thread: wire.NONE, nonce: "n", body: "", sealed: event_sealed.clone(), epoch: 1, mentions: [], quote: wire.NONE }
+        let send_op = wire.Op.Send { channel: DM, thread: wire.NONE, nonce: "n", body: "", sealed: event_sealed, epoch: 1, mentions: [], quote: wire.NONE }
         let react_plain = wire.Op.React { channel: DM, message: m.id, emoji: "yes", on: true }
         assert outgoing_allowed(p.a, react_plain.clone()) == false
         p.a.state.sealed_broken = true
@@ -660,5 +665,57 @@ test "the sealed channel record with many channels survives a restart on disk" {
             assert again.sealed_accounts.len() == 1u64
             assert again.sealed_accounts[0].channels.len() == 5_000u64
         }
+    }
+}
+
+test "a removed trusted device keeps its old messages confirmed while a removed waiting device stays unconfirmed" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let old_alice = hub_device(p.hub, ADEV) ?? return
+        let waiting_id = wire.Id { raw: 81 }
+        let waiting_keys = seal.letter.DeviceKeys.new()?
+        let waiting = waiting_keys.public(waiting_id, ALICE, "tablet")
+        hub_put_device(mut p.hub, waiting.clone())
+        let n1 = p.b.ask(.ListDevices { users: [ALICE] })
+        let _ = feed(mut p.b, .Reply { n: n1, answer: .Devices { devices: [old_alice.clone(), waiting.clone()] } })
+        assert !p.b.is_trusted(waiting_id)
+        let n2 = p.b.ask(.ListDevices { users: [ALICE] })
+        let _ = feed(mut p.b, .Reply { n: n2, answer: .Devices { devices: [old_alice.clone()] } })
+        assert !p.b.is_trusted(waiting_id) && p.b.is_trusted(ADEV)
+        let n3 = p.b.ask(.ListDevices { users: [ALICE] })
+        let _ = feed(mut p.b, .Reply { n: n3, answer: .Devices { devices: [] } })
+        assert p.b.is_trusted(ADEV) && !p.b.is_trusted(waiting_id)
+    }
+}
+
+
+priv fn sealed_saved_channel(address: str, channel: u64) -> bool needs { Store } {
+    let raw: Option<str> = Store.load_sealed(address) catch { StoreError.Storage => .None }
+    let .Some(text) = raw else { return false }
+    let parsed: Option<SealedFile> = try { .Some(std.json.decode<SealedFile>(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(file) = parsed else { return false }
+    file.accounts.any({ account => account.channels.contains(channel) })
+}
+
+test "persist scans the sealed record only after a channel or sealed message changes" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        assert p.b.persist()
+        assert !p.b.sealed_scan_dirty
+        let extra = wire.Id { raw: 777 }
+        let key = model.ThreadKey { channel: extra, thread: wire.NONE }
+        p.b.state.timelines.insert(key, model.Timeline {
+            messages: [wire.Message { id: wire.Id { raw: 7771 }, channel: extra, seq: 1, author: ALICE, sent_at_ms: 1, body: "", sealed: "cipher", device: ADEV, info: .None }]
+            has_older: false
+        })
+        assert p.b.persist()
+        assert !sealed_saved_channel("ws://b", extra.raw)
+        let sealed_channel = wire.Channel { id: extra, community: wire.NONE, kind: .Direct, name: "", privacy: .Sealed, members: [ALICE, BOB], epoch: 1 }
+        let _ = feed(mut p.b, .Event { at: 0, event: .ChannelSet { channel: sealed_channel } })
+        assert sealed_saved_channel("ws://b", extra.raw)
+        assert p.b.persist()
+        assert !p.b.sealed_scan_dirty
     }
 }
