@@ -16,6 +16,46 @@ priv struct Client {
     priv close_code: u16
 }
 
+
+priv struct BackupJob {
+    priv path: str,
+    priv dir: str,
+    priv stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv count: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv failures: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn backup_loop(move job: BackupJob) needs { std.sys.Fs, std.sys.Clock } {
+    let BackupJob { path, dir, stop, count, failures } = move job
+    let index: u64 = 0
+    let running = true
+    while running {
+        let stopped = stop.with(|flag: std.sync.Atomic<u64>| flag.load(std.sync.Ordering.Acquire))
+        if stopped != 0 {
+            running = false
+            continue ()
+        }
+        index += 1
+        let name = "copy-"
+        std.text.push_u64(mut name, index)
+        name.push(".db")
+        let destination = std.path.join(dir, name)
+        let outcome: Result<(), BackupError> = try {
+            backup_database(path.clone(), destination)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        match outcome {
+            .Ok(()) => { let _ = count.with(|counter: std.sync.Atomic<u64>| counter.fetch_add(1, std.sync.Ordering.AcqRel)) },
+            .Err(_) => { let _ = failures.with(|counter: std.sync.Atomic<u64>| counter.fetch_add(1, std.sync.Ordering.AcqRel)) },
+        }
+    }
+    std.sync.Shared.release_atomic<u64>(move stop)
+    std.sync.Shared.release_atomic<u64>(move count)
+    std.sync.Shared.release_atomic<u64>(move failures)
+}
+
 priv fn test_config(dir: str) -> config.Config {
     config.Config {
         name: "Test"
@@ -700,5 +740,91 @@ test "a second server cannot use the same data directory" {
         assert first.stop() == 0
         let third = start(test_config(path))?
         assert third.stop() == 0
+    }
+}
+
+
+priv fn timed_sends(mut ann: Client, channel: wire.Id) -> Option<u64> needs { std.sys.Net, std.sys.Clock } {
+    let max_ms: u64 = 0
+    for i in 0..30u64 {
+        if i == 20 { std.sys.Clock.sleep(std.time.millis(2_000)) }
+        let nonce = "live-backup-"
+        std.text.push_u64(mut nonce, i)
+        let body = "message $i"
+        let started = std.perf.now_ns()
+        let n_opt: Option<u64> = try { .Some(ann.send_op(.Send { channel, nonce, body })?) } catch { _ => .None }
+        let .Some(n) = n_opt else { return .None }
+        let frame: Option<wire.Frame> = try { .Some(ann.wait_reply(n)?) } catch { _ => .None }
+        let .Some(frame) = frame else { return .None }
+        match frame {
+            .Reply { .. } => (),
+            .Fault { .. } => return .None,
+            _ => return .None,
+        }
+        let elapsed = (std.perf.now_ns() - started) / 1_000_000
+        if elapsed > max_ms { max_ms = elapsed }
+    }
+    .Some(max_ms)
+}
+
+test "backups while sending stay fast and hold the messages" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-backup-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.path(dir)
+        let server = start(test_config(path))?
+        let port = server.port
+        let admin_invite = server.invite.clone()
+        defer {
+            let code = server.stop()
+            assert code == 0
+        }
+        let .Some(admin_code) = admin_invite else { assert false; return }
+        let (ann, _ann_session) = register_user(port, admin_code, "ann")?
+        defer ann.close()
+        let (_community, channel) = create_community(mut ann)?
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let count = std.sync.Shared.new_atomic<u64>(0)
+        let failures = std.sync.Shared.new_atomic<u64>(0)
+        let job = BackupJob {
+            path: database_path(path)
+            dir: path.clone()
+            stop: std.sync.Shared.share(stop)
+            count: std.sync.Shared.share(count)
+            failures: std.sync.Shared.share(failures)
+        }
+        let spawned = std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, backup_loop)
+        let thread = match spawned {
+            .Ok(handle) => handle,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                let BackupJob { path: _, dir: _, stop: job_stop, count: job_count, failures: job_failures } = move arg
+                std.sync.Shared.release_atomic<u64>(move job_stop)
+                std.sync.Shared.release_atomic<u64>(move job_count)
+                std.sync.Shared.release_atomic<u64>(move job_failures)
+                std.sync.Shared.release_atomic<u64>(move stop)
+                std.sync.Shared.release_atomic<u64>(move count)
+                std.sync.Shared.release_atomic<u64>(move failures)
+                fail error
+            },
+        }
+        let timed = timed_sends(mut ann, channel)
+        stop.with(|flag: std.sync.Atomic<u64>| flag.store(1, std.sync.Ordering.Release))
+        let _ = std.sys.Thread.join(move thread)
+        let copies = count.with(|counter: std.sync.Atomic<u64>| counter.fetch_add(0, std.sync.Ordering.AcqRel))
+        let failed = failures.with(|counter: std.sync.Atomic<u64>| counter.fetch_add(0, std.sync.Ordering.AcqRel))
+        std.sync.Shared.release_atomic<u64>(move stop)
+        std.sync.Shared.release_atomic<u64>(move count)
+        std.sync.Shared.release_atomic<u64>(move failures)
+        let .Some(max_ms) = timed else { fail TestError.Protocol }
+        assert copies > 0
+        assert failed == 0
+        assert max_ms < 200
+        let final_copy = std.path.join(path, "final.db")
+        backup_database(database_path(path), final_copy)?
+        let stored = provide { sql.sqlite.Open(final_copy, .{}) } {
+            sql"SELECT count(*) FROM messages".scalar<i64>()? 
+        }
+        assert stored == 30
     }
 }
