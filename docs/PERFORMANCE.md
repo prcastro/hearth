@@ -2,7 +2,7 @@
 
 Machine: 16-core arm64 Neoverse-V2, 30 GiB RAM, Ubuntu 24.04, kernel 7.0.0, loopback networking,
 `ulimit -n 1048576`. Other agents shared the host; load average is recorded per run. Binaries were
-release builds with `BLOOD_CC=/home/ubuntu/dev/hearth/tools/cc`:
+release builds with `BLOOD_CC=$PWD/tools/cc`:
 
 ```sh
 blood build hearthd.main --release -o bin/hearthd

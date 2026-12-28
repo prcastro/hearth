@@ -69,7 +69,7 @@ Package {
 }
 ```
 Workspace member needs no `allow_callbacks`; `image` declares `caps: []`, `ui` owns its FFI; build
-env `BLOOD_CC=/home/ubuntu/dev/hearth/tools/cc`, `PATH=$HOME/.blood/toolchains/v0.0.25:$PATH`.
+env `BLOOD_CC=$PWD/tools/cc`, `PATH=$HOME/.blood/toolchains/v0.0.25:$PATH`.
 Verified working code (core of `/tmp/opencode/hearth-r/44/bsrc/imgspike/main.blood`):
 ```blood
 @derive(Copy) pub struct State { png: ui.ImageId, jpg: ui.ImageId, gif: ui.ImageId, webp: ui.ImageId }
