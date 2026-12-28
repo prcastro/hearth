@@ -10,6 +10,12 @@ pub enum Status {
 }
 
 @derive(Eq, std.Json)
+priv struct SealedFile {
+    version: u32 = 1
+    channels: Vec<u64>
+}
+
+@derive(Eq, std.Json)
 pub struct SavedSession {
     pub server: str
     pub user: wire.User
@@ -55,6 +61,7 @@ pub struct Client {
     device_added_ms: u64
     pending_handovers: Map<u64, wire.Id>
     device_refresh: Vec<wire.Id>
+    sealed_loaded: bool
     saved_token: str
     server_address: str
     session_dirty: bool
@@ -87,6 +94,7 @@ pub fn Client.new() -> Client {
         device_added_ms: 0
         pending_handovers: Map.new()
         device_refresh: []
+        sealed_loaded: false
         saved_token: ""
         server_address: ""
         session_dirty: false
@@ -135,6 +143,7 @@ pub fn Client.switch_server(mut client: Client, address: str) -> bool needs { St
     client.saved_token = ""
     client.session_dirty = false
     client.forget_session = false
+    client.sealed_loaded = false
     client.state = model.State.new()
     client.restore()
 }
@@ -142,6 +151,88 @@ pub fn Client.switch_server(mut client: Client, address: str) -> bool needs { St
 priv fn effective_server(client: Client) -> str {
     if !client.server_address.is_empty() { return client.server_address.clone() }
     "default"
+}
+
+priv fn load_sealed(mut client: Client) needs { Store } {
+    if client.sealed_loaded { return }
+    client.sealed_loaded = true
+    let key: str = effective_server(client)
+    let text: Option<str> = Store.load_sealed(key) catch {
+        StoreError.Storage => {
+            client.state.sealed_broken = true
+            report_keyring_problem(mut client, "Could not read the sealed-channel record. Sending is blocked until it can be read.")
+            return
+        }
+    }
+    let .Some(raw) = text else { return }
+    let decoded: Option<SealedFile> = try { .Some(std.json.decode<SealedFile>(raw)?) } catch { std.json.Bad { .. } => .None }
+    match decoded {
+        .Some(file) => {
+            if file.version != 1u32 {
+                client.state.sealed_broken = true
+                report_keyring_problem(mut client, "Could not read the sealed-channel record. Sending is blocked until it can be read.")
+                return
+            }
+            for id in file.channels { let _ = client.state.sealed_forever.insert(id) }
+        },
+        .None => {
+            client.state.sealed_broken = true
+            report_keyring_problem(mut client, "Could not read the sealed-channel record. Sending is blocked until it can be read.")
+        },
+    }
+}
+
+priv fn save_sealed(mut client: Client) -> bool needs { Store } {
+    if client.state.sealed_broken { return false }
+    let ids: Vec<u64> = Vec.new()
+    for id in client.state.sealed_forever.items_view() { ids.push(id) }
+    let file = SealedFile { version: 1u32, channels: ids }
+    let text: str = std.json.encode<SealedFile>(file)
+    let failed: bool = try {
+        Store.save_sealed(effective_server(client), text)?
+        false
+    } catch {
+        StoreError.Storage => true
+    }
+    if failed {
+        client.state.sealed_broken = true
+        report_keyring_problem(mut client, "Could not save the sealed-channel record. Sending is blocked until it can be saved.")
+        return false
+    }
+    true
+}
+
+priv fn sync_sealed_channels(mut client: Client) -> bool needs { Store } {
+    load_sealed(mut client)
+    if client.state.sealed_broken { return false }
+    let added = false
+    let channel_ids: Vec<wire.Id> = client.state.channels.keys()
+    for channel in channel_ids {
+        if model.channel_is_sealed(client.state, channel) {
+            if client.state.sealed_forever.insert(channel.raw) { added = true }
+        }
+    }
+    let timeline_keys: Vec<model.ThreadKey> = client.state.timelines.keys()
+    for key in timeline_keys {
+        if client.state.timelines.get_view(key) is .Some(timeline) {
+            for message in timeline.messages {
+                if message.sealed.len() > 0 && message.channel.is_some() {
+                    if client.state.sealed_forever.insert(message.channel.raw) { added = true }
+                }
+            }
+        }
+    }
+    for root in client.state.roots.values_view() {
+        if root.sealed.len() > 0 && root.channel.is_some() {
+            if client.state.sealed_forever.insert(root.channel.raw) { added = true }
+        }
+    }
+    if added { return save_sealed(mut client) }
+    true
+}
+
+priv fn ensure_sealed_synced(mut client: Client) needs { Store } {
+    let _ = sync_sealed_channels(mut client)
 }
 
 pub fn Client.acquire_lock(mut client: Client) -> bool needs { Store } {
@@ -155,6 +246,7 @@ pub fn Client.acquire_lock(mut client: Client) -> bool needs { Store } {
 }
 
 pub fn Client.restore(mut client: Client) -> bool needs { Store } {
+    load_sealed(mut client)
     let key: str = effective_server(client)
     let text: Option<str> = Store.load_session(key) catch { StoreError.Storage => return false }
     let .Some(raw) = text else { return false }
@@ -184,6 +276,7 @@ pub fn Client.forget_saved_session(mut client: Client) {
 }
 
 pub fn Client.persist(mut client: Client) -> bool needs { Store } {
+    let _ = sync_sealed_channels(mut client)
     let key: str = effective_server(client)
     if client.forget_session {
         Store.clear_session(key) catch { StoreError.Storage => {
@@ -536,14 +629,17 @@ pub fn Client.receive(mut client: Client, text: str, now_ms: u64) -> Vec<model.C
     client.state.now_ms = now_ms
     let decoded: Option<wire.Frame> = try { .Some(wire.decode_frame(text)?) } catch { std.json.Bad { .. } => .None }
     let .Some(frame) = decoded else { return Vec.new() }
+    load_sealed(mut client)
     let progress: ReceiveProgress = pre_apply_frame(mut client, frame.clone())
     let changes: Vec<model.Change> = model.apply(mut client.state, frame)
+    let _ = sync_sealed_channels(mut client)
     apply_changes_step(mut client, changes, mut progress)
     finish_frame(mut client, mut progress, now_ms)
 }
 
 pub fn Client.tick(mut client: Client, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
     client.state.now_ms = now_ms
+    let _ = sync_sealed_channels(mut client)
     flush_device_refresh(mut client)
     let changes: Vec<model.Change> = model.advance(mut client.state, now_ms)
     drive_actions(mut client, now_ms)
