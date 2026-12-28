@@ -1,0 +1,120 @@
+namespace hearth
+
+priv const UPDATE_FIXTURE: str = r#"{
+    "tag_name":"v0.2.0","draft":false,"prerelease":false,
+    "assets":[{"name":"hearth-linux-arm64","id":42,"state":"uploaded","size":3,
+    "browser_download_url":"https://untrusted.example/binary",
+    "digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]
+}"#
+
+priv fn fixture_release() -> UpdateRelease {
+    UpdateRelease {
+        tag: "v0.2.0", id: 42, size: 3,
+        digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}
+
+test "unversioned builds cannot start an update or check for releases" {
+    provide { UpdateNative } {
+        assert initial_update_state("") is .Disabled
+        assert initial_update_state("v0.1.0-dev") is .Disabled
+    }
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        assert check_release(UpdateChannel { tag: "" }, "hearth-linux-arm64") is .Disabled
+        assert check_release(UpdateChannel { tag: "v0.1.0" }, "") is .Disabled
+        assert http.ClientStubCtrl.request_count() == 0
+        assert update_action(.Disabled, .CheckUpdate) is .Disabled
+        assert update_action(.Disabled, .InstallUpdate) is .Disabled
+    }
+}
+
+test "only idle builds start another check when the timer fires" {
+    assert update_action(.Idle, .CheckUpdate) is .Checking
+    for state in [
+        UpdateState.Disabled, UpdateState.Checking, UpdateState.Available(fixture_release()),
+        UpdateState.Installing(fixture_release()), UpdateState.Installed("hearth"),
+        UpdateState.Failed { release: fixture_release(), reason: "Download failed." }
+    ] {
+        assert update_action(state, .CheckUpdate) == state
+    }
+}
+
+test "a release check only fetches metadata and the update button starts one download" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/repos/prcastro/hearth/releases/latest", 200, UPDATE_FIXTURE)
+        let state = check_release(UpdateChannel { tag: "v0.1.0" }, "hearth-linux-arm64")
+        assert state == .Available(fixture_release())
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].url == "https://api.github.com/repos/prcastro/hearth/releases/latest"
+        assert requests[0].max_response_bytes == 1_048_576
+        assert !requests[0].headers.contains("Authorization")
+        let installing = update_action(state, .InstallUpdate)
+        assert installing == .Installing(fixture_release())
+        assert update_action(installing, .InstallUpdate) == installing
+        assert update_action(installing, .CheckUpdate) == installing
+    }
+}
+
+test "a public update follows the asset redirect without credentials and installs the verified bytes" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/repos/prcastro/hearth/releases/latest", 200, UPDATE_FIXTURE)
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "https://release-assets.githubusercontent.com/file")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get, .Exact { path: "/repos/prcastro/hearth/releases/assets/42" }, 302, move headers, []
+        ))
+        http.ClientStubCtrl.on_get("/file", 200, "abc")
+        let channel = UpdateChannel { tag: "v0.1.0" }
+        let state = check_release(channel, "hearth-linux-arm64")
+        let .Available(release) = state else { assert false; return }
+        let installed = finish_update(download_release(channel, release)) { bytes =>
+            if std.bytes.eq(bytes, b"abc") { .Some("/opt/My Apps/Hearth") } else { .None }
+        }
+        assert installed == .Installed("/opt/My Apps/Hearth")
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3
+        assert !requests[0].headers.contains("Authorization")
+        assert !requests[1].headers.contains("Authorization")
+        assert requests[1].headers.get("Accept") == .Some("application/octet-stream")
+        assert requests[1].url == "https://api.github.com/repos/prcastro/hearth/releases/assets/42"
+        assert !requests[2].headers.contains("Authorization")
+        assert requests[2].max_response_bytes == 3
+    }
+}
+
+test "an insecure redirect or a damaged or incomplete update never reaches the installer" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "http://example.org/file")?
+        let path = "/repos/prcastro/hearth/releases/assets/42"
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: path.clone() }, 302, move headers, []))
+        let release = fixture_release()
+        let channel = UpdateChannel { tag: "v0.1.0" }
+        let called = false
+        let result = finish_update(download_release(channel, release)) { _ => called = true; .None }
+        assert result is .Failed { .. }
+        assert http.ClientStubCtrl.request_count() == 1
+        for data in ["ab", "abd", "abcd"] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get(path, 200, data)
+            let failed = finish_update(download_release(channel, release)) { _ => called = true; .None }
+            assert failed is .Failed { .. }
+            assert update_action(failed, .InstallUpdate) == .Installing(release.clone())
+        }
+        assert !called
+    }
+}
+
+test "an offline check stays quiet and a failed replacement allows a retry" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let channel = UpdateChannel { tag: "v0.1.0" }
+        assert check_release(channel, "hearth-linux-arm64") is .Idle
+        assert update_action(.Idle, .CheckUpdate) is .Checking
+        http.ClientStubCtrl.on_get("/repos/prcastro/hearth/releases/assets/42", 200, "abc")
+        let release = fixture_release()
+        let failed = finish_update(download_release(channel, release)) { _ => .None }
+        assert failed is .Failed { .. }
+        assert update_action(failed, .InstallUpdate) == .Installing(release.clone())
+    }
+}

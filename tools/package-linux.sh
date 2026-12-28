@@ -64,6 +64,7 @@ if [ -z "$binaries" ]; then
     exit 0
 fi
 
+cp "$ROOT/LICENSE" "$stage/"
 if [ -f "$ROOT/README.md" ]; then
     cp "$ROOT/README.md" "$stage/README.md"
 fi
