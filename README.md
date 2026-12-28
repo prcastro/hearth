@@ -36,6 +36,8 @@ Passwords use Argon2id. Device logins use a hashed opaque token, one per device.
 
 Markdown (GFM) source is the stored form. The client renders it with `pkg/md`; the server only scans for mentions, and shared test cases keep both in agreement. Raw HTML is shown as text. Only `http` and `https` links open. Linked images and video load on click in a fixed-size box; video uses the system `ffmpeg` as a subprocess and falls back to a link. Attachments are in the protocol from v1, but upload comes later.
 
+Emoji in messages, names, channels, reactions and notices are drawn with the Noto Emoji font embedded in the `hearth` binary; no font file is installed or loaded from disk. Noto Emoji is licensed under the SIL Open Font License 1.1, with the licence text in `assets/fonts/NotoEmoji-OFL.txt` and included in Linux packages.
+
 Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. Every packet names its stream type and codec. The v1 codec is G.722 at 16 kHz; Opus is the first planned addition. ALSA is loaded at run time and is optional.
 
 Game sharing is planned as its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.

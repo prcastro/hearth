@@ -346,17 +346,17 @@ priv fn font_unit_size(font: ui.Font) -> u64 {
 }
 
 priv fn font_face(font: ui.Font) -> u64 {
-    std.num.min(font.face.to_u64(), 7)
+    font.face.to_u64()
 }
 
 priv fn font_slot(font: ui.Font) -> u64 {
     let pt = std.f32.round(font.effective_pt()).to_i64()
     let clamped = std.num.clamp(pt, 1i64, 32i64).to_u64()
-    (clamped - 1) * 8 + font_face(font)
+    (clamped - 1) * 8 + std.num.min(font_face(font), 7)
 }
 
 priv fn font_width_key(font: ui.Font) -> u64 {
-    (std.num.min(font_unit_size(font), 4_095) << 3) | font_face(font)
+    (std.num.min(font_unit_size(font), 4_095) << 8) | std.num.min(font_face(font), 255)
 }
 
 pub fn Metrics.width(metrics: Metrics, font: ui.Font) -> f32 {
@@ -407,7 +407,37 @@ pub fn Widths.char_width(widths: Widths, font: ui.Font, code: u32, measure: (str
     measure(std.text.from_scalar(code), font)
 }
 
-pub fn text_width(widths: Widths, text: str, font: ui.Font, measure: (str, ui.Font) -> f32) -> f32 {
+priv fn sequence_key(font: ui.Font, text: str) -> u64 {
+    let hash = std.hash.fnv1a_from(std.hash.FNV_BASIS, text)
+    let value = hash ^ (font_width_key(font) << 32) ^ (text.len() << 17)
+    mix_key(value) | (1u64 << 63)
+}
+
+pub fn Widths.emoji_width(widths: Widths, text: str, font: ui.Font, measure: (str, ui.Font) -> f32) -> f32 {
+    let emoji = emoji_font(font)
+    let key = sequence_key(emoji, text)
+    let slot = mix_key(key) & (WIDTH_CACHE_SIZE - 1)
+    let probe = 0u64
+    while probe < WIDTH_PROBES {
+        let current = std.sync.Atomic.load(widths.keys[slot], std.sync.Ordering.Relaxed)
+        if current == key {
+            let bits = std.sync.Atomic.load(widths.vals[slot], std.sync.Ordering.Acquire)
+            return f32.from_bits(bits)
+        }
+        if current == 0 {
+            let width = measure(text.clone(), emoji)
+            let bits = std.f32.to_bits(width)
+            std.sync.Atomic.store(widths.vals[slot], bits, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store(widths.keys[slot], key, std.sync.Ordering.Release)
+            return width
+        }
+        slot = (slot + 1) & (WIDTH_CACHE_SIZE - 1)
+        probe += 1
+    }
+    measure(text.clone(), emoji)
+}
+
+priv fn plain_text_width(widths: Widths, text: str, font: ui.Font, measure: (str, ui.Font) -> f32) -> f32 {
     let width = 0.0
     let at = 0u64
     while at < text.len() {
@@ -416,6 +446,30 @@ pub fn text_width(widths: Widths, text: str, font: ui.Font, measure: (str, ui.Fo
         at += decoded.len
     }
     width
+}
+
+pub fn text_width(widths: Widths, text: str, font: ui.Font, measure: (str, ui.Font) -> f32) -> f32 {
+    if !has_emoji(text) { return plain_text_width(widths, text, font, measure) }
+    let total: f32 = 0.0
+    for run in split_emoji_runs(text) {
+        if !run.emoji {
+            total += plain_text_width(widths, run.text, font, measure)
+        } else {
+            let at = 0u64
+            while at < run.text.len() {
+                let next = std.text.next_grapheme(run.text, at)
+                let piece = run.text[at..next].clone()
+                total += widths.emoji_width(piece, font, measure)
+                at = next
+            }
+        }
+    }
+    total
+}
+
+pub fn Widths.cluster_width(widths: Widths, font: ui.Font, text: str, measure: (str, ui.Font) -> f32) -> f32 {
+    if has_emoji(text) { return widths.emoji_width(text, font, measure) }
+    plain_text_width(widths, text, font, measure)
 }
 
 priv fn same_style(left: rich.Run, right: rich.Run) -> bool {
@@ -504,16 +558,30 @@ priv fn WrapState.long_word(mut state: WrapState, move run: rich.Run, widths: Wi
     let text = run.text.clone()
     let font = run_font(run, state.size, state.strong)
     let at = 0u64
+    if !has_emoji(text) {
+        while at < text.len() {
+            let decoded = std.text.decode_char(text, at)
+            let width = widths.char_width(font, decoded.c, measure)
+            if state.line.len() > 0 && state.width + width > state.max {
+                state.flush()
+            }
+            let piece = with_text(run, text[at..(at + decoded.len)].clone())
+            append_run(mut state.line, piece)
+            state.width += width
+            at += decoded.len
+        }
+        return
+    }
     while at < text.len() {
-        let decoded = std.text.decode_char(text, at)
-        let width = widths.char_width(font, decoded.c, measure)
+        let next = std.text.next_grapheme(text, at)
+        let piece = with_text(run, text[at..next].clone())
+        let width = widths.cluster_width(font, piece.text, measure)
         if state.line.len() > 0 && state.width + width > state.max {
             state.flush()
         }
-        let piece = with_text(run, text[at..(at + decoded.len)].clone())
         append_run(mut state.line, piece)
         state.width += width
-        at += decoded.len
+        at = next
     }
 }
 
@@ -591,9 +659,26 @@ pub fn code_chunks(widths: Widths, line: str, max_width: f32, measure: (str, ui.
     let width: f32 = 0.0
     let start = 0u64
     let at = 0u64
+    if !has_emoji(line) {
+        while at < line.len() {
+            let decoded = std.text.decode_char(line, at)
+            let w = widths.char_width(font, decoded.c, measure)
+            if width > 0.0 && width + w > max_width {
+                chunks.push((start, at))
+                start = at
+                width = w
+            } else {
+                width += w
+            }
+            at += decoded.len
+        }
+        chunks.push((start, line.len()))
+        return chunks
+    }
     while at < line.len() {
-        let decoded = std.text.decode_char(line, at)
-        let w = widths.char_width(font, decoded.c, measure)
+        let next = std.text.next_grapheme(line, at)
+        let piece = line[at..next].clone()
+        let w = widths.cluster_width(font, piece, measure)
         if width > 0.0 && width + w > max_width {
             chunks.push((start, at))
             start = at
@@ -601,7 +686,7 @@ pub fn code_chunks(widths: Widths, line: str, max_width: f32, measure: (str, ui.
         } else {
             width += w
         }
-        at += decoded.len
+        at = next
     }
     chunks.push((start, line.len()))
     chunks
