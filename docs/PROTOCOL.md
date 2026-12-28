@@ -35,10 +35,19 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 - `MarkRead` never moves backwards.
 
 ## Sealed channels
-- `Send` and `Edit` need `sealed`, an empty `body` and the channel's current `epoch`; otherwise `BadRequest` or `StaleEpoch`. In open channels `sealed` must be empty.
-- After `StaleEpoch` the client fetches devices, makes and hands out a new sender key, encrypts the same message again and sends it with the same nonce.
+- `Direct` and `Group` channels are always sealed, whatever their `privacy` field says. A channel update never opens one, and a client refuses content for a channel it does not know rather than treating it as open.
+- `Send` and `Edit` need `sealed`, an empty `body` and the channel's current `epoch`; otherwise `BadRequest` or `StaleEpoch`. In open channels `sealed` must be empty. A sealed `React` carries ciphertext in `emoji` and the server refuses a plain one.
+- One gate guards every outgoing frame: a plain `Send`, `Edit` or `React` for a sealed channel cannot be queued. The window's edits and reactions use the sealing path; `Client.ask` refuses them.
+- Edits and reactions choose the message's own thread for the associated data, even when the caller passed the channel's main key.
+- The server's body, quote, mentions, sent time and reaction emoji are never shown for a sealed channel. Only successfully opened content is shown. It is held with a key covering message ID, channel, thread, author, device, edit state and ciphertext; changing any of them reopens the message or marks it unreadable. Quote, mentions and sent time come from the sealed note, and edits keep the note's quote.
+- Reaction results are cached per message, user and ciphertext. Every listed user is checked; a reaction that does not open is not shown. Taking back a reaction reuses the stored ciphertext because the server matches the emoji string.
+- After `StaleEpoch` the client fetches devices, makes and hands out a new sender key, encrypts the same message again and sends it with the same nonce. Failed sealed sends stay in the channel queue for retry and reconnect without duplicates.
 - `ChannelSet` announces a new epoch. `DevicesChanged` tells everyone who shares a sealed channel with that user to fetch their devices again.
-- Letters stay on the server until `AckLetters`. The client acknowledges only after the content is saved.
+- A `Session` answer starts a new login only for the client's own pending `Register`, `Login` or `Enter`; any other token in a `Session` answer is ignored. A new login moves the old key file aside instead of erasing it. `published_upto` advances only when the server confirms `PublishKeys` with `Done`.
+- Letters stay on the server until `AckLetters`, and the client acknowledges only after the content is saved. A processed letter that returns in `Session.letters` is acknowledged again. A letter from a device the server removed uses the keyring's known device; one whose sender is gone is acknowledged. The server caps waiting letters per sender.
+- Two programs on one state directory take an exclusive lock per server folder and never remove the lock file; the second reports what to do (`--state`).
+- A storage failure drops the in-memory keyring and reopens it from disk. The safety number is always computed from the keys in use, not from the server's device list.
+- A failed hand-over is reported to the caller and can be repeated for an approved device.
 
 ## Limits and faults
 - `RateLimited` carries `retry_ms`. `NotFound` is also the answer for things the user may not see, so that their existence does not leak. `Forbidden` is for things the user can see but not do.

@@ -19,3 +19,7 @@
 - `store_sql/accounts.blood`: presence is live state and should not be stored. Loops index with `rows[index]` where `for row in rows` would do, and values are cloned before binding without need.
 - `store.Log`: the position must never be reused after the log is trimmed to empty. Check in package 18.
 - `pkg/video`: starts ffmpeg with `-version` and then ffprobe before every use; one missing-program error from the real call is enough. A Player offers each operation twice (free function and method). ffmpeg itself may follow a URL to a private address.
+
+## Encryption review (closed on branch r2)
+The direct-chat and group findings are closed and guarded by the tests in `pkg/client/r4_tests.blood`, `pkg/client/r4b_tests.blood`, `pkg/client/hostile_tests.blood`, `pkg/client/client_tests.blood`, `pkg/keyring/r4_tests.blood`, `pkg/chat/messages_tests.blood` and `tools/prove-window.sh`.
+What remains is the threat model itself: the server chooses members and devices, may hold back messages or serve an older edit, and very old replays can fall out of the 20,000 claim window. Those limits are recorded in `docs/DECISIONS.md`.
