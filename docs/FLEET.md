@@ -1,6 +1,6 @@
 # Fleet: several servers, one account
 
-A hub is a normal Hearth server with two extra jobs. There is no second protocol and no message forwarding.
+A hub is a normal Hearth server with two extra jobs. All servers use the same protocol.
 
 1. **Directory.** It knows the servers of the fleet, their addresses and whether they are online.
 2. **Tickets.** It signs short tickets that let its users enter the other servers without a new password.
@@ -8,6 +8,7 @@ A hub is a normal Hearth server with two extra jobs. There is no second protocol
 Everything else follows from existing parts:
 
 - Every community, channel and message lives on exactly one server. The client connects to each server it uses.
+- Message links can cross servers in the same fleet. The desktop matches the hub fingerprint and directory ID from [the signed-in session](PROTOCOL.md#messages) and requires the same hub account on both connections. It asks the source server directly over the reader’s own connection. A local password login on a node can preview links within that node only. An unavailable source, missing access or unavailable decryption key leaves the message hidden.
 - Direct messages and groups between people of different servers live on the hub. They are sealed, so the hub cannot read them.
 - A server dials out to the hub, over the normal `/gateway` WebSocket, and keeps that connection. The hub never dials a server.
 - When the hub is down, people who already entered a server keep using it: their login there is an ordinary login. Only new tickets, the directory and direct messages stop.

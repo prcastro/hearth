@@ -1,0 +1,305 @@
+namespace model
+
+priv const PREVIEW_LIMIT: u64 = 128
+
+priv struct PreviewEntry {
+    target: MessageRef
+    message: Option<wire.Message> = .None
+    excerpt: str = ""
+    ready: bool = false
+    open_state: Option<OpenState> = .None
+    incoming_sent_at_ms: u64 = 0
+    order_confirmed: bool = true
+    retry_at_ms: u64 = 0
+    wait_for_change: bool = false
+}
+
+pub struct PreviewWork {
+    pub target: MessageRef
+    pub message: wire.Message
+    pub incoming_sent_at_ms: u64
+}
+
+priv fn preview_target_valid(target: MessageRef) -> bool {
+    target.channel.is_some() && target.message.is_some() && target.thread != target.message
+}
+
+priv fn preview_channel_readable(state: State, channel: wire.Id) -> bool {
+    state.channels.get_view(channel) is .Some(found) && !(found.kind is .Voice)
+}
+
+priv fn lookup_target(op: wire.Op) -> Option<MessageRef> {
+    let .GetMessage { channel, thread, message } = op else { return .None }
+    .Some(MessageRef { channel, thread, message })
+}
+
+priv fn preview_index(state: State, target: MessageRef) -> Option<u64> {
+    state.previews.find_index { entry => entry.target == target }
+}
+
+priv fn preview_entry(state: State, target: MessageRef) -> Option<view PreviewEntry> from { state } {
+    let at = preview_index(state, target) ?? return .None
+    .Some(state.previews[at])
+}
+
+pub fn preview(state: State, target: MessageRef) -> Option<view wire.Message> from { state } {
+    if !preview_channel_readable(state, target.channel) { return .None }
+    let at = preview_index(state, target) ?? return .None
+    if state.previews[at].ready && state.previews[at].message is .Some(message)
+        && !message.deleted && !locked(message)
+        && (!message.sealed.is_empty() || !channel_is_sealed(state, target.channel)) {
+        return .Some(message)
+    }
+    .None
+}
+
+pub fn prepare_preview(mut state: State, target: MessageRef, format: (str) -> str) {
+    let at = preview_index(state, target) ?? return
+    if !state.previews[at].excerpt.is_empty() { return }
+    let .Some(message) = preview(state, target) else { return }
+    let text = format(message.body)
+    state.previews[at].excerpt = text
+}
+
+pub fn preview_excerpt(state: State, target: MessageRef) -> Option<str> {
+    if preview(state, target).is_none() { return .None }
+    let .Some(entry) = preview_entry(state, target) else { return .None }
+    if entry.excerpt.is_empty() { return .None }
+    .Some(entry.excerpt.clone())
+}
+
+pub fn preview_waiting(state: State, target: MessageRef) -> bool {
+    preview_entry(state, target) is .Some(entry) && !entry.wait_for_change && entry.retry_at_ms > state.now_ms
+}
+
+pub fn needs_preview(state: State, target: MessageRef) -> bool {
+    if !preview_target_valid(target) { return false }
+    if preview_entry(state, target) is .Some(entry)
+        && (entry.wait_for_change || entry.retry_at_ms == 0 || entry.retry_at_ms > state.now_ms) { return false }
+    for op in state.pending_requests.values_view() {
+        if lookup_target(op) == .Some(target) { return false }
+    }
+    true
+}
+
+pub fn previews_needing_open(state: State, retry_waiting: bool) -> Vec<PreviewWork> {
+    let out: Vec<PreviewWork> = []
+    for entry in state.previews {
+        let target = entry.target
+        if entry.ready || entry.open_state is .Some(.Unreadable) { continue }
+        if !retry_waiting && entry.open_state.is_some() { continue }
+        let .Some(message) = entry.message else { continue }
+        if message.sealed.is_empty() || !preview_channel_readable(state, target.channel) { continue }
+        out.push(PreviewWork { target, message: message.clone(), incoming_sent_at_ms: entry.incoming_sent_at_ms })
+    }
+    out
+}
+
+pub fn apply_preview_open(
+    mut state: State,
+    target: MessageRef,
+    sealed: str,
+    text: OpenedText,
+) -> bool {
+    if sealed.is_empty() { return false }
+    let .Some(entry) = preview_entry(state, target) else { return false }
+    let .Some(previous) = entry.message else { return false }
+    if previous.sealed != sealed { return false }
+    if entry.ready && previous.body == text.body && previous.quote == text.quote && previous.mentions == text.mentions
+        && previous.sent_at_ms == text.sent_at_ms && previous.forwarded == text.forwarded
+        && entry.order_confirmed == text.order_confirmed { return false }
+    let updated = PreviewEntry {
+        target
+        message: .Some(wire.Message {
+            body: text.body.clone(), quote: text.quote, mentions: text.mentions.clone(),
+            sent_at_ms: text.sent_at_ms, forwarded: text.forwarded, ..previous.clone()
+        })
+        ready: true
+        order_confirmed: text.order_confirmed
+        incoming_sent_at_ms: entry.incoming_sent_at_ms
+    }
+    preview_put(mut state, move updated)
+    true
+}
+
+pub fn mark_preview_open(mut state: State, target: MessageRef, sealed: str, open_state: OpenState) -> bool {
+    let .Some(entry) = preview_entry(state, target) else { return false }
+    let .Some(message) = entry.message else { return false }
+    if sealed.is_empty() || message.sealed != sealed || entry.open_state == .Some(open_state) { return false }
+    let updated = PreviewEntry {
+        target
+        message: .Some(sealed_placeholder(message))
+        open_state: .Some(open_state)
+        incoming_sent_at_ms: entry.incoming_sent_at_ms
+    }
+    preview_put(mut state, move updated)
+    true
+}
+
+pub fn preview_order_confirmed(state: State, target: MessageRef) -> bool {
+    let .Some(entry) = preview_entry(state, target) else { return true }
+    entry.order_confirmed
+}
+
+pub fn flag_order_conflicts(mut state: State, messages: Vec<wire.Id>) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    if messages.is_empty() { return changes }
+    let locations: Vec<MessageLocator> = []
+    for locator in state.message_opens.keys_view() {
+        if messages.contains(locator.id) { locations.push(locator) }
+    }
+    for locator in locations {
+        let key = locator.key
+        if set_message_order_confirmed(mut state, key, locator.id, false) && !changes.contains(.Timeline { key }) {
+            changes.push(.Timeline { key })
+        }
+    }
+    for entry in mut state.previews {
+        if entry.ready && entry.order_confirmed && messages.contains(entry.target.message) {
+            entry.order_confirmed = false
+            changes.push(.Preview { target: entry.target })
+        }
+    }
+    changes
+}
+
+priv fn preview_same_version(a: wire.Message, b: wire.Message) -> bool {
+    a.channel == b.channel && a.thread == b.thread && a.id == b.id && a.seq == b.seq
+        && a.author == b.author && a.device == b.device && a.edited_at_ms == b.edited_at_ms
+        && a.deleted == b.deleted && a.sealed == b.sealed
+        && (!a.sealed.is_empty() || (a.body == b.body && a.forwarded == b.forwarded))
+}
+
+priv fn preview_put(mut state: State, move entry: PreviewEntry) {
+    if preview_index(state, entry.target) is .Some(at) {
+        state.previews[at] = move entry
+        return
+    }
+    if state.previews.len() >= PREVIEW_LIMIT { let _ = state.previews.try_remove(0) }
+    state.previews.push(move entry)
+}
+
+priv fn preview_put_missing(mut state: State, target: MessageRef) {
+    preview_put(mut state, PreviewEntry { target })
+}
+
+priv fn preview_faulted(mut state: State, target: MessageRef, fault: FaultInfo) {
+    if fault.code is .RateLimited | .Unavailable | .Internal {
+        let delay = std.num.max(2_000u64, fault.retry_ms)
+        let wait_for_change = preview_index(state, target).is_some()
+        preview_put(mut state, PreviewEntry { target, retry_at_ms: state.now_ms.saturating_add(delay), wait_for_change })
+    } else {
+        preview_put_missing(mut state, target)
+    }
+}
+
+priv fn cache_preview(mut state: State, target: MessageRef, message: wire.Message) {
+    if message.deleted || !preview_channel_readable(state, target.channel) {
+        preview_put_missing(mut state, target)
+        return
+    }
+    if preview_entry(state, target) is .Some(entry)
+        && entry.message is .Some(previous) && preview_same_version(previous, message) { return }
+    if message.sealed.is_empty() {
+        if channel_is_sealed(state, target.channel) {
+            preview_put_missing(mut state, target)
+        } else {
+            preview_put(mut state, PreviewEntry { target, message: .Some(message.clone()), ready: true })
+        }
+        return
+    }
+    preview_put(mut state, PreviewEntry {
+        target, message: .Some(sealed_placeholder(message)), incoming_sent_at_ms: message.sent_at_ms
+    })
+}
+
+priv fn apply_preview_answer(
+    mut state: State,
+    target: MessageRef,
+    answer: wire.Answer,
+    mut changes: Vec<Change>,
+) {
+    if !preview_target_valid(target) { return }
+    changes.push(.Preview { target })
+    let key = ThreadKey { channel: target.channel, thread: target.thread }
+    if answer is .MessageFound { message, users }
+        && message.channel == target.channel && message.thread == target.thread && message.id == target.message
+        && !message.deleted && preview_channel_readable(state, target.channel) {
+        if locate_message(state, key, message.id) is .Some((_, loaded)) && !preview_same_version(loaded, message) {
+            preview_put_missing(mut state, target)
+            return
+        }
+        for user in users {
+            if user.id == message.author { store_user(mut state, user) }
+        }
+        cache_preview(mut state, target, message)
+        return
+    }
+    preview_put_missing(mut state, target)
+}
+
+priv fn preview_on_message_changed(mut state: State, message: wire.Message) -> Option<MessageRef> {
+    let target = MessageRef { channel: message.channel, thread: message.thread, message: message.id }
+    if !preview_target_valid(target) { return .None }
+    let index = preview_index(state, target)
+    if index.is_none() && needs_preview(state, target) { return .None }
+    state.pending_requests.retain({ _, op => lookup_target(op) != .Some(target) })
+    if message.deleted {
+        preview_put_missing(mut state, target)
+    } else if index is .Some(at) {
+        if state.previews[at].message.is_some() {
+            cache_preview(mut state, target, message)
+        } else if state.previews[at].retry_at_ms != 0 {
+            state.previews[at].wait_for_change = false
+        } else {
+            return .None
+        }
+    }
+    .Some(target)
+}
+
+priv fn preview_refs_all(state: State) -> Vec<MessageRef> {
+    let targets: Vec<MessageRef> = []
+    for entry in state.previews { targets.push(entry.target) }
+    for op in state.pending_requests.values_view() {
+        if lookup_target(op) is .Some(target) && !targets.contains(target) { targets.push(target) }
+    }
+    targets
+}
+
+priv fn preview_refs_for_channel(state: State, channel: wire.Id) -> Vec<MessageRef> {
+    preview_refs_all(state).filter { target => target.channel == channel }
+}
+
+priv fn preview_refs_for_community(state: State, community: wire.Id) -> Vec<MessageRef> {
+    preview_refs_all(state).filter { target =>
+        state.channels.get_view(target.channel) is .Some(channel) && channel.community == community
+    }
+}
+
+priv fn remove_previews(mut state: State, targets: Vec<MessageRef>) {
+    if targets.is_empty() { return }
+    state.previews.retain({ entry => !targets.contains(entry.target) })
+    state.pending_requests.retain({ _, op =>
+        match lookup_target(op) {
+            .Some(target) => !targets.contains(target),
+            .None => true,
+        }
+    })
+}
+
+priv fn clear_previews_for_channel(mut state: State, channel: wire.Id) -> Vec<MessageRef> {
+    let targets = preview_refs_for_channel(state, channel)
+    remove_previews(mut state, targets)
+    targets
+}
+
+priv fn clear_previews_for_community(mut state: State, community: wire.Id) -> Vec<MessageRef> {
+    let targets = preview_refs_for_community(state, community)
+    remove_previews(mut state, targets)
+    targets
+}
+
+priv fn push_preview_changes(targets: Vec<MessageRef>, mut changes: Vec<Change>) {
+    for target in targets { changes.push(.Preview { target }) }
+}
