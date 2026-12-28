@@ -36,6 +36,14 @@ The microphone and **Hear yourself** use the same path. Optional RNNoise suppres
 
 Game sharing is planned as its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 
+## Desktop notifications
+
+Linux sends native notifications through the freedesktop.org `org.freedesktop.Notifications` D-Bus service on a background worker, using a descriptor to wake the window. Notifications are shown only while Hearth is unfocused and desktop notifications are enabled, never for the user's own messages, history pages or reconnect replays. Profile settings has a persisted desktop notifications toggle, enabled by default on Linux and stored beside the message sound toggle in `settings.json`; both stage changes and save or cancel together. The notification requests that the daemon suppress its own sound so Hearth's message chime is the only one. The summary names the conversation and the body names the author; message text is never sent. Markup in the body is escaped before it reaches the service. Notifications are resolved only from the current unique owner of the service and the standard object path, and bindings are dropped when the owner changes, the connection closes or an id is reused.
+
+Selecting a notification switches servers if needed, opens the channel's main timeline and sidebar, then opens a thread when the message is a reply. The normal overlay dismissal runs first, wiping secrets and stopping voice settings meter and loopback while keeping composer drafts.
+
+On X11 the click asks the window manager to activate and raise this process's window. Wayland is limited: Blood 0.0.25's native Wayland host does not expose an activation token or an `xdg_activation_v1` request for its surface, and a separate Wayland connection cannot attach that surface to an activation token. Hearth therefore navigates and leaves raising the window to the compositor, without private ABI or offsets. Windows and other systems have no notification adapter yet and build with a no-op layer. The native adapter test is `tools/test-notify-linux.sh`.
+
 ## End-to-end encryption
 
 Every direct and group channel is sealed; community channels stay readable by the server. The encryption uses sender keys with a version byte so MLS can replace the method later.
