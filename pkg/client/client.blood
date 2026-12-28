@@ -18,11 +18,19 @@ pub struct SavedSession {
     pub device_added_ms: u64 = 0
 }
 
+priv enum KeyPurpose {
+    Background
+    Channel { channel: wire.Id }
+    Handover { device: wire.Id }
+    RecoveryRequest { device: wire.Id }
+    RecoveryReply { device: wire.Id, starts: Vec<keyring.StartId> }
+}
+
 priv struct PendingKeyring {
     op: wire.Op
-    channel: Option<wire.Id>
-    handover: Option<wire.Id> = .None
+    purpose: KeyPurpose = .Background
     issued_at: u64 = 0
+    deadline_ms: Option<u64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -68,6 +76,13 @@ pub struct Client {
     sealed_accounts: Vec<SealedAccount>
     access: Access
     sealed_retry_at: u64
+    recovery_requests: Map<wire.Id, RecoveryWork> = Map.new()
+    recovery_replies: Map<wire.Id, u64> = Map.new()
+    recovery_suspended: Set<wire.Id> = Set.new()
+    recovery_turn: Vec<wire.Id> = []
+    retired_recovery: Vec<u64> = []
+    recovery_tick_ms: Option<u64> = .None
+    recovery_posts: u64 = 0
     keyring_lost: bool
     resume_hint: Option<SavedSession>
     fresh_expected: Option<wire.Id>
@@ -190,6 +205,12 @@ priv fn reset_session_state(mut client: Client) {
     client.mailbox_announced.clear()
     client.listed_users.clear()
     client.roster_answers.clear()
+    client.recovery_requests.clear()
+    client.recovery_replies.clear()
+    client.recovery_suspended.clear()
+    client.recovery_turn.clear()
+    client.retired_recovery.clear()
+    client.recovery_tick_ms = .None
     client.notices_announced.clear()
     client.conflicts_announced.clear()
     client.pending_acks.clear()
@@ -330,8 +351,9 @@ priv fn fail_pending_keyring_ops(mut client: Client) needs { Store, std.sys.Rand
     let ns: Vec<u64> = client.pending_keyring_ops.keys()
     for n in ns {
         if client.pending_keyring_ops.remove(n) is .Some(pending) {
+            if pending.deadline_ms.is_some() { retire_recovery_number(mut client, n); continue }
             let _ = kr_failed(mut client, pending.op)
-            if pending.channel is .Some(channel) { release_channel_op(mut client, channel, n) }
+            if pending.purpose is .Channel { channel } { release_channel_op(mut client, channel, n) }
         }
     }
 }
@@ -464,16 +486,19 @@ pub fn Client.ask(mut client: Client, op: wire.Op) -> u64 {
     let request = model.begin(mut client.state, op, "", "")
     if tracked {
         let issued_at = kr_list_clock(client)
-        client.pending_keyring_ops.insert(request.n, PendingKeyring { op: op.clone(), channel: .None, issued_at })
+        client.pending_keyring_ops.insert(request.n, PendingKeyring { op: op.clone(), issued_at })
     }
     client.queue(request)
     request.n
 }
 
-priv fn send_keyring_op(mut client: Client, op: wire.Op, channel: Option<wire.Id>) -> u64 {
+priv fn send_keyring_op(mut client: Client, op: wire.Op, purpose: KeyPurpose) -> u64 {
     let request = model.begin(mut client.state, op, "", "")
     let issued_at = kr_list_clock(client)
-    client.pending_keyring_ops.insert(request.n, PendingKeyring { op: op.clone(), channel, issued_at })
+    let deadline_ms: Option<u64> = if purpose is .RecoveryRequest { .. } || purpose is .RecoveryReply { .. } {
+        .Some(retry_due(client.state.now_ms, RECOVERY_TIMEOUT_MS))
+    } else { .None }
+    client.pending_keyring_ops.insert(request.n, PendingKeyring { op: op.clone(), purpose: purpose.clone(), issued_at, deadline_ms })
     client.queue(request)
     request.n
 }
@@ -492,6 +517,7 @@ pub fn Client.tick(mut client: Client, now_ms: u64) -> Vec<model.Change> needs {
     flush_device_refresh(mut client)
     let changes: Vec<model.Change> = model.advance(mut client.state, now_ms)
     drive_actions(mut client, now_ms)
+    drive_recovery(mut client, now_ms)
     sync_state_devices(mut client)
     let pending: Vec<model.Change> = std.mem.take(mut client.pending_changes)
     for change in pending { changes.push(change.clone()) }
@@ -507,7 +533,7 @@ priv fn maybe_publish(mut client: Client) needs { Store, std.sys.Random } {
     if !should { return }
     match kr_publish(mut client) {
         .Ok(op) => {
-            let _ = send_keyring_op(mut client, op, .None)
+            let _ = send_keyring_op(mut client, op, .Background)
             client.publish_in_flight = true
         },
         .Err(_) => (),

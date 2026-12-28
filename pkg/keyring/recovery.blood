@@ -1,0 +1,363 @@
+namespace keyring
+
+priv const MAX_RECOVERY_STARTS: u64 = 2_048
+priv const MAX_RECOVERY_GRANTS: u64 = 65_536
+priv const RECOVERY_PAGE_SIZE: u64 = 101
+priv const RECOVERY_INTERVAL_MS: u64 = 60_000
+priv const RECORD_RECOVERY_START: u8 = 16
+priv const RECORD_RECOVERY_CLOCK: u8 = 17
+
+@derive(Copy, Eq, Hash)
+pub struct StartId {
+    pub channel: wire.Id
+    pub key_id: [u8; 16]
+}
+
+@derive(Copy, Eq)
+priv enum Delivery {
+    Posted
+    Owed
+    Revoked
+}
+
+@derive(Copy, Eq)
+priv struct Grant {
+    user: wire.Id
+    device: wire.Id
+    delivery: Delivery
+}
+
+priv struct RecoveryStart {
+    id: StartId
+    epoch: u64
+    chain: [u8; 32]
+    index: u64
+    grants: Vec<Grant>
+}
+
+priv struct RecoveryClock {
+    device: wire.Id
+    asked_ms: Option<u64> = .None
+    replied_ms: Option<u64> = .None
+    after: Option<StartId> = .None
+}
+
+pub struct RecoveryPost {
+    pub device: wire.Device
+    pub starts: Vec<StartId>
+    pub letter: wire.Letter
+}
+
+priv fn start_id(sender: StoredSender) -> StartId {
+    StartId { channel: sender.channel, key_id: sender.key_id }
+}
+
+priv fn sender_grants(ring: Keyring, sender: StoredSender) -> Vec<Grant> {
+    let grants: Vec<Grant> = []
+    for device in sender.shared_with {
+        if device == ring.device || grants.any({ grant => grant.device == device }) { continue }
+        let .Some(pin) = ring.devices.get_view(device.raw) else { continue }
+        grants.push(Grant {
+            user: pin.device.user
+            device
+            delivery: if pin.removed { .Revoked } else { .Posted }
+        })
+    }
+    for skip in ring.skipped_starts {
+        if skip.channel != sender.channel || skip.key_id != sender.key_id || skip.device == ring.device
+            || grants.any({ grant => grant.device == skip.device }) { continue }
+        let .Some(pin) = ring.devices.get_view(skip.device.raw) else { continue }
+        grants.push(Grant {
+            user: pin.device.user
+            device: skip.device
+            delivery: if pin.removed { .Revoked } else { .Owed }
+        })
+    }
+    grants
+}
+
+priv fn remember_legacy_sender(mut ring: Keyring, sender: StoredSender) {
+    if sender.index == 0 || !sender.shared_with.contains(ring.device) { return }
+    let id = start_id(sender)
+    if ring.legacy_senders.get_view(id).is_none() {
+        if ring.legacy_sender_order.len() >= MAX_SENDERS {
+            let _ = ring.legacy_senders.remove(ring.legacy_sender_order[0])
+            ring.legacy_sender_order.drop_front(1)
+        }
+        ring.legacy_sender_order.push(id)
+    }
+    ring.legacy_senders.insert(id, sender.clone())
+}
+
+priv fn import_legacy_recovery(mut ring: Keyring) fails { Error } {
+    let ids = ring.legacy_sender_order.clone()
+    for id in ids {
+        if ring.legacy_modern_ids.contains(id) { continue }
+        let .Some(sender) = ring.legacy_senders.get_cloned(id) else { continue }
+        let origin = ring.sender_starts.find { previous => previous.channel == id.channel && previous.key_id == id.key_id }
+        let (chain, index) = if origin is .Some(found) {
+            (found.chain, found.index)
+        } else if find_receiver(ring, ring.device, id.key_id) is .Some(receiver)
+            && receiver.channel == id.channel && receiver.epoch == sender.epoch && receiver.index == 0 {
+            (receiver.chain, receiver.index)
+        } else { continue }
+        let grants = sender_grants(ring, sender)
+        let _ = remember_start(mut ring, RecoveryStart { id, epoch: sender.epoch, chain, index, grants })?
+    }
+}
+
+priv fn revoke_recovery(mut ring: Keyring, ids: Vec<StartId>, users: Vec<wire.Id>, device: wire.Id, all: bool) -> Vec<Record> fails { Error } {
+    let changes: Vec<Record> = []
+    for id in ids {
+        let .Some(start) = ring.recovery_starts.get_cloned(id) else { continue }
+        let revoked: Vec<wire.Id> = []
+        for grant in mut start.grants {
+            if grant.delivery == .Revoked || !(all || grant.device == device || users.contains(grant.user)) { continue }
+            grant.delivery = .Revoked
+            revoked.push(grant.device)
+        }
+        if revoked.is_empty() { continue }
+        extend_records(mut changes, remember_start(mut ring, start)?)
+        for target in revoked { clear_skipped_starts(mut ring, mut changes, target, id.channel) }
+    }
+    changes
+}
+
+priv fn revoke_device_recovery(mut ring: Keyring, device: wire.Id) -> Vec<Record> fails { Error } {
+    let ids = ring.recovery_by_device.get_cloned(device) ?? []
+    revoke_recovery(mut ring, ids, [], device, false)?
+}
+
+pub fn revoke_channel_recovery(mut ring: Keyring, channel: wire.Id) needs { Shelf } fails { Error } {
+    let ids = ring.recovery_by_channel.get_cloned(channel) ?? []
+    let changes = revoke_recovery(mut ring, ids, [], wire.NONE, true)?
+    if !changes.is_empty() { commit(mut ring, changes)? }
+}
+
+pub fn recovery_channel_ids(ring: Keyring) -> Vec<wire.Id> {
+    ring.recovery_by_channel.keys()
+}
+
+priv fn reconcile_recovery(mut ring: Keyring) -> Vec<Record> fails { Error } {
+    let changes: Vec<Record> = []
+    let ids = ring.recovery_order.clone()
+    for id in ids {
+        let .Some(start) = ring.recovery_starts.get_cloned(id) else { continue }
+        let .Some(members) = ring.channel_members.get_view(id.channel.raw) else { continue }
+        let valid_owner = members.members.contains(ring.user)
+        let changed = false
+        for grant in mut start.grants {
+            let removed = ring.devices.get_view(grant.device.raw) is .Some(pin) && pin.removed
+            if grant.delivery != .Revoked && (!valid_owner || removed || !members.members.contains(grant.user)) {
+                grant.delivery = .Revoked
+                changed = true
+            }
+        }
+        if changed { extend_records(mut changes, remember_start(mut ring, start)?) }
+    }
+    changes
+}
+
+priv fn put_start_id(mut out: std.bytes.Bytes, id: StartId) {
+    out.push_u64_le(id.channel.raw)
+    out.push_bytes(id.key_id)
+}
+
+priv fn recovery_record(start: RecoveryStart) -> Record {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(1)
+    put_start_id(mut payload, start.id)
+    payload.push_u64_le(start.epoch)
+    payload.push_bytes(start.chain)
+    payload.push_u64_le(start.index)
+    payload.push_u32_le(start.grants.len().to_u32())
+    for grant in start.grants {
+        payload.push_u64_le(grant.user.raw)
+        payload.push_u64_le(grant.device.raw)
+        payload.push_byte(match grant.delivery { .Posted => 0, .Owed => 1, .Revoked => 2 })
+    }
+    wrap_record(RECORD_RECOVERY_START, payload)
+}
+
+priv fn recovery_removal(id: StartId) -> Record {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(2)
+    put_start_id(mut payload, id)
+    wrap_record(RECORD_RECOVERY_START, payload)
+}
+
+priv fn remove_recovery_start(mut ring: Keyring, id: StartId) {
+    if ring.recovery_starts.remove(id) is .Some(old) {
+        ring.recovery_grants -= old.grants.len()
+        ring.recovery_order.retain({ item => item != id })
+        if ring.recovery_by_channel.get_cloned(id.channel) is .Some(ids) {
+            ids.retain({ item => item != id })
+            if ids.is_empty() { let _ = ring.recovery_by_channel.remove(id.channel) }
+            else { ring.recovery_by_channel.insert(id.channel, ids) }
+        }
+        for grant in old.grants {
+            if ring.recovery_by_device.get_cloned(grant.device) is .Some(ids) {
+                ids.retain({ item => item != id })
+                if ids.is_empty() { let _ = ring.recovery_by_device.remove(grant.device) }
+                else { ring.recovery_by_device.insert(grant.device, ids) }
+            }
+        }
+    }
+}
+
+priv fn remember_start(mut ring: Keyring, start: RecoveryStart) -> Vec<Record> fails { Error } {
+    if start.id.channel.is_none() || start.index > seal.ROTATE_MESSAGES || start.grants.len() >= MAX_SHARE_DEVICES {
+        fail Error.Corrupt
+    }
+    let entries = start.grants.clone()
+    entries.sort_by { a, b =>
+        if a.device.raw < b.device.raw { .Less } else if a.device.raw > b.device.raw { .Greater } else { .Equal }
+    }
+    let previous: wire.Id = wire.NONE
+    for grant in entries {
+        if grant.device.is_none() || grant.user.is_none() || grant.device == ring.device || grant.device == previous { fail Error.Corrupt }
+        let .Some(pin) = ring.devices.get_view(grant.device.raw) else { fail Error.Corrupt }
+        if pin.device.user != grant.user { fail Error.Corrupt }
+        previous = grant.device
+    }
+    if ring.recovery_starts.get_view(start.id) is .Some(old) {
+        if old.epoch != start.epoch || old.chain != start.chain || old.index != start.index || old.grants.len() != entries.len() {
+            fail Error.Corrupt
+        }
+        for i in 0..entries.len() {
+            if old.grants[i].device != entries[i].device || (old.grants[i].delivery == .Revoked && entries[i].delivery != .Revoked) { fail Error.Corrupt }
+        }
+    } else {
+        ring.recovery_order.push(start.id)
+        let channel_ids = ring.recovery_by_channel.get_cloned(start.id.channel) ?? []
+        channel_ids.push(start.id)
+        ring.recovery_by_channel.insert(start.id.channel, channel_ids)
+        ring.recovery_grants += entries.len()
+        for grant in entries {
+            let ids = ring.recovery_by_device.get_cloned(grant.device) ?? []
+            ids.push(start.id)
+            ring.recovery_by_device.insert(grant.device, ids)
+        }
+    }
+    let stored = RecoveryStart { grants: entries, ..start.clone() }
+    let changes: Vec<Record> = [recovery_record(stored)]
+    ring.recovery_starts.insert(start.id, stored)
+    while ring.recovery_order.len() > MAX_RECOVERY_STARTS || ring.recovery_grants > MAX_RECOVERY_GRANTS {
+        let id = ring.recovery_order[0]
+        if ring.recovery_starts.get_view(id) is .Some(old) && old.grants.any({ grant => grant.delivery == .Owed }) {
+            ring.recovery_expired = true
+        }
+        remove_recovery_start(mut ring, id)
+        changes.push(recovery_removal(id))
+    }
+    changes
+}
+
+priv fn put_optional_time(mut out: std.bytes.Bytes, value: Option<u64>) {
+    if value is .Some(time) { out.push_byte(1); out.push_u64_le(time) } else { out.push_byte(0) }
+}
+
+priv fn recovery_clock_record(clock: RecoveryClock) -> Record {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_le(clock.device.raw)
+    put_optional_time(mut payload, clock.asked_ms)
+    put_optional_time(mut payload, clock.replied_ms)
+    if clock.after is .Some(id) { payload.push_byte(1); put_start_id(mut payload, id) } else { payload.push_byte(0) }
+    wrap_record(RECORD_RECOVERY_CLOCK, payload)
+}
+
+priv fn persist_recovery_clock(mut ring: Keyring, clock: RecoveryClock) needs { Shelf } fails { Error } {
+    ring.recovery_clocks.insert(clock.device, clock.clone())
+    commit(mut ring, [recovery_clock_record(clock)])?
+}
+
+pub fn recovery_wait(ring: Keyring, device: wire.Id, reply: bool, now_ms: u64) -> u64 {
+    let .Some(clock) = ring.recovery_clocks.get_view(device) else { return 0 }
+    let timestamp = if reply { clock.replied_ms } else { clock.asked_ms }
+    let .Some(last) = timestamp else { return 0 }
+    if now_ms < last { return 0 }
+    RECOVERY_INTERVAL_MS.saturating_sub(now_ms - last)
+}
+
+pub fn recovery_expired(ring: Keyring) -> bool { ring.recovery_expired }
+
+pub fn clear_recovery_expiry(mut ring: Keyring) { ring.recovery_expired = false }
+
+priv fn can_recover(ring: Keyring, start: RecoveryStart, target: wire.Device, current: wire.Channel) -> bool {
+    if current.id != start.id.channel || !(current.privacy is .Sealed) || !current.members.contains(ring.user)
+        || !current.members.contains(target.user) || !valid_group_members(current.members)
+        || !listed_pin(ring, target) || !may_receive_keys(ring, target.id) { return false }
+    let .Some(membership) = ring.channel_members.get_view(current.id.raw) else { return false }
+    if !membership.members.contains(ring.user) || !membership.members.contains(target.user) { return false }
+    if membership.direct && !same_id_set(membership.members, current.members) { return false }
+    start.grants.any({ grant => grant.user == target.user && grant.device == target.id && grant.delivery != .Revoked })
+}
+
+priv fn recovery_page(ring: Keyring, target: wire.Device, channels: Vec<wire.Channel>, after: Option<StartId>, owed_only: bool) -> Vec<StartId> {
+    let .Some(ids) = ring.recovery_by_device.get_view(target.id) else { return [] }
+    let view: Map<wire.Id, wire.Channel> = Map.new()
+    for channel in channels { view.insert(channel.id, channel.clone()) }
+    let from = if after is .Some(last) && ids.find_index({ item => item == last }) is .Some(index) { index + 1 } else { 0 }
+    let page: Vec<StartId> = []
+    for offset in 0..ids.len() {
+        let id = ids[(from + offset) % ids.len()]
+        let .Some(channel) = view.get_view(id.channel) else { continue }
+        let .Some(start) = ring.recovery_starts.get_view(id) else { continue }
+        if !can_recover(ring, start, target, channel) { continue }
+        if owed_only && !start.grants.any({ grant => grant.device == target.id && grant.delivery == .Owed }) { continue }
+        page.push(id)
+        if page.len() >= RECOVERY_PAGE_SIZE { break }
+    }
+    page
+}
+
+priv fn write_start_page(ring: Keyring, target: wire.Device, ids: Vec<StartId>) -> wire.Letter needs { std.sys.Random } fails { Error } {
+    let plain: Vec<u8> = [LETTER_VERSION]
+    for id in ids {
+        let .Some(start) = ring.recovery_starts.get_view(id) else { fail Error.Corrupt }
+        append_key_record(mut plain, id.channel, ring.device, id.key_id, start.epoch, start.chain, start.index)
+    }
+    let bundle = wire.KeyBundle { device: target.clone(), one_time: .None }
+    let data = ring.keys.write_letter(bundle, plain.view_of()) catch { error => fail map_letter_error(error) }
+    wire.Letter { id: wire.NONE, from_user: ring.user, from_device: ring.device, to_device: target.id, data }
+}
+
+pub fn request_recovery(mut ring: Keyring, device: wire.Device, now_ms: u64) -> Option<wire.Letter> needs { Shelf, std.sys.Random } fails { Error } {
+    check_broken(ring)?
+    if device.id == ring.device || !listed_pin(ring, device) || (device.user == ring.user && !may_receive_keys(ring, device.id)) { return .None }
+    let clock = ring.recovery_clocks.get_cloned(device.id) ?? RecoveryClock { device: device.id }
+    if clock.asked_ms is .Some(last) {
+        if now_ms < last {
+            clock.asked_ms = .Some(now_ms)
+            persist_recovery_clock(mut ring, clock)?
+            return .None
+        }
+        if now_ms - last < RECOVERY_INTERVAL_MS { return .None }
+    }
+    let letter = write_resend_request(ring, device)?
+    clock.asked_ms = .Some(now_ms)
+    persist_recovery_clock(mut ring, clock)?
+    .Some(letter)
+}
+
+pub fn answer_resend(mut ring: Keyring, requester: wire.Device, channels: Vec<wire.Channel>, now_ms: u64)
+    -> Option<RecoveryPost> needs { Shelf, std.sys.Random } fails { Error } {
+    check_broken(ring)?
+    if requester.id == ring.device || !listed_pin(ring, requester) || !may_receive_keys(ring, requester.id) { return .None }
+    let clock = ring.recovery_clocks.get_cloned(requester.id) ?? RecoveryClock { device: requester.id }
+    if clock.replied_ms is .Some(last) {
+        if now_ms < last {
+            clock.replied_ms = .Some(now_ms)
+            persist_recovery_clock(mut ring, clock)?
+            return .None
+        }
+        if now_ms - last < RECOVERY_INTERVAL_MS { return .None }
+    }
+    let ids = recovery_page(ring, requester, channels, clock.after, false)
+    if ids.is_empty() { return .None }
+    let letter = write_start_page(ring, requester, ids)?
+    clock.replied_ms = .Some(now_ms)
+    clock.after = .Some(ids[ids.len() - 1])
+    persist_recovery_clock(mut ring, clock)?
+    .Some(RecoveryPost { device: requester.clone(), starts: ids, letter })
+}

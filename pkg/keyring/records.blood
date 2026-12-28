@@ -75,6 +75,61 @@ priv fn Cursor.finished(c: Cursor) -> bool {
     c.at == c.data.len()
 }
 
+priv fn read_start_id(mut cursor: Cursor) -> StartId fails { Error } {
+    StartId { channel: wire.Id { raw: cursor.u64()? }, key_id: cursor.bytes16()? }
+}
+
+priv fn apply_recovery_record(mut ring: Keyring, payload: [u8]) fails { Error } {
+    let cursor = new_cursor(payload)
+    let action = cursor.u8()?
+    let id = read_start_id(mut cursor)?
+    if ring.legacy_modern_ids.len() >= MAX_SENDERS && !ring.legacy_modern_ids.contains(id) {
+        ring.legacy_mixed_limit = true
+    } else {
+        let _ = ring.legacy_modern_ids.insert(id)
+    }
+    if action == 2 {
+        if !cursor.finished() { fail Error.Corrupt }
+        remove_recovery_start(mut ring, id)
+        return
+    }
+    if action != 1 { fail Error.Corrupt }
+    let epoch = cursor.u64()?
+    let chain = cursor.bytes32()?
+    let index = cursor.u64()?
+    let count = cursor.u32()?.to_u64()
+    if count >= MAX_SHARE_DEVICES { fail Error.Corrupt }
+    let grants: Vec<Grant> = []
+    for _ in 0..count {
+        let user = wire.Id { raw: cursor.u64()? }
+        let device = wire.Id { raw: cursor.u64()? }
+        let delivery: Delivery = match cursor.u8()? {
+            0 => .Posted,
+            1 => .Owed,
+            2 => .Revoked,
+            _ => fail Error.Corrupt,
+        }
+        grants.push(Grant { user, device, delivery })
+    }
+    if !cursor.finished() { fail Error.Corrupt }
+    let _ = remember_start(mut ring, RecoveryStart { id, epoch, chain, index, grants })?
+}
+
+priv fn read_optional_time(mut cursor: Cursor) -> Option<u64> fails { Error } {
+    match cursor.u8()? { 0 => .None, 1 => .Some(cursor.u64()?), _ => fail Error.Corrupt }
+}
+
+priv fn apply_recovery_clock(mut ring: Keyring, payload: [u8]) fails { Error } {
+    let cursor = new_cursor(payload)
+    let device = wire.Id { raw: cursor.u64()? }
+    if device.is_none() || !ring.devices.contains(device.raw) { fail Error.Corrupt }
+    let asked_ms = read_optional_time(mut cursor)?
+    let replied_ms = read_optional_time(mut cursor)?
+    let after: Option<StartId> = match cursor.u8()? { 0 => .None, 1 => .Some(read_start_id(mut cursor)?), _ => fail Error.Corrupt }
+    if !cursor.finished() { fail Error.Corrupt }
+    ring.recovery_clocks.insert(device, RecoveryClock { device, asked_ms, replied_ms, after })
+}
+
 
 priv fn read_device_body(mut cursor: Cursor) -> wire.Device fails { Error } {
     let id: u64 = cursor.u64()?
@@ -493,7 +548,9 @@ priv fn apply_sender_record(mut keyring: Keyring, payload: [u8]) fails { Error }
     let shared_with: Vec<wire.Id> = Vec.with_capacity<wire.Id>(count)
     for _ in 0..count { shared_with.push(wire.Id { raw: cursor.u64()? }) }
     if !cursor.finished() { fail Error.Corrupt }
-    upsert_sender(mut keyring, StoredSender { channel, key_id, epoch, chain, index, created_at_ms, shared_with })
+    let sender = StoredSender { channel, key_id, epoch, chain, index, created_at_ms, shared_with }
+    remember_legacy_sender(mut keyring, sender)
+    upsert_sender(mut keyring, sender)
 }
 
 priv fn apply_receiver_record(mut keyring: Keyring, payload: [u8]) fails { Error } {
@@ -680,6 +737,7 @@ priv fn load_keyring(user: wire.Id, device: wire.Id, records: Vec<Record>) -> Ke
         } else if kind == RECORD_GROUP_MEMBERS {
             apply_group_members_record(mut keyring, payload)?
         } else if kind == RECORD_SENDER_START {
+            keyring.legacy_recovery = true
             apply_sender_start_record(mut keyring, payload)?
         } else if kind == RECORD_SENT_REACTION {
             apply_sent_reaction_record(mut keyring, payload)?
@@ -689,11 +747,21 @@ priv fn load_keyring(user: wire.Id, device: wire.Id, records: Vec<Record>) -> Ke
             apply_order_record(mut keyring, payload)?
         } else if kind == RECORD_HELD_LETTER {
             apply_held_letter_record(mut keyring, payload)?
+        } else if kind == RECORD_RECOVERY_START {
+            apply_recovery_record(mut keyring, payload)?
+        } else if kind == RECORD_RECOVERY_CLOCK {
+            apply_recovery_clock(mut keyring, payload)?
         } else {
             fail Error.Corrupt
         }
     }
     if !seen_keys { fail Error.Corrupt }
+    if keyring.legacy_recovery && !keyring.legacy_mixed_limit { import_legacy_recovery(mut keyring)? }
+    keyring.sender_starts.clear()
+    keyring.legacy_senders.clear()
+    keyring.legacy_sender_order.clear()
+    keyring.legacy_modern_ids.clear()
+    keyring.senders.retain({ sender => sender.index > 0 || keyring.pending_shares.any({ pending => pending.channel == sender.channel && pending.key_id == sender.key_id }) })
     keyring.log_bytes = log_bytes
     keyring
 }
@@ -733,7 +801,8 @@ priv fn live_size(keyring: Keyring) -> u64 {
         total += FRAME_OVERHEAD + RECORD_HEADER + 13 + 8 * entry.members.len()
         if !entry.pending.is_empty() { total += 4 + 8 * entry.pending.len() }
     }
-    total += keyring.sender_starts.len() * (FRAME_OVERHEAD + RECORD_HEADER + 64)
+    total += keyring.recovery_order.len() * 115 + keyring.recovery_grants * 17
+    total += keyring.recovery_clocks.len() * 89
     total += keyring.held_bytes
     for entry in keyring.sent_reactions {
         total += FRAME_OVERHEAD + RECORD_HEADER + 16 + entry.emoji.len() + entry.sealed.len()
@@ -758,7 +827,10 @@ priv fn snapshot_records(keyring: Keyring) -> Vec<Record> fails { Error } {
         out.push(device_pending_record(DEVICE_PENDING_ADD, device)?)
     }
     for entry in keyring.senders { out.push(sender_record(entry)) }
-    for entry in keyring.sender_starts { out.push(sender_start_record(entry)) }
+    for id in keyring.recovery_order {
+        if keyring.recovery_starts.get_view(id) is .Some(start) { out.push(recovery_record(start)) }
+    }
+    for clock in keyring.recovery_clocks.values_view() { out.push(recovery_clock_record(clock)) }
     for entry in keyring.sent_reactions { out.push(sent_reaction_record(entry)) }
     for ref_entry in keyring.receiver_order {
         if find_receiver(keyring, ref_entry.device, ref_entry.key_id) is .Some(receiver) {

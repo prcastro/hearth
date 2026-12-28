@@ -1,0 +1,217 @@
+namespace client
+
+priv const RECOVERY_GRACE_MS: u64 = 2_000
+priv const RECOVERY_TIMEOUT_MS: u64 = 10_000
+priv const RECOVERY_INTERVAL_MS: u64 = 60_000
+priv const MAX_RECOVERY_PEERS: u64 = 4_096
+priv const MAX_RECOVERY_MISSES: u64 = 2_048
+priv const MAX_RECOVERY_ATTEMPTS: u64 = 42
+
+@derive(Copy, Eq)
+priv struct RecoveryMiss {
+    start: keyring.StartId
+    key: model.ThreadKey
+    message: wire.Id
+}
+
+priv struct RecoveryWork {
+    misses: Vec<RecoveryMiss> = []
+    once: bool = false
+    attempts: u64 = 0
+    due_ms: u64
+}
+
+priv fn recovery_work_pending(client: Client) -> bool {
+    !client.recovery_replies.is_empty()
+        || client.recovery_requests.values_view().any({ work => work.attempts < MAX_RECOVERY_ATTEMPTS })
+        || client.pending_keyring_ops.values_view().any({ pending => pending.deadline_ms.is_some() })
+}
+
+pub fn Client.has_recovery_for(client: Client, key: model.ThreadKey) -> bool {
+    client.recovery_requests.values_view().any({ work => work.attempts < MAX_RECOVERY_ATTEMPTS && work.misses.any({ miss => miss.key == key }) })
+}
+
+pub fn Client.recovery_reply(client: Client, n: u64) -> bool {
+    client.retired_recovery.contains(n) || (client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.deadline_ms.is_some())
+}
+
+priv fn retire_recovery_number(mut client: Client, n: u64) {
+    if client.retired_recovery.len() >= 512 { client.retired_recovery.drop_front(1) }
+    client.retired_recovery.push(n)
+}
+
+priv fn recovery_channels(client: Client, user: wire.Id) -> Vec<wire.Channel> {
+    if !client.ready() || client.state.sealed_broken { return [] }
+    let me = model.connected_id(client.state)
+    let channels: Vec<wire.Channel> = []
+    for channel in client.state.channels.values_view() {
+        if model.channel_is_sealed(client.state, channel.id) && channel.members.contains(me) && channel.members.contains(user)
+            && direct_pair_matches(client, channel) {
+            channels.push(wire.Channel { privacy: .Sealed, ..channel.clone() })
+        }
+    }
+    channels
+}
+
+priv fn schedule_recovery(mut client: Client, device: wire.Id, missing: Option<RecoveryMiss>, due_ms: u64) {
+    let .Some(session) = client.state.session else { return }
+    if device.is_none() || device == session.device { return }
+    let work = client.recovery_requests.get_cloned(device) ?? RecoveryWork { due_ms }
+    if missing is .Some(miss) {
+        if work.misses.any({ existing => existing.start == miss.start && existing.key == miss.key }) { return }
+        let count = 0u64
+        for queued in client.recovery_requests.values_view() { count += queued.misses.len() }
+        if count >= MAX_RECOVERY_MISSES { return }
+        work.misses.push(miss)
+    } else {
+        work.once = true
+        if work.attempts == 0 && due_ms < work.due_ms { work.due_ms = due_ms }
+    }
+    if !client.recovery_requests.contains(device) && client.recovery_requests.len() >= MAX_RECOVERY_PEERS { return }
+    client.recovery_requests.insert(device, work)
+    keyring.push_unique_id(mut client.recovery_turn, device)
+}
+
+priv fn schedule_recovery_reply(mut client: Client, device: wire.Id) {
+    if device.is_none() || client.recovery_replies.contains(device) || client.recovery_replies.len() >= MAX_RECOVERY_PEERS { return }
+    client.recovery_replies.insert(device, client.state.now_ms)
+    keyring.push_unique_id(mut client.recovery_turn, device)
+}
+
+priv fn miss_pending(client: Client, device: wire.Id, miss: RecoveryMiss) -> bool {
+    let .Some(timeline) = client.state.timelines.get_view(miss.key) else { return false }
+    if !timeline.messages.any({ message => message.id == miss.message && !message.deleted }) { return false }
+    let .Some(ring) = client.keyring else { return true }
+    !keyring.has_recovery_receiver(ring, device, miss.start)
+}
+
+priv fn recovery_wait_for(client: Client, device: wire.Id, reply: bool, now_ms: u64) -> u64 {
+    if client.keyring is .Some(ring) { keyring.recovery_wait(ring, device, reply, now_ms) } else { 0 }
+}
+
+priv fn recovery_in_flight(client: Client, device: wire.Id, reply: bool) -> bool {
+    client.pending_keyring_ops.values_view().any { pending =>
+        match pending.purpose {
+            .RecoveryRequest { device: peer } => !reply && peer == device,
+            .RecoveryReply { device: peer, .. } => reply && peer == device,
+            _ => false,
+        }
+    }
+}
+
+priv fn ready_recovery_device(mut client: Client, device: wire.Id) -> Option<wire.Device> {
+    let .Some(pin) = kr_device_by_id(client, device) else { return .None }
+    if !client.has_current_roster(pin.user) {
+        if !client.recovery_suspended.contains(pin.user) { request_devices_for(mut client, pin.user) }
+        return .None
+    }
+    client.devices(pin.user).find { item => same_key(item, pin) }
+}
+
+priv fn drive_key_request(mut client: Client, device: wire.Id, now_ms: u64) needs { Store, std.sys.Random } {
+    let .Some(work) = client.recovery_requests.get_cloned(device) else { return }
+    work.misses.retain({ miss => miss_pending(client, device, miss) })
+    if work.misses.is_empty() && !work.once {
+        let _ = client.recovery_requests.remove(device)
+        return
+    }
+    client.recovery_requests.insert(device, work.clone())
+    if work.due_ms > now_ms || work.attempts >= MAX_RECOVERY_ATTEMPTS || recovery_in_flight(client, device, false) { return }
+    let .Some(target) = ready_recovery_device(mut client, device) else { return }
+    let channels = recovery_channels(client, target.user)
+    if channels.is_empty() {
+        let _ = client.recovery_requests.remove(device)
+        return
+    }
+    if !work.once && !work.misses.any({ miss => channels.any({ channel => channel.id == miss.start.channel }) }) {
+        let _ = client.recovery_requests.remove(device)
+        return
+    }
+    let delay = recovery_wait_for(client, device, false, now_ms)
+    if delay > 0 {
+        work.due_ms = retry_due(now_ms, delay)
+    } else if kr_resend_request(mut client, target, now_ms) is .Some(letter) {
+        let _ = send_keyring_op(mut client, .PostLetters { letters: [letter] }, .RecoveryRequest { device })
+        client.recovery_posts += 1
+        work.attempts += 1
+        work.once = false
+        work.due_ms = retry_due(now_ms, RECOVERY_INTERVAL_MS)
+        if work.attempts == MAX_RECOVERY_ATTEMPTS {
+            report_keyring_problem(mut client, "This device still can’t read some messages. Open the chat again to retry, or ask for history from another device.")
+        }
+    } else {
+        work.due_ms = retry_due(now_ms, RECOVERY_INTERVAL_MS)
+    }
+    client.recovery_requests.insert(device, work)
+}
+
+priv fn drive_key_reply(mut client: Client, device: wire.Id, now_ms: u64) needs { Store, std.sys.Random } {
+    let .Some(due) = client.recovery_replies.get_cloned(device) else { return }
+    if due > now_ms || recovery_in_flight(client, device, true) { return }
+    let .Some(target) = ready_recovery_device(mut client, device) else { return }
+    let channels = recovery_channels(client, target.user)
+    if channels.is_empty() || !client.is_trusted(target.id) {
+        let _ = client.recovery_replies.remove(device)
+        return
+    }
+    let delay = recovery_wait_for(client, device, true, now_ms)
+    if delay > 0 {
+        client.recovery_replies.insert(device, retry_due(now_ms, delay))
+        return
+    }
+    let _ = client.recovery_replies.remove(device)
+    if kr_answer_resend(mut client, target, channels, now_ms) is .Some(post) {
+        let _ = send_keyring_op(mut client, .PostLetters { letters: [post.letter.clone()] }, .RecoveryReply { device, starts: post.starts.clone() })
+        client.recovery_posts += 1
+    } else {
+        let rebased = recovery_wait_for(client, device, true, now_ms)
+        if rebased > 0 { client.recovery_replies.insert(device, retry_due(now_ms, rebased)) }
+    }
+}
+
+priv fn drive_recovery(mut client: Client, now_ms: u64) needs { Store, std.sys.Random } {
+    if !client.ready() || client.state.sealed_broken { return }
+    if client.recovery_tick_ms != .Some(now_ms) {
+        client.recovery_tick_ms = .Some(now_ms)
+        client.recovery_posts = 0
+    }
+    for n in client.pending_keyring_ops.keys() {
+        if client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.deadline_ms is .Some(deadline) && deadline <= now_ms {
+            let _ = client.pending_keyring_ops.remove(n)
+            let _ = client.state.pending_requests.remove(n)
+            retire_recovery_number(mut client, n)
+        }
+    }
+    let peers = client.recovery_turn.len()
+    for _ in 0..peers {
+        if client.recovery_posts >= 4 { break }
+        let .Some(device) = client.recovery_turn.get_cloned(0) else { break }
+        client.recovery_turn.drop_front(1)
+        if kr_device_by_id(client, device) is .Some(pin) && client.has_current_roster(pin.user)
+            && !client.devices(pin.user).any({ listed => listed.id == device }) {
+            let _ = client.recovery_requests.remove(device)
+            let _ = client.recovery_replies.remove(device)
+            continue
+        }
+        drive_key_reply(mut client, device, now_ms)
+        if client.recovery_posts < 4 { drive_key_request(mut client, device, now_ms) }
+        if client.recovery_requests.contains(device) || client.recovery_replies.contains(device) {
+            client.recovery_turn.push(device)
+        }
+    }
+    if client.keyring is .Some(ring) && keyring.recovery_expired(ring) {
+        let .Some(owned) = take_keyring(mut client) else { return }
+        keyring.clear_recovery_expiry(mut owned)
+        client.keyring = .Some(owned)
+        report_keyring_problem(mut client, "Some older messages may need history from another device.")
+    }
+}
+
+priv fn revoke_missing_channels(mut client: Client) needs { Store, std.sys.Random } {
+    let .Some(ring) = client.keyring else { return }
+    for channel in keyring.recovery_channel_ids(ring) {
+        if !client.state.channels.contains(channel) {
+            let _ = keyring_call(mut client, .RevokeChannelRecovery { channel })
+        }
+    }
+}
