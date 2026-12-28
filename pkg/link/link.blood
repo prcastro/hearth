@@ -17,6 +17,7 @@ pub struct Config {
 pub enum Command {
     SendText { conn: u64, text: str }
     Close
+    SetUrl { url: str }
 }
 
 pub enum Event {
@@ -127,6 +128,10 @@ pub fn Client.send_text(c: Client, conn: u64, text: str) -> bool needs { std.sys
 
 pub fn Client.close_connection(c: Client) -> bool needs { std.sys.Net } {
     c.try_command(Command.Close)
+}
+
+pub fn Client.set_url(c: Client, url: str) -> bool needs { std.sys.Net } {
+    c.try_command(Command.SetUrl { url: url.clone() })
 }
 
 pub fn Client.try_command(c: Client, move command: Command) -> bool needs { std.sys.Net } {
@@ -291,6 +296,22 @@ priv fn millis_to_ns(ms: u64) -> u64 {
 
 priv fn add_sat(a: u64, b: u64) -> u64 {
     if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn config_for(config: Config, url: str) -> Config {
+    Config {
+        url: url.clone()
+        allow_insecure: config.allow_insecure
+        allow_private_ips: config.allow_private_ips
+        connect_timeout_ms: config.connect_timeout_ms
+        reconnect_min_ms: config.reconnect_min_ms
+        reconnect_max_ms: config.reconnect_max_ms
+        stable_after_ms: config.stable_after_ms
+        idle_timeout_ms: config.idle_timeout_ms
+        max_message_bytes: config.max_message_bytes
+        max_queued_events: config.max_queued_events
+        trust_pem: config.trust_pem.clone()
+    }
 }
 
 priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { http.WsConnError } {
@@ -586,17 +607,10 @@ pub fn release_worker(move worker: Worker) needs { std.sys.Net } {
     std.sync.Sink.release(move events)
 }
 
-priv fn drain_commands_drop(command_queue: std.sync.Receiver<Command>) -> bool {
-    let running: bool = true
-    while running {
-        match command_queue.try_recv() {
-            .Ok(Command.SendText { conn: _, text: _ }) => (),
-            .Ok(Command.Close) => return false,
-            .Err(.Empty) => running = false,
-            .Err(.Closed) => return false,
-        }
-    }
-    true
+priv enum WaitOutcome {
+    Ready
+    Stop
+    Switch { url: str }
 }
 
 priv fn wait_retry(
@@ -604,23 +618,32 @@ priv fn wait_retry(
     commands: std.sync.Receiver<Command>,
     mut poller: std.sys.Poller,
     command_wake: std.os.Fd,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> WaitOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline: u64 = add_sat(std.sys.Clock.now(), millis_to_ns(delay_ms))
     let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4)
     let scratch = std.bytes.Bytes.new()
     loop {
-        if !drain_commands_drop(commands) { return false }
+        let reading: bool = true
+        while reading {
+            match commands.try_recv() {
+                .Ok(Command.SendText { conn: _, text: _ }) => (),
+                .Ok(Command.Close) => return .Stop,
+                .Ok(Command.SetUrl { url }) => return .Switch { url },
+                .Err(.Empty) => reading = false,
+                .Err(.Closed) => return .Stop,
+            }
+        }
         let now: u64 = std.sys.Clock.now()
-        if now >= deadline { return !commands.is_closed() }
+        if now >= deadline { return .Ready }
         let remaining: u64 = deadline - now
         let count: u64 = try {
             std.sys.Poll.wait(mut poller, mut poll_events, .Some(remaining))?
         } catch {
-            std.sys.IoError { .. } => return false,
+            std.sys.IoError { .. } => return .Stop,
         }
         if count == 0 {
             if std.sys.Poller.was_interrupted(poller) { continue }
-            return !commands.is_closed()
+            return .Ready
         }
         for i in 0..count {
             if poll_events[i].token.raw == TOKEN_COMMAND {
@@ -676,9 +699,10 @@ priv fn run_loop(
     let attempt: u32 = 0
     let conn_id: u64 = 0
     let alive: bool = true
+    let current_url: str = config.url.clone()
     while alive && !commands.is_closed() {
         let dialed: Result<Dialed, http.WsConnError> = try {
-            Result.Ok(dial(config)?)
+            Result.Ok(dial(config_for(config, current_url))?)
         } catch {
             err => Result.Err(err),
         }
@@ -687,11 +711,14 @@ priv fn run_loop(
             .Err(err) => {
                 let reason: str = show_conn_error(err)
                 if emit(events, wake, queued, cap, Event.Down { reason }, true) != .Sent { break }
-                let delay: u64 = next_delay(config, attempt)
+                let delay: u64 = next_delay(config_for(config, current_url), attempt)
                 attempt = bump_attempt(attempt)
                 if emit(events, wake, queued, cap, Event.Retry { in_ms: delay }, false) != .Sent { break }
-                if !wait_retry(delay, commands, mut poller, command_wake) { break }
-                continue
+                match wait_retry(delay, commands, mut poller, command_wake) {
+                    .Ready => continue,
+                    .Stop => break,
+                    .Switch { url } => { current_url = url; attempt = 0; continue }
+                }
             },
         }
         conn_id = next_conn_id(conn_id)
@@ -701,7 +728,7 @@ priv fn run_loop(
         }
         let connected_at: u64 = std.sys.Clock.now()
         let outcome: ServeResult = serve(
-            config,
+            config_for(config, current_url),
             connected.conn,
             connected.raw,
             conn_id,
@@ -716,13 +743,18 @@ priv fn run_loop(
         )
         match outcome {
             .Stop => break,
+            .Switch { url } => { current_url = url; attempt = 0 }
             .Down { reason, stable } => {
                 if stable { attempt = 0 }
                 if emit(events, wake, queued, cap, Event.Down { reason }, true) != .Sent { break }
-                let delay: u64 = next_delay(config, attempt)
+                let delay: u64 = next_delay(config_for(config, current_url), attempt)
                 attempt = bump_attempt(attempt)
                 if emit(events, wake, queued, cap, Event.Retry { in_ms: delay }, false) != .Sent { break }
-                if !wait_retry(delay, commands, mut poller, command_wake) { break }
+                match wait_retry(delay, commands, mut poller, command_wake) {
+                    .Ready => (),
+                    .Stop => break,
+                    .Switch { url } => { current_url = url; attempt = 0 }
+                }
             },
         }
     }
@@ -730,6 +762,7 @@ priv fn run_loop(
 
 priv enum ServeResult {
     Stop
+    Switch { url: str }
     Down { reason: str, stable: bool }
 }
 
@@ -805,6 +838,7 @@ priv fn serve(
                     }
                 },
                 .Ok(Command.Close) => return .Stop,
+                .Ok(Command.SetUrl { url }) => return .Switch { url },
                 .Err(.Empty) => reading_commands = false,
                 .Err(.Closed) => return .Stop,
             }
