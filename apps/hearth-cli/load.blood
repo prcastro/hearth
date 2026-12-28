@@ -708,6 +708,568 @@ priv fn timeout_for(
     if wait > 1_000_000_000 { 1_000_000_000 } else { wait }
 }
 
+priv struct LoadWorkerParams {
+    url: http.Url,
+    addrs: Vec<str>,
+    tokens: Vec<str>,
+    channel: wire.Id,
+    users: u64,
+    active: u64,
+    total: u64,
+    rate: f64,
+    seconds: u64,
+    worker_id: u64,
+    workers: u64,
+    local_users: u64,
+}
+
+priv struct LoadWorkerSync {
+    ready: std.sync.Shared<std.sync.Latch>,
+    go: std.sync.Shared<std.sync.Latch>,
+    start_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    failed: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv struct LoadWorkerArgs {
+    params: LoadWorkerParams,
+    sync: LoadWorkerSync,
+    parallel: bool,
+}
+
+priv struct LoadWorkerRun {
+    sent: u64,
+    receivers: u64,
+    delivered: u64,
+    expected: u64,
+    repeated: u64,
+    out_of_order: u64,
+    dropped_connections: u64,
+    confirmations: u64,
+    send_faults: u64,
+    delivery_counts: Vec<u32>,
+    delivered_latencies: Vec<u64>,
+    confirm_latencies: Vec<u64>,
+    generator_lateness: Vec<u64>,
+}
+
+priv fn LoadWorkerSync.release(move s: LoadWorkerSync) {
+    let LoadWorkerSync { ready, go, start_ns, failed } = move s
+    std.sync.Shared.release<std.sync.Latch>(move ready)
+    std.sync.Shared.release<std.sync.Latch>(move go)
+    std.sync.Shared.release_atomic<u64>(move start_ns)
+    std.sync.Shared.release_atomic<u64>(move failed)
+}
+
+priv fn auto_load_workers(users: u64, rate: f64) -> u64 {
+    let deliveries_rate: f64 = rate * users.to_f64()
+    let delivery_workers: u64 = if deliveries_rate <= 50_000.0 {
+        1
+    } else if deliveries_rate <= 100_000.0 {
+        2
+    } else if deliveries_rate <= 200_000.0 {
+        4
+    } else {
+        8
+    }
+    let setup_workers: u64 = if users <= 2_500 {
+        1
+    } else if users <= 5_000 {
+        2
+    } else {
+        4
+    }
+    let wanted: u64 = if delivery_workers > setup_workers { delivery_workers } else { setup_workers }
+    if wanted > 8 { wanted = 8 }
+    if wanted > users { wanted = users }
+    if wanted < 1 { wanted = 1 }
+    wanted
+}
+
+priv fn clone_strs(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(values.len())
+    for i in 0..values.len() {
+        out.push(values[i].clone())
+    }
+    out
+}
+
+priv fn build_worker_params(
+    url: http.Url,
+    addrs: Vec<str>,
+    tokens: Vec<str>,
+    channel: wire.Id,
+    users: u64,
+    active: u64,
+    total: u64,
+    rate: f64,
+    seconds: u64,
+    worker_id: u64,
+    workers: u64,
+) -> LoadWorkerParams {
+    let local_users: u64 = if worker_id < users { (users - 1 - worker_id) / workers + 1 } else { 0 }
+    let local_addrs: Vec<str> = clone_strs(addrs)
+    let local_tokens: Vec<str> = Vec.with_capacity<str>(local_users)
+    for local in 0..local_users {
+        let global: u64 = worker_id + local * workers
+        local_tokens.push(tokens[global].clone())
+    }
+    LoadWorkerParams {
+        url: http.Url { scheme: url.scheme, host: url.host.clone(), port: url.port, target: url.target.clone() },
+        addrs: local_addrs,
+        tokens: local_tokens,
+        channel,
+        users,
+        active,
+        total,
+        rate,
+        seconds,
+        worker_id,
+        workers,
+        local_users,
+    }
+}
+
+priv fn load_worker_execute(move params: LoadWorkerParams, move sync: LoadWorkerSync, parallel: bool) -> LoadWorkerRun
+    needs {
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+    } fails { Failure } {
+    let LoadWorkerParams {
+        url,
+        addrs,
+        tokens,
+        channel,
+        users: _,
+        active,
+        total,
+        rate,
+        seconds,
+        worker_id,
+        workers,
+        local_users,
+    } = move params
+    let LoadWorkerSync { ready, go, start_ns, failed } = move sync
+    errdefer {
+        if parallel {
+            failed.with(|flag: std.sync.Atomic<u64>| flag.store(1u64, std.sync.Ordering.Release))
+            ready.with(|latch: std.sync.Latch| latch.count_down())
+        }
+        std.sync.Shared.release<std.sync.Latch>(move ready)
+        std.sync.Shared.release<std.sync.Latch>(move go)
+        std.sync.Shared.release_atomic<u64>(move start_ns)
+        std.sync.Shared.release_atomic<u64>(move failed)
+    }
+    let fds: Vec<Option<std.os.Fd>> = Vec.new_linear<Option<std.os.Fd>>()
+    defer {
+        Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+            match move opt {
+                .Some(fd) => std.sys.Net.close_quiet(move fd),
+                .None => (),
+            }
+        }
+    }
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => fail Failure.runtime("cannot open a poller"),
+    }
+    defer {
+        let closed: bool = close_poller_quiet(mut poller)
+        let _ = closed
+    }
+    let states: Vec<LoadConn> = Vec.with_capacity<LoadConn>(local_users)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(256)
+    let ready_count: u64 = 0
+    let auth_failed: bool = false
+    let batch_size: u64 = 64
+    let batch_start: u64 = 0
+    while batch_start < local_users && !auth_failed {
+        let batch_count: u64 = if local_users - batch_start > batch_size { batch_size } else { local_users - batch_start }
+        let batch_end: u64 = batch_start + batch_count
+        for i in batch_start..batch_end {
+            let global_index: u64 = worker_id + i * workers
+            let fd: std.os.Fd = dial_load(addrs, url.port, LOAD_CONNECT_TIMEOUT_MS)?
+            let hand: Result<std.bytes.Bytes, Failure> = try {
+                .Ok(handshake_load(fd, url, LOAD_CONNECT_TIMEOUT_MS)?)
+            } catch {
+                err => .Err(err),
+            }
+            let tail: std.bytes.Bytes = match hand {
+                .Ok(value) => value,
+                .Err(err) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail err
+                },
+            }
+            let slot: u64 = fds.len_linear()
+            if slot != i {
+                std.sys.Net.close_quiet(move fd)
+                fail Failure.runtime("internal load connection count mismatch")
+            }
+            fds.push_linear(.Some(move fd))
+            let seed: u64 = conn_seed(global_index)
+            states.push(load_conn_new(tail, seed))
+            if fds[i] is .Some(ref_fd) {
+                try {
+                    std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: i + 1 }, std.sys.Interest.of(.Readable))?
+                } catch {
+                    std.sys.IoError { .. } => fail Failure.runtime("cannot watch a load connection"),
+                }
+            }
+        }
+        for i in batch_start..batch_end {
+            if fds[i] is .Some(ref_fd) {
+                let token: str = tokens[i]
+                let request: wire.Request = wire.Request { n: 1, op: .Resume { token: token.clone(), cursor: 0 } }
+                let text: str = wire.encode_request(request)
+                let bytes: Vec<u8> = std.bytes.of_str(text)
+                if append_frame(mut states[i], http.WS_OPCODE_TEXT, bytes.view_of()) {
+                    flush_tx(ref_fd, mut states[i])
+                }
+            }
+        }
+        let batch_ready: u64 = 0
+        let batch_deadline: u64 = deadline_ns(std.sys.Clock.now(), LOAD_AUTH_TIMEOUT_MS)
+        while batch_ready < batch_count && !auth_failed && std.sys.Clock.now() < batch_deadline {
+            let now: u64 = std.sys.Clock.now()
+            let remaining: u64 = if batch_deadline > now { batch_deadline - now } else { 0 }
+            let wait: u64 = if remaining > 100_000_000 { 100_000_000 } else { remaining }
+            let count: u64 = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
+            } catch {
+                std.sys.IoError { .. } => fail Failure.runtime("poll failed during resume"),
+            }
+            if count == 0 && std.sys.Poller.was_interrupted(poller) {
+                continue
+            }
+            for e in 0..count {
+                let event_token: u64 = events[e].token.raw
+                if event_token == 0 || event_token > local_users { continue }
+                let idx: u64 = event_token - 1
+                if fds[idx] is .Some(ref_fd) {
+                    read_socket(ref_fd, mut states[idx])
+                    let became_ready: bool = process_auth_frames(mut states[idx])
+                    if became_ready {
+                        ready_count += 1
+                        batch_ready += 1
+                    }
+                    if states[idx].auth_failed { auth_failed = true }
+                    if states[idx].closed && !states[idx].ready { auth_failed = true }
+                    flush_tx(ref_fd, mut states[idx])
+                    if states[idx].closed {
+                        let dropped_registration: bool = deregister_quiet(mut poller, ref_fd.borrow())
+                        let _ = dropped_registration
+                        let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .None)
+                        if move prev is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+                    }
+                }
+            }
+        }
+        if batch_ready < batch_count || auth_failed {
+            fail Failure.runtime("could not resume all loaded accounts; delete the --accounts file or check the server")
+        }
+        batch_start = batch_end
+    }
+    if auth_failed || ready_count < local_users {
+        fail Failure.runtime("could not resume all loaded accounts; delete the --accounts file or check the server")
+    }
+    let send_start: u64 = if parallel {
+        ready.with(|latch: std.sync.Latch| latch.count_down())
+        go.with(|latch: std.sync.Latch| latch.wait())
+        if failed.with(|flag: std.sync.Atomic<u64>| flag.load(std.sync.Ordering.Acquire)) != 0 {
+            fail Failure.runtime("load aborted because another worker failed")
+        }
+        start_ns.with(|value: std.sync.Atomic<u64>| value.load(std.sync.Ordering.Acquire))
+    } else {
+        std.sys.Clock.now()
+    }
+    let stats = LoadStats {
+        delivered_unique: 0
+        repeated: 0
+        out_of_order: 0
+        dropped_connections: 0
+        confirmations: 0
+        send_faults: 0
+        delivery_counts: Vec.with_capacity<u32>(total)
+        delivered_latencies: []
+        confirm_latencies: []
+        generator_lateness: []
+    }
+    for _ in 0..total {
+        stats.delivery_counts.push(0)
+    }
+    let expected_local: u64 = total * local_users
+    let local_active: u64 = if worker_id < active { (active - 1 - worker_id) / workers + 1 } else { 0 }
+    let pending_confirm: Map<u64, u64> = Map.new()
+    let send_span: u64 = seconds * 1_000_000_000
+    let send_end: u64 = add_span(send_start, send_span)
+    let drain_deadline: u64 = if total == 0 { send_end } else { deadline_ns(send_end, LOAD_DRAIN_MS) }
+    let next_index: u64 = 0
+    let next_due: u64 = send_start
+    let sent_count: u64 = 0
+    let running: bool = true
+    while running {
+        while next_index < total {
+            let sender_index: u64 = next_index % active
+            if sender_index % workers != worker_id {
+                next_index += 1
+                continue
+            }
+            let planned_offset: u64 = ((next_index.to_f64() * 1_000_000_000.0) / rate).to_u64()
+            let planned: u64 = add_span(send_start, planned_offset)
+            let now_inner: u64 = std.sys.Clock.now()
+            if now_inner < planned {
+                next_due = planned
+                break
+            }
+            let seq: u64 = next_index + 1
+            let actual: u64 = std.sys.Clock.now()
+            let late: u64 = if actual >= planned { actual - planned } else { 0 }
+            stats.generator_lateness.push(late)
+            sent_count += 1
+            let local_sender: u64 = sender_index / workers
+            if fds[local_sender] is .Some(ref_fd) && !states[local_sender].closed {
+                let n: u64 = seq + 1
+                let text: str = build_send_request(n, channel, seq, planned, mut states[local_sender])
+                let bytes: Vec<u8> = std.bytes.of_str(text)
+                if append_frame(mut states[local_sender], http.WS_OPCODE_TEXT, bytes.view_of()) {
+                    pending_confirm.insert(n, planned)
+                    flush_tx(ref_fd, mut states[local_sender])
+                }
+            }
+            next_index += 1
+        }
+        let sending_done: bool = next_index >= total
+        let has_tx: bool = for i in 0..local_active {
+            if states[i].tx.len() > 0 && !states[i].closed { break true }
+        } else {
+            false
+        }
+        if sending_done && total == 0 {
+            if std.sys.Clock.now() >= send_end { break }
+        } else if sending_done && pending_confirm.len() == 0 && stats.delivered_unique >= expected_local {
+            break
+        } else if sending_done && std.sys.Clock.now() >= drain_deadline {
+            break
+        }
+        let now_wait: u64 = std.sys.Clock.now()
+        let timeout: u64 = timeout_for(now_wait, next_due, has_tx, drain_deadline, sending_done)
+        let count: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(timeout))?
+        } catch {
+            std.sys.IoError { .. } => fail Failure.runtime("poll failed during load"),
+        }
+        if count == 0 && std.sys.Poller.was_interrupted(poller) {
+            continue
+        }
+        let receipt_now: u64 = std.sys.Clock.now()
+        for e in 0..count {
+            let event_token: u64 = events[e].token.raw
+            if event_token == 0 || event_token > local_users { continue }
+            let idx: u64 = event_token - 1
+            if fds[idx] is .Some(ref_fd) {
+                read_socket(ref_fd, mut states[idx])
+                process_load_frames(mut states[idx], receipt_now, total, mut stats, mut pending_confirm)
+                flush_tx(ref_fd, mut states[idx])
+                count_dropped(mut states[idx], mut stats)
+                if states[idx].closed {
+                    let dropped_registration: bool = deregister_quiet(mut poller, ref_fd.borrow())
+                    let _ = dropped_registration
+                    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .None)
+                    if move prev is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+                }
+            }
+        }
+    }
+    let run = LoadWorkerRun {
+        sent: sent_count
+        receivers: local_users
+        delivered: stats.delivered_unique
+        expected: expected_local
+        repeated: stats.repeated
+        out_of_order: stats.out_of_order
+        dropped_connections: stats.dropped_connections
+        confirmations: stats.confirmations
+        send_faults: stats.send_faults
+        delivery_counts: std.mem.take(mut stats.delivery_counts)
+        delivered_latencies: std.mem.take(mut stats.delivered_latencies)
+        confirm_latencies: std.mem.take(mut stats.confirm_latencies)
+        generator_lateness: std.mem.take(mut stats.generator_lateness)
+    }
+    std.sync.Shared.release<std.sync.Latch>(move ready)
+    std.sync.Shared.release<std.sync.Latch>(move go)
+    std.sync.Shared.release_atomic<u64>(move start_ns)
+    std.sync.Shared.release_atomic<u64>(move failed)
+    run
+}
+
+priv fn load_worker_entry(move args: LoadWorkerArgs) -> Result<LoadWorkerRun, Failure>
+    needs {
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+    } {
+    let LoadWorkerArgs { params, sync, parallel } = move args
+    let outcome: Result<LoadWorkerRun, Failure> = try {
+        .Ok(load_worker_execute(move params, move sync, parallel)?)
+    } catch {
+        err => .Err(err)
+    }
+    outcome
+}
+
+priv fn load_parallel(
+    url: http.Url,
+    addrs: Vec<str>,
+    tokens: Vec<str>,
+    channel: wire.Id,
+    users: u64,
+    active: u64,
+    total: u64,
+    rate: f64,
+    seconds: u64,
+    workers: u64,
+) -> LoadWorkerRun
+    needs {
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } fails { Failure } {
+    if workers <= 1 {
+        let sync = LoadWorkerSync {
+            ready: std.sync.Shared.new<std.sync.Latch>(std.sync.Latch.new(1)),
+            go: std.sync.Shared.new<std.sync.Latch>(std.sync.Latch.new(1)),
+            start_ns: std.sync.Shared.new_atomic<u64>(0),
+            failed: std.sync.Shared.new_atomic<u64>(0),
+        }
+        let params = build_worker_params(url, addrs, tokens, channel, users, active, total, rate, seconds, 0, 1)
+        let run: LoadWorkerRun = load_worker_execute(move params, move sync, false)?
+        return run
+    }
+    let ready: std.sync.Shared<std.sync.Latch> = std.sync.Shared.new<std.sync.Latch>(std.sync.Latch.new(workers))
+    let go: std.sync.Shared<std.sync.Latch> = std.sync.Shared.new<std.sync.Latch>(std.sync.Latch.new(1))
+    let start_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    let failed: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    let combined_delivery_counts: Vec<u32> = Vec.with_capacity<u32>(total)
+    for _ in 0..total {
+        combined_delivery_counts.push(0)
+    }
+    let combined_delivered_latencies: Vec<u64> = Vec.with_capacity<u64>(total * users)
+    let combined_confirm_latencies: Vec<u64> = Vec.with_capacity<u64>(total)
+    let combined_generator_lateness: Vec<u64> = Vec.with_capacity<u64>(total)
+    let sent: u64 = 0
+    let receivers: u64 = 0
+    let delivered: u64 = 0
+    let expected: u64 = 0
+    let repeated: u64 = 0
+    let out_of_order: u64 = 0
+    let dropped_connections: u64 = 0
+    let confirmations: u64 = 0
+    let send_faults: u64 = 0
+    let first_error: Option<Failure> = .None
+    scope {
+        let handles: Vec<std.tasks.Task<Result<LoadWorkerRun, Failure>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<LoadWorkerRun, Failure>, std.tasks.NoError>>()
+        let worker_id: u64 = 0
+        while worker_id < workers {
+            let current_id: u64 = worker_id
+            let handle = fork {
+                let worker_sync = LoadWorkerSync {
+                    ready: ready.share(),
+                    go: go.share(),
+                    start_ns: start_ns.share(),
+                    failed: failed.share(),
+                }
+                let params = build_worker_params(url, addrs, tokens, channel, users, active, total, rate, seconds, current_id, workers)
+                let args = LoadWorkerArgs { params, sync: worker_sync, parallel: true }
+                load_worker_entry(move args)
+            }
+            handles.push_linear(move handle)
+            worker_id += 1
+        }
+        ready.with(|latch: std.sync.Latch| latch.wait())
+        start_ns.with(|value: std.sync.Atomic<u64>| value.store(std.sys.Clock.now() + 20_000_000, std.sync.Ordering.Release))
+        go.with(|latch: std.sync.Latch| latch.count_down())
+        Vec.drain_with<std.tasks.Task<Result<LoadWorkerRun, Failure>, std.tasks.NoError>>(move handles) { move handle =>
+            let joined: Result<LoadWorkerRun, Failure> = std.tasks.Task.join_ok<Result<LoadWorkerRun, Failure>>(move handle)
+            match joined {
+                .Ok(run) => {
+                    let LoadWorkerRun {
+                        sent: part_sent,
+                        receivers: part_receivers,
+                        delivered: part_delivered,
+                        expected: part_expected,
+                        repeated: part_repeated,
+                        out_of_order: part_out_of_order,
+                        dropped_connections: part_dropped,
+                        confirmations: part_confirmations,
+                        send_faults: part_faults,
+                        delivery_counts: part_counts,
+                        delivered_latencies: part_delivered_latencies,
+                        confirm_latencies: part_confirm_latencies,
+                        generator_lateness: part_lateness,
+                    } = move run
+                    sent += part_sent
+                    receivers += part_receivers
+                    delivered += part_delivered
+                    expected += part_expected
+                    repeated += part_repeated
+                    out_of_order += part_out_of_order
+                    dropped_connections += part_dropped
+                    confirmations += part_confirmations
+                    send_faults += part_faults
+                    for i in 0..total {
+                        if i < part_counts.len() {
+                            combined_delivery_counts[i] += part_counts[i]
+                        }
+                    }
+                    for i in 0..part_delivered_latencies.len() {
+                        combined_delivered_latencies.push(part_delivered_latencies[i])
+                    }
+                    for i in 0..part_confirm_latencies.len() {
+                        combined_confirm_latencies.push(part_confirm_latencies[i])
+                    }
+                    for i in 0..part_lateness.len() {
+                        combined_generator_lateness.push(part_lateness[i])
+                    }
+                },
+                .Err(err) => {
+                    if first_error is .None {
+                        first_error = .Some(err)
+                    }
+                },
+            }
+        }
+    }
+    std.sync.Shared.release<std.sync.Latch>(move ready)
+    std.sync.Shared.release<std.sync.Latch>(move go)
+    std.sync.Shared.release_atomic<u64>(move start_ns)
+    std.sync.Shared.release_atomic<u64>(move failed)
+    match move first_error {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    LoadWorkerRun {
+        sent,
+        receivers,
+        delivered,
+        expected,
+        repeated,
+        out_of_order,
+        dropped_connections,
+        confirmations,
+        send_faults,
+        delivery_counts: combined_delivery_counts,
+        delivered_latencies: combined_delivered_latencies,
+        confirm_latencies: combined_confirm_latencies,
+        generator_lateness: combined_generator_lateness,
+    }
+}
+
 pub fn run_load(
     url: str,
     invite: str,
@@ -725,6 +1287,7 @@ pub fn run_load(
         std.sys.Random,
         std.sys.Stdio,
         std.sys.TlsRoots,
+        std.tasks.Tasks,
         http.HostLookup,
     } {
     let result: Result<(), Failure> = try {
@@ -740,7 +1303,8 @@ pub fn run_load(
         }
         let total: u64 = total_f.to_u64()
         let expected: u64 = total * users
-        let tracking_bytes: u64 = users * ((total + 63) / 64) * 8 + expected * 8 + total * 4
+        let workers: u64 = auto_load_workers(users, rate)
+        let tracking_bytes: u64 = users * ((total + 63) / 64) * 8 + expected * 8 + total * 4 * workers
         if tracking_bytes > LOAD_MAX_TRACK_BYTES {
             fail Failure.usage("load would need too much memory to track deliveries; lower --users, --rate or --seconds")
         }
@@ -763,228 +1327,26 @@ pub fn run_load(
         if addrs.len() == 0 {
             fail Failure.runtime("cannot resolve ${parsed.host}")
         }
-        let fds: Vec<Option<std.os.Fd>> = Vec.new_linear<Option<std.os.Fd>>()
-        defer {
-            Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
-                match move opt {
-                    .Some(fd) => std.sys.Net.close_quiet(move fd),
-                    .None => (),
-                }
-            }
-        }
-        let poller: std.sys.Poller = try {
-            std.sys.Poll.open()?
-        } catch {
-            std.sys.IoError { .. } => fail Failure.runtime("cannot open a poller"),
-        }
-        defer {
-            let closed: bool = close_poller_quiet(mut poller)
-            let _ = closed
-        }
-        let states: Vec<LoadConn> = Vec.with_capacity<LoadConn>(users)
-        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(256)
-        let ready_count: u64 = 0
-        let auth_failed: bool = false
-        let batch_size: u64 = 64
-        let batch_start: u64 = 0
-        while batch_start < users && !auth_failed {
-            let batch_count: u64 = if users - batch_start > batch_size { batch_size } else { users - batch_start }
-            let batch_end: u64 = batch_start + batch_count
-            for i in batch_start..batch_end {
-                let fd: std.os.Fd = dial_load(addrs, parsed.port, LOAD_CONNECT_TIMEOUT_MS)?
-                let hand: Result<std.bytes.Bytes, Failure> = try {
-                    .Ok(handshake_load(fd, parsed, LOAD_CONNECT_TIMEOUT_MS)?)
-                } catch {
-                    err => .Err(err),
-                }
-                let tail: std.bytes.Bytes = match hand {
-                    .Ok(value) => value,
-                    .Err(err) => {
-                        std.sys.Net.close_quiet(move fd)
-                        fail err
-                    },
-                }
-                let slot: u64 = fds.len_linear()
-                if slot != i {
-                    std.sys.Net.close_quiet(move fd)
-                    fail Failure.runtime("internal load connection count mismatch")
-                }
-                fds.push_linear(.Some(move fd))
-                let seed: u64 = conn_seed(i)
-                states.push(load_conn_new(tail, seed))
-                if fds[i] is .Some(ref_fd) {
-                    try {
-                        std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: i + 1 }, std.sys.Interest.of(.Readable))?
-                    } catch {
-                        std.sys.IoError { .. } => fail Failure.runtime("cannot watch a load connection"),
-                    }
-                }
-            }
-            for i in batch_start..batch_end {
-                if fds[i] is .Some(ref_fd) {
-                    let token: str = accounts.tokens[i]
-                    let request: wire.Request = wire.Request { n: 1, op: .Resume { token: token.clone(), cursor: 0 } }
-                    let text: str = wire.encode_request(request)
-                    let bytes: Vec<u8> = std.bytes.of_str(text)
-                    if append_frame(mut states[i], http.WS_OPCODE_TEXT, bytes.view_of()) {
-                        flush_tx(ref_fd, mut states[i])
-                    }
-                }
-            }
-            let batch_ready: u64 = 0
-            let batch_deadline: u64 = deadline_ns(std.sys.Clock.now(), LOAD_AUTH_TIMEOUT_MS)
-            while batch_ready < batch_count && !auth_failed && std.sys.Clock.now() < batch_deadline {
-                let now: u64 = std.sys.Clock.now()
-                let remaining: u64 = if batch_deadline > now { batch_deadline - now } else { 0 }
-                let wait: u64 = if remaining > 100_000_000 { 100_000_000 } else { remaining }
-                let count: u64 = try {
-                    std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
-                } catch {
-                    std.sys.IoError { .. } => fail Failure.runtime("poll failed during resume"),
-                }
-                if count == 0 && std.sys.Poller.was_interrupted(poller) {
-                    continue
-                }
-                for e in 0..count {
-                    let token: u64 = events[e].token.raw
-                    if token == 0 || token > users { continue }
-                    let idx: u64 = token - 1
-                    if fds[idx] is .Some(ref_fd) {
-                        read_socket(ref_fd, mut states[idx])
-                        let became_ready: bool = process_auth_frames(mut states[idx])
-                        if became_ready {
-                            ready_count += 1
-                            batch_ready += 1
-                        }
-                        if states[idx].auth_failed { auth_failed = true }
-                        if states[idx].closed && !states[idx].ready { auth_failed = true }
-                        flush_tx(ref_fd, mut states[idx])
-                        if states[idx].closed {
-                            let dropped_registration: bool = deregister_quiet(mut poller, ref_fd.borrow())
-                            let _ = dropped_registration
-                            let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .None)
-                            if move prev is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-                        }
-                    }
-                }
-            }
-            if batch_ready < batch_count || auth_failed {
-                fail Failure.runtime("could not resume all loaded accounts; delete the --accounts file or check the server")
-            }
-            batch_start = batch_end
-        }
-        if auth_failed || ready_count < users {
-            fail Failure.runtime("could not resume all loaded accounts; delete the --accounts file or check the server")
-        }
-        let stats = LoadStats {
-            delivered_unique: 0
-            repeated: 0
-            out_of_order: 0
-            dropped_connections: 0
-            confirmations: 0
-            send_faults: 0
-            delivery_counts: Vec.with_capacity<u32>(total)
-            delivered_latencies: []
-            confirm_latencies: []
-            generator_lateness: []
-        }
-        for _ in 0..total {
-            stats.delivery_counts.push(0)
-        }
-        let pending_confirm: Map<u64, u64> = Map.new()
-        let send_start: u64 = std.sys.Clock.now()
-        let send_span: u64 = seconds * 1_000_000_000
-        let send_end: u64 = add_span(send_start, send_span)
-        let drain_deadline: u64 = if total == 0 { send_end } else { deadline_ns(send_end, LOAD_DRAIN_MS) }
-        let next_index: u64 = 0
-        let next_due: u64 = send_start
-        let running: bool = true
-        while running {
-            while next_index < total {
-                let planned_offset: u64 = ((next_index.to_f64() * 1_000_000_000.0) / rate).to_u64()
-                let planned: u64 = add_span(send_start, planned_offset)
-                let now_inner: u64 = std.sys.Clock.now()
-                if now_inner < planned {
-                    next_due = planned
-                    break
-                }
-                let seq: u64 = next_index + 1
-                let sender_index: u64 = next_index % active
-                let actual: u64 = std.sys.Clock.now()
-                let late: u64 = if actual >= planned { actual - planned } else { 0 }
-                stats.generator_lateness.push(late)
-                if fds[sender_index] is .Some(ref_fd) && !states[sender_index].closed {
-                    let n: u64 = seq + 1
-                    let text: str = build_send_request(n, accounts.channel, seq, planned, mut states[sender_index])
-                    let bytes: Vec<u8> = std.bytes.of_str(text)
-                    if append_frame(mut states[sender_index], http.WS_OPCODE_TEXT, bytes.view_of()) {
-                        pending_confirm.insert(n, planned)
-                        flush_tx(ref_fd, mut states[sender_index])
-                    }
-                }
-                next_index += 1
-            }
-            let sending_done: bool = next_index >= total
-            let has_tx: bool = for i in 0..active {
-                if states[i].tx.len() > 0 && !states[i].closed { break true }
-            } else {
-                false
-            }
-            if sending_done && total == 0 {
-                if std.sys.Clock.now() >= send_end { break }
-            } else if sending_done && pending_confirm.len() == 0 && stats.delivered_unique >= expected {
-                break
-            } else if sending_done && std.sys.Clock.now() >= drain_deadline {
-                break
-            }
-            let now_wait: u64 = std.sys.Clock.now()
-            let timeout: u64 = timeout_for(now_wait, next_due, has_tx, drain_deadline, sending_done)
-            let count: u64 = try {
-                std.sys.Poll.wait(mut poller, mut events, .Some(timeout))?
-            } catch {
-                std.sys.IoError { .. } => fail Failure.runtime("poll failed during load"),
-            }
-            if count == 0 && std.sys.Poller.was_interrupted(poller) {
-                continue
-            }
-            let receipt_now: u64 = std.sys.Clock.now()
-            for e in 0..count {
-                let token: u64 = events[e].token.raw
-                if token == 0 || token > users { continue }
-                let idx: u64 = token - 1
-                if fds[idx] is .Some(ref_fd) {
-                    read_socket(ref_fd, mut states[idx])
-                    process_load_frames(mut states[idx], receipt_now, total, mut stats, mut pending_confirm)
-                    flush_tx(ref_fd, mut states[idx])
-                    count_dropped(mut states[idx], mut stats)
-                    if states[idx].closed {
-                        let dropped_registration: bool = deregister_quiet(mut poller, ref_fd.borrow())
-                        let _ = dropped_registration
-                        let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .None)
-                        if move prev is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-                    }
-                }
-            }
-        }
-        let lost_messages: u64 = stats.delivery_counts.count { count => count == 0 }
-        let partial_messages: u64 = stats.delivery_counts.count { count => count > 0 && count.to_u64() < users }
-        let lost: u64 = if expected > stats.delivered_unique { expected - stats.delivered_unique } else { 0 }
+        let run: LoadWorkerRun = load_parallel(parsed, addrs, accounts.tokens, accounts.channel, users, active, total, rate, seconds, workers)?
+        let lost_messages: u64 = run.delivery_counts.count { count => count == 0 }
+        let partial_messages: u64 = run.delivery_counts.count { count => count > 0 && count.to_u64() < users }
+        let lost: u64 = if run.expected > run.delivered { run.expected - run.delivered } else { 0 }
         let report = LoadReport {
-            sent: total
-            receivers: users
-            delivered: stats.delivered_unique
-            expected
+            sent: run.sent
+            receivers: run.receivers
+            delivered: run.delivered
+            expected: run.expected
             lost
             lost_messages
             partial_messages
-            repeated: stats.repeated
-            out_of_order: stats.out_of_order
-            dropped_connections: stats.dropped_connections
-            confirmations: stats.confirmations
-            send_faults: stats.send_faults
-            delivered_latencies: std.mem.take(mut stats.delivered_latencies)
-            confirm_latencies: std.mem.take(mut stats.confirm_latencies)
-            generator_lateness: std.mem.take(mut stats.generator_lateness)
+            repeated: run.repeated
+            out_of_order: run.out_of_order
+            dropped_connections: run.dropped_connections
+            confirmations: run.confirmations
+            send_faults: run.send_faults
+            delivered_latencies: run.delivered_latencies
+            confirm_latencies: run.confirm_latencies
+            generator_lateness: run.generator_lateness
         }
         let line: str = summarize_report(report)
         let _ = emit_line(line)?

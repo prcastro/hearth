@@ -5,7 +5,10 @@ pub const MAX_OUTGOING: u64 = 8_388_608
 pub const UNSENT_CAP: u64 = 262_144
 
 priv const TIMER_INTERVAL_MS: u64 = 250
+priv const IDLE_INTERVAL_MS: u64 = 1_000
 priv const MAX_WAIT_MS: u64 = 1_000
+priv const MAX_THREADS: u64 = 64
+priv const GEN_MAX: u32 = 0x00ff_ffff
 
 priv const MAX_HEAD: u64 = 8_192
 priv const MAX_HEADERS: u64 = 32
@@ -26,6 +29,7 @@ pub struct Config {
     pub ping_ms: u64 = 30_000
     pub origin: Option<str> = .None
     pub trusted_proxy: Option<str> = .None
+    pub threads: u64 = 1
 }
 
 @derive(Eq, Show)
@@ -44,8 +48,32 @@ pub enum Outbound {
     Stop
 }
 
+priv struct LimitState {
+    total: u64,
+    counts: std.SecureMap<str, u64>,
+}
+
+priv enum WorkerCommand {
+    Add { fd: std.os.Fd, peer: str, addressed: bool },
+    Send { conn: u64, wire: Vec<u8> },
+    Broadcast { conns: Vec<u64>, wire: std.sync.Shared<Vec<u8>> },
+    Close { conn: u64, code: u16 },
+    Stop,
+}
+
+priv struct WorkerLink {
+    sink: std.sync.Sink<WorkerCommand>,
+    waker: std.sys.Waker,
+    handle: std.sys.Thread<bool>,
+}
+
+priv struct WorkerArgs {
+    shard: Gate,
+    commands: std.sync.Channel<WorkerCommand>,
+}
+
 pub struct Gate {
-    listener: std.os.Fd,
+    listener: Option<std.os.Fd>,
     config: Config,
     inbound: std.sync.Sink<Inbound>,
     outbound: std.sync.Channel<Outbound>,
@@ -53,15 +81,51 @@ pub struct Gate {
     slots: Vec<Conn>,
     fds: Vec<Option<std.os.Fd>>,
     free: Vec<u64>,
-    counts: std.SecureMap<str, u64>,
+    limits: std.sync.Shared<std.sync.Mutex<LimitState>>,
     pending: std.VecDeque<Inbound>,
+    dirty_slots: Vec<u64>,
     open_total: u64,
     next_gen: u32,
     next_timers_ms: u64,
     polling_paused: bool,
     listener_paused: bool,
+    shard: u64,
+    threads: u64,
+    next_shard: u64,
+    workers: Vec<WorkerLink>,
 }
 
 priv fn now_ms() -> u64 {
     std.perf.now_ns() / 1_000_000
+}
+
+priv fn timer_interval_ms(config: Config) -> u64 {
+    let short_handshake: bool = config.handshake_timeout_ms > 0 && config.handshake_timeout_ms < 1000
+    let short_idle: bool = config.idle_timeout_ms > 0 && config.idle_timeout_ms < 1000
+    let short_ping: bool = config.ping_ms > 0 && config.ping_ms < 1000
+    if short_handshake || short_idle || short_ping { TIMER_INTERVAL_MS } else { IDLE_INTERVAL_MS }
+}
+
+priv fn clamp_threads(requested: u64) -> u64 {
+    if requested == 0 { 1 } else if requested > MAX_THREADS { MAX_THREADS } else { requested }
+}
+
+priv fn conn_shard(conn: u64) -> u64 {
+    conn >> 56
+}
+
+priv fn conn_slot(conn: u64) -> u64 {
+    conn & 0xffff_ffff
+}
+
+priv fn conn_gen(conn: u64) -> u64 {
+    (conn >> 32) & 0x00ff_ffff
+}
+
+pub fn WorkerCommand.discard(move command: WorkerCommand) needs { std.sys.Net } {
+    match move command {
+        .Add { fd, peer: _, addressed: _ } => std.sys.Net.close_quiet(move fd),
+        .Broadcast { conns: _, wire } => std.sync.Shared.release<Vec<u8>>(move wire),
+        .Send { conn: _, wire: _ } | .Close { conn: _, code: _ } | .Stop => (),
+    }
 }

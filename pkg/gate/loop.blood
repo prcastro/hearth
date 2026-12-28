@@ -1,5 +1,28 @@
 namespace gate
 
+priv fn worker_signal(w: WorkerLink) needs { std.sys.Net } {
+    match w.sink.try_send(WorkerCommand.Stop) {
+        .Ok(()) => (),
+        .Err(err) => match move err {
+            .Full { item } => WorkerCommand.discard(move item),
+            .Closed { item } => WorkerCommand.discard(move item),
+        },
+    }
+    w.waker.wake()
+}
+
+priv fn worker_join(move w: WorkerLink) {
+    let WorkerLink { sink, waker, handle } = move w
+    let _ = handle.join()
+    std.sync.Sink.release<WorkerCommand>(move sink)
+    std.sys.Waker.release(move waker)
+}
+
+priv fn worker_close(move w: WorkerLink) needs { std.sys.Net } {
+    worker_signal(w)
+    worker_join(move w)
+}
+
 pub fn Gate.open(
     move listener: std.os.Fd,
     move config: Config,
@@ -10,7 +33,10 @@ pub fn Gate.open(
     errdefer std.sync.Sink.release<Inbound>(move inbound)
     errdefer std.sync.Channel.release<Outbound>(move outbound)
     let counts: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>()?
+    let limits: std.sync.Shared<std.sync.Mutex<LimitState>> = std.sync.Shared.new_mutex<LimitState>(LimitState { total: 0, counts })
+    errdefer std.sync.Shared.release_mutex<LimitState>(move limits)
     let poller: std.sys.Poller = std.sys.Poll.open()?
+    errdefer { let _ = std.sys.Poll.close(mut poller) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
     std.sys.Poll.register_fd(
         mut poller,
@@ -20,8 +46,9 @@ pub fn Gate.open(
     )?
     let waker: std.sys.Waker = poller.waker(std.sys.WAKE_TOKEN)?
     let fds: Vec<Option<std.os.Fd>> = Vec.new_linear<Option<std.os.Fd>>()
+    let threads: u64 = clamp_threads(config.threads)
     let gate: Gate = Gate {
-        listener,
+        listener: .Some(listener),
         config,
         inbound,
         outbound,
@@ -29,18 +56,292 @@ pub fn Gate.open(
         slots: Vec.new<Conn>(),
         fds,
         free: Vec.new<u64>(),
-        counts,
+        limits,
         pending: std.VecDeque.new<Inbound>(),
+        dirty_slots: Vec.new<u64>(),
         open_total: 0,
         next_gen: 1,
-        next_timers_ms: now_ms() + TIMER_INTERVAL_MS,
+        next_timers_ms: now_ms() + timer_interval_ms(config),
         polling_paused: false,
         listener_paused: false,
+        shard: 0,
+        threads,
+        next_shard: 0,
+        workers: Vec.new<WorkerLink>(),
     }
     (gate, waker)
 }
 
-priv fn Gate.run_timers(mut g: Gate, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Gate.new_shard(
+    config: Config,
+    move inbound: std.sync.Sink<Inbound>,
+    move poller: std.sys.Poller,
+    shard: u64,
+    threads: u64,
+    move limits: std.sync.Shared<std.sync.Mutex<LimitState>>,
+    move outbound: std.sync.Channel<Outbound>,
+) -> Gate {
+    Gate {
+        listener: .None,
+        config: config.clone(),
+        inbound,
+        outbound,
+        poller,
+        slots: Vec.new<Conn>(),
+        fds: Vec.new_linear<Option<std.os.Fd>>(),
+        free: Vec.new<u64>(),
+        limits,
+        pending: std.VecDeque.new<Inbound>(),
+        dirty_slots: Vec.new<u64>(),
+        open_total: 0,
+        next_gen: 1,
+        next_timers_ms: now_ms() + timer_interval_ms(config),
+        polling_paused: false,
+        listener_paused: false,
+        shard,
+        threads,
+        next_shard: 0,
+        workers: Vec.new<WorkerLink>(),
+    }
+}
+
+priv fn cleanup_worker_args(move args: WorkerArgs) needs { std.sys.Net, std.sys.Poll } {
+    let WorkerArgs { shard, commands } = move args
+    finish(move shard)
+    std.sync.Channel.close_drain<WorkerCommand>(move commands, |move command: WorkerCommand| {
+        WorkerCommand.discard(move command)
+    })
+}
+
+priv fn worker_entry(move args: WorkerArgs) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let ok: bool = run_worker(move args)
+    if !ok {
+        std.os.eprint("hearthd: gate worker stopped unexpectedly\n") catch { std.os.Errno { .. } => std.os.exit(1) }
+        std.os.exit(1)
+    }
+    ok
+}
+
+priv fn Gate.start_workers(mut g: Gate) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Threads, std.os.Libc } {
+    if g.threads <= 1 { return true }
+    let shard_id: u64 = 1
+    while shard_id < g.threads {
+        let poller: std.sys.Poller = match (try std.sys.Poll.open()) {
+            .Ok(value) => value,
+            .Err(_) => return false,
+        }
+        let waker: std.sys.Waker = match (try poller.waker(std.sys.WAKE_TOKEN)) {
+            .Ok(value) => value,
+            .Err(_) => {
+                let _ = std.sys.Poll.close(mut poller) ?? ()
+                return false
+            },
+        }
+        let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded<WorkerCommand>()
+        let sink: std.sync.Sink<WorkerCommand> = commands.sink()
+        let inbound: std.sync.Sink<Inbound> = std.sync.Sink.share(g.inbound)
+        let limits: std.sync.Shared<std.sync.Mutex<LimitState>> = std.sync.Shared.share(g.limits)
+        let dummy: std.sync.Channel<Outbound> = std.sync.Channel.unbounded<Outbound>()
+        let shard: Gate = Gate.new_shard(g.config.clone(), move inbound, move poller, shard_id, g.threads, move limits, move dummy)
+        let args = WorkerArgs { shard, commands }
+        match std.sys.Thread.spawn(args, std.sys.Thread.Options {}, worker_entry) {
+            .Ok(handle) => {
+                g.workers.push(WorkerLink { sink, waker, handle })
+                shard_id += 1
+            },
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move err
+                cleanup_worker_args(move arg)
+                std.sync.Sink.release<WorkerCommand>(move sink)
+                std.sys.Waker.release(move waker)
+                return false
+            },
+        }
+    }
+    true
+}
+
+priv fn Gate.signal_workers(mut g: Gate) needs { std.sys.Net } {
+    for i in 0..g.workers.len() {
+        worker_signal(g.workers[i])
+    }
+}
+
+priv fn Gate.join_workers(mut g: Gate) {
+    let workers: Vec<WorkerLink> = std.mem.replace<Vec<WorkerLink>>(mut g.workers, Vec.new<WorkerLink>())
+    Vec.drain_with<WorkerLink>(move workers, |move link: WorkerLink| { worker_join(move link) })
+}
+
+priv fn Gate.abort(move g: Gate, message: str) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    g.signal_workers()
+    g.close_all()
+    g.join_workers()
+    finish(move g)
+    std.os.eprint("${message}\n") catch { std.os.Errno { .. } => std.os.exit(1) }
+    std.os.exit(1)
+}
+
+pub fn Gate.run(move g: Gate) needs { std.sys.Net, std.sys.Poll, std.sys.Threads, std.os.Libc } {
+    if !g.start_workers() {
+        g.abort("hearthd: cannot start gate worker thread")
+        return
+    }
+    let ok: bool = g.run_manager()
+    if !ok {
+        g.abort("hearthd: gate thread stopped unexpectedly")
+        return
+    }
+    g.signal_workers()
+    g.close_all()
+    g.flush_pending_blocking()
+    g.join_workers()
+    finish(move g)
+}
+
+priv fn Gate.wait_timeout_ns(g: Gate, now: u64) -> Option<u64> {
+    if g.open_total == 0u64 && !g.listener_paused {
+        return .None
+    }
+    let wait_ms: u64 = if g.next_timers_ms > now {
+        let diff: u64 = g.next_timers_ms - now
+        if diff < MAX_WAIT_MS { diff } else { MAX_WAIT_MS }
+    } else {
+        0
+    }
+    .Some(wait_ms * 1_000_000)
+}
+
+priv fn Gate.handle_slot_event(mut g: Gate, slot: u64, event: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    if slot >= g.slots.len() || !g.slots[slot].active {
+        return
+    }
+    if event.writable && g.slots[slot].active {
+        let alive: bool = g.flush_slot(slot)
+        if !alive {
+            g.close_slot(slot)
+            return
+        }
+        if g.slots[slot].phase is .Closing && g.slots[slot].tx.len() == 0 {
+            g.close_slot(slot)
+            return
+        }
+    }
+    if !g.slots[slot].active || g.pending.len() > 0 {
+        return
+    }
+    if event.readable || event.hangup {
+        g.read_slot(slot)
+    } else if event.error {
+        g.close_slot(slot)
+    }
+}
+
+priv fn Gate.run_manager(mut g: Gate) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
+    let ok: bool = true
+    while true {
+        g.flush_inbound()
+        if g.drain_outbound() { break }
+        let now: u64 = now_ms()
+        if now >= g.next_timers_ms {
+            g.run_timers(now)
+            if g.listener_paused {
+                resume_listener(mut g)
+            }
+            g.next_timers_ms = now + timer_interval_ms(g.config)
+            g.flush_inbound()
+        }
+        let wait_ns: Option<u64> = g.wait_timeout_ns(now_ms())
+        let waited: u64 = match (try std.sys.Poll.wait(mut g.poller, mut events, wait_ns)) {
+            .Ok(n) => n,
+            .Err(_) => {
+                ok = false
+                break
+            },
+        }
+        for k in 0..waited {
+            let token: u64 = events[k].token.raw
+            if token == LISTENER_TOKEN {
+                if g.pending.len() == 0 {
+                    g.accept_all()
+                }
+                continue
+            }
+            if token == std.sys.WAKE_TOKEN.raw {
+                continue
+            }
+            if token == 0 {
+                continue
+            }
+            g.handle_slot_event(token - 1, events[k])
+        }
+        g.flush_inbound()
+        if g.drain_outbound() { break }
+    }
+    ok
+}
+
+priv fn run_worker(move args: WorkerArgs) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let WorkerArgs { shard: g, commands } = move args
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    let ok: bool = true
+    let stop: bool = false
+    while !stop && ok {
+        let draining: bool = true
+        while draining {
+            match commands.try_recv() {
+                .Ok(command) => match move command {
+                    .Stop => {
+                        stop = true
+                        draining = false
+                    },
+                    .Add { fd, peer, addressed } => g.allocate_conn(move fd, peer, addressed),
+                    .Send { conn, wire } => g.queue_local(conn, wire.view_of()),
+                    .Broadcast { conns, wire } => g.queue_broadcast_shared(conns, move wire),
+                    .Close { conn, code } => g.handle_close_local(conn, code),
+                },
+                .Err(_) => draining = false,
+            }
+        }
+        if stop { break }
+        g.flush_dirty()
+        g.flush_inbound()
+        let now: u64 = now_ms()
+        if now >= g.next_timers_ms {
+            g.run_timers(now)
+            g.next_timers_ms = now + timer_interval_ms(g.config)
+            g.flush_inbound()
+        }
+        let wait_ns: Option<u64> = g.wait_timeout_ns(now_ms())
+        let waited: u64 = match (try std.sys.Poll.wait(mut g.poller, mut events, wait_ns)) {
+            .Ok(n) => n,
+            .Err(_) => {
+                ok = false
+                break
+            },
+        }
+        for k in 0..waited {
+            let token: u64 = events[k].token.raw
+            if token == 0 || token == std.sys.WAKE_TOKEN.raw {
+                continue
+            }
+            g.handle_slot_event(token - 1, events[k])
+        }
+        g.flush_dirty()
+        g.flush_inbound()
+    }
+    if ok {
+        g.close_all()
+        g.flush_pending_blocking()
+    }
+    finish(move g)
+    std.sync.Channel.close_drain<WorkerCommand>(move commands, |move command: WorkerCommand| {
+        WorkerCommand.discard(move command)
+    })
+    ok
+}
+
+pub fn Gate.run_timers(mut g: Gate, now: u64) needs { std.sys.Net, std.sys.Poll } {
     for i in 0..g.slots.len() {
         if !g.slots[i].active {
             continue
@@ -69,88 +370,16 @@ priv fn Gate.run_timers(mut g: Gate, now: u64) needs { std.sys.Net, std.sys.Poll
     }
 }
 
-pub fn Gate.run(move g: Gate) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
-    loop {
-        g.flush_inbound()
-        if g.drain_outbound() {
-            break
-        }
-        let now: u64 = now_ms()
-        if now >= g.next_timers_ms {
-            g.run_timers(now)
-            if g.listener_paused {
-                resume_listener(mut g)
-            }
-            g.next_timers_ms = now + TIMER_INTERVAL_MS
-            g.flush_inbound()
-        }
-        let active = g.open_total > 0u64
-        let wait_ns: Option<u64> = if active {
-            let now_wait: u64 = now_ms()
-            let wait_ms: u64 = if g.next_timers_ms > now_wait {
-                let diff: u64 = g.next_timers_ms - now_wait
-                if diff < MAX_WAIT_MS { diff } else { MAX_WAIT_MS }
-            } else {
-                0
-            }
-            .Some(wait_ms * 1_000_000)
-        } else {
-            .None
-        }
-        let waited: u64 = match (try std.sys.Poll.wait(mut g.poller, mut events, wait_ns)) {
-            .Ok(n) => n,
-            .Err(_) => break,
-        }
-        for k in 0..waited {
-            let token: u64 = events[k].token.raw
-            if token == LISTENER_TOKEN {
-                if g.pending.len() == 0 {
-                    g.accept_all()
-                }
-                continue
-            }
-            if token == std.sys.WAKE_TOKEN.raw {
-                continue
-            }
-            let slot: u64 = token - 1
-            if slot >= g.slots.len() || !g.slots[slot].active {
-                continue
-            }
-            if events[k].writable && g.slots[slot].active {
-                let alive: bool = g.flush_slot(slot)
-                if !alive {
-                    g.close_slot(slot)
-                    continue
-                }
-                if g.slots[slot].phase is .Closing && g.slots[slot].tx.len() == 0 {
-                    g.close_slot(slot)
-                    continue
-                }
-            }
-            if !g.slots[slot].active || g.pending.len() > 0 {
-                continue
-            }
-            if events[k].readable || events[k].hangup {
-                g.read_slot(slot)
-            } else if events[k].error {
-                g.close_slot(slot)
-            }
-        }
-        g.flush_inbound()
-        if g.drain_outbound() {
-            break
-        }
-    }
-    g.close_all()
-    g.flush_pending_blocking()
-    finish(move g)
-}
-
 priv fn finish(move g: Gate) needs { std.sys.Net, std.sys.Poll } {
-    let Gate { listener, inbound, outbound, poller, fds, .. } = move g
-    let _ = std.sys.Poll.deregister_fd(mut poller, listener.borrow()) ?? ()
-    std.sys.Net.close_quiet(move listener)
+    let Gate { listener, inbound, outbound, poller, fds, limits, workers, .. } = move g
+    match move listener {
+        .Some(fd) => {
+            let _ = std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => (),
+    }
+    Vec.drain_with<WorkerLink>(move workers, |move link: WorkerLink| { worker_close(move link) })
     Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
         match move opt {
             .Some(fd) => std.sys.Net.close_quiet(move fd),
@@ -160,10 +389,13 @@ priv fn finish(move g: Gate) needs { std.sys.Net, std.sys.Poll } {
     let _ = std.sys.Poll.close(mut poller) ?? ()
     std.sync.Sink.release<Inbound>(move inbound)
     std.sync.Channel.release<Outbound>(move outbound)
+    std.sync.Shared.release_mutex<LimitState>(move limits)
 }
 
 pub fn Gate.close(move g: Gate) needs { std.sys.Net, std.sys.Poll } {
     g.close_all()
     g.flush_pending_blocking()
+    g.signal_workers()
+    g.join_workers()
     finish(move g)
 }
