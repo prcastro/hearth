@@ -1,0 +1,212 @@
+namespace call
+
+priv const MIC_FRAME_SAMPLES_16: u64 = 320
+
+@derive(Copy)
+priv struct MicDelta {
+    frames: u64 = 0,
+    sent_frames: u64 = 0,
+    sent_keepalives: u64 = 0,
+    sent_bytes: u64 = 0,
+    errors: u64 = 0,
+    missing: bool = false,
+}
+
+priv struct MicJob {
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    source: u32,
+    key: [u8; 32],
+    capture: str,
+    backend: Backend,
+    api: Option<sound.AlsaApi>,
+}
+
+priv struct MicPipeline {
+    gate: voice.Gate,
+    down: voice.Down48,
+    encoder: voice.Encoder,
+}
+
+priv fn new_mic_pipeline() -> MicPipeline {
+    MicPipeline {
+        gate: voice.Gate.new(5.0, 80.0, 200.0),
+        down: voice.Down48.new(),
+        encoder: voice.Encoder.new(),
+    }
+}
+
+priv fn reset_mic_pipeline(mut p: MicPipeline) {
+    p.gate = voice.Gate.new(5.0, 80.0, 200.0)
+    p.down = voice.Down48.new()
+    p.encoder = voice.Encoder.new()
+}
+
+priv fn encode_mic_pipeline(mut p: MicPipeline, input: [i16], mut encoded: [u8; 160]) -> bool {
+    let gated: [i16; 960] = [0; 960]
+    let pcm: [i16; 320] = [0; 320]
+    let gcount = p.gate.process(input, mut gated, SAMPLE_RATE)
+    let down_count = p.down.process(gated[0..gcount], mut pcm)
+    if down_count.written != MIC_FRAME_SAMPLES_16 {
+        return false
+    }
+    let result: Result<(), voice.Error> = try p.encoder.encode(pcm, mut encoded)
+    result is .Ok
+}
+
+priv fn release_mic_job(move job: MicJob) {
+    let MicJob { control, source: _, key, capture: _, backend: _, api: _ } = move job
+    wipe_key(mut key)
+    std.sync.Shared.release_mutex<Control>(move control)
+}
+
+priv fn mic_entry(move job: MicJob) -> bool needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Fs,
+    sound.AlsaDyn,
+} {
+    let ok = match job.backend {
+        .Null => provide { sound.Null } { mic_session(job) },
+        .File => provide { sound.File } { mic_session(job) },
+        .Alsa => provide { sound.Null } { mic_session(job) },
+    }
+    let control = job.control
+    wipe_key(mut job.key)
+    finish_thread(control, true)
+    release_mic_job(move job)
+    ok
+}
+
+priv fn mic_session(job: MicJob) -> bool needs {
+    sound.Device,
+    sound.AlsaDyn,
+    std.sys.Net,
+    std.sys.Clock,
+} {
+    let control = job.control
+    let key_result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.new(job.key, .ClientToServer)
+    let media_key = match key_result {
+        .Ok(key) => key,
+        .Err(_) => {
+            mark_failed(control, "bad key")
+            return false
+        },
+    }
+    let port = new_port(job.backend, job.capture, true, job.api)
+    let input: [i16; 960] = [0; 960]
+    let encoded: [u8; 160] = [0; 160]
+    let packet: [u8; 256] = [0; 256]
+    let pipeline = new_mic_pipeline()
+    let start_at = wait_start(control)
+    wait_until(start_at)
+    if !wait_socket(control) {
+        return true
+    }
+    let was_muted = false
+    let sequence: u16 = 0
+    let timestamp: u32 = 0
+    let keepalive_sequence: u16 = 0
+    let next_keepalive = std.sys.Clock.now()
+    let last_epoch: u64 = 0
+    let current_raw: i32 = -1
+    let current_destination: Option<std.sys.SocketAddr> = .None
+    loop {
+        let flags = read_flags(control)
+        if flags.stopped {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        let link = control_link(control)
+        let (raw, destination_option, epoch) = link
+        if epoch != last_epoch {
+            last_epoch = epoch
+            current_raw = raw
+            current_destination = destination_option
+            next_keepalive = now_ns
+        }
+        let delta = MicDelta { missing: port.missing }
+        if now_ns >= next_keepalive {
+            let kseq = keepalive_sequence
+            keepalive_sequence = keepalive_sequence.wrapping_add(1)
+            let sealed: Result<u64, voice.PacketError> = try {
+                .Ok(media_key.keepalive_into(job.source, kseq, mut packet)?)
+            } catch {
+                e => .Err(e)
+            }
+            match sealed {
+                .Ok(n) => {
+                    let sent = match current_destination {
+                        .Some(addr) => current_raw >= 0 && send_datagram(current_raw, addr, packet[0..n]),
+                        .None => false,
+                    }
+                    if sent {
+                        delta.sent_keepalives = 1
+                        delta.sent_bytes = n
+                        next_keepalive = now_ns + KEEPALIVE_NS
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        port_retry(mut port, now_ns)
+        if flags.muted {
+            was_muted = true
+        } else if was_muted {
+            reset_mic_pipeline(mut pipeline)
+            encoded.fill(0)
+            was_muted = false
+        }
+        if port.opened {
+            if port_read(mut port, mut input, now_ns) {
+                delta.frames = 1
+            } else {
+                delta.errors += 1
+            }
+        }
+        if port.opened && !flags.muted {
+            if encode_mic_pipeline(mut pipeline, input, mut encoded) {
+                let header = voice.Header {
+                    version: voice.VERSION,
+                    stream: .Audio,
+                    codec: .G722,
+                    source: job.source,
+                    sequence,
+                    timestamp,
+                    flags: 0,
+                }
+                let sealed: Result<u64, voice.PacketError> = try {
+                    .Ok(media_key.seal_into(header, encoded, mut packet)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match sealed {
+                    .Ok(n) => {
+                        let sent = match current_destination {
+                            .Some(addr) => current_raw >= 0 && send_datagram(current_raw, addr, packet[0..n]),
+                            .None => false,
+                        }
+                        if sent {
+                            delta.sent_frames = 1
+                            delta.sent_bytes += n
+                        } else {
+                            delta.errors += 1
+                        }
+                        sequence = sequence.wrapping_add(1)
+                        timestamp = timestamp.wrapping_add(MIC_FRAME_SAMPLES_16.to_u32())
+                    },
+                    .Err(_) => { delta.errors += 1 },
+                }
+            } else {
+                delta.errors += 1
+            }
+        }
+        let speaking = port.opened && pipeline.gate.gain > 0.5 && !flags.muted
+        delta.missing = port.missing
+        publish_mic(control, now_ns / 1_000_000, delta, job.source, speaking)
+        if !port.opened {
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    port_close(mut port)
+    true
+}

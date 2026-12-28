@@ -1,0 +1,664 @@
+namespace keyring
+
+priv fn sender_key_from_stored(entry: StoredSender) -> seal.SenderKey {
+    seal.SenderKey {
+        key_id: entry.key_id,
+        epoch: entry.epoch,
+        chain_key: entry.chain,
+        index: entry.index,
+        created_at_ms: entry.created_at_ms,
+    }
+}
+
+priv fn find_pending_share(keyring: Keyring, channel: wire.Id) -> Option<u64> {
+    keyring.pending_shares.find_index { entry => entry.channel == channel }
+}
+
+priv fn find_pending_for_letters(keyring: Keyring, letters: Vec<wire.Letter>) -> Option<u64> {
+    if letters.len() == 0 { return .None }
+    let needle: str = letters[0].data.clone()
+    keyring.pending_shares.find_index { pending =>
+        pending.letters.any { entry => entry.data == needle }
+    }
+}
+
+priv fn find_sender_index(keyring: Keyring, channel: wire.Id, key_id: [u8; 16]) -> Option<u64> {
+    keyring.senders.find_index { entry => entry.channel == channel && entry.key_id == key_id }
+}
+
+priv fn find_bundle_index(keyring: Keyring, device: wire.Id) -> Option<u64> {
+    keyring.bundles.find_index { bundle => bundle.device.id == device }
+}
+
+priv fn valid_bundle_for(keyring: Keyring, device: wire.Device) -> Option<wire.KeyBundle> {
+    let index = find_bundle_index(keyring, device.id) ?? return .None
+    let stored = keyring.bundles[index].clone()
+    if stored.device.id != device.id || stored.device.user != device.user
+        || stored.device.identity != device.identity || stored.device.agreement != device.agreement
+    {
+        return .None
+    }
+    .Some(wire.KeyBundle { device: device.clone(), one_time: stored.one_time })
+}
+
+priv fn target_devices(keyring: Keyring, members: Vec<wire.Id>) -> Vec<wire.Device> {
+    let out: Vec<wire.Device> = Vec.new()
+    for entry in keyring.devices.values_view() {
+        let device = entry.device.clone()
+        if entry.removed || !members.contains(device.user) || device.id.is_none() || device.id == keyring.device {
+            continue
+        }
+        let duplicate: bool = false
+        for existing in out {
+            if existing.id == device.id { duplicate = true }
+        }
+        if !duplicate { out.push(device) }
+    }
+    out
+}
+
+priv fn push_unique_id(mut ids: Vec<wire.Id>, id: wire.Id) {
+    if !ids.contains(id) { ids.push(id) }
+}
+
+priv fn same_id_set(a: Vec<wire.Id>, b: Vec<wire.Id>) -> bool {
+    if a.len() != b.len() { return false }
+    for id in a {
+        if !b.contains(id) { return false }
+    }
+    true
+}
+
+priv fn without_id(ids: Vec<wire.Id>, id: wire.Id) -> Vec<wire.Id> {
+    let out: Vec<wire.Id> = Vec.new()
+    for entry in ids {
+        if entry != id { out.push(entry) }
+    }
+    out
+}
+
+priv fn extend_records(mut target: Vec<Record>, source: Vec<Record>) {
+    for record in source { target.push(record.clone()) }
+}
+
+priv fn post_batches(letters: Vec<wire.Letter>) -> Vec<Vec<wire.Letter>> {
+    let batches: Vec<Vec<wire.Letter>> = Vec.new()
+    let current: Vec<wire.Letter> = []
+    let used: u64 = 0
+    for letter in letters {
+        let size: u64 = letter.data.len() + 256
+        if current.len() > 0 && used + size > POST_BUDGET {
+            let finished = std.mem.take<Vec<wire.Letter>>(mut current)
+            batches.push(finished)
+            used = 0
+        }
+        current.push(letter.clone())
+        used += size
+    }
+    if current.len() > 0 { batches.push(current) }
+    batches
+}
+
+priv fn post_ops(letters: Vec<wire.Letter>) -> Vec<wire.Op> {
+    let batches = post_batches(letters)
+    let ops: Vec<wire.Op> = Vec.with_capacity<wire.Op>(batches.len())
+    for batch in move batches {
+        ops.push(wire.Op.PostLetters { letters: batch })
+    }
+    ops
+}
+
+priv fn build_claim_ops(devices: Vec<wire.Device>) -> Vec<wire.Op> {
+    let ops: Vec<wire.Op> = Vec.new()
+    let at: u64 = 0
+    while at < devices.len() {
+        let end: u64 = if devices.len() - at > CLAIM_BATCH { at + CLAIM_BATCH } else { devices.len() }
+        let ids: Vec<wire.Id> = Vec.with_capacity<wire.Id>(end - at)
+        for i in at..end { ids.push(devices[i].id) }
+        ops.push(wire.Op.ClaimKeys { devices: ids })
+        at = end
+    }
+    ops
+}
+
+priv fn append_key_record(
+    mut raw: Vec<u8>,
+    channel: wire.Id,
+    owner: wire.Id,
+    key_id: [u8; 16],
+    epoch: u64,
+    chain: [u8; 32],
+    index: u64,
+) {
+    raw.push(KEY_RECORD_KIND)
+    raw.push_u64_be(channel.raw)
+    raw.push_u64_be(owner.raw)
+    raw.push_bytes(key_id)
+    raw.push_u64_be(epoch)
+    raw.push_bytes(chain)
+    raw.push_u64_be(index)
+}
+
+priv fn single_record_plain(
+    channel: wire.Id,
+    owner: wire.Id,
+    key_id: [u8; 16],
+    epoch: u64,
+    chain: [u8; 32],
+    index: u64,
+) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(1 + KEY_RECORD_LEN)
+    raw.push(LETTER_VERSION)
+    append_key_record(mut raw, channel, owner, key_id, epoch, chain, index)
+    raw
+}
+
+pub fn publish(mut keyring: Keyring) -> wire.Op needs { std.sys.Random, Shelf } fails { Error } {
+    check_broken(keyring)?
+    if keyring.user.is_none() { fail Error.WrongUser }
+    let keys_changed: bool = false
+    if keyring.keys.one_time.len() < REFILL_BELOW {
+        let added: Vec<wire.OneTimeKey> = keyring.keys.refill(seal.letter.ONE_TIME_COUNT) catch {
+            error => fail map_letter_error(error)
+        }
+        if added.len() > 0 { keys_changed = true }
+    }
+    let all_keys: Vec<wire.OneTimeKey> = keyring.keys.one_time_keys()
+    let fresh: Vec<wire.OneTimeKey> = Vec.new()
+    for entry in all_keys {
+        if entry.id > keyring.published_upto { fresh.push(entry.clone()) }
+    }
+    if keyring.keys.next_one_time > 0u32 {
+        let highest: u32 = keyring.keys.next_one_time - 1u32
+        if highest != keyring.published_upto {
+            keyring.published_upto = highest
+            keys_changed = true
+        }
+    }
+    if keys_changed {
+        let changes: Vec<Record> = [device_keys_record(keyring)]
+        commit(mut keyring, changes)?
+    }
+    let own: wire.Device = own_device_record(keyring)
+    wire.Op.PublishKeys {
+        identity: own.identity,
+        agreement: own.agreement,
+        signature: own.signature,
+        one_time: fresh,
+    }
+}
+
+priv fn seal_context(
+    keyring: Keyring,
+    channel: wire.Channel,
+    thread: wire.Id,
+    target: wire.Id,
+    purpose: seal.Purpose,
+) -> seal.Context {
+    seal.Context {
+        channel: channel.id,
+        thread,
+        author: keyring.user,
+        device: keyring.device,
+        purpose,
+        target,
+    }
+}
+
+priv fn encrypt_with_sender(
+    keyring: Keyring,
+    move sender: seal.SenderKey,
+    context: seal.Context,
+    plain: Vec<u8>,
+    now_ms: u64,
+) -> (seal.SenderKey, str) fails { Error } {
+    let key = sender
+    let sealed: str = key.encrypt(keyring.keys.identity_seed, context, now_ms, plain.view_of()) catch {
+        error => fail map_sender_error(error)
+    }
+    (key, sealed)
+}
+
+priv fn encrypt_and_store(
+    mut keyring: Keyring,
+    sender_index: u64,
+    context: seal.Context,
+    plain: Vec<u8>,
+    now_ms: u64,
+    epoch: u64,
+) -> Sealing needs { Shelf } fails { Error } {
+    let sender: seal.SenderKey = sender_key_from_stored(keyring.senders[sender_index])
+    let (advanced, sealed) = encrypt_with_sender(keyring, move sender, context, plain, now_ms)?
+    keyring.senders[sender_index].chain = advanced.chain_key
+    keyring.senders[sender_index].index = advanced.index
+    let changes: Vec<Record> = [sender_record(keyring.senders[sender_index])]
+    commit(mut keyring, changes)?
+    .Ready { sealed, epoch }
+}
+
+priv fn validate_seal(
+    keyring: Keyring,
+    channel: wire.Channel,
+    target: wire.Id,
+    purpose: seal.Purpose,
+    plain: Vec<u8>,
+) fails { Error } {
+    if keyring.user.is_none() { fail Error.WrongUser }
+    if keyring.device.is_none() { fail Error.WrongDevice }
+    if channel.id.is_none() { fail Error.Malformed }
+    if !(channel.privacy is .Sealed) { fail Error.NotSealed }
+    if channel.members.len() > MAX_MEMBERS { fail Error.TooLarge }
+    if !channel.members.contains(keyring.user) { fail Error.NotMember }
+    match purpose {
+        .Message => if target.is_some() { fail Error.Malformed },
+        .Edit | .Reaction => if target.is_none() { fail Error.Malformed },
+    }
+    if plain.len() > MAX_PLAINTEXT { fail Error.TooLarge }
+}
+
+priv fn missing_members(keyring: Keyring, members: Vec<wire.Id>) -> Vec<wire.Id> {
+    let missing: Vec<wire.Id> = Vec.new()
+    for member in members {
+        if !keyring.listed.contains(member) { push_unique_id(mut missing, member) }
+    }
+    missing
+}
+
+priv fn request_missing_users(mut keyring: Keyring, missing: Vec<wire.Id>) -> Sealing {
+    for user in missing {
+        if !keyring.requested.contains(user) { keyring.requested.push(user) }
+    }
+    .Needs { ops: [wire.Op.ListDevices { users: missing.clone() }] }
+}
+
+priv fn target_ids_of(targets: Vec<wire.Device>) -> Vec<wire.Id> {
+    let ids: Vec<wire.Id> = Vec.new()
+    for device in targets { push_unique_id(mut ids, device.id) }
+    ids
+}
+
+priv fn required_shared_with(keyring: Keyring, target_ids: Vec<wire.Id>) -> Vec<wire.Id> {
+    let ids: Vec<wire.Id> = []
+    push_unique_id(mut ids, keyring.device)
+    for id in target_ids { push_unique_id(mut ids, id) }
+    ids
+}
+
+priv fn reusable_sender_index(
+    keyring: Keyring,
+    channel: wire.Channel,
+    required_shared: Vec<wire.Id>,
+    now_ms: u64,
+) -> Option<u64> {
+    keyring.senders.find_index { entry =>
+        entry.channel == channel.id && entry.epoch == channel.epoch && same_id_set(entry.shared_with, required_shared)
+            && !seal.needs_rotation(sender_key_from_stored(entry), channel.epoch, now_ms)
+    }
+}
+
+priv fn take_missing_bundles(mut keyring: Keyring, targets: Vec<wire.Device>) -> Vec<wire.Device> {
+    let missing: Vec<wire.Device> = Vec.new()
+    for device in targets {
+        if valid_bundle_for(keyring, device) is .None {
+            if find_bundle_index(keyring, device.id) is .Some(index) {
+                let _ = keyring.bundles.try_remove(index)
+            }
+            missing.push(device.clone())
+        }
+    }
+    missing
+}
+
+priv fn new_receiver_for_sender(
+    keyring: Keyring,
+    channel: wire.Id,
+    key_id: [u8; 16],
+    epoch: u64,
+    chain: [u8; 32],
+) -> Option<StoredReceiver> fails { Error } {
+    if find_receiver(keyring, keyring.device, key_id) is .Some(_) { return .None }
+    if keyring.receivers.len() >= MAX_RECEIVERS { fail Error.TooLarge }
+    .Some(StoredReceiver {
+        channel,
+        device: keyring.device,
+        key_id,
+        epoch,
+        chain,
+        index: 0,
+    })
+}
+
+priv fn write_share_letters(
+    mut keyring: Keyring,
+    targets: Vec<wire.Device>,
+    record_plain: Vec<u8>,
+) -> Vec<wire.Letter> needs { std.sys.Random } fails { Error } {
+    let letters: Vec<wire.Letter> = Vec.new()
+    for device in targets {
+        let bundle: wire.KeyBundle = match valid_bundle_for(keyring, device) {
+            .Some(value) => value,
+            .None => fail Error.Corrupt,
+        }
+        if find_bundle_index(keyring, device.id) is .Some(index) {
+            let _ = keyring.bundles.try_remove(index)
+        }
+        let data: str = keyring.keys.write_letter(bundle, record_plain.view_of()) catch {
+            error => fail map_letter_error(error)
+        }
+        letters.push(wire.Letter {
+            id: wire.NONE,
+            from_user: keyring.user,
+            from_device: keyring.device,
+            to_device: device.id,
+            data,
+        })
+    }
+    letters
+}
+
+priv fn finish_local_sender(
+    mut keyring: Keyring,
+    channel: wire.Channel,
+    thread: wire.Id,
+    target: wire.Id,
+    purpose: seal.Purpose,
+    plain: Vec<u8>,
+    now_ms: u64,
+    entry: StoredSender,
+    receiver: Option<StoredReceiver>,
+    required_shared: Vec<wire.Id>,
+) -> Sealing needs { Shelf } fails { Error } {
+    let sender_entry = entry.clone()
+    sender_entry.shared_with = required_shared.clone()
+    let changes: Vec<Record> = Vec.new()
+    changes.push(sender_record(sender_entry))
+    if receiver is .Some(value) { changes.push(receiver_record(value)) }
+    keyring.senders.push(sender_entry)
+    if receiver is .Some(value) {
+        if find_receiver(keyring, value.device, value.key_id) is .None { put_receiver(mut keyring, value) }
+    }
+    let sender_index: u64 = keyring.senders.len() - 1
+    let context: seal.Context = seal_context(keyring, channel, thread, target, purpose)
+    let sender: seal.SenderKey = sender_key_from_stored(keyring.senders[sender_index])
+    let (advanced, sealed) = encrypt_with_sender(keyring, move sender, context, plain, now_ms)?
+    keyring.senders[sender_index].chain = advanced.chain_key
+    keyring.senders[sender_index].index = advanced.index
+    changes[0] = sender_record(keyring.senders[sender_index])
+    commit(mut keyring, changes)?
+    .Ready { sealed, epoch: channel.epoch }
+}
+
+priv fn finish_shared_sender(
+    mut keyring: Keyring,
+    channel: wire.Id,
+    target_ids: Vec<wire.Id>,
+    key_id: [u8; 16],
+    entry: StoredSender,
+    receiver: Option<StoredReceiver>,
+    letters: Vec<wire.Letter>,
+) -> Sealing needs { Shelf } fails { Error } {
+    let changes: Vec<Record> = Vec.new()
+    keyring.senders.push(entry.clone())
+    changes.push(sender_record(keyring.senders[keyring.senders.len() - 1]))
+    if receiver is .Some(value) {
+        if find_receiver(keyring, value.device, value.key_id) is .None {
+            put_receiver(mut keyring, value.clone())
+            changes.push(receiver_record(value))
+        }
+    }
+    let pending = StoredPending {
+        channel,
+        key_id,
+        epoch: keyring.senders[keyring.senders.len() - 1].epoch,
+        targets: target_ids.clone(),
+        letters: letters.clone(),
+    }
+    if keyring.pending_shares.len() >= MAX_PENDING_SHARES { keyring.pending_shares.drop_front(1) }
+    keyring.pending_shares.push(pending.clone())
+    changes.push(pending_add_record(pending))
+    let ops = post_ops(letters)
+    commit(mut keyring, changes)?
+    .Needs { ops }
+}
+
+priv fn create_sender_share(
+    mut keyring: Keyring,
+    channel: wire.Channel,
+    thread: wire.Id,
+    target: wire.Id,
+    purpose: seal.Purpose,
+    plain: Vec<u8>,
+    now_ms: u64,
+    targets: Vec<wire.Device>,
+    target_ids: Vec<wire.Id>,
+    required_shared: Vec<wire.Id>,
+) -> Sealing needs { std.sys.Random, Shelf } fails { Error } {
+    let new_key: seal.SenderKey = seal.SenderKey.new(channel.epoch, now_ms) catch {
+        error => fail map_sender_error(error)
+    }
+    let key_id: [u8; 16] = new_key.key_id
+    let chain: [u8; 32] = new_key.chain_key
+    let entry = StoredSender {
+        channel: channel.id,
+        key_id,
+        epoch: channel.epoch,
+        chain,
+        index: 0,
+        created_at_ms: now_ms,
+        shared_with: [],
+    }
+    let receiver: Option<StoredReceiver> = new_receiver_for_sender(keyring, channel.id, key_id, channel.epoch, chain)?
+    let record_plain: Vec<u8> = single_record_plain(channel.id, keyring.device, key_id, channel.epoch, chain, 0)
+    let letters: Vec<wire.Letter> = write_share_letters(mut keyring, targets, record_plain)?
+    if letters.len() == 0 {
+        return finish_local_sender(mut keyring, channel, thread, target, purpose, plain, now_ms, entry, receiver, required_shared)?
+    }
+    finish_shared_sender(mut keyring, channel.id, target_ids, key_id, entry, receiver, letters)?
+}
+
+priv fn seal_plain(
+    mut keyring: Keyring,
+    channel: wire.Channel,
+    thread: wire.Id,
+    target: wire.Id,
+    purpose: seal.Purpose,
+    plain: Vec<u8>,
+    now_ms: u64,
+) -> Sealing needs { std.sys.Random, Shelf } fails { Error } {
+    check_broken(keyring)?
+    validate_seal(keyring, channel, target, purpose, plain)?
+    if find_pending_share(keyring, channel.id) is .Some(pending_index) {
+        let pending: StoredPending = keyring.pending_shares[pending_index].clone()
+        if pending.epoch == channel.epoch {
+            return .Needs { ops: post_ops(pending.letters) }
+        }
+        let _ = keyring.pending_shares.try_remove(pending_index)
+        commit(mut keyring, [pending_remove_record(pending.channel, pending.key_id)])?
+    }
+    let missing: Vec<wire.Id> = missing_members(keyring, channel.members)
+    if missing.len() > 0 { return request_missing_users(mut keyring, missing) }
+    let targets: Vec<wire.Device> = target_devices(keyring, channel.members)
+    let target_ids: Vec<wire.Id> = target_ids_of(targets)
+    let required_shared: Vec<wire.Id> = required_shared_with(keyring, target_ids)
+    if required_shared.len() > MAX_SHARE_DEVICES { fail Error.TooLarge }
+    if reusable_sender_index(keyring, channel, required_shared, now_ms) is .Some(index) {
+        let context: seal.Context = seal_context(keyring, channel, thread, target, purpose)
+        return encrypt_and_store(mut keyring, index, context, plain, now_ms, channel.epoch)?
+    }
+    let missing_bundles: Vec<wire.Device> = take_missing_bundles(mut keyring, targets)
+    if missing_bundles.len() > 0 {
+        return .Needs { ops: build_claim_ops(missing_bundles) }
+    }
+    create_sender_share(mut keyring, channel, thread, target, purpose, plain, now_ms, targets, target_ids, required_shared)?
+}
+
+pub fn seal(
+    mut keyring: Keyring,
+    channel: wire.Channel,
+    thread: wire.Id,
+    target: wire.Id,
+    purpose: seal.Purpose,
+    note: Note,
+    now_ms: u64,
+) -> Sealing needs { std.sys.Random, Shelf } fails { Error } {
+    if note.body.len() > wire.MAX_BODY || note.mentions.len() > 50 { fail Error.TooLarge }
+    let note_text: str = std.json.encode<Note>(note)
+    if note_text.len() > MAX_PLAINTEXT { fail Error.TooLarge }
+    let plain: Vec<u8> = std.bytes.of_str(note_text)
+    seal_plain(mut keyring, channel, thread, target, purpose, plain, now_ms)?
+}
+
+pub fn seal_reaction(
+    mut keyring: Keyring,
+    channel: wire.Channel,
+    thread: wire.Id,
+    message: wire.Id,
+    emoji: str,
+    now_ms: u64,
+) -> Sealing needs { std.sys.Random, Shelf } fails { Error } {
+    check_broken(keyring)?
+    if emoji.len() == 0 || emoji.len() > MAX_REACTION_EMOJI { fail Error.TooLarge }
+    let plain: Vec<u8> = std.bytes.of_str(emoji)
+    seal_plain(mut keyring, channel, thread, message, .Reaction, plain, now_ms)?
+}
+
+pub fn learn(mut keyring: Keyring, op: wire.Op, answer: wire.Answer) -> () needs { Shelf } fails { Error } {
+    check_broken(keyring)?
+    let changes: Vec<Record> = Vec.new()
+    match op {
+        .ListDevices { users } => {
+            if answer is .Devices { devices } {
+                let present: Vec<u64> = Vec.new()
+                let count: u64 = 0
+                for device in devices {
+                    if count >= MAX_LEARN_DEVICES { break }
+                    count += 1
+                    present.push(device.id.raw)
+                    let outcome: DeviceOutcome = register_device(mut keyring, device)?
+                    extend_records(mut changes, outcome.records)
+                }
+                let wanted: Vec<wire.Id> = users.clone()
+                let gone: Vec<wire.Device> = Vec.new()
+                for entry in keyring.devices.values_view() {
+                    if wanted.contains(entry.device.user) && entry.device.id != keyring.device && !entry.removed && !present.contains(entry.device.id.raw) {
+                        gone.push(entry.device.clone())
+                    }
+                }
+                for device in gone {
+                    if keyring.devices.get_view(device.id.raw) is .Some(entry) {
+                        if entry.removed { continue }
+                        let confirmed: bool = entry.confirmed
+                        let approved: bool = entry.approved
+                        keyring.devices.insert(device.id.raw, StoredDevice {
+                            device: device.clone(),
+                            confirmed,
+                            approved,
+                            removed: true,
+                        })
+                        push_record(mut changes, device_upsert_record(device, confirmed, approved, true)?)
+                    }
+                }
+                for user in wanted {
+                    keyring.requested = without_id(keyring.requested, user)
+                    push_unique_id(mut keyring.listed, user)
+                }
+                if changes.len() > 0 { commit(mut keyring, changes)? }
+            }
+        },
+        .ClaimKeys { devices: _ } => {
+            if answer is .Bundles { bundles } {
+                let count: u64 = 0
+                for bundle in bundles {
+                    if count >= MAX_LEARN_BUNDLES { break }
+                    count += 1
+                    if bundle.device.id.is_none() || bundle.device.user.is_none() { continue }
+                    let outcome: DeviceOutcome = register_device(mut keyring, bundle.device)?
+                    extend_records(mut changes, outcome.records)
+                    let .Some(trusted) = keyring.devices.get_cloned(bundle.device.id.raw) else { continue }
+                    if trusted.device.identity != bundle.device.identity || trusted.device.agreement != bundle.device.agreement {
+                        continue
+                    }
+                    let one_time: Option<wire.OneTimeKey> = .None
+                    if bundle.one_time is .Some(key) {
+                        if key.id != 0u32 && key.key.len() == 64 && std.enc.is_lower_hex(key.key) {
+                            one_time = .Some(key.clone())
+                        }
+                    }
+                    let clean: wire.KeyBundle = wire.KeyBundle { device: trusted.device, one_time }
+                    if find_bundle_index(keyring, clean.device.id) is .Some(index) {
+                        keyring.bundles[index] = clean
+                    } else if keyring.bundles.len() < MAX_BUNDLES {
+                        keyring.bundles.push(clean)
+                    }
+                }
+                if changes.len() > 0 { commit(mut keyring, changes)? }
+            }
+        },
+        .PostLetters { letters } => {
+            if answer is .Done {
+                if find_pending_for_letters(keyring, letters) is .Some(index) {
+                    let pending: StoredPending = keyring.pending_shares[index].clone()
+                    let remaining: Vec<wire.Letter> = Vec.new()
+                    for entry in pending.letters {
+                        let delivered: bool = letters.any({ sent => sent.data == entry.data })
+                        if !delivered { remaining.push(entry.clone()) }
+                    }
+                    if remaining.len() == 0 {
+                        let _ = keyring.pending_shares.try_remove(index)
+                        changes.push(pending_remove_record(pending.channel, pending.key_id))
+                        if find_sender_index(keyring, pending.channel, pending.key_id) is .Some(sender_index) {
+                            let shared: Vec<wire.Id> = keyring.senders[sender_index].shared_with.clone()
+                            push_unique_id(mut shared, keyring.device)
+                            for id in pending.targets { push_unique_id(mut shared, id) }
+                            keyring.senders[sender_index].shared_with = shared
+                            changes.push(sender_record(keyring.senders[sender_index]))
+                        }
+                    } else {
+                        let updated = StoredPending {
+                            channel: pending.channel,
+                            key_id: pending.key_id,
+                            epoch: pending.epoch,
+                            targets: pending.targets,
+                            letters: remaining,
+                        }
+                        keyring.pending_shares[index] = updated.clone()
+                        changes.push(pending_add_record(updated))
+                    }
+                    commit(mut keyring, changes)?
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn failed(mut keyring: Keyring, op: wire.Op) -> () needs { Shelf } fails { Error } {
+    check_broken(keyring)?
+    let changes: Vec<Record> = Vec.new()
+    match op {
+        .PostLetters { letters } => {
+            if find_pending_for_letters(keyring, letters) is .Some(index) {
+                let pending = keyring.pending_shares[index].clone()
+                let _ = keyring.pending_shares.try_remove(index)
+                changes.push(pending_remove_record(pending.channel, pending.key_id))
+            }
+            keyring.listed.clear()
+            keyring.requested.clear()
+            keyring.bundles.clear()
+        },
+        .ListDevices { users: _ } => {
+            keyring.requested.clear()
+        },
+        .ClaimKeys { devices } => {
+            let removed: Vec<wire.KeyBundle> = Vec.new()
+            for bundle in keyring.bundles {
+                if !devices.contains(bundle.device.id) { removed.push(bundle.clone()) }
+            }
+            keyring.bundles = removed
+        },
+        _ => {
+            keyring.requested.clear()
+        },
+    }
+    if changes.len() > 0 { commit(mut keyring, changes)? }
+}

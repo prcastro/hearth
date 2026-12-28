@@ -1,0 +1,395 @@
+namespace hearthd
+
+priv const MAX_DRAIN: u64 = 256
+priv const MAX_BATCH: u64 = MAX_DRAIN + 1
+priv const PASSWORD_WAIT_LIMIT: u64 = 32
+priv const PASSWORD_POLL_NS: u64 = 2_000_000
+priv const TICK_NS: u64 = 1_000_000_000
+priv const CLOSE_GRACE_NS: u64 = 1_000_000_000
+priv const STOP_CONN: u64 = 0
+priv const SHUTDOWN_CODE: u16 = 1001
+
+@derive(Copy)
+priv enum BatchFailure {
+    Failed,
+}
+
+pub struct ChatArgs {
+    pub engine: chat.Engine
+    pub db_path: str
+    pub inbox: std.sync.Channel<gate.Inbound>
+    pub gate: std.sync.Sink<gate.Outbound>
+    pub gate_waker: std.sys.Waker
+    pub relay: std.sync.Sink<relay.Command>
+    pub relay_waker: std.sys.Waker
+    pub passwords: std.sync.Sink<PasswordJob>
+    pub results: std.sync.Channel<PasswordResult>
+    pub finished: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv struct Runtime {
+    gate: std.sync.Sink<gate.Outbound>
+    gate_waker: std.sys.Waker
+    relay: std.sync.Sink<relay.Command>
+    relay_waker: std.sys.Waker
+    passwords: std.sync.Sink<PasswordJob>
+    pending: u64
+}
+
+priv enum InboxItem {
+    Stop
+    Input { item: chat.Input }
+}
+
+priv fn inbox_item(event: gate.Inbound) -> InboxItem {
+    match event {
+        .Opened { conn, address } => if conn == STOP_CONN {
+            InboxItem.Stop
+        } else {
+            InboxItem.Input { item: chat.Input.Opened { conn, address: address.clone() } }
+        },
+        .Text { conn, text } => InboxItem.Input { item: chat.Input.Text { conn, text: text.clone() } },
+        .Closed { conn } => if conn == STOP_CONN {
+            InboxItem.Stop
+        } else {
+            InboxItem.Input { item: chat.Input.Closed { conn } }
+        },
+    }
+}
+
+priv fn result_input(result: PasswordResult) -> chat.Input {
+    match result {
+        .Hashed { ticket, hash } => chat.Input.Hashed { ticket, hash: hash.clone() }
+        .Checked { ticket, matches } => chat.Input.Checked { ticket, matches }
+    }
+}
+
+priv fn apply_batch(mut engine: chat.Engine, inputs: Vec<chat.Input>, now_ms: u64) -> bool
+    needs { sql.Db, std.sys.Random } {
+    let outcome: Result<(), BatchFailure> = try {
+        let _ = sql.tx_write() { mut tx: sql.Tx =>
+            provide {
+                sql.InTx(tx.id()),
+                store.Accounts.Sql,
+                store.Spaces.Sql,
+                store.Messages.Sql,
+                store.Reads.Sql,
+                store.Keys.Sql,
+                store.Log.Sql,
+            } {
+                for input in inputs {
+                    engine.step(input, now_ms) catch {
+                        _ => fail BatchFailure.Failed,
+                    }
+                }
+            }
+        } catch {
+            _ => fail BatchFailure.Failed,
+        }
+        .Ok(())
+    } catch {
+        _ => .Err(BatchFailure.Failed),
+    }
+    outcome.is_ok()
+}
+
+priv fn parse_media_key(text: str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !std.enc.is_lower_hex(text) {
+        return .None
+    }
+    let raw: Option<Vec<u8>> = try {
+        .Some(std.enc.hex_decode_vec(text)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(bytes) = raw else { return .None }
+    if bytes.len() != 32 {
+        return .None
+    }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        key[i] = bytes[i]
+    }
+    .Some(key)
+}
+
+priv fn Runtime.send_text(mut rt: Runtime, conn: u64, text: str) {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let _ = rt.gate.try_send(gate.Outbound.Send { conn, bytes })
+    rt.gate_waker.wake()
+}
+
+priv fn Runtime.refuse_password(mut rt: Runtime, mut engine: chat.Engine, ticket: u64) {
+    let waiting = engine.waiting.remove(ticket)
+    let .Some(found) = waiting else { return }
+    let conn: u64 = match found {
+        .Register { conn, .. } => conn,
+        .Login { conn, .. } => conn,
+    }
+    let n: u64 = match found {
+        .Register { n, .. } => n,
+        .Login { n, .. } => n,
+    }
+    let frame = wire.Frame.Fault {
+        n
+        code: .RateLimited
+        message: "slow down"
+        retry_ms: 1_000
+    }
+    rt.send_text(conn, wire.encode_frame(frame))
+}
+
+priv fn Runtime.queue_password(mut rt: Runtime, mut engine: chat.Engine, move job: PasswordJob, ticket: u64) {
+    if rt.pending >= PASSWORD_WAIT_LIMIT {
+        rt.refuse_password(mut engine, ticket)
+        return
+    }
+    match rt.passwords.try_send(move job) {
+        .Ok(()) => rt.pending += 1,
+        .Err(err) => match move err {
+            .Full { item: _ } => rt.refuse_password(mut engine, ticket),
+            .Closed { item: _ } => rt.refuse_password(mut engine, ticket),
+        },
+    }
+}
+
+priv fn dispatch(mut rt: Runtime, mut engine: chat.Engine, outputs: Vec<chat.Output>) {
+    for i in 0..outputs.len() {
+        let output = outputs[i].clone()
+        match move output {
+            .Send { conns, text } => {
+                if conns.is_empty() {
+                    continue
+                }
+                let bytes: Vec<u8> = std.bytes.of_str(text)
+                if conns.len() == 1 {
+                    let _ = rt.gate.try_send(gate.Outbound.Send { conn: conns[0], bytes })
+                } else {
+                    let _ = rt.gate.try_send(gate.Outbound.Broadcast { conns, bytes })
+                }
+                rt.gate_waker.wake()
+            }
+            .Close { conn, code } => {
+                let _ = rt.gate.try_send(gate.Outbound.Close { conn, code })
+                rt.gate_waker.wake()
+            }
+            .Hash { ticket, password } => {
+                rt.queue_password(mut engine, PasswordJob.Hash { ticket, password }, ticket)
+            }
+            .Check { ticket, password, stored } => {
+                rt.queue_password(mut engine, PasswordJob.Check { ticket, password, stored }, ticket)
+            }
+            .OpenMedia { source, channel, key } => {
+                if parse_media_key(key) is .Some(raw) {
+                    let _ = rt.relay.try_send(relay.Command.Open { source, room: channel.raw, key: raw })
+                    rt.relay_waker.wake()
+                }
+            }
+            .CloseMedia { source } => {
+                let _ = rt.relay.try_send(relay.Command.Close { source })
+                rt.relay_waker.wake()
+            }
+            .MuteMedia { source, muted } => {
+                let _ = rt.relay.try_send(relay.Command.Mute { source, muted })
+                rt.relay_waker.wake()
+            }
+        }
+    }
+}
+
+pub fn chat_run(move args: ChatArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let path = args.db_path.clone()
+    try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            let prepared: bool = try {
+                store_sql.open_pragmas()?
+                true
+            } catch {
+                error => {
+                    let _ = error
+                    false
+                }
+            }
+            if !prepared {
+                chat_cleanup_unopened(move args, 1)
+            } else {
+                chat_loop(move args)
+            }
+        }
+    } catch {
+        error => {
+            let _ = error
+            chat_cleanup_unopened(move args, 1)
+        }
+    }
+}
+
+priv fn chat_cleanup_unopened(move args: ChatArgs, code: u8) -> u8 {
+    let ChatArgs { engine: _, db_path: _, inbox, gate, gate_waker, relay, relay_waker, passwords, results, finished } = move args
+    finish_resources(move inbox, move gate, move gate_waker, move relay, move relay_waker, move passwords, move results, move finished)
+    code
+}
+
+priv fn finish_resources(
+    move inbox: std.sync.Channel<gate.Inbound>,
+    move gate_sink: std.sync.Sink<gate.Outbound>,
+    move gate_waker: std.sys.Waker,
+    move relay_sink: std.sync.Sink<relay.Command>,
+    move relay_waker: std.sys.Waker,
+    move passwords: std.sync.Sink<PasswordJob>,
+    move results: std.sync.Channel<PasswordResult>,
+    move finished: std.sync.Shared<std.sync.Atomic<bool>>,
+) {
+    let _ = gate_sink.try_send(gate.Outbound.Stop)
+    gate_waker.wake()
+    std.sync.Sink.release<gate.Outbound>(move gate_sink)
+    std.sys.Waker.release(move gate_waker)
+    let _ = relay_sink.try_send(relay.Command.Stop)
+    relay_waker.wake()
+    std.sync.Sink.release<relay.Command>(move relay_sink)
+    std.sys.Waker.release(move relay_waker)
+    std.sync.Sink.release<PasswordJob>(move passwords)
+    std.sync.Channel.release<PasswordResult>(move results)
+    std.sync.Channel.release<gate.Inbound>(move inbox)
+    finished.with(|flag: std.sync.Atomic<bool>| flag.store(true, std.sync.Ordering.Release))
+    std.sync.Shared.release_atomic<bool>(move finished)
+}
+
+priv fn chat_loop(move args: ChatArgs) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let ChatArgs { engine, db_path: _, inbox, gate, gate_waker, relay, relay_waker, passwords, results, finished } = move args
+    let rt: Runtime = Runtime { gate, gate_waker, relay, relay_waker, passwords, pending: 0 }
+    let next_tick_ns = std.perf.now_ns() + TICK_NS
+    let exit_code: u8 = 0
+    let keep_running = true
+    while keep_running {
+        let inputs: Vec<chat.Input> = Vec.with_capacity(MAX_BATCH)
+        let stop_seen = false
+        let closed = false
+        let tried_wait = false
+        while true {
+            while !stop_seen && inputs.len() < MAX_BATCH {
+                let next_result: Option<PasswordResult> = try {
+                    .Some(results.try_recv()?)
+                } catch {
+                    std.sync.TryRecvError.Empty | std.sync.TryRecvError.Closed => .None,
+                }
+                if next_result is .Some(result) {
+                    if rt.pending > 0 {
+                        rt.pending -= 1
+                    }
+                    inputs.push(result_input(result))
+                    continue
+                }
+                let next_event: Option<gate.Inbound> = try {
+                    .Some(inbox.try_recv()?)
+                } catch {
+                    std.sync.TryRecvError.Empty | std.sync.TryRecvError.Closed => .None,
+                }
+                if next_event is .Some(event) {
+                    match inbox_item(event) {
+                        .Stop => stop_seen = true,
+                        .Input { item } => inputs.push(item),
+                    }
+                    continue
+                }
+                break
+            }
+            if !inputs.is_empty() || stop_seen || closed || tried_wait {
+                break
+            }
+            tried_wait = true
+            let now_ns = std.perf.now_ns()
+            if now_ns >= next_tick_ns {
+                inputs.push(chat.Input.Tick)
+                next_tick_ns = now_ns + TICK_NS
+                continue
+            }
+            let wait_ns = next_tick_ns - now_ns
+            if rt.pending > 0 && wait_ns > PASSWORD_POLL_NS {
+                wait_ns = PASSWORD_POLL_NS
+            }
+            match inbox.recv_timeout(wait_ns) {
+                .Ok(event) => match inbox_item(event) {
+                    .Stop => stop_seen = true,
+                    .Input { item } => inputs.push(item),
+                },
+                .Err(err) => match err {
+                    .Timeout => {
+                        let after = std.perf.now_ns()
+                        if after >= next_tick_ns {
+                            inputs.push(chat.Input.Tick)
+                            next_tick_ns = after + TICK_NS
+                        }
+                    }
+                    .Closed => closed = true,
+                },
+            }
+        }
+        if closed && !stop_seen && inputs.is_empty() {
+            exit_code = 1
+            break
+        }
+        if !stop_seen && inputs.len() < MAX_BATCH && std.perf.now_ns() >= next_tick_ns {
+            if !inputs.is_empty() {
+                inputs.push(chat.Input.Tick)
+                next_tick_ns = std.perf.now_ns() + TICK_NS
+            }
+        }
+        if !inputs.is_empty() {
+            let now_ms = wall_now_ms()
+            if !apply_batch(mut engine, inputs, now_ms) {
+                exit_code = 1
+                break
+            }
+            let outputs = engine.take_outbox()
+            dispatch(mut rt, mut engine, outputs)
+        }
+        if stop_seen {
+            let open_conns: Set<u64> = Set.new()
+            for peer in engine.peers.values() {
+                let _ = open_conns.insert(peer.conn)
+            }
+            for conn in open_conns.items_view() {
+                let _ = rt.gate.try_send(gate.Outbound.Close { conn, code: SHUTDOWN_CODE })
+            }
+            rt.gate_waker.wake()
+            let deadline = std.perf.now_ns() + CLOSE_GRACE_NS
+            let draining = true
+            while draining {
+                if open_conns.len() == 0 {
+                    break
+                }
+                let now_ns = std.perf.now_ns()
+                if now_ns >= deadline {
+                    break
+                }
+                let left = deadline - now_ns
+                let wait_ns = if left > 20_000_000 { 20_000_000 } else { left }
+                match inbox.recv_timeout(wait_ns) {
+                    .Ok(event) => match event {
+                        .Opened { conn, address: _ } => {
+                            if conn != STOP_CONN {
+                                let _ = rt.gate.try_send(gate.Outbound.Close { conn, code: SHUTDOWN_CODE })
+                                rt.gate_waker.wake()
+                                let _ = open_conns.insert(conn)
+                            }
+                        }
+                        .Closed { conn } => {
+                            let _ = open_conns.remove(conn)
+                        }
+                        .Text { conn: _, text: _ } => (),
+                    },
+                    .Err(err) => match err {
+                        .Timeout => (),
+                        .Closed => break,
+                    },
+                }
+            }
+            exit_code = 0
+            break
+        }
+    }
+    let Runtime { gate, gate_waker, relay, relay_waker, passwords, pending: _ } = move rt
+    finish_resources(move inbox, move gate, move gate_waker, move relay, move relay_waker, move passwords, move results, move finished)
+    exit_code
+}

@@ -1,0 +1,477 @@
+namespace call
+
+priv struct PlayDelta {
+    received_packets: u64 = 0,
+    received_bytes: u64 = 0,
+    received_audio: u64 = 0,
+    received_keepalives: u64 = 0,
+    bad_packets: u64 = 0,
+    jitter_drops: u64 = 0,
+    receive_errors: u64 = 0,
+    playback_errors: u64 = 0,
+    played_frames: u64 = 0,
+    concealed_frames: u64 = 0,
+    output_frames: u64 = 0,
+    audible: u64 = 0,
+    missing: bool = false,
+}
+
+@derive(Copy)
+priv struct TickResult {
+    played: u64 = 0,
+    concealed: u64 = 0,
+    audible: u64 = 0,
+}
+
+priv struct PlaybackJob {
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    key: [u8; 32],
+    incoming: voice.Direction,
+    host: str,
+    port: u16,
+    loopback: bool,
+    playback: str,
+    backend: Backend,
+    api: Option<sound.AlsaApi>,
+}
+
+priv struct RemoteSlot {
+    used: bool,
+    source: u32,
+    last_packet_ms: u64,
+    jitter: voice.Jitter,
+    decoder: voice.Decoder,
+    concealer: voice.Concealer,
+    up: voice.Up48,
+    out48: [i16; 960],
+}
+
+priv fn RemoteSlot.new() -> RemoteSlot {
+    RemoteSlot {
+        used: false,
+        source: 0,
+        last_packet_ms: 0,
+        jitter: voice.Jitter.new(),
+        decoder: voice.Decoder.new(),
+        concealer: voice.Concealer.new(),
+        up: voice.Up48.new(),
+        out48: [0; 960],
+    }
+}
+
+priv fn slot_reset(mut slot: RemoteSlot) {
+    slot.used = false
+    slot.source = 0
+    slot.last_packet_ms = 0
+    slot.jitter = voice.Jitter.new()
+    voice.Decoder.reset(mut slot.decoder)
+    voice.Concealer.reset(mut slot.concealer)
+    slot.up = voice.Up48.new()
+    slot.out48.fill(0)
+}
+
+priv fn expire_slots(mut slots: Vec<RemoteSlot>, mut sources: [u32; 25], now_ms: u64) {
+    for i in 0..MAX_SOURCES {
+        if slots[i].used && now_ms >= slots[i].last_packet_ms && now_ms - slots[i].last_packet_ms >= SLOT_TIMEOUT_MS {
+            slot_reset(mut slots[i])
+            sources[i] = 0
+        }
+    }
+}
+
+priv fn slot_for_source(
+    mut slots: Vec<RemoteSlot>,
+    mut sources: [u32; 25],
+    source: u32,
+    now_ms: u64,
+) -> Option<u64> {
+    expire_slots(mut slots, mut sources, now_ms)
+    let free: u64 = MAX_SOURCES
+    for i in 0..MAX_SOURCES {
+        if slots[i].used && slots[i].source == source {
+            return .Some(i)
+        }
+        if !slots[i].used && free == MAX_SOURCES {
+            free = i
+        }
+    }
+    if free >= MAX_SOURCES {
+        return .None
+    }
+    slot_reset(mut slots[free])
+    slots[free].used = true
+    slots[free].source = source
+    slots[free].last_packet_ms = now_ms
+    sources[free] = source
+    .Some(free)
+}
+
+priv fn release_playback_job(move job: PlaybackJob) {
+    let PlaybackJob {
+        control, key, incoming: _, host: _, port: _, loopback: _, playback: _, backend: _, api: _,
+    } = move job
+    wipe_key(mut key)
+    std.sync.Shared.release_mutex<Control>(move control)
+}
+
+priv fn playback_entry(move job: PlaybackJob) -> bool needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Fs,
+    sound.AlsaDyn,
+} {
+    let ok = match job.backend {
+        .Null => provide { sound.Null } { playback_session(job) },
+        .File => provide { sound.File } { playback_session(job) },
+        .Alsa => provide { sound.Null } { playback_session(job) },
+    }
+    let control = job.control
+    wipe_key(mut job.key)
+    finish_thread(control, false)
+    release_playback_job(move job)
+    ok
+}
+
+priv fn parse_ip_destination(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let parsed: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match parsed {
+        .Some(.V4(ip)) => .Some(std.sys.SocketAddr.v4(ip, port)),
+        .Some(.V6(ip)) => .Some(std.sys.SocketAddr.v6(ip, port)),
+        .None => .None,
+    }
+}
+
+priv fn resolve_destination(host: str, port: u16, round: u64) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    let direct = parse_ip_destination(host, port)
+    if direct is .Some(_) {
+        return direct
+    }
+    let resolved: Result<Vec<str>, std.sys.DnsError> = try std.sys.Dns.resolve(host)
+    let .Ok(addrs) = resolved else {
+        return .None
+    }
+    let candidates: Vec<std.sys.SocketAddr> = Vec.with_capacity(addrs.len())
+    for address_text in addrs {
+        let parsed = parse_ip_destination(address_text, port)
+        if parsed is .Some(_) {
+            let .Some(address) = parsed else { continue }
+            candidates.push(address)
+        }
+    }
+    if candidates.is_empty() {
+        return .None
+    }
+    let index = round % candidates.len()
+    if index < candidates.len() {
+        return .Some(candidates[index])
+    }
+    .None
+}
+
+priv fn bind_media_socket(addr: std.sys.SocketAddr) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let bound: Result<std.os.Fd, std.sys.IoError> = try std.sys.bind_udp(addr)
+    let .Ok(socket) = bound else {
+        return .None
+    }
+    let nonblock: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(socket, true)
+    if nonblock is .Err(_) {
+        std.sys.Net.close_quiet(move socket)
+        return .None
+    }
+    .Some(socket)
+}
+
+priv fn bind_family_socket(destination: std.sys.SocketAddr) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let bind_addr = match destination.family() {
+        .V4 => std.sys.SocketAddr.unspecified(0),
+        .V6 => std.sys.SocketAddr.unspecified_v6(0),
+    }
+    bind_media_socket(bind_addr)
+}
+
+priv fn sleep_or_stop(control: std.sync.Shared<std.sync.Mutex<Control>>, target_ns: u64) -> bool needs { std.sys.Clock } {
+    let running = true
+    while running {
+        let flags = read_flags(control)
+        if flags.stopped {
+            return true
+        }
+        let now = std.sys.Clock.now()
+        if now >= target_ns {
+            return false
+        }
+        let remain = target_ns - now
+        let step = if remain > 20_000_000 { 20_000_000 } else { remain }
+        std.sys.Clock.sleep(std.time.nanos(step))
+    }
+    false
+}
+
+priv fn setup_initial_socket(
+    job: PlaybackJob,
+    mut resolve_round: u64,
+) -> Result<(i32, u64), bool> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let control = job.control
+    if job.loopback {
+        let socket_option = bind_media_socket(std.sys.SocketAddr.localhost(0))
+        let .Some(socket) = socket_option else {
+            mark_failed(control, "no socket")
+            return .Err(false)
+        }
+        let port_result: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(socket)
+        let .Ok(port) = port_result else {
+            std.sys.Net.close_quiet(move socket)
+            mark_failed(control, "no socket")
+            return .Err(false)
+        }
+        let raw = std.os.into_raw(move socket)
+        let destination = std.sys.SocketAddr.localhost(port)
+        set_socket(control, raw, destination)
+        mark_live(control)
+        return .Ok((raw, resolve_round))
+    }
+    loop {
+        let flags = read_flags(control)
+        if flags.stopped {
+            return .Err(true)
+        }
+        let resolved = resolve_destination(job.host, job.port, resolve_round)
+        resolve_round += 1
+        match resolved {
+            .Some(destination) => {
+                let socket_option = bind_family_socket(destination)
+                let .Some(socket) = socket_option else {
+                    mark_failed(control, "no socket")
+                    return .Err(false)
+                }
+                let raw = std.os.into_raw(move socket)
+                set_socket(control, raw, destination)
+                return .Ok((raw, resolve_round))
+            },
+            .None => {
+                let deadline = std.sys.Clock.now() + RETRY_NS
+                let stopped = sleep_or_stop(control, deadline)
+                if stopped {
+                    return .Err(true)
+                }
+            },
+        }
+    }
+}
+
+priv fn render_tick(mut slots: Vec<RemoteSlot>, now_ms: u64, mut mixed: [i16]) -> TickResult {
+    let played: u64 = 0
+    let concealed: u64 = 0
+    let audible: u64 = 0
+    let payload: [u8; 160] = [0; 160]
+    let pcm: [i16; 320] = [0; 320]
+    let out48: [i16; 960] = [0; 960]
+    for i in 0..MAX_SOURCES {
+        if !slots[i].used {
+            continue
+        }
+        let event = slots[i].jitter.pop(now_ms)
+        let speaking = false
+        match event {
+            .Play { sequence: _, timestamp: _, len } => {
+                let decoded = false
+                if len == 160 {
+                    let copied = slots[i].jitter.payload_into(mut payload)
+                    if copied == 160 {
+                        let result: Result<(), voice.Error> = try slots[i].decoder.decode(payload, mut pcm)
+                        if result is .Ok {
+                            decoded = true
+                        }
+                    }
+                }
+                if decoded {
+                    played += 1
+                    slots[i].concealer.observe(pcm)
+                    speaking = voice.level(pcm) > SPEAK_LEVEL_DB
+                } else {
+                    pcm.fill(0)
+                }
+            },
+            .Conceal => {
+                concealed += 1
+                let got = slots[i].concealer.conceal(mut pcm)
+                speaking = got && voice.level(pcm) > SPEAK_LEVEL_DB
+            },
+            .Silence => {
+                pcm.fill(0)
+            },
+        }
+        out48.fill(0)
+        let up_count = slots[i].up.process(pcm, mut out48)
+        for j in 0..960 {
+            slots[i].out48[j] = if j < up_count.written { out48[j] } else { 0 }
+        }
+        if speaking {
+            audible |= 1 << i
+        }
+    }
+    let zero: [i16; 960] = [0; 960]
+    let inputs: [[i16]; 25] = [
+        zero[0..960], zero[0..960], zero[0..960], zero[0..960], zero[0..960],
+        zero[0..960], zero[0..960], zero[0..960], zero[0..960], zero[0..960],
+        zero[0..960], zero[0..960], zero[0..960], zero[0..960], zero[0..960],
+        zero[0..960], zero[0..960], zero[0..960], zero[0..960], zero[0..960],
+        zero[0..960], zero[0..960], zero[0..960], zero[0..960], zero[0..960],
+    ]
+    let view = slots.view_of()
+    for i in 0..MAX_SOURCES {
+        inputs[i] = view[i].out48[0..960]
+    }
+    voice.mix(mut mixed, inputs)
+    TickResult { played, concealed, audible }
+}
+
+priv fn playback_session(job: PlaybackJob) -> bool needs {
+    sound.Device,
+    sound.AlsaDyn,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+} {
+    let control = job.control
+    let initial_round: u64 = 0
+    let setup = setup_initial_socket(job, mut initial_round)
+    let outcome = match move setup {
+        .Ok(pair) => pair,
+        .Err(stopped) => return stopped,
+    }
+    let (socket_raw, resolve_round) = outcome
+    let key_result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.new(job.key, job.incoming)
+    let media_key = match key_result {
+        .Ok(key) => key,
+        .Err(_) => {
+            mark_failed(control, "bad key")
+            return false
+        },
+    }
+    let port = new_port(job.backend, job.playback, false, job.api)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(voice.MAX_PACKET)
+    let replay = voice.ReplayWindow.new()
+    let plain: [u8; 160] = [0; 160]
+    let mixed: [i16; 960] = [0; 960]
+    let slots: Vec<RemoteSlot> = Vec.with_capacity(MAX_SOURCES)
+    for _ in 0..MAX_SOURCES {
+        slots.push(RemoteSlot.new())
+    }
+    let sources: [u32; 25] = [0; 25]
+    let start_at = wait_start(control)
+    wait_until(start_at)
+    let answer_deadline = std.sys.Clock.now() + ANSWER_TIMEOUT_NS
+    let last_valid_ns = std.sys.Clock.now()
+    let ever_live = false
+    let unanswered_reported = false
+    let next_resolve_ns = answer_deadline
+    loop {
+        let flags = read_flags(control)
+        if flags.stopped {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if is_live(control) && now_ns >= last_valid_ns && now_ns - last_valid_ns >= 12_000_000_000 {
+            mark_connecting(control)
+            next_resolve_ns = now_ns
+        }
+        if !is_live(control) {
+            if !ever_live && !unanswered_reported && now_ns >= answer_deadline {
+                report_unanswered(control)
+                unanswered_reported = true
+            }
+            if now_ns >= next_resolve_ns && !job.loopback {
+                let resolved = resolve_destination(job.host, job.port, resolve_round)
+                resolve_round += 1
+                match resolved {
+                    .Some(address) => set_destination(control, address),
+                    .None => {},
+                }
+                next_resolve_ns = now_ns + RETRY_NS
+            }
+        }
+        port_retry(mut port, now_ns)
+        let delta = PlayDelta { missing: port.missing }
+        let draining = true
+        while draining {
+            rx.clear()
+            let received: Result<std.sys.DatagramInfo, std.sys.IoError> = recv_datagram(socket_raw, mut rx, voice.MAX_PACKET)
+            match received {
+                .Err(err) => {
+                    if !(err.kind is std.sys.IoKind.WouldBlock) {
+                        delta.receive_errors += 1
+                    }
+                    draining = false
+                },
+                .Ok(info) => {
+                    delta.received_packets += 1
+                    delta.received_bytes += info.len
+                    let input = rx.view_of()
+                    let open_result: Result<voice.Opened, voice.PacketError> = try media_key.open_into(input, mut replay, mut plain)
+                    match open_result {
+                        .Err(_) => { delta.bad_packets += 1 },
+                        .Ok(opened_packet) => {
+                            last_valid_ns = std.sys.Clock.now()
+                            ever_live = true
+                            unanswered_reported = false
+                            mark_live(control)
+                            if opened_packet.header.is_keepalive() {
+                                delta.received_keepalives += 1
+                            } else if opened_packet.header.stream is .Audio
+                                && opened_packet.header.codec is .G722
+                                && opened_packet.len == 160 {
+                                delta.received_audio += 1
+                                let header = opened_packet.header
+                                let now_ms = std.sys.Clock.now() / 1_000_000
+                                let slot = slot_for_source(mut slots, mut sources, header.source, now_ms)
+                                match slot {
+                                    .Some(idx) => {
+                                        slots[idx].last_packet_ms = now_ms
+                                        let pushed = slots[idx].jitter.push(header.sequence, header.timestamp, plain, now_ms)
+                                        if pushed is .Late || pushed is .Duplicate || pushed is .Full {
+                                            delta.jitter_drops += 1
+                                        }
+                                    },
+                                    .None => { delta.jitter_drops += 1 },
+                                }
+                            } else {
+                                delta.bad_packets += 1
+                            }
+                        },
+                    }
+                },
+            }
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        expire_slots(mut slots, mut sources, now_ms)
+        let result = render_tick(mut slots, now_ms, mut mixed)
+        if flags.deafened {
+            mixed.fill(0)
+        }
+        delta.played_frames = result.played
+        delta.concealed_frames = result.concealed
+        delta.audible = result.audible
+        if port.opened {
+            if port_write(mut port, mixed, now_ns) {
+                delta.output_frames = 1
+            } else {
+                delta.playback_errors += 1
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        delta.missing = port.missing
+        publish_playback(control, now_ms, delta, sources)
+    }
+    port_close(mut port)
+    true
+}

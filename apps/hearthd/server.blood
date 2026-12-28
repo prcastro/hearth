@@ -1,0 +1,283 @@
+namespace hearthd
+
+@derive(Copy, Eq, Show)
+pub enum StartError {
+    Directory
+    Database
+    Engine
+    Bind
+    Threads
+}
+
+pub struct Started {
+    pub port: u16
+    pub media_port: u16
+    pub address: str
+    pub invite: Option<str>
+    priv stop_sink: std.sync.Sink<gate.Inbound>
+    priv chat: std.sys.Thread<u8>
+    priv gate: std.sys.Thread<bool>
+    priv worker: std.sys.Thread<()>
+    priv relay: std.sys.Thread<relay.Stats>
+    priv finished: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn gate_thread(move g: gate.Gate) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    g.run()
+    true
+}
+
+priv fn relay_thread(move r: relay.Relay) -> relay.Stats needs { std.sys.Net, std.sys.Poll } {
+    r.run()
+}
+
+priv fn password_thread(move worker: PasswordWorker) -> () needs { std.sys.Random } {
+    password_worker(move worker)
+}
+
+pub fn start(cfg: config.Config) -> Started
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Threads,
+        std.os.Libc,
+    }
+    fails { StartError } {
+    let data_dir = resolve_data_dir(cfg)
+    ensure_directory(data_dir) catch { _ => fail StartError.Directory }
+    let db_path = database_path(data_dir)
+    let listen_addr = std.sys.SocketAddr.parse(cfg.listen) catch { _ => fail StartError.Bind }
+    let udp_socket = std.sys.bind_udp(std.sys.SocketAddr.unspecified(cfg.media_port)) catch { _ => fail StartError.Bind }
+    let media_port = match (try std.sys.Net.local_port(udp_socket)) {
+        .Ok(port) => port,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move udp_socket)
+            fail StartError.Bind
+        }
+    }
+    let media_host = if cfg.public_host.is_empty() {
+        listen_addr.ip().text()
+    } else {
+        cfg.public_host.clone()
+    }
+    let settings = chat.Settings {
+        server: cfg.name.clone()
+        node: 0
+        media_host
+        media_port
+        logins_per_minute: cfg.limits.logins_per_minute
+    }
+    let now_ms = wall_now_ms()
+    let loaded = open_engine(db_path, settings, now_ms) catch {
+        e => {
+            std.sys.Net.close_quiet(move udp_socket)
+            fail StartError.Engine
+        }
+    }
+    let (engine, invite) = loaded
+    let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions {}) catch {
+        e => {
+            std.sys.Net.close_quiet(move udp_socket)
+            fail StartError.Bind
+        }
+    }
+    let port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(value) => value,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Net.close_quiet(move udp_socket)
+            fail StartError.Bind
+        }
+    }
+    let bound = listen_addr.with_port(port)
+    let address = bound.text()
+
+    let gate_inbound: std.sync.Channel<gate.Inbound> = std.sync.Channel.new<gate.Inbound>(1024)
+    let gate_in_sink = gate_inbound.sink()
+    let stop_sink = gate_in_sink.share()
+    let gate_outbound: std.sync.Channel<gate.Outbound> = std.sync.Channel.unbounded<gate.Outbound>()
+    let gate_out_sink = gate_outbound.sink()
+
+    let trusted: Option<str> = if cfg.trusted_proxy.is_empty() {
+        .None
+    } else {
+        .Some(cfg.trusted_proxy.clone())
+    }
+    let gate_cfg = gate.Config {
+        max_connections: cfg.limits.connections.to_u64()
+        max_per_address: cfg.limits.connections_per_address.to_u64()
+        trusted_proxy: trusted
+    }
+    let (gate_runner, gate_waker) = gate.Gate.open(move listener, gate_cfg, gate_in_sink, move gate_outbound) catch {
+        e => {
+            std.sync.Sink.release<gate.Inbound>(move stop_sink)
+            std.sync.Channel.release<gate.Inbound>(move gate_inbound)
+            std.sync.Sink.release<gate.Outbound>(move gate_out_sink)
+            std.sys.Net.close_quiet(move udp_socket)
+            fail StartError.Bind
+        }
+    }
+
+    let relay_commands: std.sync.Channel<relay.Command> = std.sync.Channel.unbounded<relay.Command>()
+    let relay_sink = relay_commands.sink()
+    let (relay_runner, relay_waker) = relay.Relay.open(move udp_socket, relay.Config {}, move relay_commands) catch {
+        e => {
+            gate_runner.close()
+            std.sys.Waker.release(move gate_waker)
+            std.sync.Sink.release<gate.Outbound>(move gate_out_sink)
+            std.sync.Sink.release<gate.Inbound>(move stop_sink)
+            std.sync.Channel.release<gate.Inbound>(move gate_inbound)
+            std.sync.Sink.release<relay.Command>(move relay_sink)
+            fail StartError.Bind
+        }
+    }
+
+    let password_jobs: std.sync.Channel<PasswordJob> = std.sync.Channel.new<PasswordJob>(32)
+    let password_sink = password_jobs.sink()
+    let password_results: std.sync.Channel<PasswordResult> = std.sync.Channel.unbounded<PasswordResult>()
+    let password_result_sink = password_results.sink()
+    let finished = std.sync.Shared.new_atomic<bool>(false)
+    let chat_finished = finished.share()
+
+    let worker_task = PasswordWorker { jobs: password_jobs, results: password_result_sink }
+    let worker = match std.sys.Thread.spawn(worker_task, std.sys.Thread.Options {}, password_thread) {
+        .Ok(thread) => thread,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            let PasswordWorker { jobs, results } = move arg
+            std.sync.Channel.release<PasswordJob>(move jobs)
+            std.sync.Sink.release<PasswordResult>(move results)
+            let _ = relay_runner.close()
+            std.sys.Waker.release(move relay_waker)
+            std.sync.Sink.release<relay.Command>(move relay_sink)
+            gate_runner.close()
+            std.sys.Waker.release(move gate_waker)
+            std.sync.Sink.release<gate.Outbound>(move gate_out_sink)
+            std.sync.Sink.release<gate.Inbound>(move stop_sink)
+            std.sync.Channel.release<gate.Inbound>(move gate_inbound)
+            std.sync.Sink.release<PasswordJob>(move password_sink)
+            std.sync.Channel.release<PasswordResult>(move password_results)
+            std.sync.Shared.release_atomic<bool>(move chat_finished)
+            std.sync.Shared.release_atomic<bool>(move finished)
+            fail StartError.Threads
+        }
+    }
+
+    let relay_handle = match std.sys.Thread.spawn(move relay_runner, std.sys.Thread.Options {}, relay_thread) {
+        .Ok(thread) => thread,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            let _ = arg.close()
+            std.sys.Waker.release(move relay_waker)
+            std.sync.Sink.release<relay.Command>(move relay_sink)
+            std.sync.Sink.release<PasswordJob>(move password_sink)
+            std.sync.Channel.release<PasswordResult>(move password_results)
+            let _ = worker.join()
+            gate_runner.close()
+            std.sys.Waker.release(move gate_waker)
+            std.sync.Sink.release<gate.Outbound>(move gate_out_sink)
+            std.sync.Sink.release<gate.Inbound>(move stop_sink)
+            std.sync.Channel.release<gate.Inbound>(move gate_inbound)
+            std.sync.Shared.release_atomic<bool>(move chat_finished)
+            std.sync.Shared.release_atomic<bool>(move finished)
+            fail StartError.Threads
+        }
+    }
+
+    let gate_handle = match std.sys.Thread.spawn(move gate_runner, std.sys.Thread.Options {}, gate_thread) {
+        .Ok(thread) => thread,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            arg.close()
+            std.sys.Waker.release(move gate_waker)
+            std.sync.Sink.release<gate.Outbound>(move gate_out_sink)
+            std.sync.Sink.release<gate.Inbound>(move stop_sink)
+            std.sync.Channel.release<gate.Inbound>(move gate_inbound)
+            let _ = relay_sink.try_send(relay.Command.Stop)
+            relay_waker.wake()
+            std.sync.Sink.release<relay.Command>(move relay_sink)
+            std.sys.Waker.release(move relay_waker)
+            let _ = std.sys.Thread.join(move relay_handle)
+            std.sync.Sink.release<PasswordJob>(move password_sink)
+            std.sync.Channel.release<PasswordResult>(move password_results)
+            let _ = worker.join()
+            std.sync.Shared.release_atomic<bool>(move chat_finished)
+            std.sync.Shared.release_atomic<bool>(move finished)
+            fail StartError.Threads
+        }
+    }
+
+    let args = ChatArgs {
+        engine
+        db_path
+        inbox: gate_inbound
+        gate: gate_out_sink
+        gate_waker
+        relay: relay_sink
+        relay_waker
+        passwords: password_sink
+        results: password_results
+        finished: chat_finished
+    }
+    let chat_handle = match std.sys.Thread.spawn(args, std.sys.Thread.Options {}, chat_run) {
+        .Ok(thread) => thread,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            let ChatArgs { engine: _, db_path: _, inbox, gate: gate_sink, gate_waker, relay: relay_sink, relay_waker, passwords, results, finished: chat_finished_arg } = move arg
+            let _ = gate_sink.try_send(gate.Outbound.Stop)
+            gate_waker.wake()
+            std.sync.Sink.release<gate.Outbound>(move gate_sink)
+            std.sys.Waker.release(move gate_waker)
+            std.sync.Channel.release<gate.Inbound>(move inbox)
+            let _ = relay_sink.try_send(relay.Command.Stop)
+            relay_waker.wake()
+            std.sync.Sink.release<relay.Command>(move relay_sink)
+            std.sys.Waker.release(move relay_waker)
+            std.sync.Sink.release<PasswordJob>(move passwords)
+            std.sync.Channel.release<PasswordResult>(move results)
+            std.sync.Shared.release_atomic<bool>(move chat_finished_arg)
+            let _ = std.sys.Thread.join(move gate_handle)
+            let _ = std.sys.Thread.join(move relay_handle)
+            let _ = worker.join()
+            std.sync.Sink.release<gate.Inbound>(move stop_sink)
+            std.sync.Shared.release_atomic<bool>(move finished)
+            fail StartError.Threads
+        }
+    }
+
+    Started {
+        port
+        media_port
+        address
+        invite
+        stop_sink
+        chat: chat_handle
+        gate: gate_handle
+        worker
+        relay: relay_handle
+        finished
+    }
+}
+
+pub fn Started.done(server: Started) -> bool {
+    server.finished.with(|flag: std.sync.Atomic<bool>| flag.load(std.sync.Ordering.Acquire))
+}
+
+pub fn Started.stop(move server: Started) -> u8 {
+    let Started { port: _, media_port: _, address: _, invite: _, stop_sink, chat, gate: gate_handle, worker, relay: relay_handle, finished } = move server
+    let done = finished.with(|flag: std.sync.Atomic<bool>| flag.load(std.sync.Ordering.Acquire))
+    if !done {
+        let _ = stop_sink.try_send(gate.Inbound.Opened { conn: 0, address: "" })
+    }
+    std.sync.Sink.release<gate.Inbound>(move stop_sink)
+    let code = chat.join()
+    let _ = gate_handle.join()
+    let _ = worker.join()
+    let _ = relay_handle.join()
+    std.sync.Shared.release_atomic<bool>(move finished)
+    code
+}

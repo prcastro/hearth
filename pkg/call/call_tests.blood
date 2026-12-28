@@ -1,0 +1,1843 @@
+namespace call
+
+pub layer TestDns: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host == "chat.example.org" {
+            return ["127.0.0.1"]
+        }
+        fail std.sys.DnsError.NotFound { host: host.clone() }
+    }
+}
+
+bundle TestEnv = {
+    TestDns,
+    sound.Dl,
+    sound.AlsaDyn,
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.Threads.Live,
+    std.sys.SystemFs,
+}
+
+priv fn t_tone(samples: u64, freq: f32, amplitude: f32) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(samples)
+    for i in 0..samples {
+        let phase = std.f32.TAU * freq * i.to_f32() / 48_000.0
+        out.push(std.f32.round(amplitude * std.f32.sin(phase)).to_i16())
+    }
+    out
+}
+
+priv fn t_impulse(samples: u64, at: u64, amplitude: f32) -> Vec<i16> {
+    let out: Vec<i16> = Vec.filled(samples, 0)
+    if at < samples {
+        out[at] = amplitude.to_i16()
+    }
+    out
+}
+
+priv fn t_write_pcm(path: str, samples: [i16]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = Vec.with_capacity(samples.len() * 2)
+    for sample in samples {
+        let value: u16 = sample.to_u16()
+        bytes.push((value & 0xFFu16).to_u8())
+        bytes.push((value >> 8u16).to_u8())
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn t_read_pcm(path: str) -> Vec<i16> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    let count = bytes.len() / 2
+    let out: Vec<i16> = Vec.with_capacity(count)
+    for i in 0..count {
+        let low: u16 = bytes[i * 2].to_u16()
+        let high: u16 = bytes[i * 2 + 1].to_u16()
+        out.push((low | (high << 8u16)).to_i16())
+    }
+    out
+}
+
+priv fn t_stop(move call: Call) needs { std.sys.Clock, std.sys.Net } {
+    call.stop()
+    let deadline = std.sys.Clock.now() + 6_000_000_000
+    while !call.finished() {
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    call.reap()
+}
+
+priv fn t_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn t_wait_failed(call: Call) -> str needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    loop {
+        match call.state() {
+            .Failed { reason } => return reason,
+            .Connecting | .Live => {},
+        }
+        if std.sys.Clock.now() >= deadline {
+            return "timeout"
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn t_wait_live(call: Call) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 7_000_000_000
+    loop {
+        if call.state() is .Live {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn t_amplitude(samples: [i16], freq: f32) -> f32 {
+    if samples.is_empty() {
+        return 0.0
+    }
+    let coeff = 2.0 * std.f32.cos(std.f32.TAU * freq / 48_000.0)
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    for sample in samples {
+        let next = sample.to_f32() + coeff * s1 - s2
+        s2 = s1
+        s1 = next
+    }
+    let power = s1 * s1 + s2 * s2 - coeff * s1 * s2
+    std.f32.sqrt(std.f32.abs(power)) * 2.0 / samples.len().to_f32()
+}
+
+priv fn t_peak_abs(samples: [i16]) -> (u64, i32) {
+    let best: u64 = 0
+    let best_value: i32 = 0
+    for i in 0..samples.len() {
+        let value = samples[i].to_i32()
+        let magnitude = if value < 0 { -value } else { value }
+        if magnitude > best_value {
+            best_value = magnitude
+            best = i
+        }
+    }
+    (best, best_value)
+}
+
+test "loopback plays a tone through the whole chain and reports speaking" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "call-loop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let capture = std.path.join(dir.path(), "in.raw")
+        let playback = std.path.join(dir.path(), "out.raw")
+        let input = t_tone(48_000, 440.0, 12_000.0)
+        t_write_pcm(capture, input.view_of())?
+        let call = Loopback.start(Config { capture: capture.clone(), playback: playback.clone(), backend: .File })
+        t_sleep_ms(700)
+        let speaking = call.speaking()
+        let mid_stats = call.stats()
+        t_stop(call)
+        let output = t_read_pcm(playback)?
+        let from = 9_600
+        let to = 28_800
+        let window: [i16] = if output.len() > to { output.view_of()[from..to] } else { output.view_of()[0..0] }
+        let tone = t_amplitude(window, 440.0)
+        let other = t_amplitude(window, 880.0)
+        assert mid_stats.running
+        assert mid_stats.mic_frames > 0 && mid_stats.sent_frames > 0
+        assert mid_stats.received_audio > 0 && mid_stats.played_frames > 0
+        assert speaking == [1u32]
+        assert tone > 2_000.0
+        assert other < tone / 4.0
+    }
+        }
+}
+
+priv struct RelayPeerConfig {
+    source: u32,
+    auth_key: [u8; 32],
+    seal_key: [u8; 32],
+}
+
+priv struct PendingPacket {
+    used: bool,
+    due_ns: u64,
+    target: u64,
+    header: voice.Header,
+    payload: [u8; 160],
+}
+
+priv struct RelayJob {
+    socket_raw: i32,
+    peers: Vec<RelayPeerConfig>,
+    drop_every: u64,
+    jitter_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn t_key(seed: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        key[i] = seed.wrapping_add(i.to_u8())
+    }
+    key
+}
+
+priv fn t_wrong_key(key: [u8; 32]) -> [u8; 32] {
+    let other: [u8; 32] = [0; 32]
+    for i in 0..32 { other[i] = key[i] ^ 0x5au8 }
+    other
+}
+
+priv fn t_hex(key: [u8; 32]) -> str {
+    std.enc.hex_str(key)
+}
+
+priv fn t_release_relay_job(move job: RelayJob) {
+    let RelayJob { socket_raw: _, peers: _, drop_every: _, jitter_ms: _, stop } = move job
+    std.sync.Shared.release_atomic<u64>(move stop)
+}
+
+priv fn t_relay_stopped(stop: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    stop.with(|a: std.sync.Atomic<u64>| a.load(std.sync.Ordering.Acquire)) != 0
+}
+
+priv fn t_relay_try_key(key: [u8; 32]) -> Option<voice.MediaKey> {
+    let result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.new(key, .ServerToClient)
+    match result {
+        .Ok(media_key) => .Some(media_key),
+        .Err(_) => .None,
+    }
+}
+
+priv fn t_relay_entry(move job: RelayJob) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let peer_count = job.peers.len()
+    let sources: Vec<u32> = Vec.with_capacity(peer_count)
+    let addrs: Vec<Option<std.sys.SocketAddr>> = Vec.with_capacity(peer_count)
+    let open_keys: Vec<voice.MediaKey> = Vec.with_capacity(peer_count)
+    let seal_keys: Vec<voice.MediaKey> = Vec.with_capacity(peer_count)
+    let replays: Vec<voice.ReplayWindow> = Vec.with_capacity(peer_count)
+    for i in 0..peer_count {
+        let source = job.peers[i].source
+        let auth_key = job.peers[i].auth_key
+        let seal_key = job.peers[i].seal_key
+        sources.push(source)
+        addrs.push(.None)
+        let open_result = t_relay_try_key(auth_key)
+        let seal_result = t_relay_try_key(seal_key)
+        let .Some(open_key) = open_result else {
+            t_release_relay_job(move job)
+            return false
+        }
+        let .Some(seal_key) = seal_result else {
+            t_release_relay_job(move job)
+            return false
+        }
+        open_keys.push(open_key)
+        seal_keys.push(seal_key)
+        replays.push(voice.ReplayWindow.new())
+    }
+    let poller_result: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let .Ok(poller) = poller_result else {
+        t_release_relay_job(move job)
+        return false
+    }
+    let registered: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+        mut poller,
+        job.socket_raw,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )
+    if registered is .Err(_) {
+        let closed: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller)
+        let _ = closed
+        t_release_relay_job(move job)
+        return false
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(voice.MAX_PACKET)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8)
+    let plain: [u8; 256] = [0; 256]
+    let out: [u8; 256] = [0; 256]
+    let empty_header = voice.Header { stream: .Audio, codec: .G722, source: 0, sequence: 0, timestamp: 0 }
+    let pending: Vec<PendingPacket> = Vec.with_capacity(64)
+    for _ in 0..64 {
+        pending.push(PendingPacket { used: false, due_ns: 0, target: 0, header: empty_header, payload: [0; 160] })
+    }
+    let forwarded: u64 = 0
+    let audio_seen: u64 = 0
+    while !t_relay_stopped(job.stop) {
+        let now_ns = std.sys.Clock.now()
+        for i in 0..64 {
+            if pending[i].used && pending[i].due_ns <= now_ns {
+                let target = pending[i].target
+                let addr_option = addrs[target]
+                match addr_option {
+                    .Some(addr) => {
+                        let sealed: Result<u64, voice.PacketError> = try seal_keys[target].seal_into(
+                            pending[i].header,
+                            pending[i].payload[0..160],
+                            mut out,
+                        )
+                        match sealed {
+                            .Ok(n) => {
+                                let _ = send_datagram(job.socket_raw, addr, out[0..n])
+                            },
+                            .Err(_) => {},
+                        }
+                        pending[i].used = false
+                    },
+                    .None => { pending[i].used = false },
+                }
+            }
+        }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000))
+        let draining = true
+        while draining && !t_relay_stopped(job.stop) {
+            rx.clear()
+            let got: Result<std.sys.DatagramInfo, std.sys.IoError> = recv_datagram(job.socket_raw, mut rx, voice.MAX_PACKET)
+            match got {
+                .Err(_) => { draining = false },
+                .Ok(info) => {
+                    let input = rx.view_of()
+                    if input.len < voice.HEADER_LEN {
+                        continue
+                    }
+                    let decoded: Result<voice.Header, voice.PacketError> = try voice.decode(input[0..voice.HEADER_LEN])
+                    match decoded {
+                        .Err(_) => {},
+                        .Ok(peek) => {
+                            let found: Option<u64> = t_relay_find_source(sources.view_of(), peek.source)
+                            match found {
+                                .None => {},
+                                .Some(idx) => {
+                                    let opened_result: Result<voice.Opened, voice.PacketError> = try open_keys[idx].open_into(
+                                        input,
+                                        mut replays[idx],
+                                        mut plain,
+                                    )
+                                    match opened_result {
+                                        .Err(_) => {},
+                                        .Ok(opened) => {
+                                            addrs[idx] = .Some(info.addr)
+                                            if opened.header.is_keepalive() {
+                                                let sealed: Result<u64, voice.PacketError> = try seal_keys[idx].keepalive_into(
+                                                    sources[idx],
+                                                    0u16,
+                                                    mut out,
+                                                )
+                                                match sealed {
+                                                    .Ok(n) => { let _ = send_datagram(job.socket_raw, info.addr, out[0..n]) },
+                                                    .Err(_) => {},
+                                                }
+                                            } else if opened.header.stream is .Audio
+                                                && opened.header.codec is .G722
+                                                && opened.len == 160 {
+                                                audio_seen += 1
+                                                for j in 0..peer_count {
+                                                    if j == idx {
+                                                        continue
+                                                    }
+                                                    let target_addr_option = addrs[j]
+                                                    match target_addr_option {
+                                                        .None => {},
+                                                        .Some(target_addr) => {
+                                                            forwarded += 1
+                                                            let dropped = job.drop_every > 0
+                                                                && (forwarded % job.drop_every) == 0
+                                                            if dropped {
+                                                                continue
+                                                            }
+                                                            let hold = job.jitter_ms > 0 && (audio_seen % 2) == 0
+                                                            if hold {
+                                                                t_relay_enqueue(
+                                                                    mut pending,
+                                                                    j,
+                                                                    opened.header,
+                                                                    plain,
+                                                                    now_ns + job.jitter_ms * 1_000_000,
+                                                                )
+                                                            } else {
+                                                                let sealed: Result<u64, voice.PacketError> = try seal_keys[j].seal_into(
+                                                                    opened.header,
+                                                                    plain[0..160],
+                                                                    mut out,
+                                                                )
+                                                                match sealed {
+                                                                    .Ok(n) => { let _ = send_datagram(job.socket_raw, target_addr, out[0..n]) },
+                                                                    .Err(_) => {},
+                                                                }
+                                                            }
+                                                        },
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+    let closed: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller)
+    let _ = closed
+    t_release_relay_job(move job)
+    true
+}
+
+priv fn t_relay_find_source(sources: [u32], source: u32) -> Option<u64> {
+    for i in 0..sources.len() {
+        if sources[i] == source {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn t_relay_enqueue(
+    mut pending: Vec<PendingPacket>,
+    target: u64,
+    header: voice.Header,
+    plain: [u8],
+    due_ns: u64,
+) {
+    for i in 0..pending.len() {
+        if !pending[i].used {
+            pending[i].used = true
+            pending[i].due_ns = due_ns
+            pending[i].target = target
+            pending[i].header = header
+            for j in 0..160 {
+                pending[i].payload[j] = if j < plain.len() { plain[j] } else { 0 }
+            }
+            return
+        }
+    }
+}
+
+priv fn t_spawn_relay(
+    socket_raw: i32,
+    move peers: Vec<RelayPeerConfig>,
+    drop_every: u64,
+    jitter_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> std.sys.Thread<bool>
+    needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let job = RelayJob {
+        socket_raw,
+        peers,
+        drop_every,
+        jitter_ms,
+        stop: std.sync.Shared.share(stop),
+    }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("fake-relay") }, t_relay_entry) {
+        .Ok(thread) => thread,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            t_release_relay_job(move arg)
+            fail error
+        }
+    }
+}
+
+priv fn t_relay_stop_and_join(move thread: std.sys.Thread<bool>, move stop: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = stop.with(|a: std.sync.Atomic<u64>| a.store(1, std.sync.Ordering.Release))
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic<u64>(move stop)
+}
+
+test "two calls through a fake relay hear each other's tones" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "call-two")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_a_in = std.path.join(dir.path(), "a-in.raw")
+        let path_a_out = std.path.join(dir.path(), "a-out.raw")
+        let path_b_in = std.path.join(dir.path(), "b-in.raw")
+        let path_b_out = std.path.join(dir.path(), "b-out.raw")
+        t_write_pcm(path_a_in, t_tone(48_000, 440.0, 12_000.0).view_of())?
+        t_write_pcm(path_b_in, t_tone(48_000, 880.0, 12_000.0).view_of())?
+        let key_a = t_key(1u8)
+        let key_b = t_key(2u8)
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        let port: u16 = std.sys.Net.local_port(socket)?
+        let socket_raw = socket.borrow().raw_fd()
+        let peers: Vec<RelayPeerConfig> = []
+        peers.push(RelayPeerConfig { source: 11u32, auth_key: key_a, seal_key: key_a })
+        peers.push(RelayPeerConfig { source: 22u32, auth_key: key_b, seal_key: key_b })
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let relay_result = try t_spawn_relay(socket_raw, move peers, 0, 0, stop)
+        let relay = match relay_result {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                std.sync.Shared.release_atomic<u64>(move stop)
+                fail err
+            },
+        }
+        let grant_a = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 11u32, key: t_hex(key_a) }
+        let grant_b = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 22u32, key: t_hex(key_b) }
+        let call_a = Call.start(grant_a, "127.0.0.1", Config { capture: path_a_in.clone(), playback: path_a_out.clone(), backend: .File })
+        let call_b = Call.start(grant_b, "127.0.0.1", Config { capture: path_b_in.clone(), playback: path_b_out.clone(), backend: .File })
+        t_sleep_ms(750)
+        let speaking_a = call_a.speaking()
+        let speaking_b = call_b.speaking()
+        t_stop(call_a)
+        t_stop(call_b)
+        t_relay_stop_and_join(move relay, move stop)
+        let out_a = t_read_pcm(path_a_out)?
+        let out_b = t_read_pcm(path_b_out)?
+        let from = 9_600
+        let to = 28_800
+        let window_a: [i16] = if out_a.len() > to { out_a.view_of()[from..to] } else { out_a.view_of()[0..0] }
+        let window_b: [i16] = if out_b.len() > to { out_b.view_of()[from..to] } else { out_b.view_of()[0..0] }
+        assert speaking_a == [11u32, 22u32]
+        assert speaking_b == [11u32, 22u32]
+        assert t_amplitude(window_a, 880.0) > 2_000.0
+        assert t_amplitude(window_a, 440.0) < t_amplitude(window_a, 880.0) / 4.0
+        assert t_amplitude(window_b, 440.0) > 2_000.0
+        assert t_amplitude(window_b, 880.0) < t_amplitude(window_b, 440.0) / 4.0
+    }
+        }
+}
+
+test "five percent packet loss is concealed and the tone still plays" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "call-loss")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_in = std.path.join(dir.path(), "in.raw")
+        let path_out = std.path.join(dir.path(), "out.raw")
+        t_write_pcm(path_in, t_tone(48_000, 440.0, 12_000.0).view_of())?
+        let key_a = t_key(3u8)
+        let key_b = t_key(4u8)
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        let port: u16 = std.sys.Net.local_port(socket)?
+        let socket_raw = socket.borrow().raw_fd()
+        let peers: Vec<RelayPeerConfig> = []
+        peers.push(RelayPeerConfig { source: 11u32, auth_key: key_a, seal_key: key_a })
+        peers.push(RelayPeerConfig { source: 22u32, auth_key: key_b, seal_key: key_b })
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let relay_result = try t_spawn_relay(socket_raw, move peers, 20, 0, stop)
+        let relay = match relay_result {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                std.sync.Shared.release_atomic<u64>(move stop)
+                fail err
+            },
+        }
+        let grant_a = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 11u32, key: t_hex(key_a) }
+        let grant_b = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 22u32, key: t_hex(key_b) }
+        let call_a = Call.start(grant_a, "127.0.0.1", Config { capture: path_in, playback: "", backend: .File })
+        let call_b = Call.start(grant_b, "127.0.0.1", Config { capture: "", playback: path_out.clone(), backend: .File })
+        t_sleep_ms(800)
+        let stats_b = call_b.stats()
+        t_stop(call_a)
+        t_stop(call_b)
+        t_relay_stop_and_join(move relay, move stop)
+        let out = t_read_pcm(path_out)?
+        let window: [i16] = if out.len() > 28_800 { out.view_of()[9_600..28_800] } else { out.view_of()[0..0] }
+        assert stats_b.mic_missing
+        assert stats_b.received_audio > 0 && stats_b.played_frames > 0
+        assert stats_b.concealed_frames > 0
+        assert stats_b.bad_packets == 0
+        assert stats_b.received_keepalives >= 1
+        assert t_amplitude(window, 440.0) > 1_500.0
+    }
+        }
+}
+
+test "jitter and reordering are absorbed by the per-source buffer" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "call-jitter")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_in = std.path.join(dir.path(), "in.raw")
+        let path_out = std.path.join(dir.path(), "out.raw")
+        t_write_pcm(path_in, t_tone(48_000, 440.0, 12_000.0).view_of())?
+        let key_a = t_key(5u8)
+        let key_b = t_key(6u8)
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        let port: u16 = std.sys.Net.local_port(socket)?
+        let socket_raw = socket.borrow().raw_fd()
+        let peers: Vec<RelayPeerConfig> = []
+        peers.push(RelayPeerConfig { source: 11u32, auth_key: key_a, seal_key: key_a })
+        peers.push(RelayPeerConfig { source: 22u32, auth_key: key_b, seal_key: key_b })
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let relay_result = try t_spawn_relay(socket_raw, move peers, 0, 25, stop)
+        let relay = match relay_result {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                std.sync.Shared.release_atomic<u64>(move stop)
+                fail err
+            },
+        }
+        let grant_a = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 11u32, key: t_hex(key_a) }
+        let grant_b = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 22u32, key: t_hex(key_b) }
+        let call_a = Call.start(grant_a, "127.0.0.1", Config { capture: path_in, playback: "", backend: .File })
+        let call_b = Call.start(grant_b, "127.0.0.1", Config { capture: "", playback: path_out.clone(), backend: .File })
+        t_sleep_ms(800)
+        let stats_b = call_b.stats()
+        t_stop(call_a)
+        t_stop(call_b)
+        t_relay_stop_and_join(move relay, move stop)
+        let out = t_read_pcm(path_out)?
+        let window: [i16] = if out.len() > 28_800 { out.view_of()[9_600..28_800] } else { out.view_of()[0..0] }
+        assert stats_b.received_audio > 0 && stats_b.played_frames > 0
+        assert stats_b.jitter_drops == 0
+        assert stats_b.bad_packets == 0
+        assert t_amplitude(window, 440.0) > 1_500.0
+    }
+        }
+}
+
+test "mute stops the microphone while the other side keeps its stream timing" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "call-mute")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_in = std.path.join(dir.path(), "in.raw")
+        let path_out = std.path.join(dir.path(), "out.raw")
+        t_write_pcm(path_in, t_tone(96_000, 440.0, 12_000.0).view_of())?
+        let key_a = t_key(7u8)
+        let key_b = t_key(8u8)
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        let port: u16 = std.sys.Net.local_port(socket)?
+        let socket_raw = socket.borrow().raw_fd()
+        let peers: Vec<RelayPeerConfig> = []
+        peers.push(RelayPeerConfig { source: 11u32, auth_key: key_a, seal_key: key_a })
+        peers.push(RelayPeerConfig { source: 22u32, auth_key: key_b, seal_key: key_b })
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let relay_result = try t_spawn_relay(socket_raw, move peers, 0, 0, stop)
+        let relay = match relay_result {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                std.sync.Shared.release_atomic<u64>(move stop)
+                fail err
+            },
+        }
+        let grant_a = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 11u32, key: t_hex(key_a) }
+        let grant_b = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 22u32, key: t_hex(key_b) }
+        let call_a = Call.start(grant_a, "127.0.0.1", Config { capture: path_in, playback: "", backend: .File })
+        let call_b = Call.start(grant_b, "127.0.0.1", Config { capture: "", playback: path_out.clone(), backend: .File })
+        t_sleep_ms(450)
+        let before = call_a.stats()
+        call_a.set(Voice { muted: true })
+        t_sleep_ms(500)
+        let after = call_a.stats()
+        let speaking_a = call_a.speaking()
+        t_stop(call_a)
+        t_stop(call_b)
+        t_relay_stop_and_join(move relay, move stop)
+        let out = t_read_pcm(path_out)?
+        let early: [i16] = if out.len() > 19_200 { out.view_of()[9_600..19_200] } else { out.view_of()[0..0] }
+        let late: [i16] = if out.len() > 40_800 { out.view_of()[33_600..40_800] } else { out.view_of()[0..0] }
+        assert before.sent_frames > 10
+        assert after.sent_frames <= before.sent_frames + 1
+        assert !speaking_a.contains(11u32)
+        assert t_amplitude(early, 440.0) > 2_000.0
+        assert t_peak_abs(late).1 < 100
+    }
+        }
+}
+
+test "wrong key packets are rejected and never played" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "call-wrong")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_in = std.path.join(dir.path(), "in.raw")
+        let path_out = std.path.join(dir.path(), "out.raw")
+        t_write_pcm(path_in, t_tone(48_000, 440.0, 12_000.0).view_of())?
+        let key_a = t_key(9u8)
+        let key_b = t_key(10u8)
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        let port: u16 = std.sys.Net.local_port(socket)?
+        let socket_raw = socket.borrow().raw_fd()
+        let peers: Vec<RelayPeerConfig> = []
+        peers.push(RelayPeerConfig { source: 11u32, auth_key: key_a, seal_key: key_a })
+        peers.push(RelayPeerConfig { source: 22u32, auth_key: key_b, seal_key: t_wrong_key(key_b) })
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let relay_result = try t_spawn_relay(socket_raw, move peers, 0, 0, stop)
+        let relay = match relay_result {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                std.sync.Shared.release_atomic<u64>(move stop)
+                fail err
+            },
+        }
+        let grant_a = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 11u32, key: t_hex(key_a) }
+        let grant_b = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 22u32, key: t_hex(key_b) }
+        let call_a = Call.start(grant_a, "127.0.0.1", Config { capture: path_in, playback: "", backend: .File })
+        let call_b = Call.start(grant_b, "127.0.0.1", Config { capture: "", playback: path_out.clone(), backend: .File })
+        t_sleep_ms(750)
+        let stats_b = call_b.stats()
+        t_stop(call_a)
+        t_stop(call_b)
+        t_relay_stop_and_join(move relay, move stop)
+        let out = t_read_pcm(path_out)?
+        let window: [i16] = if out.len() > 28_800 { out.view_of()[9_600..28_800] } else { out.view_of() }
+        assert stats_b.bad_packets > 0
+        assert stats_b.received_audio == 0
+        assert stats_b.played_frames == 0
+        assert t_peak_abs(window).1 < 50
+    }
+        }
+}
+
+test "a missing microphone means listen only and keepalive still echoes" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "call-listen")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_in = std.path.join(dir.path(), "in.raw")
+        let path_out = std.path.join(dir.path(), "out.raw")
+        t_write_pcm(path_in, t_tone(48_000, 440.0, 12_000.0).view_of())?
+        let key_a = t_key(11u8)
+        let key_b = t_key(12u8)
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        let port: u16 = std.sys.Net.local_port(socket)?
+        let socket_raw = socket.borrow().raw_fd()
+        let peers: Vec<RelayPeerConfig> = []
+        peers.push(RelayPeerConfig { source: 11u32, auth_key: key_a, seal_key: key_a })
+        peers.push(RelayPeerConfig { source: 22u32, auth_key: key_b, seal_key: key_b })
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let relay_result = try t_spawn_relay(socket_raw, move peers, 0, 0, stop)
+        let relay = match relay_result {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                std.sync.Shared.release_atomic<u64>(move stop)
+                fail err
+            },
+        }
+        let grant_a = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 11u32, key: t_hex(key_a) }
+        let grant_b = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 22u32, key: t_hex(key_b) }
+        let missing_capture = std.path.join(dir.path(), "missing.raw")
+        let call_a = Call.start(grant_a, "127.0.0.1", Config { capture: path_in, playback: "", backend: .File })
+        let call_b = Call.start(grant_b, "127.0.0.1", Config { capture: missing_capture, playback: path_out.clone(), backend: .File })
+        t_sleep_ms(750)
+        let stats_b = call_b.stats()
+        let speaking_b = call_b.speaking()
+        t_stop(call_a)
+        t_stop(call_b)
+        t_relay_stop_and_join(move relay, move stop)
+        let out = t_read_pcm(path_out)?
+        let window: [i16] = if out.len() > 28_800 { out.view_of()[9_600..28_800] } else { out.view_of()[0..0] }
+        assert stats_b.mic_missing
+        assert stats_b.received_audio > 0
+        assert stats_b.received_keepalives >= 1
+        assert stats_b.bad_packets == 0
+        assert speaking_b == [11u32]
+        assert t_amplitude(window, 440.0) > 2_000.0
+    }
+        }
+}
+
+test "keepalive continues every five seconds while silent and without a microphone" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let key_b = t_key(13u8)
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        let port: u16 = std.sys.Net.local_port(socket)?
+        let socket_raw = socket.borrow().raw_fd()
+        let peers: Vec<RelayPeerConfig> = []
+        peers.push(RelayPeerConfig { source: 22u32, auth_key: key_b, seal_key: key_b })
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let relay_result = try t_spawn_relay(socket_raw, move peers, 0, 0, stop)
+        let relay = match relay_result {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                std.sync.Shared.release_atomic<u64>(move stop)
+                fail err
+            },
+        }
+        let grant_b = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 22u32, key: t_hex(key_b) }
+        let call_b = Call.start(grant_b, "127.0.0.1", Config { capture: "", playback: "", backend: .File })
+        t_sleep_ms(5_300)
+        let stats_b = call_b.stats()
+        t_stop(call_b)
+        t_relay_stop_and_join(move relay, move stop)
+        assert stats_b.mic_missing
+        assert stats_b.sent_keepalives >= 2
+        assert stats_b.received_keepalives >= 2
+        assert stats_b.sent_frames == 0
+    }
+        }
+}
+
+test "deafened playback writes silence while the microphone keeps sending" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "call-deafen")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_in = std.path.join(dir.path(), "in.raw")
+        let path_out = std.path.join(dir.path(), "out.raw")
+        t_write_pcm(path_in, t_tone(96_000, 440.0, 12_000.0).view_of())?
+        let call = Loopback.start(Config { capture: path_in, playback: path_out.clone(), backend: .File })
+        t_sleep_ms(450)
+        call.set(Voice { deafened: true })
+        t_sleep_ms(500)
+        let stats = call.stats()
+        t_stop(call)
+        let out = t_read_pcm(path_out)?
+        let early: [i16] = if out.len() > 19_200 { out.view_of()[9_600..19_200] } else { out.view_of()[0..0] }
+        let late: [i16] = if out.len() > 40_800 { out.view_of()[33_600..40_800] } else { out.view_of()[0..0] }
+        assert stats.sent_frames > 20
+        assert t_amplitude(early, 440.0) > 2_000.0
+        assert t_peak_abs(late).1 < 50
+    }
+        }
+}
+
+priv fn t_null_loopback_impulse_delay_ms() -> u64 {
+    let key = t_key(60)
+    let sender_result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.new(key, .ClientToServer)
+    let .Ok(sender) = sender_result else { return 0 }
+    let receiver_result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.new(key, .ServerToClient)
+    let .Ok(receiver) = receiver_result else { return 0 }
+    let pipeline = new_mic_pipeline()
+    pipeline.gate.threshold = -1.0
+    pipeline.gate.attack_ms = 0.0
+    let impulse_frame: [i16; 960] = [0; 960]
+    impulse_frame[100] = 30_000
+    let silence: [i16; 960] = [0; 960]
+    let payloads: Vec<[u8; 160]> = Vec.with_capacity(5)
+    let packet: [u8; 256] = [0; 256]
+    let opened: [u8; 160] = [0; 160]
+    let replay = voice.ReplayWindow.new()
+    for frame in 0..5u64 {
+        let encoded: [u8; 160] = [0; 160]
+        let input: [i16] = if frame == 0 { impulse_frame[0..960] } else { silence[0..960] }
+        let ok = encode_mic_pipeline(mut pipeline, input, mut encoded)
+        assert ok
+        let header = voice.Header {
+            version: voice.VERSION,
+            stream: .Audio,
+            codec: .G722,
+            source: 1,
+            sequence: frame.to_u16(),
+            timestamp: (frame * 320).to_u32(),
+            flags: 0,
+        }
+        let sealed: Result<u64, voice.PacketError> = try {
+            .Ok(sender.seal_into(header, encoded, mut packet)?)
+        } catch { e => .Err(e) }
+        let .Ok(total) = sealed else { return 0 }
+        let opened_result: Result<voice.Opened, voice.PacketError> = try {
+            .Ok(receiver.open_into(packet[0..total], mut replay, mut opened)?)
+        } catch { e => .Err(e) }
+        if opened_result is .Err(_) {
+            return 0
+        }
+        payloads.push(opened)
+    }
+    let slots = t_new_slots()
+    let sources: [u32; 25] = [0; 25]
+    let selected = slot_for_source(mut slots, mut sources, 1, 0)
+    assert selected == .Some(0)
+    let input_index: u64 = 100
+    let global_peak_index: u64 = 0
+    let global_peak_value: i32 = 0
+    let mixed: [i16; 960] = [0; 960]
+    let next_frame: u64 = 0
+    for tick in 0..5u64 {
+        let now_ms = 40 + tick * 20
+        while next_frame < 5 && next_frame * 20 <= now_ms {
+            let payload = payloads[next_frame]
+            let _ = slots[0].jitter.push(next_frame.to_u16(), (next_frame * 320).to_u32(), payload, next_frame * 20)
+            next_frame += 1
+        }
+        mixed.fill(0)
+        let _ = render_tick(mut slots, now_ms, mut mixed)
+        for j in 0..960u64 {
+            let value = mixed[j].to_i32()
+            let magnitude = if value < 0 { -value } else { value }
+            if magnitude > global_peak_value {
+                global_peak_value = magnitude
+                global_peak_index = tick * 960 + j
+            }
+        }
+    }
+    if global_peak_value <= 10 {
+        return 0
+    }
+    let frame_delay_samples = if global_peak_index > input_index { global_peak_index - input_index } else { 0 }
+    voice.MIN_DEPTH_MS + frame_delay_samples * 1_000 / 48_000
+}
+
+test "null loopback impulse delay stays within a conversational bound" {
+    let delay_ms = t_null_loopback_impulse_delay_ms()
+    assert delay_ms >= 30 && delay_ms <= 200
+}
+
+test "malformed grant and host produce an inert call without trapping" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let bad_key = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port: 9, source: 1, key: "xyz" }
+        let call1 = Call.start(bad_key, "127.0.0.1", Config { backend: .Null })
+        assert !call1.stats().running
+        assert call1.state() is .Failed { reason } && reason == "bad key"
+        assert call1.speaking().is_empty()
+        call1.set(Voice { muted: true, deafened: true })
+        t_stop(call1)
+        let good_key = t_hex(t_key(14u8))
+        let bad_host = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "not-an-ip", port: 9, source: 1, key: good_key }
+        let call2 = Call.start(bad_host, "not-an-ip", Config { backend: .Null })
+        t_sleep_ms(80)
+        assert call2.state() is .Connecting
+        assert call2.stats().running
+        t_stop(call2)
+    }
+        }
+}
+
+@derive(Copy)
+priv struct BenchResult {
+    elapsed_ns: u64,
+    played: u64,
+    audible: u64,
+    peak: i32,
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn t_five_speaker_ticks(mut slots: Vec<RemoteSlot>, payload: [u8; 160], frames: u64) -> BenchResult {
+    let mixed: [i16; 960] = [0i16; 960]
+    let played: u64 = 0
+    let audible: u64 = 0
+    let peak: i32 = 0
+    let started = std.perf.now_ns()
+    for frame in 0..frames {
+        let now_ms = frame * 20
+        for i in 0..5 {
+            let seq = frame.to_u16()
+            let ts = (frame * 320).to_u32()
+            let _ = slots[i].jitter.push(seq, ts, payload, now_ms)
+        }
+        let result = render_tick(mut slots, now_ms, mut mixed)
+        played += result.played
+        audible |= result.audible
+        for j in 0..960 {
+            let value = mixed[j].to_i32()
+            let magnitude = if value < 0 { -value } else { value }
+            if magnitude > peak {
+                peak = magnitude
+            }
+        }
+    }
+    BenchResult { elapsed_ns: std.perf.now_ns() - started, played, audible, peak }
+}
+
+test "five speakers mix with zero allocation and faster than real time" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let slots: Vec<RemoteSlot> = Vec.with_capacity(MAX_SOURCES)
+        for i in 0..MAX_SOURCES {
+            let slot = RemoteSlot {
+                used: i < 5,
+                source: if i < 5 { 101u32 + i.to_u32() } else { 0 },
+                jitter: voice.Jitter.new(),
+                decoder: voice.Decoder.new(),
+                concealer: voice.Concealer.new(),
+                up: voice.Up48.new(),
+                last_packet_ms: 0,
+                out48: [0i16; 960],
+            }
+            slots.push(slot)
+        }
+        let tone = t_tone(320, 440.0, 12_000.0)
+        let encoder = voice.Encoder.new()
+        let payload: [u8; 160] = [0; 160]
+        let encoded: Result<(), voice.Error> = try encoder.encode(tone.view_of(), mut payload)
+        assert encoded is .Ok
+        let frames: u64 = 300
+        let result = t_five_speaker_ticks(mut slots, payload, frames)
+        assert result.played > 0
+        assert result.peak > 1_000
+        assert (result.audible & 0x1Fu64) == 0x1Fu64
+        assert result.elapsed_ns < frames * 20_000_000
+    }
+        }
+}
+
+pub layer NoSocketNet: std.sys.Net needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = family
+        let _ = kind
+        fail std.sys.io(std.sys.IoKind.Denied, "socket")
+    }
+    ..
+}
+
+priv fn t_new_slots() -> Vec<RemoteSlot> {
+    let slots: Vec<RemoteSlot> = Vec.with_capacity(MAX_SOURCES)
+    for _ in 0..MAX_SOURCES {
+        slots.push(RemoteSlot {
+            used: false,
+            source: 0,
+            last_packet_ms: 0,
+            jitter: voice.Jitter.new(),
+            decoder: voice.Decoder.new(),
+            concealer: voice.Concealer.new(),
+            up: voice.Up48.new(),
+            out48: [0; 960],
+        })
+    }
+    slots
+}
+
+priv fn t_wait_live_state(call: Call) -> bool needs { std.sys.Clock } {
+    t_wait_live(call)
+}
+
+test "alsa backend runs loopback on null PCM devices" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let available: Result<sound.AlsaApi, sound.Error> = try sound.AlsaApi.load(ALSA_LIBRARY)
+            assert available is .Ok(_)
+            assert ALSA_DEFAULT_DEVICE == "default"
+            let call = Loopback.start(Config { capture: "null", playback: "null", backend: .Alsa })
+            t_sleep_ms(120)
+            let state = call.state()
+            let stats = call.stats()
+            t_stop(call)
+            assert state is .Live
+            assert stats.running
+            assert !stats.mic_missing && !stats.playback_missing
+            assert stats.mic_frames > 0 && stats.sent_frames > 0
+            assert stats.received_audio > 0 && stats.output_frames > 0
+        }
+    }
+}
+
+test "alsa backend with default device names reports missing devices" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let call = Loopback.start(Config { backend: .Alsa })
+            t_sleep_ms(150)
+            let state = call.state()
+            let stats = call.stats()
+            t_stop(call)
+            assert state is .Live
+            assert stats.mic_missing && stats.playback_missing
+            assert stats.sent_keepalives >= 1
+        }
+    }
+}
+
+test "host names resolve through Dns on the call thread and reach Live" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let key = t_key(21u8)
+            let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move socket)
+            std.sys.Net.set_nonblocking(socket, true)?
+            let port: u16 = std.sys.Net.local_port(socket)?
+            let socket_raw = socket.borrow().raw_fd()
+            let peers: Vec<RelayPeerConfig> = []
+            peers.push(RelayPeerConfig { source: 33u32, auth_key: key, seal_key: key })
+            let stop = std.sync.Shared.new_atomic<u64>(0)
+            let relay_result = try t_spawn_relay(socket_raw, move peers, 0, 0, stop)
+            let relay = match relay_result {
+                .Ok(thread) => thread,
+                .Err(err) => {
+                    std.sync.Shared.release_atomic<u64>(move stop)
+                    fail err
+                },
+            }
+            let grant = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "chat.example.org", port, source: 33, key: t_hex(key) }
+            let call = Call.start(grant, "", Config { capture: "", playback: "", backend: .File })
+            let live = t_wait_live_state(call)
+            t_sleep_ms(50)
+            let stats = call.stats()
+            t_stop(call)
+            t_relay_stop_and_join(move relay, move stop)
+            assert live
+            assert stats.received_keepalives >= 1
+        }
+    }
+}
+
+test "unknown host keeps retrying without failing" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let grant = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "no-such.example", port: 9, source: 5, key: t_hex(t_key(22u8)) }
+            let call = Call.start(grant, "no-such.example", Config { capture: "", playback: "", backend: .File })
+            t_sleep_ms(150)
+            let state = call.state()
+            let stats = call.stats()
+            t_stop(call)
+            assert state is .Connecting
+            assert stats.running
+        }
+    }
+}
+
+test "no socket fails with a reason" {
+    provide { std.Unsafe } {
+        provide {
+            NoSocketNet,
+            std.sys.Net.Live,
+            TestDns,
+            sound.Dl,
+            sound.AlsaDyn,
+            std.sys.Poll.Live,
+            std.sys.Clock.Live,
+            std.sys.Threads.Live,
+            std.sys.SystemFs,
+        } {
+            let grant = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port: 9, source: 6, key: t_hex(t_key(23u8)) }
+            let call = Call.start(grant, "127.0.0.1", Config { capture: "", playback: "", backend: .File })
+            assert t_wait_failed(call) == "no socket"
+            t_stop(call)
+        }
+    }
+}
+
+test "a relay that answers late revives the call after the ten second report" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let key = t_key(24u8)
+            let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move socket)
+            std.sys.Net.set_nonblocking(socket, true)?
+            let port: u16 = std.sys.Net.local_port(socket)?
+            let socket_raw = socket.borrow().raw_fd()
+            let grant = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 7, key: t_hex(key) }
+            let call = Call.start(grant, "127.0.0.1", Config { capture: "", playback: "", backend: .File })
+            assert call.state() is .Connecting
+            t_sleep_ms(10_300)
+            let state = call.state()
+            let stats = call.stats()
+            assert state is .Failed { reason } && reason == "no answer from the relay"
+            assert stats.running
+            let peers: Vec<RelayPeerConfig> = []
+            peers.push(RelayPeerConfig { source: 7, auth_key: key, seal_key: key })
+            let stop = std.sync.Shared.new_atomic<u64>(0)
+            let relay_result = try t_spawn_relay(socket_raw, move peers, 0, 0, stop)
+            let relay = match relay_result {
+                .Ok(thread) => thread,
+                .Err(err) => {
+                    std.sync.Shared.release_atomic<u64>(move stop)
+                    t_stop(call)
+                    fail err
+                },
+            }
+            let live = t_wait_live(call)
+            t_stop(call)
+            t_relay_stop_and_join(move relay, move stop)
+            assert live
+        }
+    }
+}
+
+test "sixty sources reuse slots after ten seconds and keep the cap before" {
+    let slots = t_new_slots()
+    let sources: [u32; 25] = [0; 25]
+    for i in 0..25 {
+        let selected = slot_for_source(mut slots, mut sources, (i + 1).to_u32(), 0)
+        assert selected == .Some(i)
+    }
+    let full = slot_for_source(mut slots, mut sources, 26, 5_000)
+    assert full is .None
+    let freed = slot_for_source(mut slots, mut sources, 27, SLOT_TIMEOUT_MS)
+    assert freed == .Some(0)
+    let slots2 = t_new_slots()
+    let sources2: [u32; 25] = [0; 25]
+    for i in 0..60 {
+        let now_ms = i * (SLOT_TIMEOUT_MS + 1)
+        let selected = slot_for_source(mut slots2, mut sources2, (i + 1).to_u32(), now_ms)
+        assert selected == .Some(0)
+        assert slots2[0].used && slots2[0].source == (i + 1).to_u32()
+        assert slots2[0].last_packet_ms == now_ms
+    }
+}
+
+test "a reused slot is reset to silence" {
+    let slots = t_new_slots()
+    let sources: [u32; 25] = [0; 25]
+    let first = slot_for_source(mut slots, mut sources, 1, 0)
+    assert first == .Some(0)
+    let tone = t_tone(320, 440.0, 12_000.0)
+    let encoder = voice.Encoder.new()
+    let payload: [u8; 160] = [0; 160]
+    let encoded: Result<(), voice.Error> = try encoder.encode(tone.view_of(), mut payload)
+    assert encoded is .Ok
+    let _ = slots[0].jitter.push(0, 0, payload, 0)
+    let _ = slots[0].jitter.push(1, 320, payload, 20)
+    let _ = slots[0].jitter.push(2, 640, payload, 40)
+    let mixed: [i16; 960] = [0; 960]
+    let _ = render_tick(mut slots, 80, mut mixed)
+    assert t_peak_abs(slots[0].out48).1 > 0
+    let second = slot_for_source(mut slots, mut sources, 2, SLOT_TIMEOUT_MS + 1)
+    assert second == .Some(0)
+    assert t_peak_abs(slots[0].out48).1 == 0
+    mixed.fill(0)
+    let result = render_tick(mut slots, SLOT_TIMEOUT_MS + 100, mut mixed)
+    assert result.played == 0 && t_peak_abs(mixed).1 == 0
+}
+
+test "mic pipeline reset makes the next frame match a fresh pipeline" {
+    let used_pipeline = new_mic_pipeline()
+    let tone = t_tone(960, 440.0, 12_000.0)
+    let first: [u8; 160] = [0; 160]
+    for _ in 0..4 {
+        let ok = encode_mic_pipeline(mut used_pipeline, tone.view_of(), mut first)
+        assert ok
+    }
+    reset_mic_pipeline(mut used_pipeline)
+    let fresh = new_mic_pipeline()
+    let silence: [i16; 960] = [0; 960]
+    let reset_encoded: [u8; 160] = [0; 160]
+    let fresh_encoded: [u8; 160] = [0; 160]
+    assert encode_mic_pipeline(mut used_pipeline, silence, mut reset_encoded)
+    assert encode_mic_pipeline(mut fresh, silence, mut fresh_encoded)
+    assert reset_encoded == fresh_encoded
+    let decoder = voice.Decoder.new()
+    let pcm: [i16; 320] = [0; 320]
+    let decoded: Result<(), voice.Error> = try decoder.decode(reset_encoded, mut pcm)
+    assert decoded is .Ok
+    assert voice.level(pcm) < -60.0
+}
+
+priv fn t_arrival_ms(frame: u64, speed_milli: u64) -> u64 {
+    frame * 20_000 / speed_milli
+}
+
+priv fn t_drift_run(speed_milli: u64) -> (u64, u64, u64) {
+    let jitter = voice.Jitter.new()
+    let tone = t_tone(320, 440.0, 12_000.0)
+    let encoder = voice.Encoder.new()
+    let payload: [u8; 160] = [0; 160]
+    let encoded: Result<(), voice.Error> = try encoder.encode(tone.view_of(), mut payload)
+    assert encoded is .Ok
+    let next_send: u64 = 0
+    let max_delay: u64 = 0
+    let max_run: u64 = 0
+    let run: u64 = 0
+    let gaps: u64 = 0
+    for tick in 0..30_000 {
+        let now_ms = tick * 20
+        loop {
+            let arrival = t_arrival_ms(next_send, speed_milli)
+            if arrival > now_ms {
+                break
+            }
+            let seq = next_send.to_u16()
+            let ts = (next_send * 320).to_u32()
+            let pushed = jitter.push(seq, ts, payload, now_ms)
+            if pushed is .Full || pushed is .Late {
+                next_send += 1
+                continue
+            }
+            next_send += 1
+        }
+        match jitter.pop(now_ms) {
+            .Play { sequence, .. } => {
+                let seq = sequence.to_u64()
+                let arrival = t_arrival_ms(seq, speed_milli)
+                let delay = if now_ms > arrival { now_ms - arrival } else { 0 }
+                if delay > max_delay {
+                    max_delay = delay
+                }
+                run = 0
+            },
+            .Conceal => {
+                gaps += 1
+                run += 1
+                if run > max_run {
+                    max_run = run
+                }
+            },
+            .Silence => {},
+        }
+    }
+    (max_delay, max_run, gaps)
+}
+
+test "fake fast and slow devices keep delay bounded for ten simulated minutes" {
+    let fast = t_drift_run(1005)
+    let slow = t_drift_run(995)
+    assert fast.0 <= 300
+    assert slow.0 <= 300
+    assert fast.1 <= 4
+    assert slow.1 <= 4
+    assert slow.2 > 0 && slow.2 <= 600
+}
+
+@derive(Copy)
+priv struct FakeDeviceState {
+    opened: bool = false,
+    opens: u64 = 0,
+    closes: u64 = 0,
+    reads: u64 = 0,
+    writes: u64 = 0,
+}
+
+pub layer SlowFailMic: sound.Device needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<FakeDeviceState>> = std.sync.Shared.new_mutex<FakeDeviceState>(FakeDeviceState {})
+
+    fn open(_config: sound.Config) fails { sound.Error } {
+        std.sync.Shared.with_mutex(state, |mut st| {
+            st.opens += 1
+            if st.opens == 2 {
+                st.opened = false
+                fail sound.Error.Unavailable
+            }
+            st.opened = true
+        })
+    }
+
+    fn read(mut samples: [i16]) -> u64 fails { sound.Error } {
+        std.sys.Clock.sleep(std.time.millis(5))
+        std.sync.Shared.with_mutex(state, |mut st| {
+            if !st.opened { fail sound.Error.NotOpen }
+            st.reads += 1
+            if st.opens == 1 && st.reads >= 6 {
+                fail sound.Error.Unavailable
+            }
+        })
+        samples.fill(0)
+        960
+    }
+
+    fn write(samples: [i16]) fails { sound.Error } {
+        let _ = samples
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex(state, |mut st| {
+            if st.opened {
+                st.opened = false
+                st.closes += 1
+            }
+        })
+    }
+}
+
+pub layer SlowFailPlayback: sound.Device needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<FakeDeviceState>> = std.sync.Shared.new_mutex<FakeDeviceState>(FakeDeviceState {})
+
+    fn open(_config: sound.Config) fails { sound.Error } {
+        std.sync.Shared.with_mutex(state, |mut st| {
+            st.opens += 1
+            if st.opens == 2 {
+                st.opened = false
+                fail sound.Error.Unavailable
+            }
+            st.opened = true
+        })
+    }
+
+    fn read(mut samples: [i16]) -> u64 fails { sound.Error } {
+        let _ = samples
+        fail sound.Error.Unavailable
+    }
+
+    fn write(samples: [i16]) fails { sound.Error } {
+        let _ = samples
+        std.sys.Clock.sleep(std.time.millis(5))
+        std.sync.Shared.with_mutex(state, |mut st| {
+            if !st.opened { fail sound.Error.NotOpen }
+            st.writes += 1
+            if st.opens == 1 && st.writes >= 6 {
+                fail sound.Error.Unavailable
+            }
+        })
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex(state, |mut st| {
+            if st.opened {
+                st.opened = false
+                st.closes += 1
+            }
+        })
+    }
+}
+
+priv fn t_run_slow_mic(move job: MicJob) -> bool needs {
+    std.sys.Net,
+    std.sys.Clock,
+    sound.AlsaDyn,
+} {
+    let ok = provide { SlowFailMic } { mic_session(job) }
+    release_mic_job(move job)
+    ok
+}
+
+priv fn t_run_slow_playback(move job: PlaybackJob) -> bool needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    sound.AlsaDyn,
+} {
+    let ok = provide { SlowFailPlayback } { playback_session(job) }
+    release_playback_job(move job)
+    ok
+}
+
+test "a microphone that fails mid-call retries and clears missing" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move socket)
+            let port: u16 = std.sys.Net.local_port(socket)?
+            let destination = std.sys.SocketAddr.localhost(port)
+            let control = Control {
+                own_source: 9,
+                ready: 1,
+                socket_ready: true,
+                socket_raw: socket.borrow().raw_fd(),
+                destination: .Some(destination),
+                stats: Stats { running: true },
+            }
+            let control_ref = std.sync.Shared.new_mutex<Control>(control)
+            let job = MicJob {
+                control: std.sync.Shared.share(control_ref),
+                source: 9,
+                key: t_key(30u8),
+                capture: "",
+                backend: .Null,
+                api: .None,
+            }
+            let spawn_result = std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, t_run_slow_mic)
+            let thread = match spawn_result {
+                .Ok(handle) => handle,
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move err
+                    release_mic_job(move arg)
+                    std.sync.Shared.release_mutex<Control>(move control_ref)
+                    fail error
+                },
+            }
+            t_sleep_ms(300)
+            let missing_while_gone = call_stats_of(control_ref).mic_missing
+            t_sleep_ms(2_200)
+            let after = call_stats_of(control_ref)
+            std.sync.Shared.with_mutex(control_ref, |mut c| { c.stopped = true })
+            let _ = std.sys.Thread.join(move thread)
+            std.sync.Shared.release_mutex<Control>(move control_ref)
+            assert missing_while_gone
+            assert !after.mic_missing
+            assert after.mic_frames >= 6
+        }
+    }
+}
+
+test "playback that fails mid-call retries and clears missing" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let control = Control {
+                own_source: 10,
+                ready: 1,
+                stats: Stats { running: true },
+            }
+            let control_ref = std.sync.Shared.new_mutex<Control>(control)
+            let job = PlaybackJob {
+                control: std.sync.Shared.share(control_ref),
+                key: t_key(31u8),
+                incoming: .ClientToServer,
+                host: "127.0.0.1",
+                port: 9,
+                loopback: false,
+                playback: "",
+                backend: .Null,
+                api: .None,
+            }
+            let spawn_result = std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, t_run_slow_playback)
+            let thread = match spawn_result {
+                .Ok(handle) => handle,
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move err
+                    release_playback_job(move arg)
+                    std.sync.Shared.release_mutex<Control>(move control_ref)
+                    fail error
+                },
+            }
+            t_sleep_ms(300)
+            let missing_while_gone = call_stats_of(control_ref).playback_missing
+            t_sleep_ms(2_200)
+            let after = call_stats_of(control_ref)
+            std.sync.Shared.with_mutex(control_ref, |mut c| { c.stopped = true })
+            let _ = std.sys.Thread.join(move thread)
+            std.sync.Shared.release_mutex<Control>(move control_ref)
+            assert missing_while_gone
+            assert !after.playback_missing
+            assert after.playback_errors > 0
+            assert after.output_frames >= 6
+        }
+    }
+}
+
+priv fn call_stats_of(control: std.sync.Shared<std.sync.Mutex<Control>>) -> Stats {
+    std.sync.Shared.with_mutex(control, |c| c.stats)
+}
+
+pub layer SlowResolve: std.sys.Dns needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        let _ = host
+        std.sys.Clock.sleep(std.time.seconds(5))
+        return ["127.0.0.1"]
+    }
+}
+
+pub layer TwoAddressDns: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host == "pair.example" {
+            return ["127.0.0.1", "127.0.0.2"]
+        }
+        fail std.sys.DnsError.NotFound { host: host.clone() }
+    }
+}
+
+pub layer BlockingMic: sound.Device needs { std.sys.Clock } {
+    fn open(_config: sound.Config) fails { sound.Error } {}
+
+    fn read(mut samples: [i16]) -> u64 fails { sound.Error } {
+        std.sys.Clock.sleep(std.time.millis(300))
+        samples.fill(0)
+        960
+    }
+
+    fn write(samples: [i16]) fails { sound.Error } {
+        let _ = samples
+    }
+
+    fn close() {}
+}
+
+priv fn t_run_blocking_mic(move job: MicJob) -> bool needs {
+    std.sys.Net,
+    std.sys.Clock,
+    sound.AlsaDyn,
+} {
+    let ok = provide { BlockingMic } { mic_session(job) }
+    let control = job.control
+    wipe_key(mut job.key)
+    finish_thread(control, true)
+    release_mic_job(move job)
+    ok
+}
+
+priv fn t_wait_connecting(call: Call) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 14_000_000_000
+    loop {
+        if call.state() is .Connecting {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+test "socket stays open until both threads end and closes on reap" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            let port_result: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(socket)
+            let .Ok(port) = port_result else {
+                std.sys.Net.close_quiet(move socket)
+                fail std.sys.io(std.sys.IoKind.Invalid, "local port")
+            }
+            let raw = std.os.into_raw(move socket)
+            let destination = std.sys.SocketAddr.localhost(port)
+            let control = Control {
+                own_source: 9,
+                ready: 1,
+                socket_ready: true,
+                socket_raw: raw,
+                destination: .Some(destination),
+                mic_done: false,
+                playback_done: true,
+                stats: Stats { running: true },
+            }
+            let control_ref = std.sync.Shared.new_mutex<Control>(control)
+            let job = MicJob {
+                control: std.sync.Shared.share(control_ref),
+                source: 9,
+                key: t_key(40),
+                capture: "",
+                backend: .Null,
+                api: .None,
+            }
+            let spawn_result = std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, t_run_blocking_mic)
+            let thread = match spawn_result {
+                .Ok(handle) => handle,
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move err
+                    release_mic_job(move arg)
+                    std.sync.Shared.release_mutex<Control>(move control_ref)
+                    fail error
+                },
+            }
+            t_sleep_ms(60)
+            let call = Call { control: control_ref, mic: .Some(thread), playback: .None }
+            let started = std.sys.Clock.now()
+            call.stop()
+            let leaving = std.sys.Clock.now() - started
+            assert leaving < 50_000_000
+            assert !call.finished()
+            let fd = std.os.from_raw(raw)
+            let open_before: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(fd)
+            let _ = std.os.into_raw(fd)
+            assert open_before is .Ok(_)
+            let deadline = std.sys.Clock.now() + 1_000_000_000
+            while !call.finished() && std.sys.Clock.now() < deadline {
+                t_sleep_ms(5)
+            }
+            assert call.finished()
+            let fd2 = std.os.from_raw(raw)
+            let open_after_finish: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(fd2)
+            let _ = std.os.into_raw(fd2)
+            assert open_after_finish is .Ok(_)
+            call.reap()
+            let fd3 = std.os.from_raw(raw)
+            let open_after_reap: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(fd3)
+            let _ = std.os.into_raw(fd3)
+            assert open_after_reap is .Err(_)
+        }
+    }
+}
+
+test "failed calls stop and reap cleanly" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let bad_key = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port: 9, source: 1, key: "xyz" }
+            let call = Call.start(bad_key, "127.0.0.1", Config { backend: .Null })
+            call.stop()
+            assert call.finished()
+            call.reap()
+        }
+    }
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Threads.Denied,
+            TestDns,
+            sound.Dl,
+            sound.AlsaDyn,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.Clock.Live,
+            std.sys.SystemFs,
+        } {
+            let grant = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port: 9, source: 1, key: t_hex(t_key(41)) }
+            let call = Call.start(grant, "127.0.0.1", Config { capture: "", playback: "", backend: .File })
+            call.stop()
+            assert call.finished()
+            call.reap()
+        }
+    }
+}
+
+test "call stop returns within fifty milliseconds while resolving" {
+    provide { std.Unsafe } {
+        provide {
+            SlowResolve,
+            sound.Dl,
+            sound.AlsaDyn,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.Clock.Live,
+            std.sys.Threads.Live,
+            std.sys.SystemFs,
+        } {
+            let grant = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "slow.example", port: 9, source: 8, key: t_hex(t_key(42)) }
+            let call = Call.start(grant, "slow.example", Config { capture: "", playback: "", backend: .File })
+            t_sleep_ms(30)
+            let started = std.sys.Clock.now()
+            call.stop()
+            let elapsed = std.sys.Clock.now() - started
+            assert elapsed < 50_000_000
+            assert !call.finished()
+            call.reap()
+        }
+    }
+}
+
+test "call stop returns within fifty milliseconds while the device is blocked" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            let port_result: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(socket)
+            let .Ok(port) = port_result else {
+                std.sys.Net.close_quiet(move socket)
+                fail std.sys.io(std.sys.IoKind.Invalid, "local port")
+            }
+            let raw = std.os.into_raw(move socket)
+            let destination = std.sys.SocketAddr.localhost(port)
+            let control = Control {
+                own_source: 11,
+                ready: 1,
+                socket_ready: true,
+                socket_raw: raw,
+                destination: .Some(destination),
+                mic_done: false,
+                playback_done: true,
+                stats: Stats { running: true },
+            }
+            let control_ref = std.sync.Shared.new_mutex<Control>(control)
+            let job = MicJob {
+                control: std.sync.Shared.share(control_ref),
+                source: 11,
+                key: t_key(43),
+                capture: "",
+                backend: .Null,
+                api: .None,
+            }
+            let spawn_result = std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, t_run_blocking_mic)
+            let thread = match spawn_result {
+                .Ok(handle) => handle,
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move err
+                    release_mic_job(move arg)
+                    std.sync.Shared.release_mutex<Control>(move control_ref)
+                    fail error
+                },
+            }
+            t_sleep_ms(60)
+            let call = Call { control: control_ref, mic: .Some(thread), playback: .None }
+            let started = std.sys.Clock.now()
+            call.stop()
+            let elapsed = std.sys.Clock.now() - started
+            assert elapsed < 50_000_000
+            let deadline = std.sys.Clock.now() + 1_000_000_000
+            while !call.finished() && std.sys.Clock.now() < deadline {
+                t_sleep_ms(5)
+            }
+            assert call.finished()
+            call.reap()
+        }
+    }
+}
+
+test "live call returns to Connecting after twelve silent seconds and resolves a new address" {
+    provide { std.Unsafe } {
+        provide {
+            TwoAddressDns,
+            sound.Dl,
+            sound.AlsaDyn,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.Clock.Live,
+            std.sys.Threads.Live,
+            std.sys.SystemFs,
+        } {
+            let key = t_key(44)
+            let socket1 = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move socket1)
+            std.sys.Net.set_nonblocking(socket1, true)?
+            let port: u16 = std.sys.Net.local_port(socket1)?
+            let raw1 = socket1.borrow().raw_fd()
+            let second_ip = std.sys.Ipv4Addr.parse("127.0.0.2")?
+            let socket2 = std.sys.bind_udp(std.sys.SocketAddr.v4(second_ip, port))?
+            defer std.sys.Net.close_quiet(move socket2)
+            std.sys.Net.set_nonblocking(socket2, true)?
+            let raw2 = socket2.borrow().raw_fd()
+            let peers1: Vec<RelayPeerConfig> = []
+            peers1.push(RelayPeerConfig { source: 44, auth_key: key, seal_key: key })
+            let stop1 = std.sync.Shared.new_atomic<u64>(0)
+            let relay1_result = try t_spawn_relay(raw1, move peers1, 0, 0, stop1)
+            let relay1 = match relay1_result {
+                .Ok(thread) => thread,
+                .Err(err) => {
+                    std.sync.Shared.release_atomic<u64>(move stop1)
+                    fail err
+                },
+            }
+            let peers2: Vec<RelayPeerConfig> = []
+            peers2.push(RelayPeerConfig { source: 44, auth_key: key, seal_key: key })
+            let stop2 = std.sync.Shared.new_atomic<u64>(0)
+            let relay2_result = try t_spawn_relay(raw2, move peers2, 0, 0, stop2)
+            let relay2 = match relay2_result {
+                .Ok(thread) => thread,
+                .Err(err) => {
+                    std.sync.Shared.release_atomic<u64>(move stop2)
+                    t_relay_stop_and_join(move relay1, move stop1)
+                    fail err
+                },
+            }
+            let grant = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "pair.example", port, source: 44, key: t_hex(key) }
+            let call = Call.start(grant, "pair.example", Config { capture: "", playback: "", backend: .File })
+            assert t_wait_live(call)
+            t_relay_stop_and_join(move relay1, move stop1)
+            let connecting = t_wait_connecting(call)
+            let live_again = t_wait_live(call)
+            t_stop(call)
+            t_relay_stop_and_join(move relay2, move stop2)
+            assert connecting
+            assert live_again
+        }
+    }
+}
+
+test "port tracks missing, retries and clears when the device returns" {
+    provide { std.Unsafe } {
+        provide {
+            SlowFailMic,
+            TestDns,
+            sound.Dl,
+            sound.AlsaDyn,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.Clock.Live,
+            std.sys.Threads.Live,
+            std.sys.SystemFs,
+        } {
+            let port = new_port(.Null, "", true, .None)
+            let samples: [i16; 960] = [0; 960]
+            let now = std.sys.Clock.now()
+            port_retry(mut port, now)
+            assert port.opened && !port.missing
+            for _ in 0..5 {
+                assert port_read(mut port, mut samples, now)
+            }
+            assert !port_read(mut port, mut samples, now)
+            assert !port.opened && port.missing
+            let retry_at = port.retry_at
+            port_retry(mut port, retry_at - 1)
+            assert !port.opened
+            port_retry(mut port, retry_at)
+            assert !port.opened && port.missing
+            port_retry(mut port, port.retry_at)
+            assert port.opened && !port.missing
+            assert port_read(mut port, mut samples, port.retry_at + 1)
+            port_close(mut port)
+            assert !port.opened
+        }
+    }
+}
+
+test "wipe_key clears every byte of a call key" {
+    let key = t_key(50)
+    wipe_key(mut key)
+    for value in key {
+        assert value == 0
+    }
+}

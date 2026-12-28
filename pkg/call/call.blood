@@ -1,1 +1,584 @@
 namespace call
+
+pub const SAMPLE_RATE: u32 = 48000
+pub const KEEPALIVE_MS: u64 = 5_000
+pub const MAX_SOURCES: u64 = 25
+pub const SPEAK_HOLD_MS: u64 = 500
+pub const SLOT_TIMEOUT_MS: u64 = 10_000
+pub const ANSWER_TIMEOUT_MS: u64 = 10_000
+pub const ALSA_LIBRARY: str = "libasound.so.2"
+pub const ALSA_DEFAULT_DEVICE: str = "default"
+
+priv const KEEPALIVE_NS: u64 = 5_000_000_000
+priv const ANSWER_TIMEOUT_NS: u64 = 10_000_000_000
+priv const RETRY_NS: u64 = 1_000_000_000
+priv const SPEAK_LEVEL_DB: f32 = -55.0
+
+priv const LOOPBACK_KEY: [u8; 32] = [
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+    0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x10,
+    0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98,
+    0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f, 0x1e,
+]
+
+@derive(Copy, Eq, Show)
+pub enum Backend {
+    Null,
+    File,
+    Alsa,
+}
+
+pub struct Config {
+    pub capture: str = ""
+    pub playback: str = ""
+    pub backend: Backend = .Null
+}
+
+@derive(Copy, Eq, Show)
+pub struct Voice {
+    pub muted: bool = false,
+    pub deafened: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum State {
+    Connecting,
+    Live,
+    Failed { reason: str },
+}
+
+@derive(Eq, Show)
+pub struct Stats {
+    pub running: bool = false,
+    pub mic_missing: bool = false,
+    pub playback_missing: bool = false,
+    pub mic_frames: u64 = 0,
+    pub output_frames: u64 = 0,
+    pub sent_frames: u64 = 0,
+    pub sent_keepalives: u64 = 0,
+    pub sent_bytes: u64 = 0,
+    pub received_packets: u64 = 0,
+    pub received_bytes: u64 = 0,
+    pub received_audio: u64 = 0,
+    pub received_keepalives: u64 = 0,
+    pub bad_packets: u64 = 0,
+    pub jitter_drops: u64 = 0,
+    pub played_frames: u64 = 0,
+    pub concealed_frames: u64 = 0,
+    pub send_errors: u64 = 0,
+    pub receive_errors: u64 = 0,
+    pub playback_errors: u64 = 0,
+}
+
+@derive(Copy)
+priv struct SpeakerMark {
+    source: u32 = 0,
+    until_ms: u64 = 0,
+}
+
+priv struct Control {
+    own_source: u32 = 0,
+    voice: Voice = Voice {},
+    stopped: bool = false,
+    ready: u64 = 0,
+    start_ns: u64 = 0,
+    state: State = State.Connecting,
+    destination: Option<std.sys.SocketAddr> = .None,
+    socket_raw: i32 = -1,
+    socket_ready: bool = false,
+    destination_epoch: u64 = 0,
+    mic_done: bool = true,
+    playback_done: bool = true,
+    stats: Stats = Stats {},
+    speaking: [SpeakerMark; 25] = [SpeakerMark {}; 25],
+}
+
+@derive(Copy)
+priv struct Flags {
+    stopped: bool,
+    muted: bool,
+    deafened: bool,
+}
+
+pub struct Call {
+    priv control: std.sync.Shared<std.sync.Mutex<Control>>,
+    priv mic: Option<std.sys.Thread<bool>>,
+    priv playback: Option<std.sys.Thread<bool>>,
+}
+
+@derive(Copy)
+pub struct Loopback {}
+
+priv fn control_new(source: u32) -> Control {
+    Control { own_source: source, state: State.Connecting, stats: Stats {} }
+}
+
+pub fn Call.start(
+    grant: wire.MediaGrant,
+    host: str,
+    config: Config,
+) -> Call needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+} {
+    let key_result = parse_key(grant.key)
+    let .Some(key) = key_result else {
+        return failed_call("bad key", grant.source)
+    }
+    let host_name = if host.len() > 0 { host } else { grant.host }
+    let api = load_alsa(config.backend)
+    let call = start_engine(grant.source, key, host_name, grant.port, false, .ClientToServer, config, api)
+    wipe_key(mut key)
+    call
+}
+
+pub fn Loopback.start(
+    config: Config,
+) -> Call needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+} {
+    let api = load_alsa(config.backend)
+    start_engine(1, LOOPBACK_KEY, "", 0, true, .ServerToClient, config, api)
+}
+
+priv fn load_alsa(backend: Backend) -> Option<sound.AlsaApi> needs { sound.Dl } {
+    if !(backend is .Alsa) {
+        return .None
+    }
+    let result: Result<sound.AlsaApi, sound.Error> = try sound.AlsaApi.load(ALSA_LIBRARY)
+    match result {
+        .Ok(api) => .Some(api),
+        .Err(_) => .None,
+    }
+}
+
+pub fn Call.state(call: Call) -> State {
+    std.sync.Shared.with_mutex(call.control, |c| c.state.clone())
+}
+
+pub fn Call.set(call: Call, voice: Voice) {
+    std.sync.Shared.with_mutex(call.control, |mut c| {
+        c.voice = voice
+        if voice.muted {
+            clear_speaking(mut c, c.own_source)
+        }
+    })
+}
+
+pub fn Call.speaking(call: Call) -> Vec<u32> {
+    std.sync.Shared.with_mutex(call.control, |c| {
+        let out: Vec<u32> = []
+        for i in 0..MAX_SOURCES {
+            if c.speaking[i].until_ms != 0 {
+                out.push(c.speaking[i].source)
+            }
+        }
+        out.sort()
+        out
+    })
+}
+
+pub fn Call.stats(call: Call) -> Stats {
+    std.sync.Shared.with_mutex(call.control, |c| c.stats)
+}
+
+pub fn Call.stop(call: Call) {
+    std.sync.Shared.with_mutex(call.control, |mut c| {
+        c.stopped = true
+        c.stats.running = false
+    })
+}
+
+pub fn Call.finished(call: Call) -> bool {
+    std.sync.Shared.with_mutex(call.control, |c| c.mic_done && c.playback_done)
+}
+
+pub fn Call.reap(move call: Call) needs { std.sys.Net } {
+    let Call { control, mic, playback } = move call
+    std.sync.Shared.with_mutex(control, |mut c| {
+        c.stopped = true
+        c.stats.running = false
+    })
+    match move mic {
+        .Some(thread) => { let _ = std.sys.Thread.join(move thread) },
+        .None => (),
+    }
+    match move playback {
+        .Some(thread) => { let _ = std.sys.Thread.join(move thread) },
+        .None => (),
+    }
+    let raw = std.sync.Shared.with_mutex(control, |mut c| {
+        let value = c.socket_raw
+        c.socket_raw = -1
+        c.socket_ready = false
+        value
+    })
+    if raw >= 0 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Shared.release_mutex<Control>(move control)
+}
+
+priv fn failed_call(reason: str, source: u32) -> Call {
+    let control = Control {
+        own_source: source,
+        stopped: true,
+        state: State.Failed { reason: reason.clone() },
+        stats: Stats {},
+    }
+    let shared = std.sync.Shared.new_mutex<Control>(control)
+    Call { control: shared, mic: .None, playback: .None }
+}
+
+priv fn parse_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_key(text: str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return .None
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        let hi = parse_nibble(text.byte(i * 2))
+        let lo = parse_nibble(text.byte(i * 2 + 1))
+        let .Some(high) = hi else { return .None }
+        let .Some(low) = lo else { return .None }
+        out[i] = high * 16 + low
+    }
+    .Some(out)
+}
+
+priv fn send_datagram(raw_fd: i32, addr: std.sys.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    defer { let _ = std.os.into_raw(fd) }
+    let sent: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.send_to(fd, addr, bytes)?)
+    } catch {
+        e => .Err(e)
+    }
+    sent is .Ok(_)
+}
+
+priv fn recv_datagram(raw_fd: i32, mut into: std.bytes.Bytes, max: u64) -> Result<std.sys.DatagramInfo, std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    defer { let _ = std.os.into_raw(fd) }
+    try std.sys.Net.recv_from(fd, mut into, max)
+}
+
+priv fn wipe_key(mut key: [u8; 32]) {
+    std.mem.volatile_zero(mut key)
+}
+
+priv fn clear_speaking(mut c: Control, source: u32) {
+    for i in 0..MAX_SOURCES {
+        if c.speaking[i].source == source && c.speaking[i].until_ms != 0 {
+            c.speaking[i].until_ms = 0
+        }
+    }
+}
+
+priv fn expire_speaking(mut c: Control, now_ms: u64) {
+    for i in 0..MAX_SOURCES {
+        if c.speaking[i].until_ms != 0 && now_ms > c.speaking[i].until_ms {
+            c.speaking[i].until_ms = 0
+        }
+    }
+}
+
+priv fn mark_speaking(mut c: Control, source: u32, now_ms: u64, hold_ms: u64) {
+    let free: u64 = MAX_SOURCES
+    for i in 0..MAX_SOURCES {
+        if c.speaking[i].until_ms != 0 && c.speaking[i].source == source {
+            c.speaking[i].until_ms = now_ms + hold_ms
+            return
+        }
+        if c.speaking[i].until_ms == 0 && free == MAX_SOURCES {
+            free = i
+        }
+    }
+    if free < MAX_SOURCES {
+        c.speaking[free] = SpeakerMark { source, until_ms: now_ms + hold_ms }
+    }
+}
+
+priv fn read_flags(control: std.sync.Shared<std.sync.Mutex<Control>>) -> Flags {
+    std.sync.Shared.with_mutex(control, |c| {
+        Flags { stopped: c.stopped, muted: c.voice.muted, deafened: c.voice.deafened }
+    })
+}
+
+priv fn mark_failed(control: std.sync.Shared<std.sync.Mutex<Control>>, reason: str) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        if !(c.state is .Failed { .. }) {
+            c.state = State.Failed { reason: reason.clone() }
+        }
+        c.stopped = true
+        c.stats.running = false
+    })
+}
+
+priv fn mark_live(control: std.sync.Shared<std.sync.Mutex<Control>>) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        if !(c.state is .Live) {
+            c.state = State.Live
+        }
+    })
+}
+
+priv fn mark_connecting(control: std.sync.Shared<std.sync.Mutex<Control>>) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        if c.state is .Live {
+            c.state = State.Connecting
+        }
+    })
+}
+
+priv fn report_unanswered(control: std.sync.Shared<std.sync.Mutex<Control>>) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        if c.state is .Connecting {
+            c.state = State.Failed { reason: "no answer from the relay" }
+        }
+    })
+}
+
+priv fn is_live(control: std.sync.Shared<std.sync.Mutex<Control>>) -> bool {
+    std.sync.Shared.with_mutex(control, |c| c.state is .Live)
+}
+
+priv fn set_socket(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    socket_raw: i32,
+    destination: std.sys.SocketAddr,
+) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        c.socket_raw = socket_raw
+        c.destination = .Some(destination)
+        c.socket_ready = true
+        c.destination_epoch += 1
+    })
+}
+
+priv fn set_destination(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    destination: std.sys.SocketAddr,
+) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        if !(c.destination == .Some(destination)) {
+            c.destination = .Some(destination)
+            c.destination_epoch += 1
+        }
+    })
+}
+
+priv fn control_link(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+) -> (i32, Option<std.sys.SocketAddr>, u64) {
+    std.sync.Shared.with_mutex(control, |c| (c.socket_raw, c.destination, c.destination_epoch))
+}
+
+priv fn wait_socket(control: std.sync.Shared<std.sync.Mutex<Control>>) -> bool needs { std.sys.Clock } {
+    loop {
+        let state = std.sync.Shared.with_mutex(control, |c| (c.socket_ready, c.stopped))
+        let (ready, stopped) = state
+        if ready {
+            return true
+        }
+        if stopped {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn finish_thread(control: std.sync.Shared<std.sync.Mutex<Control>>, microphone: bool) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        if microphone {
+            c.mic_done = true
+        } else {
+            c.playback_done = true
+        }
+    })
+}
+
+priv fn wait_start(control: std.sync.Shared<std.sync.Mutex<Control>>) -> u64 needs { std.sys.Clock } {
+    let count = std.sync.Shared.with_mutex(control, |mut c| {
+        c.ready += 1
+        if c.ready == 2 {
+            c.start_ns = std.sys.Clock.now() + 10_000_000
+        }
+        c.ready
+    })
+    if count == 2 {
+        return std.sync.Shared.with_mutex(control, |c| c.start_ns)
+    }
+    loop {
+        let state = std.sync.Shared.with_mutex(control, |c| (c.start_ns, c.stopped))
+        let (target, stopped) = state
+        if target != 0 {
+            return target
+        }
+        if stopped {
+            return 0
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn wait_until(target_ns: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if target_ns > now {
+        std.sys.Clock.sleep(std.time.nanos(target_ns - now))
+    }
+}
+
+priv fn publish_mic(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    now_ms: u64,
+    delta: MicDelta,
+    source: u32,
+    speaking: bool,
+) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        c.stats.mic_frames += delta.frames
+        c.stats.sent_frames += delta.sent_frames
+        c.stats.sent_keepalives += delta.sent_keepalives
+        c.stats.sent_bytes += delta.sent_bytes
+        c.stats.send_errors += delta.errors
+        c.stats.mic_missing = delta.missing
+        expire_speaking(mut c, now_ms)
+        if speaking {
+            mark_speaking(mut c, source, now_ms, SPEAK_HOLD_MS)
+        } else {
+            clear_speaking(mut c, source)
+        }
+    })
+}
+
+priv fn publish_playback(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    now_ms: u64,
+    delta: PlayDelta,
+    sources: [u32; 25],
+) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        c.stats.received_packets += delta.received_packets
+        c.stats.received_bytes += delta.received_bytes
+        c.stats.received_audio += delta.received_audio
+        c.stats.received_keepalives += delta.received_keepalives
+        c.stats.bad_packets += delta.bad_packets
+        c.stats.jitter_drops += delta.jitter_drops
+        c.stats.receive_errors += delta.receive_errors
+        c.stats.playback_errors += delta.playback_errors
+        c.stats.played_frames += delta.played_frames
+        c.stats.concealed_frames += delta.concealed_frames
+        c.stats.output_frames += delta.output_frames
+        c.stats.playback_missing = delta.missing
+        expire_speaking(mut c, now_ms)
+        for i in 0..MAX_SOURCES {
+            if ((delta.audible >> i) & 1) != 0 {
+                mark_speaking(mut c, sources[i], now_ms, SPEAK_HOLD_MS)
+            }
+        }
+    })
+}
+
+priv fn start_engine(
+    source: u32,
+    key: [u8; 32],
+    host: str,
+    port: u16,
+    loopback: bool,
+    incoming: voice.Direction,
+    config: Config,
+    api: Option<sound.AlsaApi>,
+) -> Call needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Threads,
+    sound.AlsaDyn,
+} {
+    let control = control_new(source)
+    control.stats.running = true
+    let control_ref = std.sync.Shared.new_mutex<Control>(control)
+    let mic_job = MicJob {
+        control: std.sync.Shared.share(control_ref),
+        source,
+        key,
+        capture: config.capture.clone(),
+        backend: config.backend,
+        api,
+    }
+    let playback_job = PlaybackJob {
+        control: std.sync.Shared.share(control_ref),
+        key,
+        incoming,
+        host: host.clone(),
+        port,
+        loopback,
+        playback: config.playback.clone(),
+        backend: config.backend,
+        api,
+    }
+    std.sync.Shared.with_mutex(control_ref, |mut c| {
+        c.mic_done = false
+        c.playback_done = false
+    })
+    let mic_result = std.sys.Thread.spawn(
+        move mic_job,
+        std.sys.Thread.Options { name: .Some("hearth-mic") },
+        mic_entry,
+    )
+    let mic_thread: Option<std.sys.Thread<bool>> = match mic_result {
+        .Ok(thread) => .Some(thread),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            release_mic_job(move arg)
+            release_playback_job(move playback_job)
+            mark_failed(control_ref, "no thread")
+            std.sync.Shared.with_mutex(control_ref, |mut c| {
+                c.mic_done = true
+                c.playback_done = true
+            })
+            return Call { control: control_ref, mic: .None, playback: .None }
+        },
+    }
+    let playback_result = std.sys.Thread.spawn(
+        move playback_job,
+        std.sys.Thread.Options { name: .Some("hearth-play") },
+        playback_entry,
+    )
+    let playback_thread: Option<std.sys.Thread<bool>> = match playback_result {
+        .Ok(thread) => .Some(thread),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            release_playback_job(move arg)
+            mark_failed(control_ref, "no thread")
+            std.sync.Shared.with_mutex(control_ref, |mut c| {
+                c.playback_done = true
+            })
+            return Call { control: control_ref, mic: mic_thread, playback: .None }
+        },
+    }
+    Call { control: control_ref, mic: mic_thread, playback: playback_thread }
+}

@@ -1,0 +1,226 @@
+namespace hearthd
+
+const INVITE_BYTES: u64 = 16
+const INVITE_TTL_MS: u64 = 86_400_000
+const DATABASE_NAME: str = "hearth.db"
+
+@derive(Copy, Eq, Show)
+pub enum SetupError {
+    Directory
+    Database
+    Storage
+    Random
+    Key,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackupError {
+    Exists
+    Missing
+    Failed,
+}
+
+pub fn resolve_data_dir(cfg: config.Config) -> str needs { std.sys.Env } {
+    if cfg.data_dir != config.DEFAULT_DATA_DIR {
+        return cfg.data_dir.clone()
+    }
+    if std.os.current_euid() == .Some(0) {
+        return "/var/lib/hearth"
+    }
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(base) {
+        return std.path.join(base, "hearth")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".local/share/hearth")
+    }
+    config.DEFAULT_DATA_DIR.clone()
+}
+
+pub fn database_path(data_dir: str) -> str {
+    std.path.join(data_dir, DATABASE_NAME)
+}
+
+pub fn ensure_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+pub fn wall_now_ms() -> u64 needs { std.sys.Clock } {
+    let wall = std.time.wall_ns()
+    if wall <= 0 {
+        0
+    } else {
+        (wall / 1_000_000).to_u64()
+    }
+}
+
+priv fn highest_id(now_ms: u64) -> wire.Id {
+    let since_epoch: u64 = if now_ms > base.EPOCH_MS { now_ms - base.EPOCH_MS } else { 0 }
+    let capped: u64 = if since_epoch > base.MAX_MS { base.MAX_MS } else { since_epoch }
+    let seed = base.Mint { node: 0, last_ms: capped, counter: 4095 }
+    base.Mint.next(mut seed, now_ms)
+}
+
+pub fn prepare_database(path: str) needs { std.sys.Fs, std.sys.Clock } fails { SetupError } {
+    let outcome: Result<(), SetupError> = try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            try {
+                store_sql.open_pragmas()?
+                let _ = store_sql.migrate()?
+            } catch {
+                _ => fail SetupError.Database
+            }
+        }
+        .Ok(())
+    } catch {
+        _ => .Err(SetupError.Database)
+    }
+    match outcome {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
+
+pub fn open_engine(path: str, settings: chat.Settings, now_ms: u64) -> (chat.Engine, Option<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SetupError } {
+    let outcome: Result<(chat.Engine, Option<str>), SetupError> = try {
+        let pair = provide { sql.sqlite.Open(path, .{}) } {
+            try {
+                store_sql.open_pragmas()?
+                let _ = store_sql.migrate()?
+            } catch {
+                _ => fail SetupError.Database
+            }
+            let highest = highest_id(now_ms)
+            let loaded: Result<(chat.Engine, Option<str>), SetupError> = try {
+                let pair = sql.tx_write() { mut tx: sql.Tx =>
+                    provide { sql.InTx(tx.id()), store.Accounts.Sql, store.Spaces.Sql, store.Messages.Sql, store.Log.Sql } {
+                        let engine = chat.Engine.load(settings.clone(), highest, now_ms) catch {
+                            _ => fail SetupError.Storage
+                        }
+                        let invite = engine.first_invite() catch {
+                            _ => fail SetupError.Storage
+                        }
+                        (engine, invite)
+                    }
+                } catch {
+                    _ => fail SetupError.Storage
+                }
+                .Ok(pair)
+            } catch {
+                _ => .Err(SetupError.Storage)
+            }
+            match loaded {
+                .Ok(pair) => pair,
+                .Err(err) => fail err,
+            }
+        }
+        .Ok(pair)
+    } catch {
+        _ => .Err(SetupError.Database)
+    }
+    match outcome {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn create_invite(path: str, now_ms: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SetupError } {
+    let outcome: Result<str, SetupError> = try {
+        let code = provide { sql.sqlite.Open(path, .{}) } {
+            try {
+                store_sql.open_pragmas()?
+                let _ = store_sql.migrate()?
+            } catch {
+                _ => fail SetupError.Database
+            }
+            let raw = vault.random(INVITE_BYTES) catch { _ => fail SetupError.Random }
+            let code = vault.base64url_encode(raw.view_of())
+            let expires: u64 = now_ms.saturating_add(INVITE_TTL_MS)
+            let invite = store.Invite {
+                code_hash: vault.token_hash(code)
+                community: wire.NONE
+                made_by: wire.NONE
+                uses_left: 1
+                expires_at_ms: expires
+                admin: true
+            }
+            let stored: Result<(), SetupError> = try {
+                let _ = sql.tx_write() { mut tx: sql.Tx =>
+                    provide { sql.InTx(tx.id()), store.Accounts.Sql } {
+                        store.Accounts.add_invite(invite) catch {
+                            _ => fail SetupError.Storage
+                        }
+                    }
+                } catch {
+                    _ => fail SetupError.Storage
+                }
+                .Ok(())
+            } catch {
+                _ => .Err(SetupError.Storage)
+            }
+            match stored {
+                .Ok(()) => code,
+                .Err(err) => fail err,
+            }
+        }
+        .Ok(code)
+    } catch {
+        _ => .Err(SetupError.Database)
+    }
+    match outcome {
+        .Ok(code) => code,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn backup_database(path: str, destination: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+    let source_exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !source_exists {
+        fail BackupError.Missing
+    }
+    let dest_exists: bool = try {
+        std.sys.Fs.exists(destination)?
+    } catch {
+        std.sys.IoError { .. } => fail BackupError.Failed
+    }
+    if dest_exists {
+        fail BackupError.Exists
+    }
+    let outcome: Result<(), BackupError> = try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate) catch {
+                _ => fail BackupError.Failed
+            }
+            let copied: Result<(), BackupError> = try {
+                let _ = sql.tx_write() { mut tx: sql.Tx =>
+                    let _ = tx.id()
+                    std.sys.Fs.copy_file(path, destination) catch {
+                        _ => fail BackupError.Failed
+                    }
+                } catch {
+                    _ => fail BackupError.Failed
+                }
+                .Ok(())
+            } catch {
+                _ => .Err(BackupError.Failed)
+            }
+            match copied {
+                .Ok(()) => (),
+                .Err(err) => fail err,
+            }
+        }
+        .Ok(())
+    } catch {
+        _ => .Err(BackupError.Failed)
+    }
+    match outcome {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
