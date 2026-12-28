@@ -406,8 +406,7 @@ static bool notify_get_owner(void *conn, char *out, size_t cap) {
     }
     HNotifIter iter;
     api.iter_init_append(message, &iter);
-    bool ok = append_string(&iter, NOTIFY_SERVICE);
-    if (!ok) {
+    if (!append_string(&iter, NOTIFY_SERVICE)) {
         api.message_unref(message);
         return false;
     }
@@ -415,6 +414,7 @@ static bool notify_get_owner(void *conn, char *out, size_t cap) {
     setup_error(&err);
     void *reply = api.send_with_reply_and_block(conn, message, 500, &err);
     api.message_unref(message);
+    bool ok = false;
     if (reply && api.error_is_set(&err) == 0 && api.message_get_type(reply) == 2) {
         HNotifIter reply_iter;
         if (api.iter_init(reply, &reply_iter) != 0 && api.iter_get_arg_type(&reply_iter) == 's') {
@@ -649,22 +649,18 @@ static bool send_notification(void *conn, NotifyJob *job) {
     api.message_unref(message);
     bool sent = false;
     if (reply && api.error_is_set(&err) == 0 && api.message_get_type(reply) == 2) {
+        const char *reply_sender = api.message_get_sender(reply);
+        bool reply_unique = reply_sender && reply_sender[0] == ':' && strlen(reply_sender) < NOTIFY_OWNER_MAX;
         HNotifIter reply_iter;
-        if (api.iter_init(reply, &reply_iter) != 0 && api.iter_get_arg_type(&reply_iter) == 'u') {
+        if (reply_unique && api.iter_init(reply, &reply_iter) != 0
+            && api.iter_get_arg_type(&reply_iter) == 'u') {
             uint32_t id = 0;
             api.iter_get_basic(&reply_iter, &id);
             char owner[NOTIFY_OWNER_MAX];
             bool got_owner = notify_get_owner(conn, owner, sizeof(owner));
-            if (!got_owner) {
-                const char *reply_sender = api.message_get_sender(reply);
-                if (reply_sender && reply_sender[0] == ':' && strlen(reply_sender) < sizeof(owner)) {
-                    memcpy(owner, reply_sender, strlen(reply_sender) + 1u);
-                    got_owner = true;
-                }
-            }
             if (got_owner) {
                 copy_owner(owner);
-                if (service_owner[0] != '\0') {
+                if (strcmp(owner, reply_sender) == 0 && service_owner[0] != '\0') {
                     bind_add(id, job->token);
                     sent = true;
                 }
@@ -704,7 +700,7 @@ static void *notify_worker(void *unused) {
     int conn_fd = -1;
     while (!atomic_load(&notify_stopping)) {
         NotifyJob *batch = take_jobs();
-        if (batch && !conn) {
+        if (batch && !conn && !atomic_load(&notify_stopping)) {
             conn = notify_connect();
             conn_fd = -1;
             if (conn && api.get_unix_fd(conn, &conn_fd) == 0) {
@@ -717,7 +713,7 @@ static void *notify_worker(void *unused) {
         while (batch) {
             NotifyJob *next = batch->next;
             batch->next = NULL;
-            if (!conn || !send_notification(conn, batch)) {
+            if (atomic_load(&notify_stopping) || !conn || !send_notification(conn, batch)) {
                 emit_event(batch->token, true);
             }
             free_job(batch);

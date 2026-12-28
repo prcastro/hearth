@@ -1,7 +1,10 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -402,6 +405,111 @@ static int fake_click(void) {
     return 0;
 }
 
+static int fake_replace(void) {
+    TApi api;
+    if (!load_api(&api)) {
+        return 2;
+    }
+    TDBusError err;
+    setup_err(&api, &err);
+    void *first = api.bus_get(0, &err);
+    if (!first || api.error_is_set(&err) != 0) {
+        clear_err(&api, &err);
+        return 2;
+    }
+    api.exit_on_disconnect(first, 0);
+    setup_err(&api, &err);
+    if (api.request_name(first, TEST_SERVICE, 1u, &err) != 1) {
+        clear_err(&api, &err);
+        return 2;
+    }
+    int loops = 0;
+    while (loops < 100) {
+        loops++;
+        if (api.read_write(first, 50) == 0) {
+            break;
+        }
+        for (;;) {
+            void *message = api.pop_message(first);
+            if (!message) {
+                break;
+            }
+            if (api.message_type(message) == 1 && api.message_member(message)
+                && strcmp(api.message_member(message), "Notify") == 0) {
+                setup_err(&api, &err);
+                void *second = api.bus_get(0, &err);
+                if (!second || api.error_is_set(&err) != 0) {
+                    clear_err(&api, &err);
+                    api.message_unref(message);
+                    return 1;
+                }
+                api.exit_on_disconnect(second, 0);
+                setup_err(&api, &err);
+                int replaced = api.request_name(second, TEST_SERVICE, 2u, &err);
+                if (replaced != 1) {
+                    clear_err(&api, &err);
+                    api.message_unref(message);
+                    return 1;
+                }
+                bool replied = send_reply(&api, first, message, 7u);
+                api.message_unref(message);
+                api.flush(first);
+                if (!replied || !send_action(&api, second, TEST_PATH, 7u, "default")) {
+                    return 1;
+                }
+                sleep_ms(300);
+                api.flush(second);
+                api.close_connection(second);
+                api.unref_connection(second);
+                api.close_connection(first);
+                api.unref_connection(first);
+                printf("FAKE_OK\n");
+                fflush(stdout);
+                return 0;
+            }
+            api.message_unref(message);
+        }
+    }
+    api.close_connection(first);
+    api.unref_connection(first);
+    return 1;
+}
+
+static int fake_stall(void) {
+    TApi api;
+    if (!load_api(&api)) {
+        return 2;
+    }
+    TDBusError err;
+    setup_err(&api, &err);
+    void *conn = api.bus_get(0, &err);
+    if (!conn || api.error_is_set(&err) != 0) {
+        clear_err(&api, &err);
+        return 2;
+    }
+    api.exit_on_disconnect(conn, 0);
+    setup_err(&api, &err);
+    if (api.request_name(conn, TEST_SERVICE, 0u, &err) != 1) {
+        clear_err(&api, &err);
+        return 2;
+    }
+    for (int i = 0; i < 200; i++) {
+        if (api.read_write(conn, 25) == 0) {
+            break;
+        }
+        for (;;) {
+            void *message = api.pop_message(conn);
+            if (!message) {
+                break;
+            }
+            api.message_unref(message);
+        }
+    }
+    api.close_connection(conn);
+    api.unref_connection(conn);
+    return 0;
+}
+
 static int fake_disconnect(void) {
     TApi api;
     if (!load_api(&api)) {
@@ -573,6 +681,126 @@ static int client_disconnect(void) {
     return 0;
 }
 
+static int client_replace(void) {
+    if (hearth_notify_start() < 0) {
+        return 1;
+    }
+    const char *summary = "general";
+    const char *body = "New message";
+    if (!hearth_notify_send(45, (const uint8_t *)summary, strlen(summary), (const uint8_t *)body, strlen(body))) {
+        return 1;
+    }
+    int dropped = wait_event(45, true, 4000);
+    int activated = 0;
+    for (int i = 0; i < 15; i++) {
+        uint64_t values[16] = { 0 };
+        uint64_t count = hearth_notify_take(values, 16);
+        for (uint64_t j = 0; j < count; j++) {
+            uint64_t token = values[j] & ~TEST_DROPPED_BIT;
+            if (token == 45 && (values[j] & TEST_DROPPED_BIT) == 0) {
+                activated = 1;
+            }
+        }
+        sleep_ms(20);
+    }
+    hearth_notify_stop();
+    if (dropped != 0 || activated) {
+        fprintf(stderr, "client: replacement bound stale notification id\n");
+        return 1;
+    }
+    printf("REPLACE_OK\n");
+    fflush(stdout);
+    return 0;
+}
+
+static long long monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000ll + (long long)ts.tv_nsec / 1000000ll;
+}
+
+static int pin_one_cpu(void) {
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        return 0;
+    }
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (CPU_ISSET(cpu, &allowed)) {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(cpu, &one);
+            return sched_setaffinity(0, sizeof(one), &one) == 0;
+        }
+    }
+    return 0;
+}
+
+static int client_stall_shutdown(void) {
+    pin_one_cpu();
+    if (hearth_notify_start() < 0) {
+        return 1;
+    }
+    const char *summary = "general";
+    const char *body = "New message";
+    for (uint64_t token = 1; token <= 64u; token++) {
+        if (!hearth_notify_send(token, (const uint8_t *)summary, strlen(summary), (const uint8_t *)body, strlen(body))) {
+            return 1;
+        }
+    }
+    sleep_ms(100);
+    long long started = monotonic_ms();
+    hearth_notify_stop();
+    long long elapsed = monotonic_ms() - started;
+    if (elapsed >= 3000) {
+        fprintf(stderr, "client: stalled shutdown took %lld ms\n", elapsed);
+        return 1;
+    }
+    printf("STALL_OK %lld\n", elapsed);
+    fflush(stdout);
+    return 0;
+}
+
+static int run_stall(const char *self) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        char *const args[3] = { (char *)self, "fake-stall", NULL };
+        execv(self, args);
+        _exit(127);
+    }
+    sleep_ms(250);
+    int rc = client_stall_shutdown();
+    kill(pid, SIGTERM);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return rc;
+}
+
+static int run_replace(const char *self) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        char *const args[3] = { (char *)self, "fake-replace", NULL };
+        execv(self, args);
+        _exit(127);
+    }
+    sleep_ms(250);
+    int rc = client_replace();
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        return 1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "child fake-replace failed\n");
+        return 1;
+    }
+    return rc;
+}
+
 static int run_child(const char *self, const char *mode, const char *expect) {
     pid_t pid = fork();
     if (pid < 0) {
@@ -607,6 +835,18 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "fake-disconnect") == 0) {
         return fake_disconnect();
     }
+    if (argc >= 2 && strcmp(argv[1], "fake-replace") == 0) {
+        return fake_replace();
+    }
+    if (argc >= 2 && strcmp(argv[1], "fake-stall") == 0) {
+        return fake_stall();
+    }
+    if (argc >= 2 && strcmp(argv[1], "client-replace") == 0) {
+        return client_replace();
+    }
+    if (argc >= 2 && strcmp(argv[1], "client-stall") == 0) {
+        return client_stall_shutdown();
+    }
     if (argc >= 2 && strcmp(argv[1], "all") == 0) {
         if (client_fail() != 0) {
             return 1;
@@ -615,6 +855,12 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (run_child(argv[0], "fake-disconnect", "DISCONNECT_OK") != 0) {
+            return 1;
+        }
+        if (run_replace(argv[0]) != 0) {
+            return 1;
+        }
+        if (run_stall(argv[0]) != 0) {
             return 1;
         }
         printf("ALL_OK\n");
