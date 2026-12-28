@@ -22,6 +22,8 @@ Load the `blood` skill with its `references/language.md` and `references/traps.m
 
 ## Desktop updates
 
+Desktop release builds prefill `wss://hearth-chat-6rdk9.fly.dev/gateway` on first sign-in. The address is editable. Development builds and update fixtures keep the localhost default.
+
 `tools/build.sh --release`, `tools/package-linux.sh` and `tools/windows/package.sh` use `tools/build-gui.sh` for the desktop app. On a stable `vMAJOR.MINOR.PATCH` tag it embeds the version in an isolated build directory. `HEARTH_VERSION` supplies the tag for source archives and CI. Development builds, unversioned builds, prerelease builds and direct `blood build hearth.main` builds have updates disabled.
 
 ```sh

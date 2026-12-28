@@ -35,21 +35,22 @@ case ${HEARTH_AUTO_UPDATE:-auto} in
     *) echo 'HEARTH_AUTO_UPDATE must be 0 or 1' >&2; exit 2 ;;
 esac
 
-if [[ -n $tag ]]; then
-    build=$(mktemp -d "${TMPDIR:-/tmp}/hearth-build.XXXXXXXX")
-    trap 'rm -rf "$build"' EXIT
-    mkdir "$build/apps"
-    cp -R workspace.blood package.lock assets pkg "$build/"
-    cp -R apps/hearth "$build/apps/"
-    cd "$build"
-    if $fixture; then
-        echo 'Building the loopback-only desktop update fixture'
-        cp "$root/tools/test-update.blood" apps/hearth/update_build.blood
-    else
+build=$(mktemp -d "${TMPDIR:-/tmp}/hearth-build.XXXXXXXX")
+trap 'rm -rf "$build"' EXIT
+mkdir "$build/apps"
+cp -R workspace.blood package.lock assets pkg "$build/"
+cp -R apps/hearth "$build/apps/"
+cd "$build"
+if $fixture; then
+    echo 'Building the loopback-only desktop update fixture'
+    cp "$root/tools/test-update.blood" apps/hearth/update_build.blood
+else
+    sed -i 's|^pub const DEFAULT_ADDRESS:.*|pub const DEFAULT_ADDRESS: str = "wss://hearth-chat-6rdk9.fly.dev/gateway"|' apps/hearth/door.blood
+    if [[ -n $tag ]]; then
         echo "Building the desktop app with updates from $tag"
         sed -i "s/^priv const UPDATE_TAG:.*/priv const UPDATE_TAG: str = \"$tag\"/" apps/hearth/update_build.blood
+    else
+        echo 'Building the desktop app without auto-update'
     fi
-else
-    echo 'Building the desktop app without auto-update'
 fi
 blood build hearth.main --release "$@" -o "$out"
