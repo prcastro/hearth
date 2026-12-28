@@ -202,12 +202,35 @@ grep -Fq '"handed_over":false' "$OUT/confirm-desktop.json"
 run_cli "$OUT/ann2" read "$DID" --limit 5 > "$OUT/phone-after-confirmation.jsonl"
 grep -Fq '"body":"edited from window secret"' "$OUT/phone-after-confirmation.jsonl"
 grep -Fq '"body":"from cli secret"' "$OUT/phone-after-confirmation.jsonl"
-run_cli "$OUT/ann2" send "$DID" "from phone secret" >/dev/null
+ORIGINAL_ID=$(python3 - "$OUT/phone-after-confirmation.jsonl" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    rows = {row["body"]: row for row in map(json.loads, f)}
+for body in ("edited from window secret", "from cli secret"):
+    assert rows[body]["device_confirmed"] is True
+    assert rows[body]["order_confirmed"] is True
+print(rows["edited from window secret"]["id"])
+PY
+)
+run_cli "$OUT/ann2" send "$DID" "from phone secret" > "$OUT/phone-send.json"
+run_cli "$OUT/ann2" edit "$DID" "$ORIGINAL_ID" "edited from phone secret" > "$OUT/phone-edit.json"
+run_cli "$OUT/ben" read "$DID" --limit 15 > "$OUT/contact-after-phone-edit.jsonl"
+python3 - "$OUT/contact-after-phone-edit.jsonl" "$ORIGINAL_ID" "$PHONE_ID" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    rows = list(map(json.loads, f))
+edited, = (row for row in rows if row["id"] == sys.argv[2])
+assert edited["body"] == "edited from phone secret"
+sent, = (row for row in rows if row["body"] == "from phone secret")
+for row in (edited, sent):
+    assert row["device"] == sys.argv[3]
+    assert row["device_confirmed"] is True and row["order_confirmed"] is True
+PY
 start_window
 open_dm
 sleep 1
 import -window root "$OUT/window-second-device.png"
-echo "PASS second device approved with code, read history and sent"
+echo "PASS both code checks, readable old messages, and the phone’s send and edit after the contact reopened"
 
 kill "$GUI"; sleep 0.6; GUI=""
 
@@ -243,13 +266,15 @@ if grep -Eq '"notice":"(waiting_device|changed_keys)"' "$OUT/ann-after.err"; the
   cat "$OUT/ann-after.err" >&2
   exit 1
 fi
-CONTACT_READ=$(run_cli "$OUT/ann" read "$DID" --limit 10)
-printf '%s' "$CONTACT_READ" | grep -Fq '"body":"after tablet vouch"'
-if printf '%s' "$CONTACT_READ" | grep -Fq "can't be confirmed"; then
-  echo "FAIL contact saw an order warning on an honest run" >&2
-  exit 1
-fi
-run_cli "$OUT/ben2" read "$DID" --limit 10 | grep -Fq '"body":"after tablet vouch"'
+run_cli "$OUT/ann" read "$DID" --limit 10 > "$OUT/ann-after-tablet.jsonl"
+run_cli "$OUT/ben2" read "$DID" --limit 10 > "$OUT/tablet-final.jsonl"
+python3 - "$OUT/ann-after-tablet.jsonl" "$OUT/tablet-final.jsonl" <<'PY'
+import json, sys
+for path in sys.argv[1:]:
+    with open(path) as f:
+        row, = (row for row in map(json.loads, f) if row["body"] == "after tablet vouch")
+    assert row["device_confirmed"] is True and row["order_confirmed"] is True
+PY
 echo "PASS a contact sees an honest vouch with no warning and the new device catches up"
 sleep 2
 kill "$SERVER"; wait "$SERVER" 2>/dev/null || true
@@ -262,7 +287,7 @@ start_window
 open_dm
 sleep 1
 import -window root "$OUT/window-tampered.png"
-run_cli "$OUT/ben" read "$DID" --limit 5 | python3 -c 'import sys,json; ms=[json.loads(l) for l in sys.stdin if l.strip()]; bad=[m for m in ms if m["seq"]=='"$SEQ1"'][0]; assert bad["body"]==""; print("PASS tampered sealed text unreadable (screenshot '"$OUT"'/window-tampered.png)")'
+run_cli "$OUT/ben" read "$DID" --limit 30 | python3 -c 'import sys,json; ms=[json.loads(l) for l in sys.stdin if l.strip()]; bad=[m for m in ms if m["seq"]=='"$SEQ1"'][0]; assert bad["body"]==""; print("PASS tampered sealed text unreadable (screenshot '"$OUT"'/window-tampered.png)")'
 
 EMOJI_DISPLAY=":$((DISPLAY_NUM + 2))"
 Xvfb "$EMOJI_DISPLAY" -screen 0 1100x720x24 >/dev/null 2>&1 &
