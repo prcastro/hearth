@@ -18,6 +18,8 @@ pub struct App {
     pub media: MediaStore
     pub allow_private_media: bool
     pub data_root: str
+    pub manifest_dirty: bool
+    pub closing: Vec<ClosingMessage>
     pub errands: Vec<Errand>
     priv link_pids: Vec<u32>
 }
@@ -80,6 +82,8 @@ pub enum Msg {
     EnterOfferCancel
     RemoveServerConfirm { server: ServerKey }
     RemoveServerCancel
+    JoinVoiceAccept
+    JoinVoiceCancel
 }
 
 /// What a pane wants from the rest of the app.
@@ -116,7 +120,9 @@ pub enum Act {
     ConfirmRemoveServer { server: ServerKey }
     SwitchServer { server: ServerKey }
     SwitchServerHome { server: ServerKey }
+    SwitchServerThreads { server: ServerKey }
     SwitchServerCommunity { server: ServerKey, community: wire.Id }
+    ConfirmRemoveCurrentServer
     OpenOn { server: ServerKey, channel: wire.Id }
     OpenThreadOn { server: ServerKey, channel: wire.Id, root: wire.Id }
     OpenDirectOn { server: ServerKey, user: wire.Id }
@@ -127,7 +133,7 @@ pub enum Act {
 pub fn App.new(theme: theme.Theme) -> App {
     let first = Server.new(ServerKey.from_raw(1), DEFAULT_ADDRESS.clone())
     App {
-        servers: [first], shown: 0, next_key: 2, theme: theme.clone(), voice: Voice.new(), now_ms: 0, window_focused: true, zone_offset: 0, window_w: 0.0, window_h: 0.0, widths: Widths.new(), heights: HeightTable.new(), media: MediaStore.new(), allow_private_media: false, data_root: "", errands: [], link_pids: []
+        servers: [first], shown: 0, next_key: 2, theme: theme.clone(), voice: Voice.new(), now_ms: 0, window_focused: true, zone_offset: 0, window_w: 0.0, window_h: 0.0, widths: Widths.new(), heights: HeightTable.new(), media: MediaStore.new(), allow_private_media: false, data_root: "", manifest_dirty: false, closing: [], errands: [], link_pids: []
     }
 }
 
@@ -234,10 +240,13 @@ pub fn App.key(app: App, side: Side) -> model.ThreadKey {
 /// True while time-dependent state needs a periodic tick: reconnect countdown, typing expiry,
 /// an unconfirmed send or an active voice call.
 pub fn App.needs_tick(app: App) -> bool {
-    if app.servers[app.shown].client.status is .Waiting { .. } { return true }
-    if app.servers[app.shown].client.state.typing.len() > 0 { return true }
-    if app.servers[app.shown].client.state.pending_sends.len() > 0 { return true }
-    client.Client.needs_refresh(app.servers[app.shown].client)
+    for i in 0..app.servers.len() {
+        if app.servers[i].client.status is .Waiting { .. } { return true }
+        if app.servers[i].client.state.typing.len() > 0 { return true }
+        if app.servers[i].client.state.pending_sends.len() > 0 { return true }
+        if client.Client.needs_refresh(app.servers[i].client) { return true }
+    }
+    false
 }
 
 priv fn App.search_waiting(app: App) -> bool {
@@ -319,16 +328,22 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
             if focused { app.read_acts() } else { [] }
         }
         .Tick => {
-            app.servers[app.shown].door.tick(app.servers[app.shown].client.status)
-            let changes: Vec<model.Change> = app.servers[app.shown].client.tick(app.now_ms)
-            app.acknowledge_handover_done(changes)
-            app.refresh(changes)
-            if !(app.servers[app.shown].client.status is .Online) { app.connection_lost() }
-            app.try_voice_rejoin()
             let due: Vec<Act> = app.flush_searches(app.now_ms)
             for act in due {
                 if act is .Ask(.Members { .. }) { app.act(act, mut cmds) }
             }
+            for i in 0..app.servers.len() {
+                app.servers[i].door.tick(app.servers[i].client.status)
+                let changes: Vec<model.Change> = app.servers[i].client.tick(app.now_ms)
+                app.acknowledge_handover_done_at(i, changes.clone())
+                if i == app.shown {
+                    app.refresh(changes)
+                } else if changes.len() > 0 {
+                    app.refresh_server(i, changes)
+                }
+                if !(app.servers[i].client.status is .Online) { app.connection_lost_at(i) }
+            }
+            app.try_voice_rejoin()
             app.read_acts()
         }
         .BackServer => { app.back_server(); [] }
@@ -340,6 +355,8 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
         .EnterOfferCancel => { app.servers[app.shown].overlay = .None; [] }
         .RemoveServerConfirm { server } => { app.confirm_remove_server(server); [] }
         .RemoveServerCancel => { app.servers[app.shown].overlay = .None; [] }
+        .JoinVoiceAccept => { app.accept_join_voice(); [] }
+        .JoinVoiceCancel => { app.servers[app.shown].overlay = .None; [] }
         .Quit => [.Quit]
     }
     for act in acts { app.act(act, mut cmds) }
@@ -348,13 +365,317 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
     }
 }
 
-pub fn App.acknowledge_handover_done(mut app: App, changes: Vec<model.Change>) needs { client.Store, std.sys.Random } {
+pub fn App.refresh_server(mut app: App, slot: u64, changes: Vec<model.Change>) needs { client.Store, std.sys.Random } {
+    if changes.len() == 0 { return }
+    let previous = app.shown
+    app.shown = slot
+    app.refresh(changes)
+    app.shown = previous
+}
+
+pub fn App.receive_server(mut app: App, key: ServerKey, text: str) -> bool needs { client.Store, std.sys.Random } {
+    let .Some(slot) = app.server_slot(key) else { return false }
+    let decoded: Option<wire.Frame> = try { .Some(wire.decode_frame(text)?) } catch { std.json.Bad { .. } => .None }
+    let fleet_changed = false
+    let enter_problem = ""
+    let logged_in = false
+    let ended_login = false
+    match decoded {
+        .Some(frame) => {
+            match frame {
+                .Reply { n, answer: .Servers { servers } } => {
+                    if app.servers[slot].fleet_request == .Some(n) || app.servers[slot].fleet_request is .None {
+                        app.servers[slot].fleet_request = .None
+                        app.servers[slot].fleet = servers
+                        app.servers[slot].fleet_loaded = true
+                        app.servers[slot].fleet_supported = true
+                        app.servers[slot].fleet_problem = ""
+                        fleet_changed = true
+                    }
+                },
+                .Reply { n, answer: .Ticket { ticket, address } } => {
+                    if app.servers[slot].ticket_request == .Some(n) {
+                        app.servers[slot].ticket_request = .None
+                        let auto = app.servers[slot].ticket_auto
+                        app.servers[slot].ticket_auto = false
+                        let target = std.mem.replace(mut app.servers[slot].ticket_target, .None)
+                        let resolved: Result<str, AddressProblem> = try { .Ok(normalize_address(address)?) } catch { err => .Err(err) }
+                        match resolved {
+                            .Ok(clean) => match target {
+                                .Some(node) => {
+                                    let resumed = if auto { app.retry_enter_existing(key, node.id, ticket.clone(), clean.clone()) } else { false }
+                                    if !resumed {
+                                        let label = Server.label(app.servers[slot])
+                                        app.servers[slot].overlay = .EnterOffer(EnterOffer {
+                                            hub: key, node, ticket, address: clean, hub_label: label
+                                        })
+                                    }
+                                    fleet_changed = true
+                                },
+                                .None => (),
+                            },
+                            .Err(err) => {
+                                app.servers[slot].fleet_problem = address_problem(err)
+                                fleet_changed = true
+                            }
+                        }
+                    }
+                },
+                .Fault { n, code, message, .. } => {
+                    if app.servers[slot].client.state.session is .Some(_) && (code is .Unauthenticated || code is .Forbidden) {
+                        ended_login = true
+                    }
+                    if app.servers[slot].fleet_request == .Some(n) {
+                        app.servers[slot].fleet_request = .None
+                        app.servers[slot].fleet_loaded = true
+                        app.servers[slot].fleet_problem = if code is .BadRequest { "This server is not a fleet hub.".clone() } else if code is .Unavailable { "The hub is offline.".clone() } else if message.trim().is_empty() { "Could not read the fleet list.".clone() } else { message.clone() }
+                        fleet_changed = true
+                    }
+                    if app.servers[slot].ticket_request == .Some(n) {
+                        app.servers[slot].ticket_request = .None
+                        app.servers[slot].ticket_target = .None
+                        app.servers[slot].fleet_problem = ticket_problem(code, message.clone())
+                        fleet_changed = true
+                    }
+                    if app.servers[slot].pending_login is .Some(.Enter { .. }) {
+                        app.servers[slot].pending_login = .None
+                        enter_problem = enter_fault_problem(code, message.clone())
+                    }
+                },
+                .Reply { answer: .Session { session }, .. } => { logged_in = true },
+                .Event { event: .ServerSet { server } } => {
+                    upsert_fleet(mut app.servers[slot].fleet, server.clone())
+                    app.servers[slot].fleet_supported = true
+                    app.servers[slot].fleet_loaded = true
+                    fleet_changed = true
+                },
+                .Event { event: .ServerRemoved { server } } => {
+                    remove_fleet(mut app.servers[slot].fleet, server)
+                    fleet_changed = true
+                },
+                .Event { event: .PersonBlocked { user, blocked } } => {
+                    if blocked && user == model.connected_id(app.servers[slot].client.state) {
+                        app.servers[slot].blocked = true
+                        app.servers[slot].failure_reason = "This account is blocked."
+                        fleet_changed = true
+                    }
+                },
+                _ => ()
+            }
+        },
+        .None => ()
+    }
+    let changes: Vec<model.Change> = app.servers[slot].client.receive(text, app.now_ms)
+    let any_changes = changes.len() > 0 || logged_in
+    if any_changes {
+        app.refresh_server(slot, changes)
+    }
+    if logged_in {
+        app.servers[slot].temporary = false
+        app.servers[slot].entering = .None
+        app.servers[slot].blocked = false
+        app.servers[slot].failure_reason = ""
+        app.servers[slot].pending_login = .None
+        app.servers[slot].ticket_retried = false
+        app.manifest_dirty = true
+    }
+    if ended_login {
+        app.login_ended(slot)
+    }
+    if !enter_problem.is_empty() {
+        if app.servers[slot].entering is .Some(state) {
+            app.servers[slot].entering = .Some(EnteringState { hub: state.hub, address: state.address.clone(), problem: enter_problem.clone() })
+        }
+        app.servers[slot].door.problem = enter_problem
+    }
+    any_changes || fleet_changed
+}
+
+priv fn App.retry_enter_existing(mut app: App, hub: ServerKey, node_id: wire.Id, ticket: str, address: str) -> bool {
+    let .Some(hub_slot) = app.server_slot(hub) else { return false }
+    for i in 0..app.servers.len() {
+        if app.servers[i].key == hub { continue }
+        if app.servers[i].hub_address == app.servers[hub_slot].address && (app.servers[i].hub_node == node_id || app.servers[i].address == address) {
+            if app.servers[i].address != address {
+                return false
+            }
+            app.servers[i].blocked = false
+            app.servers[i].failure_reason = ""
+            app.servers[i].hub_node = node_id
+            app.servers[i].pending_login = .Some(.Enter { ticket: ticket.clone(), device: "Desktop" })
+            if app.servers[i].client.status is .Online {
+                app.servers[i].pending_login = .None
+                let _ = app.servers[i].client.ask(.Enter { ticket: ticket.clone(), device: "Desktop" })
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn App.login_ended(mut app: App, slot: u64) {
+    if slot >= app.servers.len() { return }
+    let is_node = !app.servers[slot].hub_address.is_empty()
+    if is_node {
+        if app.servers[slot].ticket_retried {
+            app.servers[slot].client.state.session = .None
+            app.servers[slot].door.problem = "Your saved login on this server ended. Enter it again from the hub."
+            app.servers[slot].door.changed(.ReloginRequired { message: app.servers[slot].door.problem.clone() })
+            return
+        }
+        app.servers[slot].ticket_retried = true
+        app.servers[slot].client.state.session = .None
+        app.servers[slot].door.problem = "Your saved login on this server ended. Asking the hub for a new ticket."
+        app.request_ticket_auto(slot)
+    } else {
+        app.servers[slot].blocked = true
+        app.servers[slot].failure_reason = "This account is blocked on this server."
+        app.servers[slot].client.state.session = .None
+    }
+}
+
+priv fn App.request_ticket_auto(mut app: App, node_slot: u64) {
+    let hub_address = app.servers[node_slot].hub_address.clone()
+    let node_address = app.servers[node_slot].address.clone()
+    let node_id = app.servers[node_slot].hub_node
+    if node_id.is_none() {
+        for i in 0..app.servers.len() {
+            if app.servers[i].address == hub_address {
+                if app.servers[i].fleet_server_by_address(node_address) is .Some(found) {
+                    app.servers[node_slot].hub_node = found.id
+                }
+            }
+        }
+    }
+    let node_id = app.servers[node_slot].hub_node
+    if node_id.is_none() { return }
+    for i in 0..app.servers.len() {
+        if app.servers[i].address == hub_address && app.servers[i].key != app.servers[node_slot].key {
+            if !(app.servers[i].client.status is .Online) || app.servers[i].ticket_request is .Some(_) { return }
+            let node = wire.FleetServer { id: node_id, name: Server.label(app.servers[node_slot]), address: app.servers[node_slot].address.clone(), online: true }
+            let n = app.servers[i].client.ask(.GetTicket { server: node_id })
+            app.servers[i].ticket_request = .Some(n)
+            app.servers[i].ticket_target = .Some(node)
+            app.servers[i].ticket_auto = true
+            return
+        }
+    }
+}
+
+priv fn ticket_problem(code: wire.FaultCode, message: str) -> str {
+    match code {
+        .NotFound => "That server is no longer in the fleet.".clone(),
+        .Unavailable => "That server is offline.".clone(),
+        .Forbidden => "Ticket refused.".clone(),
+        .RateLimited => "Too many ticket requests. Wait a moment.".clone(),
+        .Conflict => "That account already exists on the server with a password.".clone(),
+        _ => if message.trim().is_empty() { "Could not get a ticket.".clone() } else { message.clone() },
+    }
+}
+
+priv fn enter_fault_problem(code: wire.FaultCode, message: str) -> str {
+    let lower = std.text.lower(message)
+    if lower.contains("blocked") || code is .Forbidden {
+        "This account is blocked on that server.".clone()
+    } else if lower.contains("expired") || lower.contains("clock") {
+        "Your clock is too different from the server.".clone()
+    } else if code is .Conflict {
+        "That account already has a password on this server.".clone()
+    } else if code is .Unavailable {
+        "That server is offline.".clone()
+    } else if lower.contains("ticket") || code is .BadRequest {
+        "The ticket was refused. Try again from the hub.".clone()
+    } else if message.trim().is_empty() {
+        "Could not enter that server.".clone()
+    } else {
+        message.clone()
+    }
+}
+
+priv fn upsert_fleet(mut fleet: Vec<wire.FleetServer>, server: wire.FleetServer) {
+    for i in 0..fleet.len() {
+        if fleet[i].id == server.id {
+            fleet[i] = server.clone()
+            return
+        }
+    }
+    fleet.push(server.clone())
+}
+
+priv fn remove_fleet(mut fleet: Vec<wire.FleetServer>, id: wire.Id) {
+    fleet.retain { item => item.id != id }
+}
+
+pub fn App.server_linked(mut app: App, slot: u64, conn: u64) {
+    if slot >= app.servers.len() { return }
+    app.servers[slot].client.link_up(conn)
+    let queued = std.mem.replace(mut app.servers[slot].pending_login, .None)
+    match queued {
+        .Some(op) => {
+            app.servers[slot].door.awaiting_link = false
+            let _ = app.servers[slot].client.ask(op)
+        }
+        .None => app.servers[slot].door.awaiting_link = false
+    }
+}
+
+pub fn App.foreign_server_at(mut app: App, slot: u64, reason: str) {
+    if slot >= app.servers.len() { return }
+    app.servers[slot].pending_login = .None
+    app.servers[slot].failure_reason = reason.clone()
+    app.servers[slot].door.connection_failed(reason)
+}
+
+pub fn App.connection_lost_at(mut app: App, slot: u64) {
+    if slot >= app.servers.len() { return }
+    let previous = app.shown
+    app.shown = slot
+    app.connection_lost()
+    app.shown = previous
+}
+
+pub fn App.handle_net_event(mut app: App, key: ServerKey, move event: link.Event) -> bool needs { client.Store, std.sys.Random } {
+    let .Some(slot) = app.server_slot(key) else { return false }
+    match event {
+        .Up { conn } => { app.server_linked(slot, conn); true },
+        .Text(text) => {
+            let first = app.servers[slot].client.state.hello is .None && app.servers[slot].client.state.session is .None
+            if first && !first_frame_ok(text) {
+                app.foreign_server_at(slot, "ws protocol: not a Hearth server")
+                true
+            } else {
+                app.receive_server(key, text)
+            }
+        },
+        .Down { reason } => {
+            let lower = std.text.lower(reason)
+            let session_ended = lower.contains("4001") || lower.contains("session ended")
+            app.servers[slot].failure_reason = reason.clone()
+            app.servers[slot].client.link_down(app.now_ms)
+            app.connection_lost_at(slot)
+            if session_ended { app.login_ended(slot) }
+            true
+        },
+        .Retry { in_ms } => {
+            app.servers[slot].client.link_down(app.now_ms + in_ms)
+            app.connection_lost_at(slot)
+            true
+        },
+    }
+}
+
+pub fn App.acknowledge_handover_done_at(mut app: App, slot: u64, changes: Vec<model.Change>) needs { client.Store, std.sys.Random } {
+    if slot >= app.servers.len() { return }
     for change in changes {
         match change {
-            .HandoverDone { device } => { let _ = app.servers[app.shown].client.acknowledge_notice(device) },
+            .HandoverDone { device } => { let _ = app.servers[slot].client.acknowledge_notice(device) },
             _ => ()
         }
     }
+}
+
+pub fn App.acknowledge_handover_done(mut app: App, changes: Vec<model.Change>) needs { client.Store, std.sys.Random } {
+    app.acknowledge_handover_done_at(app.shown, changes)
 }
 
 /// Tells the panes what the server changed.
@@ -371,23 +692,36 @@ pub fn App.refresh(mut app: App, changes: Vec<model.Change>) needs { client.Stor
                 app.servers[app.shown].keyring_problem = message.clone()
                 app.servers[app.shown].door.problem = message.clone()
             },
-            .Session { .. } => app.servers[app.shown].keyring_problem = "",
+            .Session { .. } => {
+                app.servers[app.shown].keyring_problem = ""
+                app.servers[app.shown].temporary = false
+                app.servers[app.shown].entering = .None
+                app.servers[app.shown].blocked = false
+                app.servers[app.shown].failure_reason = ""
+                app.manifest_dirty = true
+            },
             _ => ()
         }
         app.encryption_changed(change.clone())
         app.servers[app.shown].refresh_panes(change.clone())
         app.resolve_open(change.clone())
         app.refresh_dialog(change.clone())
-        app.voice_changed(change)
-        if change is .Media { .. } && (app.servers[app.shown].sidebar.muted || app.servers[app.shown].sidebar.deafened) {
-            let _ = app.servers[app.shown].client.ask(.SetVoice { muted: app.servers[app.shown].sidebar.muted, deafened: app.servers[app.shown].sidebar.deafened })
+        if app.voice.server == .Some(app.servers[app.shown].key) {
+            app.voice_changed(change.clone())
+        }
+        if change is .Media { .. } && app.voice.server == .Some(app.servers[app.shown].key) && (app.servers[app.shown].sidebar.muted || app.servers[app.shown].sidebar.deafened) {
+            let muted = app.servers[app.shown].sidebar.muted
+            let deafened = app.servers[app.shown].sidebar.deafened
+            let _ = app.servers[app.shown].client.ask(.SetVoice { muted, deafened })
         }
         if app.servers[app.shown].opening_community is .Some(community) { app.try_open_community(community) }
         if change is .Channel { channel, removed: true } && channel == app.servers[app.shown].here { app.servers[app.shown].here = wire.NONE; app.servers[app.shown].thread = wire.NONE }
     }
     if app.servers[app.shown].opening_community is .Some(community) { app.try_open_community(community) }
-    if app.servers[app.shown].client.state.session is .None && app.voice.in_intent() {
+    if app.servers[app.shown].client.state.session is .None && app.voice.server == .Some(app.servers[app.shown].key) && app.voice.in_intent() {
         let _ = app.voice.leave()
+    }
+    if app.servers[app.shown].client.state.session is .None {
         app.servers[app.shown].pending_opens.clear()
         app.servers[app.shown].opening_community = .None
     }
@@ -406,10 +740,12 @@ pub fn App.connection_lost(mut app: App) {
     let reason = std.mem.replace(mut app.servers[app.shown].failure_reason, "")
     let waiting_for_dial = app.servers[app.shown].door.awaiting_link && reason.len() == 0u64
     if !waiting_for_dial { app.servers[app.shown].pending_login = .None }
-    if app.servers[app.shown].client.state.session is .None {
-        let _ = app.voice.leave()
-    } else {
-        let _ = app.voice.connection_lost()
+    if app.voice.server == .Some(app.servers[app.shown].key) {
+        if app.servers[app.shown].client.state.session is .None {
+            let _ = app.voice.leave()
+        } else {
+            let _ = app.voice.connection_lost()
+        }
     }
     app.sync_sidebar_voice()
     app.sync_sidebar_speaking()
@@ -429,6 +765,9 @@ pub fn App.connection_lost(mut app: App) {
     }
     if app.servers[app.shown].client.state.session is .None && !waiting_for_dial {
         app.servers[app.shown].door.connection_failed(reason)
+        if app.servers[app.shown].entering is .Some(state) && reason.len() > 0 {
+            app.servers[app.shown].entering = .Some(EnteringState { hub: state.hub, address: state.address.clone(), problem: failure_sentence(reason) })
+        }
     }
     if app.servers[app.shown].client.state.session is .Some(_) { app.servers[app.shown].door.awaiting_link = false }
 }
@@ -523,59 +862,125 @@ priv fn device_users(state: model.State, target: wire.Id) -> Vec<wire.Id> {
     out
 }
 
+priv fn App.voice_owner_slot(app: App) -> Option<u64> {
+    match app.voice.server {
+        .Some(key) => app.server_slot(key),
+        .None => .None,
+    }
+}
+
 priv fn App.sync_sidebar_voice(mut app: App) {
-    app.servers[app.shown].sidebar.muted = app.voice.muted
-    app.servers[app.shown].sidebar.deafened = app.voice.deafened
+    for i in 0..app.servers.len() {
+        app.servers[i].sidebar.muted = app.voice.muted
+        app.servers[i].sidebar.deafened = app.voice.deafened
+    }
 }
 
 priv fn App.sync_sidebar_speaking(mut app: App) {
-    if app.voice.call_started || app.voice.speaking.len() > 0 || app.servers[app.shown].sidebar.speaking.len() > 0 {
-        if app.voice.call_started || app.voice.reaping || app.voice.phase is .Live || app.voice.phase is .Connecting {
-            app.servers[app.shown].sidebar.speaking = app.voice.speaking.clone()
+    let owner = app.voice.server
+    for i in 0..app.servers.len() {
+        if owner == .Some(app.servers[i].key) {
+            if app.voice.call_started || app.voice.reaping || app.voice.phase is .Live || app.voice.phase is .Connecting {
+                app.servers[i].sidebar.speaking = app.voice.speaking.clone()
+            } else if app.voice.speaking.len() == 0 && app.voice.phase is .Idle {
+                app.servers[i].sidebar.speaking = []
+            }
+        } else {
+            app.servers[i].sidebar.speaking = []
         }
     }
 }
 
 priv fn App.voice_state_asks(mut app: App) -> Vec<Act> {
-    if app.servers[app.shown].client.status is .Online && (app.voice.in_intent() || in_voice(app.servers[app.shown].client.state)) {
-        [.Ask(.SetVoice { muted: app.voice.muted, deafened: app.voice.deafened })]
+    let .Some(slot) = app.voice_owner_slot() else { return [] }
+    if app.servers[slot].client.status is .Online && (app.voice.in_intent() || in_voice(app.servers[slot].client.state) || app.servers[slot].client.state.session is .Some(_)) {
+        let op = wire.Op.SetVoice { muted: app.voice.muted, deafened: app.voice.deafened }
+        if slot == app.shown {
+            [.Ask(op)]
+        } else {
+            [.AskOn { server: app.servers[slot].key, op }]
+        }
     } else {
         []
     }
 }
 
 priv fn App.leave_voice_and_ask(mut app: App) {
-    let had = app.voice.leave() || in_voice(app.servers[app.shown].client.state)
+    let owner = app.voice.server
+    let shown_in = in_voice(app.servers[app.shown].client.state)
+    let had_local = app.voice.leave()
+    let had = had_local || shown_in
     app.sync_sidebar_voice()
     app.sync_sidebar_speaking()
-    if had && app.servers[app.shown].client.status is .Online && app.servers[app.shown].client.state.session is .Some(_) {
-        let _ = app.servers[app.shown].client.ask(.LeaveVoice)
+    if !had { return }
+    let target_slot: Option<u64> = match owner {
+        .Some(key) => app.server_slot(key),
+        .None => .Some(app.shown),
+    }
+    if target_slot is .Some(slot) {
+        if app.servers[slot].client.status is .Online && app.servers[slot].client.state.session is .Some(_) {
+            let _ = app.servers[slot].client.ask(.LeaveVoice)
+        }
     }
 }
 
 priv fn App.voice_join(mut app: App, channel: wire.Id) {
-    let community = match app.servers[app.shown].client.state.channels.get_view(channel) {
+    let target_key = app.servers[app.shown].key
+    let other_call = app.voice.server is .Some(other) && other != target_key && app.voice.in_intent()
+    if other_call {
+        app.servers[app.shown].overlay = .JoinVoice(JoinVoiceConfirm { from: app.voice.server ?? ServerKey.none(), channel })
+        return
+    }
+    app.voice_join_now(channel)
+}
+
+priv fn App.voice_join_now(mut app: App, channel: wire.Id) {
+    let slot = app.shown
+    let community = match app.servers[slot].client.state.channels.get_view(channel) {
         .Some(info) => info.community
         .None => wire.NONE,
     }
     if !app.voice.in_intent() {
-        app.voice.muted = app.servers[app.shown].sidebar.muted
-        app.voice.deafened = app.servers[app.shown].sidebar.deafened
+        app.voice.muted = app.servers[slot].sidebar.muted
+        app.voice.deafened = app.servers[slot].sidebar.deafened
     }
+    app.voice.server = .Some(app.servers[slot].key)
+    app.voice.server_host = host_from_address(app.servers[slot].address.clone())
     app.voice.request_join(channel, community)
     app.sync_sidebar_voice()
     app.sync_sidebar_speaking()
-    if app.servers[app.shown].client.status is .Online && app.servers[app.shown].client.state.session is .Some(_) {
-        let n = app.servers[app.shown].client.ask(.JoinVoice { channel })
+    if app.servers[slot].client.status is .Online && app.servers[slot].client.state.session is .Some(_) {
+        let n = app.servers[slot].client.ask(.JoinVoice { channel })
         app.voice.track_join(n)
     }
 }
 
+pub fn App.accept_join_voice(mut app: App) {
+    let overlay = std.mem.replace(mut app.servers[app.shown].overlay, .None)
+    let confirm = match move overlay {
+        .JoinVoice(value) => value,
+        other => {
+            app.servers[app.shown].overlay = move other
+            return
+        },
+    }
+    if app.server_slot(confirm.from) is .Some(old) {
+        if app.servers[old].client.status is .Online && app.servers[old].client.state.session is .Some(_) {
+            let _ = app.servers[old].client.ask(.LeaveVoice)
+        }
+    }
+    let _ = app.voice.leave()
+    app.voice.server = .None
+    app.voice_join_now(confirm.channel)
+}
+
 priv fn App.try_voice_rejoin(mut app: App) {
-    let online = app.servers[app.shown].client.status is .Online
-    if !app.voice.wants_rejoin(app.servers[app.shown].client.state, online) { return }
+    let key = app.voice.server ?? return
+    let .Some(slot) = app.server_slot(key) else { return }
+    let online = app.servers[slot].client.status is .Online
+    if !app.voice.wants_rejoin(app.servers[slot].client.state, online) { return }
     let channel = app.voice.want
-    let community = match app.servers[app.shown].client.state.channels.get_view(channel) {
+    let community = match app.servers[slot].client.state.channels.get_view(channel) {
         .Some(info) => info.community
         .None => wire.NONE,
     }
@@ -584,25 +989,37 @@ priv fn App.try_voice_rejoin(mut app: App) {
     app.voice.call_started = false
     app.voice.phase = .Connecting
     app.voice.failure = ""
-    let n = app.servers[app.shown].client.ask(.JoinVoice { channel })
+    app.voice.server_host = host_from_address(app.servers[slot].address.clone())
+    let n = app.servers[slot].client.ask(.JoinVoice { channel })
     app.voice.track_join(n)
 }
 
 pub fn App.take_voice_snapshot(mut app: App, snap: VoiceSnapshot) -> bool {
     let was_in_call = app.voice.call_started
-    let changed = app.voice.apply_snapshot(app.servers[app.shown].client.state, snap)
-    if was_in_call && app.voice.phase is .Failed && app.servers[app.shown].client.status is .Online {
-        let _ = app.servers[app.shown].client.ask(.LeaveVoice)
+    let previous = app.shown
+    if app.voice.server is .Some(key) {
+        if app.server_slot(key) is .Some(slot) { app.shown = slot }
     }
-    let before = app.servers[app.shown].sidebar.speaking.clone()
+    let state = app.servers[app.shown].client.state.clone()
+    let changed = app.voice.apply_snapshot(state, snap)
+    if was_in_call && app.voice.phase is .Failed && app.servers[app.shown].client.status is .Online {
+        if app.voice.server == .Some(app.servers[app.shown].key) {
+            let _ = app.servers[app.shown].client.ask(.LeaveVoice)
+        }
+    }
+    app.shown = previous
+    let before = app.servers[previous].sidebar.speaking.clone()
     app.sync_sidebar_speaking()
-    changed || before != app.servers[app.shown].sidebar.speaking
+    changed || before != app.servers[previous].sidebar.speaking
 }
 
 priv fn App.voice_changed(mut app: App, change: model.Change) {
+    if app.voice.server != .Some(app.servers[app.shown].key) && app.voice.joining is .None { return }
+    if app.voice.server != .Some(app.servers[app.shown].key) { return }
+    let key = app.servers[app.shown].key
     match change {
         .Media { n, grant } => {
-            let _ = app.voice.accept_media(n, grant, app.voice.server_host)
+            let _ = app.voice.accept_media(n, grant, app.voice.server_host.clone())
         }
         .Fault { n, fault } => {
             let _ = app.voice.join_failed(n, fault.message.clone())
@@ -701,8 +1118,16 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
                 .JoinVoice { channel } => { app.voice_join(channel); return }
                 .LeaveVoice => { app.leave_voice_and_ask(); return }
                 .SetVoice { muted, deafened } => {
-                    let n = app.servers[app.shown].client.ask(.SetVoice { muted, deafened })
-                    app.track_ask(n)
+                    let target = app.voice.server ?? app.servers[app.shown].key
+                    if app.server_slot(target) is .Some(slot) {
+                        let n = app.servers[slot].client.ask(.SetVoice { muted, deafened })
+                        if slot == app.shown { app.track_ask(n) }
+                    }
+                    return
+                }
+                .OpenDirect { users, name } => {
+                    let origin = app.servers[app.shown].key
+                    app.open_direct_on(origin, users.clone(), name.clone())
                     return
                 }
                 _ => ()
@@ -905,7 +1330,20 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
         }
         .SwitchServer { server } => { let _ = app.show_server(server) }
         .SwitchServerHome { server } => { let _ = app.show_server_home(server) }
+        .SwitchServerThreads { server } => {
+            if app.show_server(server) {
+                let slot = app.shown
+                let state = app.servers[slot].client.state.clone()
+                let _ = app.servers[slot].sidebar.on(.Threads, state)
+            }
+        }
         .SwitchServerCommunity { server, community } => { let _ = app.show_server_community(server, community) }
+        .ConfirmRemoveCurrentServer => {
+            let slot = app.shown
+            let key = app.servers[slot].key
+            let label = Server.label(app.servers[slot])
+            app.servers[slot].overlay = .RemoveServer(RemoveConfirm { server: key, label })
+        }
         .OpenOn { server, channel } => {
             if app.show_server(server) {
                 let old = app.shown
@@ -925,13 +1363,7 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
             }
         }
         .OpenDirectOn { server, user } => {
-            if app.show_server(server) {
-                let old = app.shown
-                app.servers[old].overlay = .None
-                let n = app.servers[old].client.ask(.OpenDirect { users: [user], name: "" })
-                app.track_ask(n)
-                app.servers[old].pending_opens.push(PendingOpen { n, target: .Channel })
-            }
+            app.open_direct_on(server, [user], "")
         }
         .AskOn { server, op } => {
             let next: Act = .Ask(op.clone())
@@ -944,6 +1376,7 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
 
 priv fn App.show_server(mut app: App, key: ServerKey) -> bool {
     let .Some(slot) = app.server_slot(key) else { return false }
+    if app.shown != slot { app.manifest_dirty = true }
     app.shown = slot
     true
 }
@@ -1060,7 +1493,8 @@ pub fn App.fleet_refresh(mut app: App) {
         app.servers[slot].fleet_problem = "Sign in to see this server's fleet."
         return
     }
-    let _ = app.servers[slot].client.ask(.ListServers)
+    let n = app.servers[slot].client.ask(.ListServers)
+    app.servers[slot].fleet_request = .Some(n)
 }
 
 pub fn App.fleet_pick(mut app: App, hub: ServerKey, server: wire.Id) {
@@ -1086,6 +1520,7 @@ pub fn App.request_ticket(mut app: App, hub: ServerKey, server: wire.Id) {
     let n = app.servers[slot].client.ask(.GetTicket { server })
     app.servers[slot].ticket_request = .Some(n)
     app.servers[slot].ticket_target = .Some(node)
+    app.servers[slot].ticket_auto = false
 }
 
 pub fn App.accept_enter_offer(mut app: App, hub: ServerKey) {
@@ -1108,10 +1543,24 @@ pub fn App.accept_enter_offer(mut app: App, hub: ServerKey) {
     let key = app.add_server_at(offer.address.clone(), hub_address)
     let slot = app.server_slot(key) ?? 0
     app.servers[slot].temporary = true
+    app.servers[slot].hub_node = offer.node.id
     app.servers[slot].entering = .Some(EnteringState { hub, address: offer.address.clone() })
     app.servers[slot].pending_login = .Some(.Enter { ticket: offer.ticket, device: "Desktop" })
     app.servers[slot].door.linked = offer.address
+    app.servers[slot].ticket_retried = false
     app.shown = slot
+}
+
+priv fn App.queue_closing(mut app: App, key: ServerKey, slot: u64) {
+    let texts: Vec<str> = app.servers[slot].client.take_outbox().clone()
+    let conn = app.servers[slot].client.conn
+    let messages: Vec<ClosingMessage> = []
+    for text in move texts {
+        messages.push(ClosingMessage { key, conn, text })
+    }
+    for message in move messages {
+        app.closing.push(move message)
+    }
 }
 
 pub fn App.confirm_remove_server(mut app: App, server: ServerKey) needs { client.Store } {
@@ -1122,19 +1571,52 @@ pub fn App.confirm_remove_server(mut app: App, server: ServerKey) needs { client
         if app.server_slot(voice_key) is .Some(vslot) {
             if app.servers[vslot].client.status is .Online && app.servers[vslot].client.state.session is .Some(_) {
                 let _ = app.servers[vslot].client.ask(.LeaveVoice)
+                if vslot == slot { app.queue_closing(server, slot) }
             }
         }
         let _ = app.voice.leave()
         app.sync_sidebar_voice()
+        app.sync_sidebar_speaking()
     }
     if app.servers[slot].client.status is .Online && app.servers[slot].client.state.session is .Some(_) {
         let _ = app.servers[slot].client.ask(.Logout)
+        app.queue_closing(server, slot)
     }
+    app.servers[slot].client.forget_saved_session()
     client.Store.unlock(address.clone())
     app.errands.push(.RemoveServerData { address })
-    let was_shown = app.shown == slot
     app.remove_server_key(server)
-    if !was_shown && app.shown >= app.servers.len() && app.servers.len() > 0 { app.shown = app.servers.len() - 1 }
+    app.manifest_dirty = true
+}
+
+pub fn App.direct_home(app: App, origin: ServerKey, users: Vec<wire.Id>) -> ServerKey {
+    let .Some(slot) = app.server_slot(origin) else { return origin }
+    let hub_address = app.servers[slot].hub_address.clone()
+    if hub_address.is_empty() { return origin }
+    for i in 0..app.servers.len() {
+        if app.servers[i].address == hub_address && app.servers[i].key != origin {
+            for user in users {
+                if app.servers[i].client.state.users.contains(user) || model.connected_id(app.servers[i].client.state) == user {
+                    return app.servers[i].key
+                }
+            }
+        }
+    }
+    origin
+}
+
+priv fn App.open_direct_on(mut app: App, origin: ServerKey, users: Vec<wire.Id>, name: str) {
+    let home = app.direct_home(origin, users.clone())
+    let .Some(slot) = app.server_slot(home) else { return }
+    if slot != app.shown {
+        let old = app.shown
+        app.servers[old].overlay = .None
+        app.shown = slot
+    }
+    let slot = app.shown
+    app.servers[slot].overlay = .None
+    let n = app.servers[slot].client.ask(.OpenDirect { users: users.clone(), name: name.clone() })
+    app.servers[slot].pending_opens.push(PendingOpen { n, target: .Channel })
 }
 
 priv fn App.track_member_ask(mut app: App, n: u64) {
@@ -1240,7 +1722,7 @@ fn App.on_switcher(mut app: App, move msg: SwitcherMsg) -> Vec<Act> {
     let overlay = std.mem.replace(mut app.servers[app.shown].overlay, .None)
     match move overlay {
         .Switcher(switcher) => {
-            let acts = switcher.on(move msg, app.servers[app.shown].client.state)
+            let acts = switcher.on_all(move msg, app)
             app.servers[app.shown].overlay = .Switcher(move switcher)
             acts
         }
