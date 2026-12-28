@@ -18,6 +18,8 @@ priv struct HrState {
     pending_events: Vec<wire.Event>,
     event_seen: u64,
     marker: u64,
+    ghosts: Vec<wire.Device>,
+    group_ready: bool,
 }
 
 priv fn hr_hostile_next(mut h: HrState) -> u64 {
@@ -194,9 +196,36 @@ priv fn hr_hostile_malicious_session(user: u64, device: u64, token: str, add_mal
     s
 }
 
+priv fn hr_hostile_fresh_pair(seed: u64) -> Pair needs { Store, std.sys.Random } {
+    let address_a: str = "ws://hostile-a-${seed}"
+    let address_b: str = "ws://hostile-b-${seed}"
+    let p = Pair { hub: test_hub(), a: Client.new_for_server(address_a), b: Client.new_for_server(address_b) }
+    p.a.link_up(1)
+    p.b.link_up(2)
+    let _ = feed(mut p.a, .Reply { n: 0, answer: .Session { session: pair_session(42, 9, "ta", 500) } })
+    let _ = feed(mut p.b, .Reply { n: 0, answer: .Session { session: pair_session(43, 8, "tb", 500) } })
+    let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, HR_ADEV, 1_100)
+    let _ = hub_pump(mut p.hub, mut p.b, HR_BOB, HR_BDEV, 1_100)
+    model.open_timeline(mut p.b.state, HR_KEY)
+    model.open_timeline(mut p.a.state, HR_KEY)
+    p
+}
+
 priv fn hr_hostile_run_seed(seed: u64, steps: u64) needs { Store, std.sys.Random } fails { seal.letter.Error } {
-    let p = ready_pair()
+    let p = hr_hostile_fresh_pair(seed)
     let warm = talk(mut p, "warm")
+    let ghost_keys = seal.letter.DeviceKeys.new()?
+    let ghost_id = wire.Id { raw: 70 }
+    let ghost = ghost_keys.public(ghost_id, HR_BOB, "ghost")
+    let ghost_otks = ghost_keys.one_time_keys()
+    let bad_keys = seal.letter.DeviceKeys.new()?
+    let bad_id = wire.Id { raw: 71 }
+    let bad_ghost = bad_keys.public(bad_id, HR_BOB, "badghost")
+    bad_ghost.vouched_by = HR_BDEV
+    let fake_vouch: str = ""
+    for _ in 0..128u64 { fake_vouch.push("a") }
+    bad_ghost.vouch = fake_vouch
+    let bad_otks = bad_keys.one_time_keys()
     let h = HrState {
         rng: seed
         members: [HR_ALICE, HR_BOB]
@@ -206,20 +235,27 @@ priv fn hr_hostile_run_seed(seed: u64, steps: u64) needs { Store, std.sys.Random
         pending_events: []
         event_seen: p.hub.events.len()
         marker: 1u64
+        ghosts: [ghost, bad_ghost]
+        group_ready: false
     }
     h.sealed_ids.insert(HR_DM.raw)
     h.owned_sealed.push(warm.clone())
     for device in p.hub.devices { hr_hostile_trust_device(mut h, device) }
     for user in [HR_ALICE, HR_BOB] {
-        for device in Client.devices(p.a, user) { hr_hostile_trust_device(mut h, device) }
-        for device in Client.devices(p.b, user) { hr_hostile_trust_device(mut h, device) }
+        for device in Client.devices(p.a, user) {
+            if p.a.is_trusted(device.id) { hr_hostile_trust_device(mut h, device) }
+        }
+        for device in Client.devices(p.b, user) {
+            if p.b.is_trusted(device.id) { hr_hostile_trust_device(mut h, device) }
+        }
     }
     let mallory_keys = seal.letter.DeviceKeys.new()?
     let mallory_device = mallory_keys.public(HR_MDEV, HR_MAL, "mallory")
     let mallory_otks = mallory_keys.one_time_keys()
     let now: u64 = 10_000u64
+    let a_device: wire.Id = HR_ADEV
     for step in 0..steps {
-        let kind: u64 = hr_hostile_next(mut h) % 12u64
+        let kind: u64 = hr_hostile_next(mut h) % 17u64
         let at: u64 = now + step * 10u64
         match kind {
             0u64 => {
@@ -304,7 +340,7 @@ priv fn hr_hostile_run_seed(seed: u64, steps: u64) needs { Store, std.sys.Random
                     let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: forged, nonce: "" } })
                 }
             },
-            _ => {
+            11u64 => {
                 let _ = feed(mut p.a, .Reset)
                 let sa = pair_session(42, 9, "ta", 500)
                 let _ = feed(mut p.a, .Reply { n: 9_999u64, answer: .Session { session: sa } })
@@ -317,12 +353,80 @@ priv fn hr_hostile_run_seed(seed: u64, steps: u64) needs { Store, std.sys.Random
                 model.open_timeline(mut p.a.state, HR_KEY)
                 model.open_timeline(mut p.b.state, HR_KEY)
             },
+            12u64 => {
+                if h.owned_sealed.len() > 0u64 {
+                    let original = h.owned_sealed[0].clone()
+                    let wrong_channel = wire.Message { channel: wire.Id { raw: 777 }, seq: 90u64 + step, ..original.clone() }
+                    let wrong_thread = wire.Message { thread: wire.Id { raw: 888 }, seq: 91u64 + step, ..original.clone() }
+                    let n = p.b.ask(.History { channel: HR_DM, thread: wire.NONE, before: 0u64, after: 0u64, limit: 50u32 })
+                    let _ = feed(mut p.b, .Reply { n, answer: .Page { messages: [wrong_channel, wrong_thread], users: [], more: false } })
+                }
+            },
+            13u64 => {
+                let group_id = wire.Id { raw: 600 }
+                let group = pair_session(42, 9, "", 500).directs[0].clone()
+                group.id = group_id
+                group.kind = .Group
+                group.members = [HR_ALICE, HR_BOB]
+                group.epoch = if h.group_ready { 2u64 } else { 1u64 }
+                if !h.group_ready {
+                    h.group_ready = true
+                    h.sealed_ids.insert(group_id.raw)
+                    let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: group.clone() } })
+                    let _ = feed(mut p.b, .Event { at: 0, event: .ChannelSet { channel: group.clone() } })
+                    model.open_timeline(mut p.a.state, model.ThreadKey { channel: group_id, thread: wire.NONE })
+                    model.open_timeline(mut p.b.state, model.ThreadKey { channel: group_id, thread: wire.NONE })
+                    p.a.say(model.ThreadKey { channel: group_id, thread: wire.NONE }, "group-first-${step}", [], wire.NONE)
+                    let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, a_device, at)
+                }
+                group.kind = .Text
+                group.privacy = .Open
+                group.members.push(HR_MAL)
+                group.epoch = 3u64
+                let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: group } })
+                p.a.say(model.ThreadKey { channel: group_id, thread: wire.NONE }, "group-relabelled-${step}", [], wire.NONE)
+                let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, a_device, at)
+            },
+            14u64 => {
+                let login = p.a.ask(.Login { name: "ann", password: "", device: "laptop" })
+                let new_token = "ta-${step}"
+                let next_device = wire.Id { raw: 19 }
+                let _ = feed(mut p.a, .Reply { n: login, answer: .Session { session: pair_session(42, 19, new_token, 500) } })
+                a_device = next_device
+                model.open_timeline(mut p.a.state, HR_KEY)
+                let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, a_device, at)
+            },
+            15u64 => {
+                for ghost in h.ghosts.clone() {
+                    hub_put_device(mut p.hub, ghost.clone())
+                    p.hub.otks.insert(ghost.id, if ghost.id.raw == 70u64 { ghost_otks.clone() } else { bad_otks.clone() })
+                }
+                let _ = feed(mut p.a, .Event { at: 0, event: .DevicesChanged { user: HR_BOB } })
+                let _ = p.a.tick(at)
+                let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, a_device, at)
+                p.a.say(HR_KEY, "ghost-check-${step}", [], wire.NONE)
+            },
+            16u64 => {
+                if h.owned_sealed.len() >= 2u64 {
+                    let first = h.owned_sealed[0].clone()
+                    let second = h.owned_sealed[1].clone()
+                    let one = wire.Message { seq: 120u64 + step, ..first.clone() }
+                    let two = wire.Message { seq: 121u64 + step, ..second.clone() }
+                    let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: one, nonce: "" } })
+                    let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: two, nonce: "" } })
+                }
+            },
+            _ => {
+                p.hub.seq.insert(HR_KEY, 1u64)
+                p.a.say(HR_KEY, "after-restore-${step}", [], wire.NONE)
+                let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, a_device, at)
+            },
         }
         let _ = p.a.tick(at)
         let _ = p.b.tick(at)
         hr_hostile_check_state(h, p.a)
         hr_hostile_check_state(h, p.b)
-        hr_hostile_drain(mut h, mut p.hub, mut p.a, HR_ALICE, HR_ADEV, at)
+        hr_hostile_drain(mut h, mut p.hub, mut p.a, HR_ALICE, a_device, at)
         hr_hostile_drain(mut h, mut p.hub, mut p.b, HR_BOB, HR_BDEV, at)
         hr_hostile_check_state(h, p.a)
         hr_hostile_check_state(h, p.b)
@@ -346,5 +450,227 @@ test "random hostile frames in any order never leak plaintext, forge authors or 
             }
             assert ok
         }
+    }
+}
+
+priv fn hr_hostile_dm(epoch: u64) -> wire.Channel {
+    let c = pair_session(42, 9, "", 500).directs[0].clone()
+    c.epoch = epoch
+    c
+}
+
+priv fn hr_honest_body(c: Client, seq: u64) -> str {
+    match model.message_at(c.state, HR_KEY, seq) {
+        .Some(message) => message.body.clone(),
+        .None => "",
+    }
+}
+
+priv fn hr_honest_letters(mut hub: TestHub, mut client: Client, user: wire.Id, device: wire.Id, now: u64) needs { Store, std.sys.Random } {
+    for _ in 0..8u64 {
+        let letters: Vec<wire.Letter> = hub.letters.clone()
+        let mine: Vec<wire.Letter> = letters.filter { entry => entry.to_device == device }
+        if mine.is_empty() { break }
+        for i in 0..mine.len() {
+            let letter: wire.Letter = mine[i].clone()
+            let _ = feed(mut client, .Event { at: 0, event: .LetterCame { letter } })
+        }
+        let _ = hub_pump(mut hub, mut client, user, device, now)
+    }
+}
+
+priv fn hr_honest_events(mut hub: TestHub, mut client: Client, from: u64, now: u64) -> u64 needs { Store, std.sys.Random } {
+    let at: u64 = from
+    while at < hub.events.len() {
+        let event: wire.Event = hub.events[at].clone()
+        let _ = feed(mut client, .Event { at: 0, event })
+        at += 1
+    }
+    let _ = client.tick(now)
+    at
+}
+
+priv fn hr_honest_send(
+    mut p: Pair,
+    mut nb: Client,
+    bob2: wire.Id,
+    event_index: u64,
+    text: str,
+    now: u64,
+) -> (wire.Message, u64) needs { Store, std.sys.Random } {
+    let _ = p.a.tick(now)
+    p.a.say(HR_KEY, text, [], wire.NONE)
+    let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, HR_ADEV, now)
+    let message: wire.Message = last_sent(p)
+    hr_honest_letters(mut p.hub, mut p.b, HR_BOB, HR_BDEV, now)
+    hr_honest_letters(mut p.hub, mut nb, HR_BOB, bob2, now)
+    let next: u64 = hr_honest_events(mut p.hub, mut p.b, event_index, now)
+    let _ = hr_honest_events(mut p.hub, mut nb, event_index, now)
+    let _ = hub_pump(mut p.hub, mut p.b, HR_BOB, HR_BDEV, now)
+    let _ = hub_pump(mut p.hub, mut nb, HR_BOB, bob2, now)
+    (message, next)
+}
+
+priv fn hr_honest_page(mut c: Client, messages: Vec<wire.Message>, now: u64) needs { Store, std.sys.Random } {
+    let n = c.ask(.History { channel: HR_DM, thread: wire.NONE, before: 0, after: 0, limit: 100 })
+    let _ = feed(mut c, .Reply { n, answer: .Page { messages: messages.clone(), users: [], more: false } })
+}
+
+test "honest runs keep every trusted device readable and never warn about order" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = hr_hostile_fresh_pair(900)
+        let sent: Vec<wire.Message> = Vec.new()
+        let warm = talk(mut p, "warm")
+        sent.push(warm.clone())
+        let bob2 = wire.Id { raw: 30 }
+        let nb_address: str = "ws://honest-nb-900"
+        let b_address: str = "ws://hostile-b-900"
+        let nb = Client.new_for_server(nb_address.clone())
+        nb.link_up(5)
+        let _ = feed(mut nb, .Reply { n: 0, answer: .Session { session: pair_session(43, 30, "tnb", 500) } })
+        model.open_timeline(mut nb.state, HR_KEY)
+        let _ = hub_pump(mut p.hub, mut nb, HR_BOB, bob2, 1_500)
+        let _ = p.b.ask(.ListDevices { users: [HR_BOB] })
+        let _ = hub_pump(mut p.hub, mut p.b, HR_BOB, HR_BDEV, 1_600)
+        let new_device = hub_device(p.hub, bob2) ?? return
+        assert !p.b.is_trusted(bob2)
+        assert p.b.approve_device(new_device)
+        let _ = hub_pump(mut p.hub, mut p.b, HR_BOB, HR_BDEV, 1_700)
+        hr_honest_letters(mut p.hub, mut nb, HR_BOB, bob2, 1_800)
+        let _ = feed(mut p.a, .Event { at: 0, event: .DevicesChanged { user: HR_BOB } })
+        let _ = p.a.tick(1_900)
+        let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, HR_ADEV, 1_900)
+        assert p.a.is_trusted(bob2)
+        let event_index: u64 = p.hub.events.len()
+        let (first, next) = hr_honest_send(mut p, mut nb, bob2, event_index, "trusted both", 2_000)
+        event_index = next
+        sent.push(first.clone())
+        assert hr_honest_body(p.b, first.seq) == "trusted both"
+        assert hr_honest_body(nb, first.seq) == "trusted both"
+        assert !hr_honest_body(p.b, first.seq).contains("The order of these messages can't be confirmed")
+        let (second, next) = hr_honest_send(mut p, mut nb, bob2, event_index, "second honest", 2_100)
+        event_index = next
+        sent.push(second.clone())
+        assert hr_honest_body(p.b, second.seq) == "second honest"
+        assert hr_honest_body(nb, second.seq) == "second honest"
+
+        assert p.b.persist()
+        let b_again = Client.new_for_server(b_address)
+        assert b_again.restore()
+        b_again.link_up(7)
+        let _ = feed(mut b_again, .Reply { n: 1, answer: .Session { session: pair_session(43, 8, "tb", 500) } })
+        model.open_timeline(mut b_again.state, HR_KEY)
+        p.b = b_again
+        assert nb.persist()
+        let nb_again = Client.new_for_server(nb_address.clone())
+        assert nb_again.restore()
+        nb_again.link_up(8)
+        let _ = feed(mut nb_again, .Reply { n: 1, answer: .Session { session: pair_session(43, 30, "tnb", 500) } })
+        model.open_timeline(mut nb_again.state, HR_KEY)
+        hr_honest_page(mut p.b, sent.clone(), 2_200)
+        hr_honest_page(mut nb_again, sent.clone(), 2_200)
+        assert hr_honest_body(p.b, second.seq) == "second honest"
+        assert hr_honest_body(nb_again, second.seq) == "second honest"
+        assert !hr_honest_body(nb_again, first.seq).contains("The order of these messages can't be confirmed")
+
+        p.a.say(HR_KEY, "rate limited honest", [], wire.NONE)
+        let faulted = false
+        let rate_message: Option<wire.Message> = .None
+        let now: u64 = 2_300
+        for _ in 0..20u64 {
+            now += 40_000
+            let _ = p.a.tick(now)
+            for text in p.a.take_outbox() {
+                let request = wire.decode_request(text)?
+                if request.op is .Send { .. } && !faulted {
+                    faulted = true
+                    let changes = feed(mut p.a, .Fault { n: request.n, code: .RateLimited, message: "slow", retry_ms: 1_000 })
+                    for change in changes { if change is .SendFailed { nonce, .. } { assert p.a.retry(nonce) } }
+                    continue
+                }
+                let answer = hub_handle(mut p.hub, HR_ALICE, HR_ADEV, request.op)
+                let _ = feed(mut p.a, .Reply { n: request.n, answer: answer.clone() })
+                if answer is .Sent { message } { rate_message = .Some(message.clone()) }
+            }
+            if rate_message is .Some(_) { break }
+        }
+        let .Some(rate_msg) = rate_message else { assert false; return }
+        sent.push(rate_msg.clone())
+        hr_honest_letters(mut p.hub, mut p.b, HR_BOB, HR_BDEV, now)
+        hr_honest_letters(mut p.hub, mut nb_again, HR_BOB, bob2, now)
+        let old_index: u64 = event_index
+        event_index = hr_honest_events(mut p.hub, mut p.b, old_index, now)
+        let _ = hr_honest_events(mut p.hub, mut nb_again, old_index, now)
+        let _ = hub_pump(mut p.hub, mut p.b, HR_BOB, HR_BDEV, now)
+        let _ = hub_pump(mut p.hub, mut nb_again, HR_BOB, bob2, now)
+        assert hr_honest_body(p.b, rate_msg.seq) == "rate limited honest"
+        assert hr_honest_body(nb_again, rate_msg.seq) == "rate limited honest"
+
+        p.a.say(HR_KEY, "lost letter honest", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, HR_ADEV, 4_000)
+        let lost_msg = last_sent(p)
+        sent.push(lost_msg.clone())
+        hr_honest_letters(mut p.hub, mut p.b, HR_BOB, HR_BDEV, 4_000)
+        let old_index: u64 = event_index
+        event_index = hr_honest_events(mut p.hub, mut p.b, old_index, 4_000)
+        let _ = hr_honest_events(mut p.hub, mut nb_again, old_index, 4_000)
+        let alice_device = hub_device(p.hub, HR_ADEV) ?? return
+        let request = kr_resend_request(mut nb_again, alice_device) ?? return
+        let _ = send_plain_op(mut nb_again, .PostLetters { letters: [request] })
+        let _ = hub_pump(mut p.hub, mut nb_again, HR_BOB, bob2, 4_100)
+        hr_honest_letters(mut p.hub, mut p.a, HR_ALICE, HR_ADEV, 4_200)
+        let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, HR_ADEV, 4_300)
+        hr_honest_letters(mut p.hub, mut nb_again, HR_BOB, bob2, 4_400)
+        let _ = hub_pump(mut p.hub, mut nb_again, HR_BOB, bob2, 4_500)
+        assert hr_honest_body(p.b, lost_msg.seq) == "lost letter honest"
+        assert hr_honest_body(nb_again, lost_msg.seq) == "lost letter honest"
+
+        p.hub.seq.insert(HR_KEY, 1u64)
+        p.a.say(HR_KEY, "after backup restore", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, HR_ALICE, HR_ADEV, 5_000)
+        let restored_msg = last_sent(p)
+        hr_honest_letters(mut p.hub, mut p.b, HR_BOB, HR_BDEV, 5_000)
+        hr_honest_letters(mut p.hub, mut nb_again, HR_BOB, bob2, 5_000)
+        let old_index: u64 = event_index
+        event_index = hr_honest_events(mut p.hub, mut p.b, old_index, 5_000)
+        let _ = hr_honest_events(mut p.hub, mut nb_again, old_index, 5_000)
+        let _ = hub_pump(mut p.hub, mut p.b, HR_BOB, HR_BDEV, 5_100)
+        let _ = hub_pump(mut p.hub, mut nb_again, HR_BOB, bob2, 5_100)
+        assert hr_honest_body(p.b, restored_msg.seq) == "after backup restore"
+        assert hr_honest_body(nb_again, restored_msg.seq) == "after backup restore"
+
+        let dm2 = hr_hostile_dm(2)
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: dm2.clone() } })
+        let _ = feed(mut p.b, .Event { at: 0, event: .ChannelSet { channel: dm2.clone() } })
+        let _ = feed(mut nb_again, .Event { at: 0, event: .ChannelSet { channel: dm2 } })
+        p.a.say(HR_KEY, "mailbox full honest", [], wire.NONE)
+        let full_nonce: str = p.a.state.pending_sends[p.a.state.pending_sends.len() - 1u64].nonce.clone()
+        let full_mailbox_message: Option<wire.Message> = .None
+        let mailbox_now: u64 = 6_000
+        for _ in 0..20u64 {
+            mailbox_now += 2_000
+            let _ = p.a.tick(mailbox_now)
+            for text in p.a.take_outbox() {
+                let request = wire.decode_request(text)?
+                let first_answer = hub_handle(mut p.hub, HR_ALICE, HR_ADEV, request.op)
+                let answer: wire.Answer = match request.op {
+                    .PostLetters { letters } => if letters.any({ letter => letter.to_device == bob2 }) { .Letters { skipped: [bob2] } } else { first_answer },
+                    _ => first_answer,
+                }
+                let _ = feed(mut p.a, .Reply { n: request.n, answer: answer.clone() })
+                if request.op is .Send { nonce, .. } && nonce == full_nonce && answer is .Sent { message } { full_mailbox_message = .Some(message.clone()) }
+            }
+            if full_mailbox_message is .Some(_) { break }
+        }
+        let .Some(full_msg) = full_mailbox_message else { assert false; return }
+        hr_honest_letters(mut p.hub, mut p.b, HR_BOB, HR_BDEV, mailbox_now)
+        let old_index: u64 = event_index
+        let _ = hr_honest_events(mut p.hub, mut p.b, old_index, mailbox_now)
+        assert hr_honest_body(p.b, full_msg.seq) == "mailbox full honest"
+        let (catch_msg, next) = hr_honest_send(mut p, mut nb_again, bob2, old_index, "after mailbox", mailbox_now + 40_000)
+        event_index = next
+        assert hr_honest_body(p.b, catch_msg.seq) == "after mailbox"
+        assert hr_honest_body(nb_again, catch_msg.seq) == "after mailbox"
+        assert hr_honest_body(nb_again, full_msg.seq) == "mailbox full honest"
     }
 }

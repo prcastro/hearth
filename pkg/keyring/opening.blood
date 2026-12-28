@@ -60,15 +60,332 @@ priv fn device_identity(device: wire.Device) -> Option<[u8; 32]> {
     .Some(out)
 }
 
-priv fn decode_note(plain: Vec<u8>) -> Option<Note> {
-    let plain_text: str = std.bytes.to_str(plain.view_of()) catch {
+priv fn decode_note_plain(plain: Vec<u8>) -> Option<(Note, u64)> {
+    if plain.len() == 0 { return .None }
+    let bytes: [u8] = plain.view_of()
+    let order: u64 = 0u64
+    let start: u64 = 0u64
+    if bytes[0] != 123u8 {
+        if plain.len() < 8u64 { return .None }
+        order = std.bytes.load_u64_be(bytes, 0)
+        start = 8u64
+    }
+    let plain_text: str = std.bytes.to_str(bytes[start..plain.len()]) catch {
         std.Malformed { .. } => return .None
     }
     let note: Note = std.json.decode<Note>(plain_text) catch {
         std.json.Bad { .. } => return .None
     }
     if note.body.len() > wire.MAX_BODY || note.mentions.len() > 50 { return .None }
-    .Some(note)
+    .Some((note, order))
+}
+
+priv fn new_order_group(device: wire.Id, channel: wire.Id, thread: wire.Id) -> OrderGroup {
+    OrderGroup {
+        device
+        channel
+        thread
+        entries: Map.new()
+        by_seq: Vec.new()
+        by_order: Vec.new()
+    }
+}
+
+priv fn order_group_key(device: wire.Id, channel: wire.Id, thread: wire.Id) -> (u64, u64, u64) {
+    (device.raw, channel.raw, thread.raw)
+}
+
+priv fn order_pos_before_seq(pos: OrderPos, seq: u64, message: u64) -> bool {
+    pos.seq < seq || (pos.seq == seq && pos.message < message)
+}
+
+priv fn order_pos_before_order(pos: OrderPos, order: u64, message: u64) -> bool {
+    pos.order < order || (pos.order == order && pos.message < message)
+}
+
+priv fn order_lower_seq(positions: Vec<OrderPos>, seq: u64, message: u64) -> u64 {
+    let xs: [OrderPos] = positions.view_of()
+    let lo: u64 = 0
+    let hi: u64 = xs.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        if order_pos_before_seq(xs[mid], seq, message) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn order_lower_order(positions: Vec<OrderPos>, order: u64, message: u64) -> u64 {
+    let xs: [OrderPos] = positions.view_of()
+    let lo: u64 = 0
+    let hi: u64 = xs.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        if order_pos_before_order(xs[mid], order, message) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn insert_order_pos_seq(mut positions: Vec<OrderPos>, pos: OrderPos) -> () {
+    let at: u64 = order_lower_seq(positions, pos.seq, pos.message)
+    let _: Result<(), std.NotFound> = try positions.insert_copy(at, pos)
+}
+
+priv fn insert_order_pos_order(mut positions: Vec<OrderPos>, pos: OrderPos) -> () {
+    let at: u64 = order_lower_order(positions, pos.order, pos.message)
+    let _: Result<(), std.NotFound> = try positions.insert_copy(at, pos)
+}
+
+priv fn remove_order_pos_seq(mut positions: Vec<OrderPos>, seq: u64, message: u64) -> bool {
+    let at: u64 = order_lower_seq(positions, seq, message)
+    let xs: [OrderPos] = positions.view_of()
+    if at >= xs.len || xs[at].seq != seq || xs[at].message != message { return false }
+    let _: Result<OrderPos, std.NotFound> = try positions.remove_copy(at)
+    true
+}
+
+priv fn remove_order_pos_order(mut positions: Vec<OrderPos>, order: u64, message: u64) -> bool {
+    let at: u64 = order_lower_order(positions, order, message)
+    let xs: [OrderPos] = positions.view_of()
+    if at >= xs.len || xs[at].order != order || xs[at].message != message { return false }
+    let _: Result<OrderPos, std.NotFound> = try positions.remove_copy(at)
+    true
+}
+
+priv fn order_group_insert(mut group: OrderGroup, message: u64, entry: OrderEntry) -> () {
+    group.entries.insert(message, entry)
+    let pos = OrderPos { seq: entry.seq, order: entry.order, message }
+    insert_order_pos_seq(mut group.by_seq, pos)
+    insert_order_pos_order(mut group.by_order, pos)
+}
+
+priv fn order_group_remove(mut group: OrderGroup, message: u64) -> bool {
+    let .Some(entry) = group.entries.remove(message) else { return false }
+    let _ = remove_order_pos_seq(mut group.by_seq, entry.seq, message)
+    let _ = remove_order_pos_order(mut group.by_order, entry.order, message)
+    true
+}
+
+priv fn order_entry_record(group: OrderGroup, message: u64, entry: OrderEntry) -> Record {
+    order_obs_record(StoredOrderObs {
+        device: group.device
+        channel: group.channel
+        thread: group.thread
+        order: entry.order
+        seq: entry.seq
+        message: wire.Id { raw: message }
+        conflicted: entry.conflicted
+    })
+}
+
+priv fn mark_group_conflict(
+    mut group: OrderGroup,
+    mut changes: Vec<Record>,
+    mut updates: Vec<wire.Id>,
+    message: u64,
+) -> bool {
+    let .Some(entry) = group.entries.get_cloned(message) else { return false }
+    if entry.conflicted { return false }
+    let updated = entry
+    updated.conflicted = true
+    group.entries.insert(message, updated)
+    changes.push(order_entry_record(group, message, updated))
+    if message != 0u64 { updates.push(wire.Id { raw: message }) }
+    true
+}
+
+priv fn evict_oldest_order(mut keyring: Keyring) -> () {
+    let popped: Option<OrderRefId> = keyring.order_queue.pop_front()
+    let .Some(refid) = popped else { return }
+    let group_key = (refid.device, refid.channel, refid.thread)
+    let .Some(group) = keyring.order_groups.remove(group_key) else { return }
+    if order_group_remove(mut group, refid.message) {
+        if keyring.order_obs_count > 0u64 { keyring.order_obs_count -= 1u64 }
+        if group.entries.len() > 0u64 { keyring.order_groups.insert(group_key, move group) }
+    } else {
+        if group.entries.len() > 0u64 { keyring.order_groups.insert(group_key, move group) }
+    }
+}
+
+priv fn restore_order_obs(mut keyring: Keyring, obs: StoredOrderObs) -> () {
+    let group_key = order_group_key(obs.device, obs.channel, obs.thread)
+    let existing: bool = match keyring.order_groups.get_view(group_key) {
+        .Some(group) => group.entries.contains(obs.message.raw),
+        .None => false,
+    }
+    if !existing && keyring.order_obs_count >= MAX_ORDER_OBS {
+        evict_oldest_order(mut keyring)
+    }
+    let group: OrderGroup = match keyring.order_groups.remove(group_key) {
+        .Some(value) => value,
+        .None => new_order_group(obs.device, obs.channel, obs.thread),
+    }
+    let entry = OrderEntry { order: obs.order, seq: obs.seq, conflicted: obs.conflicted }
+    if existing {
+        let old_opt: Option<OrderEntry> = group.entries.get_cloned(obs.message.raw)
+        if old_opt is .Some(old) {
+            let _ = remove_order_pos_seq(mut group.by_seq, old.seq, obs.message.raw)
+            let _ = remove_order_pos_order(mut group.by_order, old.order, obs.message.raw)
+        }
+        order_group_insert(mut group, obs.message.raw, entry)
+    } else {
+        order_group_insert(mut group, obs.message.raw, entry)
+        keyring.order_queue.push_back(OrderRefId {
+            device: obs.device.raw
+            channel: obs.channel.raw
+            thread: obs.thread.raw
+            message: obs.message.raw
+        })
+        keyring.order_obs_count += 1u64
+    }
+    keyring.order_groups.insert(group_key, move group)
+}
+
+priv fn order_pair_conflicts(order_a: u64, seq_a: u64, order_b: u64, seq_b: u64) -> bool {
+    if order_a == order_b { return true }
+    if order_a < order_b { return seq_a > seq_b }
+    seq_a < seq_b
+}
+
+priv fn push_order_neighbor(mut out: Vec<OrderPos>, pos: OrderPos, self_message: u64) {
+    if pos.message == self_message { return }
+    if out.any({ item => item.message == pos.message }) { return }
+    out.push(pos)
+}
+
+priv fn order_neighbors(group: OrderGroup, order: u64, seq: u64, message: u64) -> Vec<OrderPos> {
+    let out: Vec<OrderPos> = Vec.new()
+    let seq_xs: [OrderPos] = group.by_seq.view_of()
+    let seq_at: u64 = order_lower_seq(group.by_seq, seq, message)
+    if seq_at >= seq_xs.len || seq_xs[seq_at].message != message {
+        if seq_at > 0u64 { push_order_neighbor(mut out, seq_xs[seq_at - 1u64], message) }
+        if seq_at < seq_xs.len { push_order_neighbor(mut out, seq_xs[seq_at], message) }
+    } else {
+        if seq_at > 0u64 { push_order_neighbor(mut out, seq_xs[seq_at - 1u64], message) }
+        if seq_at + 1u64 < seq_xs.len { push_order_neighbor(mut out, seq_xs[seq_at + 1u64], message) }
+    }
+    let order_xs: [OrderPos] = group.by_order.view_of()
+    let order_at: u64 = order_lower_order(group.by_order, order, message)
+    if order_at >= order_xs.len || order_xs[order_at].message != message {
+        if order_at > 0u64 { push_order_neighbor(mut out, order_xs[order_at - 1u64], message) }
+        if order_at < order_xs.len { push_order_neighbor(mut out, order_xs[order_at], message) }
+    } else {
+        if order_at > 0u64 { push_order_neighbor(mut out, order_xs[order_at - 1u64], message) }
+        if order_at + 1u64 < order_xs.len { push_order_neighbor(mut out, order_xs[order_at + 1u64], message) }
+    }
+    out
+}
+
+priv fn observe_order(
+    mut keyring: Keyring,
+    mut changes: Vec<Record>,
+    mut updates: Vec<wire.Id>,
+    message: wire.Message,
+    order: u64,
+    is_edit: bool,
+) -> bool {
+    if order == 0u64 || message.id.is_none() || message.device.is_none() { return false }
+    let device: wire.Id = message.device
+    let channel: wire.Id = message.channel
+    let thread: wire.Id = message.thread
+    let seq: u64 = message.seq
+    let id: wire.Id = message.id
+    let message_raw: u64 = id.raw
+    let group_key = order_group_key(device, channel, thread)
+    let existing: bool = match keyring.order_groups.get_view(group_key) {
+        .Some(group) => group.entries.contains(message_raw),
+        .None => false,
+    }
+    if existing {
+        let group: OrderGroup = match keyring.order_groups.remove(group_key) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        let .Some(original) = group.entries.get_cloned(message_raw) else { return false }
+        let conflict: bool = original.conflicted
+        let check_order: u64 = original.order
+        let check_seq: u64 = if is_edit { original.seq } else { seq }
+        let changed_order: bool = original.order != order
+        let moved_edit: bool = is_edit && original.seq != seq
+        let moved_seq: bool = !is_edit && original.seq != seq
+        if changed_order || moved_edit {
+            if mark_group_conflict(mut group, mut changes, mut updates, message_raw) { conflict = true }
+        }
+        if moved_seq {
+            let .Some(current) = group.entries.get_cloned(message_raw) else { return false }
+            let updated = current
+            updated.seq = seq
+            let _ = remove_order_pos_seq(mut group.by_seq, original.seq, message_raw)
+            let pos = OrderPos { seq, order: current.order, message: message_raw }
+            insert_order_pos_seq(mut group.by_seq, pos)
+            group.entries.insert(message_raw, updated)
+            changes.push(order_entry_record(group, message_raw, updated))
+        }
+        let neighbors: Vec<OrderPos> = order_neighbors(group, check_order, check_seq, message_raw)
+        for neighbor in neighbors {
+            if order_pair_conflicts(check_order, check_seq, neighbor.order, neighbor.seq) {
+                conflict = true
+                let _ = mark_group_conflict(mut group, mut changes, mut updates, neighbor.message)
+                let _ = mark_group_conflict(mut group, mut changes, mut updates, message_raw)
+            }
+        }
+        keyring.order_groups.insert(group_key, move group)
+        return conflict
+    }
+    if keyring.order_obs_count >= MAX_ORDER_OBS {
+        evict_oldest_order(mut keyring)
+    }
+    let group: OrderGroup = match keyring.order_groups.remove(group_key) {
+        .Some(value) => value,
+        .None => new_order_group(device, channel, thread),
+    }
+    let neighbors: Vec<OrderPos> = order_neighbors(group, order, seq, message_raw)
+    let conflict = false
+    for neighbor in neighbors {
+        if order_pair_conflicts(order, seq, neighbor.order, neighbor.seq) {
+            conflict = true
+            let _ = mark_group_conflict(mut group, mut changes, mut updates, neighbor.message)
+        }
+    }
+    let entry = OrderEntry { order, seq, conflicted: conflict }
+    order_group_insert(mut group, message_raw, entry)
+    changes.push(order_entry_record(group, message_raw, entry))
+    keyring.order_groups.insert(group_key, move group)
+    keyring.order_queue.push_back(OrderRefId {
+        device: device.raw
+        channel: channel.raw
+        thread: thread.raw
+        message: message_raw
+    })
+    keyring.order_obs_count += 1u64
+    conflict
+}
+
+pub fn current_order(keyring: Keyring, channel: wire.Id, thread: wire.Id) -> u64 {
+    keyring.orders.get_cloned((channel.raw, thread.raw)) ?? 0u64
+}
+
+pub fn remember_sent_order(mut keyring: Keyring, message: wire.Id, order: u64) -> bool needs { Shelf } fails { Error } {
+    check_broken(keyring)?
+    if message.is_none() || order == 0u64 { return false }
+    if keyring.sent_orders.get_cloned(message.raw) is .Some(existing) && existing == order { return true }
+    keyring.sent_orders.insert(message.raw, order)
+    commit(mut keyring, [sent_order_record(message, order)])?
+    true
+}
+
+pub fn order_warning_text() -> str {
+    wire.ORDER_WARNING_TEXT
+}
+
+pub fn order_conflicted(keyring: Keyring, device: wire.Id, channel: wire.Id, thread: wire.Id, message: wire.Id) -> bool {
+    let group_key = order_group_key(device, channel, thread)
+    match keyring.order_groups.get_view(group_key) {
+        .Some(group) => match group.entries.get_view(message.raw) {
+            .Some(entry) => entry.conflicted,
+            .None => false,
+        },
+        .None => false,
+    }
 }
 
 priv fn decrypt_receiver(
@@ -92,6 +409,7 @@ priv fn open_one(
     mut keyring: Keyring,
     message: wire.Message,
     mut changes: Vec<Record>,
+    mut updates: Vec<wire.Id>,
 ) -> Opening fails { Error } {
     if message.deleted { return .Invalid { reason: "deleted" } }
     if message.sealed.len() == 0 { return .Invalid { reason: "not sealed" } }
@@ -131,50 +449,75 @@ priv fn open_one(
         .Ok(value) => value,
         .Err(error) => return .Invalid { reason: opening_reason(error) },
     }
-    let note: Note = match decode_note(opened.plain) {
+    let decoded_note: (Note, u64) = match decode_note_plain(opened.plain) {
         .Some(value) => value,
         .None => return .Invalid { reason: "bad note" },
     }
+    let (note, order) = decoded_note
     if find_claim(keyring, message.device, head.key_id, opened.index) is .Some(existing) {
         if existing != message.id {
             return .Invalid { reason: "replay" }
         }
     } else {
-        let place = ClaimPlace { thread: message.thread, seq: if message.edited_at_ms > 0 { 0 } else { message.seq } }
-        if claim_out_of_order(keyring, message.device, head.key_id, opened.index, place) {
-            return .Invalid { reason: "out of order" }
-        }
-        insert_claim(mut keyring, message.device, head.key_id, opened.index, message.id, place)
-        changes.push(claim_record(message.device, head.key_id, opened.index, message.id, place))
+        insert_claim(mut keyring, message.device, head.key_id, opened.index, message.id)
+        changes.push(claim_record(message.device, head.key_id, opened.index, message.id))
     }
+    let _ = observe_order(mut keyring, mut changes, mut updates, message.clone(), order, purpose is .Edit)
     let device_known: bool = trusted.confirmed
-    if !trusted.confirmed {
+    if trusted.trusted && !trusted.confirmed {
         keyring.devices.insert(message.device.raw, StoredDevice {
             device: trusted.device.clone(),
             confirmed: true,
             approved: trusted.approved,
             removed: trusted.removed,
+            trusted: trusted.trusted,
         })
         changes.push(device_upsert_record(trusted.device, true, trusted.approved, trusted.removed)?)
     }
-    .Text { note, sent_at_ms: opened.sent_at_ms, device_known }
+    .Text { note, sent_at_ms: opened.sent_at_ms, device_known, order_confirmed: true }
+}
+
+pub struct OpenedBatch {
+    pub openings: Vec<Opening>
+    pub newly_conflicted: Vec<wire.Id>
+}
+
+pub fn open_all_tracked(
+    mut keyring: Keyring,
+    messages: Vec<wire.Message>,
+) -> OpenedBatch needs { Shelf } fails { Error } {
+    check_broken(keyring)?
+    let results: Vec<Opening> = Vec.with_capacity<Opening>(messages.len())
+    let changes: Vec<Record> = Vec.new()
+    let updates: Vec<wire.Id> = Vec.new()
+    for message in messages {
+        let opening: Opening = open_one(mut keyring, message, mut changes, mut updates)?
+        results.push(opening)
+    }
+    for i in 0..messages.len() {
+        if i >= results.len() { break }
+        let message: wire.Message = messages[i].clone()
+        let explained: bool = order_conflicted(keyring, message.device, message.channel, message.thread, message.id)
+        match results[i] {
+            .Text { note, sent_at_ms, device_known, .. } => {
+                let replacement = Opening.Text { note: note.clone(), sent_at_ms, device_known, order_confirmed: !explained }
+                results[i] = move replacement
+            },
+            _ => (),
+        }
+    }
+    if changes.len() > 0 {
+        commit(mut keyring, changes)?
+    }
+    OpenedBatch { openings: results, newly_conflicted: updates }
 }
 
 pub fn open_all(
     mut keyring: Keyring,
     messages: Vec<wire.Message>,
 ) -> Vec<Opening> needs { Shelf } fails { Error } {
-    check_broken(keyring)?
-    let results: Vec<Opening> = Vec.with_capacity<Opening>(messages.len())
-    let changes: Vec<Record> = Vec.new()
-    for message in messages {
-        let opening: Opening = open_one(mut keyring, message, mut changes)?
-        results.push(opening)
-    }
-    if changes.len() > 0 {
-        commit(mut keyring, changes)?
-    }
-    results
+    let batch: OpenedBatch = open_all_tracked(mut keyring, messages)?
+    batch.openings
 }
 
 pub fn open(mut keyring: Keyring, message: wire.Message) -> Opening needs { Shelf } fails { Error } {

@@ -1,0 +1,215 @@
+namespace client
+
+priv struct ReceiveProgress {
+    old_token: str = ""
+    fresh_login: bool = false
+    retry_actions: bool = false
+    devices_refreshed: bool = false
+    refreshed_users: Vec<wire.Id> = []
+    letter_users: Vec<wire.Id> = []
+    session_seen: bool = false
+    reset_seen: bool = false
+    new_letter: bool = false
+    login_ended: Option<str> = .None
+    timeline_keys: Vec<model.ThreadKey> = []
+    kept: Vec<model.Change> = []
+}
+
+priv fn resume_failed_message(message: str) -> str {
+    let clean = message.trim()
+    if clean.is_empty() || std.text.eq_ignore_ascii_case(clean, "log in first") {
+        "Your login ended. Sign in again."
+    } else {
+        clean.clone()
+    }
+}
+
+priv fn pre_apply_frame(mut client: Client, frame: wire.Frame) -> ReceiveProgress needs { Store, std.sys.Random } {
+    let progress = ReceiveProgress {}
+    progress.old_token = match client.state.session {
+        .Some(session) => session.token.clone(),
+        .None => "",
+    }
+    progress.fresh_login = match frame.clone() {
+        .Reply { n, answer: .Session { session } } => {
+            if session.token.len() == 0 {
+                false
+            } else {
+                match client.state.pending_requests.get_cloned(n) {
+                    .Some(.Register { .. }) | .Some(.Login { .. }) | .Some(.Enter { .. }) => true,
+                    _ => false,
+                }
+            }
+        },
+        _ => false,
+    }
+    match frame {
+        .Reply { n, answer } => {
+            if answer is .Devices { .. } || answer is .Bundles { .. } { progress.devices_refreshed = true }
+            if action_request_n_is(client, n) && (answer is .Done || answer is .Sent { .. }) {
+                complete_request_action(mut client, n)
+                progress.retry_actions = true
+            }
+            if client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.op is .ListDevices { users } {
+                for user in users { progress.letter_users.push(user) }
+            }
+            let request_op: Option<wire.Op> = client.state.pending_requests.get_cloned(n)
+            handle_keyring_reply(mut client, n, answer.clone())
+            handle_handover_reply(mut client, n, answer.clone())
+            remember_answer_devices(mut client, request_op, answer, mut progress.refreshed_users)
+        },
+        .Fault { n, code, message, .. } => {
+            let resuming = match client.state.pending_requests.get_view(n) {
+                .Some(.Resume { .. }) => true,
+                _ => false,
+            }
+            if resuming && (code is .Unauthenticated || code is .Forbidden) {
+                progress.login_ended = .Some(resume_failed_message(message))
+            }
+            handle_keyring_fault(mut client, n, code)
+        },
+        _ => (),
+    }
+    progress
+}
+
+priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut progress: ReceiveProgress) needs { Store, std.sys.Random } {
+    for change in changes {
+        match change {
+            .Session { .. } => {
+                progress.session_seen = true
+                progress.kept.push(change.clone())
+            },
+            .Reset => {
+                progress.reset_seen = true
+                progress.kept.push(change.clone())
+            },
+            .NeedsSealing { nonce } => {
+                let failed: Option<model.Change> = handle_stale_epoch(mut client, nonce)
+                if failed is .Some(value) { client.pending_changes.push(value) }
+                progress.retry_actions = true
+            },
+            .SendConfirmed { nonce, message } => {
+                record_sent_thread(mut client, nonce, message)
+                if client.pending_send_orders.remove(nonce.clone()) is .Some(order) {
+                    kr_remember_sent_order(mut client, message, order);
+                }
+                complete_action_by_nonce(mut client, nonce)
+                progress.retry_actions = true
+                progress.kept.push(change.clone())
+            },
+            .SendFailed { nonce, fault, .. } => {
+                let advance: bool = handle_send_failure(mut client, nonce, fault)
+                if advance { progress.retry_actions = true }
+                progress.kept.push(change.clone())
+            },
+            .DevicesChanged { user } => {
+                let _ = kr_devices_changed(mut client, user)
+                forget_devices_of(mut client, user)
+                let _ = client.listed_users.remove(user)
+                client.requested_users.retain({ entry => entry != user })
+                keyring.push_unique_id(mut client.device_refresh, user)
+                keyring.push_unique_id(mut progress.refreshed_users, user)
+                let unblocked: Vec<model.Change> = unblock_channels(mut client, .User(user))
+                for entry in unblocked { client.pending_changes.push(entry.clone()) }
+                progress.retry_actions = true
+                progress.kept.push(change.clone())
+            },
+            .Letter { .. } => {
+                progress.new_letter = true
+                progress.kept.push(change.clone())
+            },
+            .Channel { channel, removed: false } => {
+                progress.kept.push(change.clone())
+                let unblocked: Vec<model.Change> = unblock_channels(mut client, .Channel(channel))
+                for entry in unblocked { client.pending_changes.push(entry.clone()) }
+                progress.retry_actions = true
+                push_unique_key(mut progress.timeline_keys, model.ThreadKey { channel, thread: wire.NONE })
+            },
+            .Timeline { key } => {
+                push_unique_key(mut progress.timeline_keys, key)
+                progress.kept.push(change.clone())
+            },
+            .Fault { n, fault } => {
+                let parsed: Option<model.Change> = handle_action_fault(mut client, n, fault)
+                if parsed is .Some(value) { client.pending_changes.push(value) }
+                progress.retry_actions = true
+                progress.kept.push(change.clone())
+            },
+            .KeyringProblem { .. } | .Blocked { .. } | .Unblocked { .. } | .ReloginRequired { .. } | .DeviceNotice { .. } | .WaitingDevice { .. } | .MailboxFull { .. } => {
+                progress.kept.push(change.clone())
+            },
+            _ => progress.kept.push(change.clone()),
+        }
+    }
+}
+
+priv fn finish_frame(mut client: Client, mut progress: ReceiveProgress, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
+    if progress.reset_seen {
+        client.awaiting_session = true
+        fail_pending_keyring_ops(mut client)
+        reset_sending_after_loss(mut client)
+        client.publish_in_flight = false
+        client.listed_users.clear()
+        client.notices_announced.clear()
+        client.requested_people.clear()
+        if model.resume(mut client.state) is .Some(request) { client.queue(request) }
+    }
+    if progress.session_seen {
+        setup_session(mut client, progress.old_token.clone(), progress.fresh_login)
+        for request in model.unsent(mut client.state) { client.queue(request) }
+    }
+    sync_direct_channels(mut client)
+    let letter_channels: Vec<wire.Id> = Vec.new()
+    for user in progress.refreshed_users { keyring.push_unique_id(mut progress.letter_users, user) }
+    if progress.new_letter || progress.letter_users.len() > 0 {
+        let accepted: Vec<wire.Id> = process_letters(mut client, progress.letter_users.clone(), false)
+        for channel in accepted { keyring.push_unique_id(mut letter_channels, channel) }
+        let keys: Vec<model.ThreadKey> = collect_timeline_keys(client, letter_channels)
+        for key in keys { push_unique_key(mut progress.timeline_keys, key) }
+    }
+    let opened_waiting: bool = progress.refreshed_users.len() > 0
+    open_timelines(mut client, progress.timeline_keys.clone(), false)
+    if letter_channels.len() > 0 {
+        let letter_keys: Vec<model.ThreadKey> = collect_timeline_keys(client, letter_channels)
+        open_timelines(mut client, letter_keys, true)
+    } else if opened_waiting {
+        let waiting_keys: Vec<model.ThreadKey> = collect_waiting_keys(client)
+        open_timelines(mut client, waiting_keys, true)
+    }
+    sync_notices(mut client)
+    maybe_publish(mut client)
+    request_unknown_people(mut client)
+    if progress.retry_actions || progress.devices_refreshed || client.is_sealing() {
+        drive_actions(mut client, now_ms)
+    }
+    sync_state_devices(mut client)
+    if progress.login_ended is .Some(message) {
+        client.outbox.clear()
+        model.disconnected(mut client.state)
+        client.forget_saved_session()
+        client.pending_changes.push(.ReloginRequired { message: message.clone() })
+    }
+    let pending: Vec<model.Change> = std.mem.take(mut client.pending_changes)
+    for change in pending { progress.kept.push(change.clone()) }
+    std.mem.take(mut progress.kept)
+}
+
+pub fn Client.receive(mut client: Client, text: str, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
+    let decoded: Option<wire.Frame> = try { .Some(wire.decode_frame(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(frame) = decoded else { return Vec.new() }
+    Client.receive_frame(mut client, frame, now_ms)
+}
+
+pub fn Client.receive_frame(mut client: Client, frame: wire.Frame, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
+    client.state.now_ms = now_ms
+    load_sealed(mut client)
+    let progress: ReceiveProgress = pre_apply_frame(mut client, frame.clone())
+    let changes: Vec<model.Change> = model.apply(mut client.state, frame)
+    if changes.any({ change => sealed_may_change(change) }) { client.sealed_scan_dirty = true }
+    let _ = sync_sealed_channels(mut client)
+    sync_direct_channels(mut client)
+    apply_changes_step(mut client, changes, mut progress)
+    finish_frame(mut client, mut progress, now_ms)
+}
+
