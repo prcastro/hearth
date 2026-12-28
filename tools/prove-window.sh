@@ -211,13 +211,25 @@ test "$(sqlite3 "$OUT/server/hearth.db" "SELECT count(*) FROM letters WHERE to_d
 import -window root "$OUT/window-history-approved.png"
 echo "PASS misplaced click leaves the device waiting; explicit window confirmation sends history"
 kill "$GUI"; sleep 0.6; GUI=""
+run_cli "$OUT/ann2" send "$DID" "before sending history back" > "$OUT/phone-before-return-send.json"
 run_cli "$OUT/ann2" read "$DID" --limit 5 > "$OUT/phone-before-confirmation.jsonl"
 if grep -Eq '"body":"(edited from window secret|from cli secret)"' "$OUT/phone-before-confirmation.jsonl"; then
   echo "FAIL phone opened history before confirming the desktop" >&2
   exit 1
 fi
-run_cli "$OUT/ann2" confirm-device "$ANN_DEVICE" "$ANN_CODE" > "$OUT/confirm-desktop.json"
+run_cli "$OUT/ann2" confirm-device "$ANN_DEVICE" "$ANN_CODE" > "$OUT/confirm-desktop.json" 2> "$OUT/confirm-desktop.err"
 grep -Fq '"handed_over":false' "$OUT/confirm-desktop.json"
+grep -Fq "trust $ANN_DEVICE $ANN_CODE" "$OUT/confirm-desktop.err"
+run_cli "$OUT/ann" read "$DID" --limit 5 > "$OUT/desktop-before-history-back.jsonl"
+if grep -Fq '"body":"before sending history back"' "$OUT/desktop-before-history-back.jsonl"; then
+  echo "FAIL receiving history also sent history back" >&2
+  exit 1
+fi
+run_cli "$OUT/ann2" trust "$ANN_DEVICE" "$ANN_CODE" > "$OUT/send-history-back.json"
+grep -Fq '"handed_over":true' "$OUT/send-history-back.json"
+run_cli "$OUT/ann" read "$DID" --limit 5 > "$OUT/desktop-after-history-back.jsonl"
+grep -Fq '"body":"before sending history back"' "$OUT/desktop-after-history-back.jsonl"
+echo "PASS the desktop can read the phone's earlier message after the separate history transfer back"
 run_cli "$OUT/ann2" read "$DID" --limit 5 > "$OUT/phone-after-confirmation.jsonl"
 grep -Fq '"body":"edited from window secret"' "$OUT/phone-after-confirmation.jsonl"
 grep -Fq '"body":"from cli secret"' "$OUT/phone-after-confirmation.jsonl"
