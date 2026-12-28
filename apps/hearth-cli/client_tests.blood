@@ -1059,6 +1059,196 @@ test "read lines carry a separate order mark without changing the body" {
     assert clear.body == wire.ORDER_WARNING_TEXT && clear.order_confirmed
 }
 
+priv fn sealed_fake_session(name: str, token: str) -> wire.Session {
+    let user = wire.User { id: fake_id(42), name: name.clone(), display: "Ann" }
+    let channel = wire.Channel {
+        id: fake_id(400)
+        community: wire.NONE
+        kind: .Group
+        name: "secret"
+        privacy: .Sealed
+        members: [fake_id(42)]
+        last_seq: 0
+        epoch: 1
+    }
+    wire.Session {
+        user: user.clone()
+        server: "fake"
+        device: fake_id(9)
+        token: token.clone()
+        cursor: 0
+        users: [user]
+        communities: []
+        directs: [channel]
+        reads: []
+        voice: []
+        letters: []
+    }
+}
+
+priv fn seed_sealed_state(root: str, address: str, name: str, token: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    provide { client.Store.File(root.clone()) } {
+        let session_client = client.Client.new_for_server(address)
+        session_client.link_up(1)
+        let n: u64 = session_client.ask(.Register {
+            invite: "invite"
+            name: name.clone()
+            password: "password123"
+            device: "device"
+        })
+        let _ = session_client.take_outbox()
+        let session = sealed_fake_session(name, token)
+        let _ = session_client.receive(wire.encode_frame(.Reply { n, answer: .Session { session } }), 1_000)
+        let device_json: str = ""
+        let own: Option<wire.Device> = session_client.own_device()
+        let .Some(device) = own else { fail Failure.runtime("cannot seed a sealed device") }
+        device_json = std.json.encode<wire.Device>(device)
+        for _ in 0..4u64 {
+            let requests: Vec<str> = session_client.take_outbox()
+            if requests.is_empty() { break }
+            for text in requests {
+                let decoded: Option<wire.Request> = try {
+                    .Some(wire.decode_request(text)?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                if decoded is .Some(request) {
+                    let _ = session_client.receive(wire.encode_frame(.Reply { n: request.n, answer: .Done }), 1_100)
+                }
+            }
+        }
+        let _ = session_client.take_outbox()
+        if !session_client.persist() { fail Failure.runtime("cannot seed sealed state") }
+        device_json
+    }
+}
+
+priv fn respond_sealed_fake(
+    mut sock: http.Socket,
+    deadline: u64,
+    request: wire.Request,
+    device: wire.Device,
+    fail_count: u64,
+    mut attempts: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    let n: u64 = request.n
+    match request.op {
+        .Resume { .. } => {
+            let session = sealed_fake_session("ann", "")
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Session { session } })?
+        },
+        .ListDevices { users } => {
+            let devices: Vec<wire.Device> = []
+            if users.contains(fake_id(42)) { devices.push(device.clone()) }
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Devices { devices } })?
+        },
+        .Edit { .. } | .React { .. } => {
+            attempts += 1
+            if attempts <= fail_count {
+                reply_fault(mut sock, deadline, n, .StaleEpoch, "epoch changed")?
+            } else {
+                write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?
+            }
+        },
+        .History { .. } => {
+            let messages: Vec<wire.Message> = []
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Page { messages, more: false } })?
+        },
+        .Threads { .. } => {
+            let roots: Vec<wire.Message> = []
+            let reads: Vec<wire.ReadMark> = []
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .ThreadList { roots, reads } })?
+        },
+        .PublishKeys { .. } | .PostLetters { .. } | .AckLetters { .. } | .Ping => {
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?
+        },
+        .ClaimKeys { .. } => {
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Bundles { bundles: [] } })?
+        },
+        _ => reply_fault(mut sock, deadline, n, .BadRequest, "unsupported request")?,
+    }
+}
+
+priv fn handle_sealed_fake_connection(
+    mut sock: http.Socket,
+    deadline: u64,
+    device: wire.Device,
+    fail_count: u64,
+) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
+    let key: str = read_ws_request(mut sock, deadline)?
+    if key.len() == 0 { return "missing key" }
+    write_upgrade(mut sock, key, deadline)?
+    write_server_frame(mut sock, deadline, .Welcome { version: wire.VERSION, server: "fake" })?
+    let rx = std.bytes.Bytes.new()
+    let attempts: u64 = 0
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096, deadline)?
+        if n == 0 { return "" }
+        rx.push_bytes(chunk.view_of())
+        let reading: bool = true
+        while reading {
+            match http.ws_decode_frame(rx.view_of(), wire.MAX_FRAME) {
+                http.WsDecoded.Incomplete => reading = false,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad frame",
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
+                        let request: wire.Request = try {
+                            wire.decode_request(text)?
+                        } catch {
+                            std.json.Bad { .. } => return "bad request json",
+                        }
+                        respond_sealed_fake(mut sock, deadline, request, device, fail_count, mut attempts)?
+                    } else if frame.opcode == http.WS_OPCODE_PING {
+                        let pong: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                        sock.write_all(pong.view_of(), deadline)?
+                    } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let close: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), .None)
+                        let _: Result<(), str> = try { sock.write_all(close.view_of(), deadline)?; .Ok(()) } catch {
+                            std.sys.IoError { .. } => .Err("write failed"),
+                            _ => .Err("write failed"),
+                        }
+                        return ""
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn fake_sealed_server(listener: std.os.Fd, connections: u64, device_json: str, fail_count: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+    let decoded: Option<wire.Device> = try {
+        .Some(std.json.decode<wire.Device>(device_json)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(device) = decoded else { return "bad device json" }
+    try {
+        for _ in 0..connections {
+            let accepted: Option<std.os.Fd> = accept_until(listener, deadline)
+            let .Some(fd) = move accepted else { return "accept timeout" }
+            let sock: http.Socket = http.Socket.from_fd(move fd)?
+            defer sock.close_before(deadline)
+            let outcome: str = handle_sealed_fake_connection(mut sock, deadline, device, fail_count)?
+            if outcome.len() > 0 { return outcome }
+        }
+        ""
+    } catch {
+        err => {
+            dbg(err)
+            "server error"
+        },
+    }
+}
+
 test "edit and react wait for the server answer and report refusals" {
     provide {
         std.sys.Net.Live,
@@ -1200,6 +1390,78 @@ test "edit and react do not report success when the connection closes early" {
             assert code == 1
             assert std.sys.Stdio.Capture.stdout_text()? == ""
             assert std.sys.Stdio.Capture.stderr_text()?.contains("connection closed")
+        }
+    }
+}
+
+test "an edit retries after a stale epoch and succeeds once" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
+        scope {
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 1) }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "edit", "400", "500", "new sealed text"])
+            assert code == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.lines().len() == 1
+            assert out.contains("\"message\":\"500\"")
+            assert out.contains("\"body\":\"new sealed text\"")
+        }
+    }
+}
+
+test "a stale epoch on every try reports the final failure" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-stale-all")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
+        scope {
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 5) }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "edit", "400", "500", "new sealed text"])
+            assert code == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("StaleEpoch")
+            assert err.contains("The channel changed too many times while sealing. Try again.")
         }
     }
 }
