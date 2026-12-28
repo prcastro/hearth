@@ -29,6 +29,13 @@ priv struct StoredSenderStart {
     index: u64
 }
 
+priv struct StoredSentReaction {
+    message: wire.Id
+    user: wire.Id
+    emoji: str
+    sealed: str
+}
+
 priv struct StoredReceiver {
     channel: wire.Id
     device: wire.Id
@@ -64,6 +71,7 @@ priv const RECORD_NOTICE: u8 = 7
 priv const RECORD_DIRECT_PAIR: u8 = 8
 priv const RECORD_GROUP_MEMBERS: u8 = 9
 priv const RECORD_SENDER_START: u8 = 10
+priv const RECORD_SENT_REACTION: u8 = 11
 priv const DEVICE_UPSERT: u8 = 1
 priv const DEVICE_PENDING_ADD: u8 = 2
 priv const DEVICE_PENDING_REMOVE: u8 = 3
@@ -318,6 +326,36 @@ priv fn device_keys_record(keyring: Keyring) -> Record {
     wrap_record(RECORD_DEVICE_KEYS, payload)
 }
 
+priv fn sent_reaction_record(entry: StoredSentReaction) -> Record {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_u64_le(entry.message.raw)
+    payload.push_u64_le(entry.user.raw)
+    payload.push_u32_le(entry.emoji.len().to_u32())
+    payload.push_str(entry.emoji)
+    payload.push_u32_le(entry.sealed.len().to_u32())
+    payload.push_str(entry.sealed)
+    wrap_record(RECORD_SENT_REACTION, payload)
+}
+
+priv fn apply_sent_reaction_record(mut keyring: Keyring, payload: [u8]) fails { Error } {
+    let cursor = new_cursor(payload)
+    let message = wire.Id { raw: cursor.u64()? }
+    let user = wire.Id { raw: cursor.u64()? }
+    let emoji: str = cursor.text()?
+    let sealed: str = cursor.text()?
+    if !cursor.finished() { fail Error.Corrupt }
+    for entry in mut keyring.sent_reactions {
+        if entry.message == message && entry.user == user && entry.emoji == emoji {
+            entry.sealed = sealed.clone()
+            return
+        }
+    }
+    if keyring.sent_reactions.len() >= MAX_SENT_REACTIONS {
+        keyring.sent_reactions.try_remove(0)
+    }
+    keyring.sent_reactions.push(StoredSentReaction { message, user, emoji, sealed })
+}
+
 priv fn sender_record(entry: StoredSender) -> Record {
     let payload: std.bytes.Bytes = std.bytes.Bytes.new()
     payload.push_u64_le(entry.channel.raw)
@@ -342,12 +380,13 @@ priv fn receiver_record(entry: StoredReceiver) -> Record {
     wrap_record(RECORD_RECEIVER_KEY, payload)
 }
 
-priv fn claim_record(device: wire.Id, key_id: [u8; 16], index: u64, message: wire.Id) -> Record {
+priv fn claim_record(device: wire.Id, key_id: [u8; 16], index: u64, message: wire.Id, seq: u64) -> Record {
     let payload: std.bytes.Bytes = std.bytes.Bytes.new()
     payload.push_u64_le(device.raw)
     payload.push_bytes(key_id)
     payload.push_u64_le(index)
     payload.push_u64_le(message.raw)
+    payload.push_u64_le(seq)
     wrap_record(RECORD_CLAIM, payload)
 }
 
@@ -519,7 +558,7 @@ priv fn mark_receiver_used(mut keyring: Keyring, device: wire.Id, key_id: [u8; 1
     }
 }
 
-priv fn insert_claim(mut keyring: Keyring, device: wire.Id, key_id: [u8; 16], index: u64, message: wire.Id) {
+priv fn insert_claim(mut keyring: Keyring, device: wire.Id, key_id: [u8; 16], index: u64, message: wire.Id, seq: u64) {
     let key_bytes: [u8; 32] = slot_map_key(device, key_id, index)
     if keyring.claims.index_of_slice_opt(key_bytes) is .Some(_) {
         mark_receiver_used(mut keyring, device, key_id)
@@ -528,6 +567,8 @@ priv fn insert_claim(mut keyring: Keyring, device: wire.Id, key_id: [u8; 16], in
     if keyring.claim_order.len() < MAX_CLAIMS {
         let owned: Vec<u8> = std.slice.to_vec(key_bytes)
         keyring.claims.insert(move owned, message)
+        let seq_key: Vec<u8> = std.slice.to_vec(key_bytes)
+        keyring.claim_seqs.insert(move seq_key, seq)
         keyring.claim_order.push(key_bytes)
         mark_receiver_used(mut keyring, device, key_id)
         return
@@ -535,11 +576,37 @@ priv fn insert_claim(mut keyring: Keyring, device: wire.Id, key_id: [u8; 16], in
     let old_key: [u8; 32] = keyring.claim_order[keyring.claim_head]
     let old_owned: Vec<u8> = std.slice.to_vec(old_key)
     let _ = keyring.claims.remove(old_owned)
+    let old_seq_key: Vec<u8> = std.slice.to_vec(old_key)
+    let _ = keyring.claim_seqs.remove(old_seq_key)
     let owned: Vec<u8> = std.slice.to_vec(key_bytes)
     keyring.claims.insert(move owned, message)
+    let seq_key: Vec<u8> = std.slice.to_vec(key_bytes)
+    keyring.claim_seqs.insert(move seq_key, seq)
     keyring.claim_order[keyring.claim_head] = key_bytes
     keyring.claim_head = (keyring.claim_head + 1) % MAX_CLAIMS
     mark_receiver_used(mut keyring, device, key_id)
+}
+
+priv fn claim_out_of_order(keyring: Keyring, device: wire.Id, key_id: [u8; 16], index: u64, message: wire.Id, seq: u64) -> bool {
+    let order_len: u64 = keyring.claim_order.len()
+    for offset in 0..order_len {
+        let position: u64 = (keyring.claim_head + offset) % order_len
+        let key_bytes: [u8; 32] = keyring.claim_order[position]
+        let other_device = wire.Id { raw: std.bytes.load_u64_be(key_bytes, 0) }
+        if other_device != device { continue }
+        let other_key_id: [u8; 16] = [0; 16]
+        copy_out(key_bytes, 8, mut other_key_id)
+        if other_key_id != key_id { continue }
+        let other_index: u64 = std.bytes.load_u64_be(key_bytes, 24)
+        if other_index == index { continue }
+        let owned: Vec<u8> = std.slice.to_vec(key_bytes)
+        if keyring.claims.get_cloned(owned) == .Some(message) { continue }
+        let seq_lookup: Vec<u8> = std.slice.to_vec(key_bytes)
+        let .Some(other_seq) = keyring.claim_seqs.get_cloned(seq_lookup) else { continue }
+        if other_seq == seq { continue }
+        if (other_index < index) != (other_seq < seq) { return true }
+    }
+    false
 }
 
 priv fn pending_change_present(keyring: Keyring, device: wire.Device) -> Option<u64> {
@@ -673,8 +740,9 @@ priv fn apply_claim_record(mut keyring: Keyring, payload: [u8]) fails { Error } 
     let key_id: [u8; 16] = cursor.bytes16()?
     let index: u64 = cursor.u64()?
     let message = wire.Id { raw: cursor.u64()? }
+    let seq: u64 = cursor.u64()?
     if !cursor.finished() { fail Error.Corrupt }
-    insert_claim(mut keyring, device, key_id, index, message)
+    insert_claim(mut keyring, device, key_id, index, message, seq)
 }
 
 priv fn read_letter_cursor(mut cursor: Cursor) -> wire.Letter fails { Error } {
@@ -804,6 +872,8 @@ priv fn load_keyring(user: wire.Id, device: wire.Id, records: Vec<Record>) -> Ke
             apply_group_members_record(mut keyring, payload)?
         } else if kind == RECORD_SENDER_START {
             apply_sender_start_record(mut keyring, payload)?
+        } else if kind == RECORD_SENT_REACTION {
+            apply_sent_reaction_record(mut keyring, payload)?
         } else {
             fail Error.Corrupt
         }
@@ -836,7 +906,7 @@ priv fn live_size(keyring: Keyring) -> u64 {
         total += FRAME_OVERHEAD + RECORD_HEADER + sender_payload_len(entry)
     }
     total += keyring.receivers.len() * (FRAME_OVERHEAD + RECORD_HEADER + 80)
-    total += keyring.claim_order.len() * (FRAME_OVERHEAD + RECORD_HEADER + 40)
+    total += keyring.claim_order.len() * (FRAME_OVERHEAD + RECORD_HEADER + 48)
     for entry in keyring.pending_shares {
         total += FRAME_OVERHEAD + RECORD_HEADER + pending_payload_len(entry)
     }
@@ -857,6 +927,9 @@ priv fn live_size(keyring: Keyring) -> u64 {
         }
     }
     total += keyring.sender_starts.len() * (FRAME_OVERHEAD + RECORD_HEADER + 60)
+    for entry in keyring.sent_reactions {
+        total += FRAME_OVERHEAD + RECORD_HEADER + 16 + entry.emoji.len() + entry.sealed.len()
+    }
     total
 }
 
@@ -871,6 +944,7 @@ priv fn snapshot_records(keyring: Keyring) -> Vec<Record> fails { Error } {
     }
     for entry in keyring.senders { out.push(sender_record(entry)) }
     for entry in keyring.sender_starts { out.push(sender_start_record(entry)) }
+    for entry in keyring.sent_reactions { out.push(sent_reaction_record(entry)) }
     for ref_entry in keyring.receiver_order {
         if find_receiver(keyring, ref_entry.device, ref_entry.key_id) is .Some(receiver) {
             out.push(receiver_record(receiver))
@@ -886,7 +960,9 @@ priv fn snapshot_records(keyring: Keyring) -> Vec<Record> fails { Error } {
             let key_id: [u8; 16] = [0; 16]
             copy_out(key_bytes, 8, mut key_id)
             let index: u64 = std.bytes.load_u64_be(key_bytes, 24)
-            out.push(claim_record(device, key_id, index, message))
+            let seq_lookup: Vec<u8> = std.slice.to_vec(key_bytes)
+            let seq: u64 = keyring.claim_seqs.get_cloned(seq_lookup) ?? 0
+            out.push(claim_record(device, key_id, index, message, seq))
         }
     }
     for entry in keyring.pending_shares { out.push(pending_add_record(entry)) }

@@ -3,7 +3,7 @@ namespace client
 @derive(Eq, Show)
 priv enum SealedAction {
     Send { nonce: str, channel: wire.Id, thread: wire.Id, body: str, mentions: Vec<wire.Id>, quote: wire.Id }
-    Edit { channel: wire.Id, thread: wire.Id, message: wire.Id, body: str, mentions: Vec<wire.Id> }
+    Edit { channel: wire.Id, thread: wire.Id, message: wire.Id, body: str, mentions: Vec<wire.Id>, quote: wire.Id }
     React { channel: wire.Id, thread: wire.Id, message: wire.Id, emoji: str, on: bool }
 }
 
@@ -114,6 +114,22 @@ pub fn Client.message_thread(client: Client, channel: wire.Id, message: wire.Id)
     client.sent_threads.get_cloned(message.raw)
 }
 
+priv fn message_quote(client: Client, channel: wire.Id, message: wire.Id) -> wire.Id {
+    let keys: Vec<model.ThreadKey> = client.state.timelines.keys()
+    for key in keys {
+        if key.channel != channel { continue }
+        if client.state.timelines.get_view(key) is .Some(timeline) {
+            for row in timeline.messages {
+                if row.id == message { return row.quote }
+            }
+        }
+    }
+    for pending in client.state.pending_sends {
+        if pending.message.id == message { return pending.quote }
+    }
+    wire.NONE
+}
+
 priv fn message_thread(client: Client, channel: wire.Id, message: wire.Id, fallback: wire.Id) -> wire.Id {
     Client.message_thread(client, channel, message) ?? fallback
 }
@@ -128,17 +144,24 @@ priv fn sent_reaction_key(message: wire.Id, user: wire.Id, emoji: str) -> str {
     out
 }
 
-priv fn remember_sent_reaction(mut client: Client, message: wire.Id, emoji: str, sealed: str) {
+priv fn remember_sent_reaction(mut client: Client, message: wire.Id, emoji: str, sealed: str) needs { Store, std.sys.Random } {
     let user: wire.Id = model.connected_id(client.state)
     if message.is_none() || user.is_none() || emoji.is_empty() { return }
     if client.sent_reactions.len() >= 4096 { client.sent_reactions.clear() }
     client.sent_reactions.insert(sent_reaction_key(message, user, emoji), sealed.clone())
+    kr_remember_sent_reaction(mut client, message, user, emoji, sealed)
 }
 
-priv fn stored_sent_reaction(client: Client, message: wire.Id, emoji: str) -> Option<str> {
+priv fn stored_sent_reaction(mut client: Client, message: wire.Id, emoji: str) -> Option<str> needs { Store, std.sys.Random } {
     let user: wire.Id = model.connected_id(client.state)
     if message.is_none() || user.is_none() { return .None }
-    client.sent_reactions.get_cloned(sent_reaction_key(message, user, emoji))
+    let key: str = sent_reaction_key(message, user, emoji)
+    if client.sent_reactions.get_cloned(key.clone()) is .Some(sealed) { return .Some(sealed) }
+    if kr_sent_reaction(mut client, message, user, emoji) is .Some(sealed) {
+        client.sent_reactions.insert(key, sealed.clone())
+        return .Some(sealed)
+    }
+    .None
 }
 
 priv fn fault_is_permanent(code: wire.FaultCode) -> bool {
@@ -281,6 +304,7 @@ pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, b
         report_send_failure(mut client, key.channel, thread, "", "Encryption keys are not available for this device.", false)
         return
     }
+    let quote: wire.Id = message_quote(client, key.channel, message)
     let index: u64 = ensure_channel_index(mut client, key.channel)
     client.sending[index].actions.push(.Edit {
         channel: key.channel
@@ -288,6 +312,7 @@ pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, b
         message
         body: body.clone()
         mentions: mentions.clone()
+        quote
     })
     drive_actions(mut client, client.state.now_ms)
 }
@@ -311,7 +336,7 @@ pub fn Client.react(mut client: Client, key: model.ThreadKey, message: wire.Id, 
         return
     }
     if !on {
-        if stored_sent_reaction(client, message, emoji) is .Some(sealed) {
+        if stored_sent_reaction(mut client, message, emoji) is .Some(sealed) {
             let op: wire.Op = .React { channel: key.channel, message, emoji: sealed, on: false }
             let request = model.begin(mut client.state, op, "", "")
             client.queue(request)
@@ -389,13 +414,13 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             keyring.Note { body: body.clone(), mentions: mentions.clone(), quote },
             now_ms,
         ),
-        .Edit { thread, message, body, mentions, .. } => kr_seal(
+        .Edit { thread, message, body, mentions, quote, .. } => kr_seal(
             mut client,
             channel,
             thread,
             message,
             .Edit,
-            keyring.Note { body: body.clone(), mentions: mentions.clone(), quote: wire.NONE },
+            keyring.Note { body: body.clone(), mentions: mentions.clone(), quote },
             now_ms,
         ),
         .React { thread, message, emoji, .. } => kr_seal_reaction(mut client, channel, thread, message, emoji, now_ms),
@@ -410,7 +435,7 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
                     client.sending[index].waiting_send = true
                     client.sending[index].waiting_retry = false
                 },
-                .Edit { channel: target_channel, thread, message, body, mentions } => {
+                .Edit { channel: target_channel, thread, message, body, mentions, .. } => {
                     let op: wire.Op = .Edit { channel: target_channel, message, body: "", sealed: sealed.clone(), epoch, mentions: mentions.clone() }
                     let request = model.begin(mut client.state, op, "", "")
                     client.queue(request)
@@ -604,6 +629,7 @@ priv fn send_handover_op(mut client: Client, op: wire.Op, device: wire.Id, last:
 
 pub fn Client.hand_over(mut client: Client, bundle: wire.KeyBundle) -> bool needs { Store, std.sys.Random } {
     let device: wire.Id = bundle.device.id
+    let _ = client.handover_failed.remove(device.raw)
     match kr_hand_over(mut client, bundle) {
         .Ok(ops) => {
             if ops.is_empty() {
@@ -618,6 +644,7 @@ pub fn Client.hand_over(mut client: Client, bundle: wire.KeyBundle) -> bool need
         },
         .Err(_) => {
             report_keyring_problem(mut client, "Could not prepare the key hand-over. Check that the device is approved and try again.")
+            mark_handover_failed(mut client, device)
             false
         },
     }
