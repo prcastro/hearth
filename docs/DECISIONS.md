@@ -77,6 +77,12 @@ Applies to every DM and group. Community channels stay readable by the server. B
 - Associated data also binds a purpose (message, edit, reaction) and, for edits and reactions, the target message ID, so one kind cannot be passed off as another.
 - The mention list and quote ID that matter to the reader are inside the encrypted payload. The outer copies only drive server notifications and are not trusted by the client.
 
+### Second-round encryption fixes on r2
+- Sealed channel IDs are remembered on disk per server; a channel ever seen as a direct, group or explicitly sealed channel never goes back to plain text through a reset, restart, removal/recreation or kind change. Unreadable sealed state fails toward refusing sends.
+- Direct chat member pairs are pinned in the keyring and group member changes are noticed; a changed key warning is never lost when another new device is accepted. New devices compare a short code derived from the device ID and keys across the old notice, the new device screen and the CLI.
+- Letters that a server could not deliver are skipped and retried, and resend replies are restricted to approved current devices of remembered members with a per-sender limit. Sender start records keep original chain positions after rotation or resend.
+- The key file is only re-read when another writer changed it (tracked by a store revision), keeping per-message work independent of key file history size; size and name bounds keep hostile records from breaking the file.
+
 ### One cipher
 ChaCha20-Poly1305 everywhere: messages, letters and voice. `std.crypto` can open it without allocating, which it cannot do for AES-GCM, and it runs in constant time without special hardware. Hearth never contains its own cipher code; `pkg/vault` only calls `std.crypto`.
 

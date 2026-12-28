@@ -20,13 +20,16 @@
 - `store.Log`: the position must never be reused after the log is trimmed to empty. Check in package 18.
 - `pkg/video`: starts ffmpeg with `-version` and then ffprobe before every use; one missing-program error from the real call is enough. A Player offers each operation twice (free function and method). ffmpeg itself may follow a URL to a private address.
 
-## Encryption review (second round open, being fixed on branch r2)
-Until these are closed, direct chats and groups are not protected against the server operator.
-- The server can present a direct chat as an open channel after a reset, so the client sends plain text.
-- The server can place forged plain text in a direct chat, and in the thread list.
-- A silently added third member can read a direct chat that still shows as verified.
-- Messages queued offline are lost when the server answers a reconnect with `Reset`.
-- Thirteen smaller findings: key file, letters, retries, hand-over, order, reactions, quotes, notices, lock.
+## Encryption review (second round fixes on branch r2)
+These findings are fixed and covered by regression tests on branch r2, without claiming a new external audit:
+- A channel once known sealed stays sealed across disconnects, resets, restarts, channel removal/recreation and kind changes. The sealed IDs are kept on disk; a missing or unwritable file refuses sealed sending. One model rule decides whether a channel is sealed for sending, receiving, retrying, drawing and thread roots.
+- Incoming sealed messages, thread roots and history pages are sanitized before they enter a timeline or root list. Duplicate message IDs at another sequence are refused, a reordered sender-key message is refused, and quoted or quoted-edited content comes from the sealed note.
+- Direct chats remember their first two members: adding a third member, changing the channel into an open/community channel, or changing its kind does not let a key go to that member or keep the chat marked verified. Group member additions are remembered, reported once and shown as a contact notice until dismissed; changed-key warnings are kept when another new device is accepted.
+- Offline sealed sends survive a server Reset and a later Session; channels the next Session omits fail and keep their text instead of disappearing silently.
+- Smaller fixes: bounded device names and deferred letters, unreadable/corrupt key files defer letters instead of acknowledging them, oversized sealed frames and full-disk failures recover, skipped letter devices are returned to the client and retried, resend requests only answer approved current members of remembered channels (rate limited), hand-over completion waits for every letter, reactions keep their stored ciphertext across restarts, the safety number stored by verification is the exact number shown, and a server switch releases the old lock and refuses a locked destination.
+- Device notices now carry a short comparison code derived from the device id and keys, shown on the old device's own-device notice, in the new device's devices screen, and by the CLI on login/register/trust; the CLI prints and acknowledges notices as frames arrive.
+
+The remaining protection limits are recorded in `docs/DECISIONS.md`: the server still chooses members and devices, may hold back messages or serve an older edit, a new device receives new messages while its notice waits for checking, hand-over letters after the first lack a one-time key, and very old replays can fall out of the 20,000 claim window.
 
 ## Later
 - `wire.Community.members` is engine-only and left out of JSON. Move it to an engine type so it can never be sent by accident.
