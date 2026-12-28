@@ -50,6 +50,8 @@ const MAX_COMMANDS: u64 = 128
 const DRAIN_GRACE_NS: u64 = 1_000_000
 const TOKEN_SOCKET: u64 = 1
 const TOKEN_COMMAND: u64 = 2
+const DNS_TIMEOUT_MS: u64 = 10_000
+const QUEUE_SPACE_WAIT_MS: u64 = 2
 
 priv fn clone_receiver<T: ?Discard + std.Portable>(
     ch: std.sync.Channel<T>,
@@ -445,6 +447,7 @@ priv fn dial(config: Config) -> Dialed
         std.sys.Random,
         std.sys.TlsRoots,
         http.HostLookup,
+        std.tasks.Tasks,
     } fails { http.WsConnError } {
     let url: http.Url = try {
         http.ws_parse_url(config.url)?
@@ -455,9 +458,17 @@ priv fn dial(config: Config) -> Dialed
     if !is_tls && !config.allow_insecure {
         fail http.WsConnError.Transport(http.FetchError.Insecure { url: config.url.clone() })
     }
+    let dns_ms: u64 = if config.connect_timeout_ms == 0 || config.connect_timeout_ms > DNS_TIMEOUT_MS {
+        DNS_TIMEOUT_MS
+    } else {
+        config.connect_timeout_ms
+    }
     let addrs: Vec<str> = try {
-        http.HostLookup.resolve(url.host)?
+        with_timeout(std.time.millis(dns_ms.to_i64())) {
+            http.HostLookup.resolve(url.host)?
+        }
     } catch {
+        std.tasks.Timeout {} => fail http.WsConnError.Transport(http.FetchError.Timeout {}),
         err => fail http.WsConnError.Transport(err),
     }
     if addrs.len() == 0 {
@@ -566,6 +577,7 @@ pub fn run(config: Config, worker: Worker) needs {
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
+    std.tasks.Tasks,
 } {
     run_loop(
         config,
@@ -630,6 +642,54 @@ priv fn wait_retry(
     }
 }
 
+priv fn wait_for_queue_space(
+    commands: std.sync.Receiver<Command>,
+    mut poller: std.sys.Poller,
+    command_wake: std.os.Fd,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    wait_retry(QUEUE_SPACE_WAIT_MS, commands, mut poller, command_wake)
+}
+
+priv fn report_down_then_wait(
+    config: Config,
+    reason: str,
+    mut attempt: u32,
+    commands: std.sync.Receiver<Command>,
+    events: std.sync.Sink<Event>,
+    wake: std.os.Fd,
+    queued: std.sync.Shared<std.sync.Atomic<u64>>,
+    cap: u64,
+    mut poller: std.sys.Poller,
+    command_wake: std.os.Fd,
+) -> Option<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let reporting: bool = true
+    while reporting {
+        match emit(events, wake, queued, cap, Event.Down { reason: reason.clone() }, true) {
+            .Sent => reporting = false,
+            .Closed => return .None,
+            .Full => if !wait_for_queue_space(commands, mut poller, command_wake) {
+                return .None
+            },
+        }
+    }
+    let delay: u64 = next_delay(config, attempt)
+    attempt = bump_attempt(attempt)
+    let retrying: bool = true
+    while retrying {
+        match emit(events, wake, queued, cap, Event.Retry { in_ms: delay }, false) {
+            .Sent => retrying = false,
+            .Closed => return .None,
+            .Full => if !wait_for_queue_space(commands, mut poller, command_wake) {
+                return .None
+            },
+        }
+    }
+    if !wait_retry(delay, commands, mut poller, command_wake) {
+        return .None
+    }
+    .Some(attempt)
+}
+
 priv fn bump_attempt(attempt: u32) -> u32 {
     if attempt < 31 { attempt + 1 } else { attempt }
 }
@@ -652,6 +712,7 @@ priv fn run_loop(
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
+    std.tasks.Tasks,
 } {
     let cap: u64 = queued_cap(config)
     let opened: Result<std.sys.Poller, std.sys.IoError> = try {
@@ -683,21 +744,51 @@ priv fn run_loop(
             err => Result.Err(err),
         }
         let connected: Dialed = match move dialed {
-            .Ok(c) => c,
+            .Ok(value) => value,
             .Err(err) => {
                 let reason: str = show_conn_error(err)
-                if emit(events, wake, queued, cap, Event.Down { reason }, true) != .Sent { break }
-                let delay: u64 = next_delay(config, attempt)
-                attempt = bump_attempt(attempt)
-                if emit(events, wake, queued, cap, Event.Retry { in_ms: delay }, false) != .Sent { break }
-                if !wait_retry(delay, commands, mut poller, command_wake) { break }
+                match report_down_then_wait(
+                    config,
+                    reason,
+                    mut attempt,
+                    commands,
+                    events,
+                    wake,
+                    queued,
+                    cap,
+                    mut poller,
+                    command_wake,
+                ) {
+                    .Some(next) => attempt = next,
+                    .None => break,
+                }
                 continue
             },
         }
         conn_id = next_conn_id(conn_id)
-        if emit(events, wake, queued, cap, Event.Up { conn: conn_id }, false) != .Sent {
+        let announced = emit(events, wake, queued, cap, Event.Up { conn: conn_id }, false)
+        if announced is .Closed {
             connected.conn.abort()
             break
+        }
+        if announced is .Full {
+            connected.conn.abort()
+            match report_down_then_wait(
+                config,
+                "event queue full",
+                mut attempt,
+                commands,
+                events,
+                wake,
+                queued,
+                cap,
+                mut poller,
+                command_wake,
+            ) {
+                .Some(next) => attempt = next,
+                .None => break,
+            }
+            continue
         }
         let connected_at: u64 = std.sys.Clock.now()
         let outcome: ServeResult = serve(
@@ -718,11 +809,21 @@ priv fn run_loop(
             .Stop => break,
             .Down { reason, stable } => {
                 if stable { attempt = 0 }
-                if emit(events, wake, queued, cap, Event.Down { reason }, true) != .Sent { break }
-                let delay: u64 = next_delay(config, attempt)
-                attempt = bump_attempt(attempt)
-                if emit(events, wake, queued, cap, Event.Retry { in_ms: delay }, false) != .Sent { break }
-                if !wait_retry(delay, commands, mut poller, command_wake) { break }
+                match report_down_then_wait(
+                    config,
+                    reason,
+                    mut attempt,
+                    commands,
+                    events,
+                    wake,
+                    queued,
+                    cap,
+                    mut poller,
+                    command_wake,
+                ) {
+                    .Some(next) => attempt = next,
+                    .None => break,
+                }
             },
         }
     }
