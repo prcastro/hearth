@@ -6,7 +6,9 @@ What is decided is in `docs/DECISIONS.md`.
 
 ## Status
 
-Not built yet: the server (`apps/hearthd`), the Linux client (`apps/hearth`), the headless client and load test (`apps/hearth-cli`), and the feature modules under `pkg/`. The contracts and interfaces are in `pkg/` and `docs/`.
+A working prototype: the server (`apps/hearthd`), the Linux window (`apps/hearth`) and the command line client (`apps/hearth-cli`). Do not use it for anything private yet: the last fixes to the end-to-end encryption have not been reviewed.
+
+Start with `docs/ARCHITECTURE.md` for how it is built. File sharing, search, game streaming and other operating systems are not built.
 
 ## Threads
 
@@ -73,7 +75,7 @@ Run a targeted package test while working:
 blood test pkg/wire
 ```
 
-Builds and measurements wait for `apps/*` to exist and skip missing apps:
+Build and measure:
 
 ```sh
 tools/build.sh            # release builds into bin/<app>
@@ -83,3 +85,12 @@ tools/package-linux.sh    # release binaries and deployment files into bin/heart
 ```
 
 Deployment files are in `tools/`: `hearth.service` (systemd), `Dockerfile` (scratch runtime image) and `Caddyfile.example` (reverse proxy). CI runs `tools/check.sh` from `.github/workflows/check.yml`.
+
+## Try it on one machine
+
+```sh
+bin/hearthd --listen 127.0.0.1:8080 --data-dir ./hearth-data --name Home
+bin/hearth ws://127.0.0.1:8080/gateway
+```
+
+The server prints an admin invite at its first start. Paste it in the window to create the first account.
