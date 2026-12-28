@@ -89,6 +89,7 @@ priv fn login_problem_text(problem: LoginProblem, name: str) -> str {
         .UnexpectedAccount => "This server returned a different account for ${name}. Sign-in stopped. Your saved keys haven’t changed.",
         .UnexpectedDevice => "This login belongs to a different device. Sign in again.",
         .MissingKeys => "Your key file is missing. Hearth can’t recognize the devices you checked before. Restore the file or start with new keys and check your contacts again.",
+        .AccountBook => "Hearth can’t match your saved login to the account folders. Restore session.json or sign in with --start-fresh USER_ID.",
         .Storage => "Hearth couldn’t read or save your keys. Check storage and try again.",
         .InvalidReply => "The server returned an unexpected sign-in reply.",
     }
@@ -140,9 +141,34 @@ priv fn restore_ring(slot: KeySlot) -> keyring.Keyring needs { Store, std.sys.Ra
     provide { StoreShelf(slot.clone()) } { keyring.Keyring.open_existing(slot.user, slot.device)? }
 }
 
+priv fn recover_previous_keys(account: AccountSlot) -> (wire.Id, Vec<keyring.Record>)
+    needs { Store, std.sys.Random } fails { StoreError, LoginProblem, keyring.Error } {
+    let slots = Store.account_devices(account)?
+    let present: Vec<wire.Id> = []
+    for device in slots {
+        let slot = KeySlot { server: account.server.clone(), user: account.user, device }
+        match Store.key_file(slot)? {
+            .Present => present.push(device),
+            .Empty => fail LoginProblem.Storage,
+            .Absent => (),
+        }
+    }
+    if present.is_empty() { return (wire.NONE, []) }
+    let chosen: Option<(wire.Id, Vec<keyring.Record>)> = .None
+    for device in present {
+        let slot = KeySlot { server: account.server.clone(), user: account.user, device }
+        let records = Store.load_keyring(slot)?
+        if keyring.covers_prior_devices(account.user, device, records, present)? {
+            if chosen.is_some() { fail LoginProblem.AccountBook }
+            chosen = .Some((device, records))
+        }
+    }
+    chosen ?? fail LoginProblem.AccountBook
+}
+
 priv fn prepare_validated(pending: PendingLogin, reply: wire.Session, now_ms: u64) -> PreparedSession
     needs { Store, std.sys.Random } fails { StoreError, LoginProblem, keyring.Error } {
-    let input = read_book(pending.server)?
+    let input = read_book(pending.server, pending.start_fresh.is_some())?
     let legacy_user = if input.legacy_slot is .Some(slot) { slot.user } else { wire.NONE }
     let session = reply.clone()
     if pending.intent is .Resume { cursor, .. } {
@@ -169,20 +195,31 @@ priv fn prepare_validated(pending: PendingLogin, reply: wire.Session, now_ms: u6
     let (profile, previous) = select_profile(input, pending.intent, reply)?
     let new_slot = profile_key_slot(pending.server, profile)
     if !(Store.key_file(new_slot)? is .Absent) { fail LoginProblem.UnexpectedDevice }
-    let old_records: Vec<keyring.Record> = if previous is .Some(old) {
-        previous_keys(input, profile_key_slot(pending.server, old))?
-    } else { [] }
-    let sealed = read_sealed_book(pending.server, legacy_user)?
     let account = AccountSlot { server: pending.server.clone(), user: profile.user }
+    let saved_accounts: Vec<wire.Id> = if previous.is_none() && (input.source is .Scoped || input.source is .Rebuild) {
+        Store.account_ids(pending.server)?
+    } else { [] }
+    let needs_binding = saved_accounts.any({ id => !input.book.profiles.any({ stored => stored.user == id }) })
+    let recover = input.source is .Rebuild || needs_binding
+    if recover {
+        if pending.start_fresh.is_none() { fail LoginProblem.AccountBook }
+        if pending.start_fresh != .Some(profile.user) || !saved_accounts.contains(profile.user)
+            || pending.intent is .Password { register: true, .. } { fail LoginProblem.UnexpectedAccount }
+    }
+    let (old_device, old_records): (wire.Id, Vec<keyring.Record>) = if recover {
+        recover_previous_keys(account)?
+    } else if previous is .Some(old) {
+        (old.device, previous_keys(input, profile_key_slot(pending.server, old))?)
+    } else { (wire.NONE, []) }
+    let sealed = read_sealed_book(pending.server, legacy_user)?
     let verification = Store.load_verified(account)?
-    let known_use = previous.is_some() || sealed.accounts.any({ account => account.user == profile.user && account.channels.len() > 0 })
+    let known_use = recover || previous.is_some() || sealed.accounts.any({ account => account.user == profile.user && account.channels.len() > 0 })
         || verification.is_some()
     let lost = known_use && old_records.is_empty()
     if lost && pending.start_fresh != .Some(profile.user) { fail LoginProblem.MissingKeys }
     if verification is .Some(raw) { validate_verification(raw, profile.user)? }
     if !old_records.is_empty() {
-        let old = previous ?? fail LoginProblem.Storage
-        if keyring.login_owner(old_records) != .Some((old.user, old.device)) { fail LoginProblem.Storage }
+        if keyring.login_owner(old_records) != .Some((profile.user, old_device)) { fail LoginProblem.Storage }
     }
     let profiles = input.book.profiles.filter { old => old.user != profile.user }
     if profiles.len() >= MAX_PROFILES { fail LoginProblem.Storage }
@@ -206,14 +243,14 @@ priv fn prepare_validated(pending: PendingLogin, reply: wire.Session, now_ms: u6
     let ring = restore_ring(new_slot)?
     let revision = Store.keyring_revision(new_slot)?
     if Store.load_verified(account)? is .Some(raw) {
-        let previous_device = if previous is .Some(old) { old.device } else { wire.NONE }
-        let file = decode_verified(raw, account.user, previous_device)?
+        let file = decode_verified(raw, account.user, old_device)?
         let users = file.entries.map { entry => entry.user }
         let _ = retire_comparisons(mut file, users)
         if file.device.is_none() { file.device = new_slot.device }
         if lost { Store.save_retired_verified(new_slot, input.verification ?? raw)? }
         Store.save_verified(account, std.json.encode<VerifiedFile>(file))?
     }
+    if input.source is .Rebuild { Store.archive_session(pending.server)? }
     activate_book(book)?
     PreparedSession { n: pending.n, session, saved, profile, ring, sealed: sealed.accounts.clone(), revision, fresh: true }
 }
@@ -226,6 +263,7 @@ priv fn prepare_session(pending: PendingLogin, reply: wire.Session, now_ms: u64)
         LoginProblem.UnexpectedAccount => .Err(LoginProblem.UnexpectedAccount),
         LoginProblem.UnexpectedDevice | keyring.Error.WrongDevice => .Err(LoginProblem.UnexpectedDevice),
         LoginProblem.MissingKeys => .Err(LoginProblem.MissingKeys),
+        LoginProblem.AccountBook => .Err(LoginProblem.AccountBook),
         LoginProblem.InvalidReply => .Err(LoginProblem.InvalidReply),
         _ => .Err(LoginProblem.Storage),
     }
