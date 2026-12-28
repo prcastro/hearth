@@ -1,0 +1,606 @@
+namespace hearth
+
+priv struct MeterJob {
+    backend: call.Backend
+    capture: str
+    playback: str
+    value: std.sync.Shared<std.sync.Atomic<u64>>
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub struct VoiceHost {
+    active: Option<call.Call>
+    stop0: Option<call.Call>
+    stop1: Option<call.Call>
+    stop2: Option<call.Call>
+    stop3: Option<call.Call>
+    failure: str
+    muted: bool
+    deafened: bool
+    echo: Option<call.Call>
+    loop_stop0: Option<call.Call>
+    loop_stop1: Option<call.Call>
+    loop_failure: str
+    meter_thread: Option<std.sys.Thread<bool>>
+    meter_active: bool
+    meter_missing: bool
+    meter_value: std.sync.Shared<std.sync.Atomic<u64>>
+    meter_stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn VoiceHost.new() -> VoiceHost {
+    VoiceHost {
+        active: .None, stop0: .None, stop1: .None, stop2: .None, stop3: .None, failure: ""
+        muted: false, deafened: false, echo: .None, loop_stop0: .None, loop_stop1: .None, loop_failure: ""
+        meter_thread: .None, meter_active: false, meter_missing: false
+        meter_value: std.sync.Shared.new_atomic<u64>(0), meter_stop: std.sync.Shared.new_atomic<u64>(0)
+    }
+}
+
+priv fn drop_overflow(move old: Option<call.Call>) needs { std.sys.Net } {
+    match move old {
+        .Some(active) => {
+            active.stop()
+            active.reap()
+        }
+        .None => (),
+    }
+}
+
+priv fn reap_slot(move value: Option<call.Call>) -> Option<call.Call> needs { std.sys.Net } {
+    match move value {
+        .Some(active) => {
+            if active.finished() {
+                active.reap()
+                .None
+            } else {
+                .Some(move active)
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn reap_slot_in_place(mut slot: Option<call.Call>) needs { std.sys.Net } {
+    let old = std.mem.replace(mut slot, .None)
+    let kept = reap_slot(move old)
+    let previous = std.mem.replace(mut slot, move kept)
+    drop_overflow(move previous)
+}
+
+priv fn place_stopping(mut host: VoiceHost, move active: call.Call) needs { std.sys.Net } {
+    if host.stop0 is .None {
+        drop_overflow(std.mem.replace(mut host.stop0, .Some(move active)))
+    } else if host.stop1 is .None {
+        drop_overflow(std.mem.replace(mut host.stop1, .Some(move active)))
+    } else if host.stop2 is .None {
+        drop_overflow(std.mem.replace(mut host.stop2, .Some(move active)))
+    } else if host.stop3 is .None {
+        drop_overflow(std.mem.replace(mut host.stop3, .Some(move active)))
+    } else {
+        active.stop()
+        active.reap()
+    }
+}
+
+priv fn place_loop_stopping(mut host: VoiceHost, move active: call.Call) needs { std.sys.Net } {
+    if host.loop_stop0 is .None {
+        drop_overflow(std.mem.replace(mut host.loop_stop0, .Some(move active)))
+    } else if host.loop_stop1 is .None {
+        drop_overflow(std.mem.replace(mut host.loop_stop1, .Some(move active)))
+    } else {
+        active.stop()
+        active.reap()
+    }
+}
+
+pub fn VoiceHost.poll(mut host: VoiceHost) -> VoiceSnapshot needs { std.sys.Net } {
+    reap_slot_in_place(mut host.stop0)
+    reap_slot_in_place(mut host.stop1)
+    reap_slot_in_place(mut host.stop2)
+    reap_slot_in_place(mut host.stop3)
+    reap_slot_in_place(mut host.loop_stop0)
+    reap_slot_in_place(mut host.loop_stop1)
+    if host.meter_thread is .Some(handle) {
+        if std.sys.Thread.is_finished(handle) {
+            let done = std.mem.replace(mut host.meter_thread, .None)
+            match done {
+                .Some(thread) => { let _ = std.sys.Thread.join(move thread) },
+                .None => (),
+            }
+        }
+    }
+    let snap = VoiceSnapshot {}
+    snap.reaping = host.stop0 is .Some || host.stop1 is .Some || host.stop2 is .Some || host.stop3 is .Some
+        || host.loop_stop0 is .Some || host.loop_stop1 is .Some
+    let active_phase = VoicePhase.Idle
+    let active_reason = ""
+    let active_missing_mic = false
+    let active_missing_speaker = false
+    let active_speaking: Vec<u32> = []
+    let active_failed = false
+    if host.active is .Some(active) {
+        match active.state() {
+            .Connecting => { active_phase = .Connecting },
+            .Live => { active_phase = .Live },
+            .Failed { reason } => {
+                active_phase = .Failed
+                active_reason = reason.clone()
+                active_failed = true
+            },
+        }
+        let stats = active.stats()
+        active_missing_mic = stats.mic_missing
+        active_missing_speaker = stats.playback_missing
+        active_speaking = active.speaking()
+    }
+    if active_failed {
+        let taken = std.mem.replace(mut host.active, .None)
+        match taken {
+            .Some(active) => {
+                host.failure = active_reason.clone()
+                active.stop()
+                place_stopping(mut host, move active)
+            }
+            .None => (),
+        }
+        snap.phase = .Failed
+        snap.failure = active_reason
+    } else if host.active is .Some(_) {
+        snap.phase = active_phase
+        snap.failure = ""
+    } else if !host.failure.is_empty() {
+        snap.phase = .Failed
+        snap.failure = host.failure.clone()
+    }
+    snap.mic_missing = active_missing_mic
+    snap.speaker_missing = active_missing_speaker
+    snap.speaking = active_speaking
+    let loop_phase = VoicePhase.Idle
+    let loop_reason = ""
+    let loop_failed = false
+    let loop_missing_mic = false
+    let loop_missing_speaker = false
+    if host.echo is .Some(active) {
+        match active.state() {
+            .Connecting => { loop_phase = .Connecting },
+            .Live => { loop_phase = .Live },
+            .Failed { reason } => {
+                loop_phase = .Failed
+                loop_reason = reason.clone()
+                loop_failed = true
+            },
+        }
+        let stats = active.stats()
+        loop_missing_mic = stats.mic_missing
+        loop_missing_speaker = stats.playback_missing
+    }
+    if loop_failed {
+        let taken = std.mem.replace(mut host.echo, .None)
+        match taken {
+            .Some(active) => {
+                host.loop_failure = loop_reason.clone()
+                active.stop()
+                place_loop_stopping(mut host, move active)
+            }
+            .None => (),
+        }
+        snap.loopback_phase = .Failed
+        snap.loopback_failure = loop_reason
+    } else if host.echo is .Some(_) {
+        snap.loopback_phase = loop_phase
+    } else if !host.loop_failure.is_empty() {
+        snap.loopback_phase = .Failed
+        snap.loopback_failure = host.loop_failure.clone()
+    }
+    snap.loopback_mic_missing = loop_missing_mic
+    snap.loopback_speaker_missing = loop_missing_speaker
+    let raw_level = host.meter_value.with(|a: std.sync.Atomic<u64>| a.load(std.sync.Ordering.Relaxed))
+    if raw_level == std.u64.MAX {
+        snap.mic_level = 0
+        snap.meter_missing = true
+    } else if host.meter_active {
+        snap.mic_level = if raw_level > 1000 { 1000u16 } else { raw_level.to_u16() }
+    } else {
+        snap.mic_level = 0
+    }
+    if host.meter_missing { snap.meter_missing = true }
+    snap
+}
+
+priv fn env_backend() -> call.Backend needs { std.sys.Env } {
+    match std.sys.Env.var("HEARTH_VOICE_BACKEND") {
+        .Some(text) => {
+            if text == "file" || text == "File" { .File }
+            else if text == "null" || text == "Null" { .Null }
+            else { .Alsa }
+        }
+        .None => .Alsa,
+    }
+}
+
+priv fn audio_config(settings: VoiceSettings) -> call.Config needs { std.sys.Env } {
+    let backend = env_backend()
+    if backend is .File {
+        call.Config {
+            backend: .File
+            capture: std.sys.Env.var("HEARTH_VOICE_CAPTURE") ?? ""
+            playback: std.sys.Env.var("HEARTH_VOICE_PLAYBACK") ?? ""
+        }
+    } else if backend is .Null {
+        call.Config { backend: .Null }
+    } else {
+        let mic = if settings.microphone.trim().is_empty() { "default" } else { settings.microphone.trim().clone() }
+        let spk = if settings.speaker.trim().is_empty() { "default" } else { settings.speaker.trim().clone() }
+        call.Config { backend: .Alsa, capture: mic, playback: spk }
+    }
+}
+
+priv fn sound_config(config: call.Config, capture_only: bool) -> sound.Config {
+    if config.backend is .Null { return sound.Config {} }
+    if capture_only { sound.Config { capture: config.capture.clone() } } else { sound.Config { playback: config.playback.clone() } }
+}
+
+priv fn meter_level(samples: [i16]) -> u16 {
+    let peak: i64 = 0
+    for i in 0..samples.len() {
+        let s = samples[i].to_i64()
+        let v = if s < 0 { -s } else { s }
+        if v > peak { peak = v }
+    }
+    if peak > 32767 { return 1000 }
+    (peak * 1000 / 32768).to_u16()
+}
+
+priv fn meter_thread_entry(move job: MeterJob) -> bool needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    sound.Dl,
+    sound.AlsaDyn,
+} {
+    let ok = match job.backend {
+        .Null => provide { sound.Null } { meter_session(job) },
+        .File => provide { sound.File } { meter_session(job) },
+        .Alsa => provide { sound.Null } { meter_session(job) },
+    }
+    let MeterJob { backend: _, capture: _, playback: _, value, stop } = move job
+    std.sync.Shared.release_atomic<u64>(move value)
+    std.sync.Shared.release_atomic<u64>(move stop)
+    ok
+}
+
+priv fn meter_session(job: MeterJob) -> bool needs { sound.Device, sound.Dl, sound.AlsaDyn } {
+    if job.backend is .Alsa {
+        return alsa_meter_session(job)
+    }
+    let config = sound_config(call.Config { backend: job.backend, capture: job.capture.clone(), playback: job.playback.clone() }, true)
+    let opened: Result<(), sound.Error> = try sound.Device.open(config)
+    if opened is .Err(_) {
+        job.value.with(|a: std.sync.Atomic<u64>| a.store(std.u64.MAX, std.sync.Ordering.Relaxed))
+        return false
+    }
+    let samples: [i16; 960] = [0; 960]
+    loop {
+        let stop = job.stop.with(|a: std.sync.Atomic<u64>| a.load(std.sync.Ordering.Relaxed))
+        if stop != 0 { break }
+        let got: Result<u64, sound.Error> = try sound.Device.read(mut samples)
+        match got {
+            .Ok(_) => {
+                let level = meter_level(samples)
+                job.value.with(|a: std.sync.Atomic<u64>| a.store(level.to_u64(), std.sync.Ordering.Relaxed))
+            }
+            .Err(_) => {
+                job.value.with(|a: std.sync.Atomic<u64>| a.store(std.u64.MAX, std.sync.Ordering.Relaxed))
+                break
+            },
+        }
+    }
+    sound.Device.close()
+    true
+}
+
+priv fn alsa_meter_session(job: MeterJob) -> bool needs { sound.Dl, sound.AlsaDyn } {
+    let loaded: Result<sound.AlsaApi, sound.Error> = try sound.AlsaApi.load(call.ALSA_LIBRARY)
+    let .Ok(api) = loaded else {
+        job.value.with(|a: std.sync.Atomic<u64>| a.store(std.u64.MAX, std.sync.Ordering.Relaxed))
+        return false
+    }
+    let name = if job.capture.len() == 0 { call.ALSA_DEFAULT_DEVICE.clone() } else { job.capture.clone() }
+    let opened: Result<sound.AlsaDevice, sound.Error> = try sound.AlsaDevice.open(api, name, true)
+    let .Ok(device) = opened else {
+        job.value.with(|a: std.sync.Atomic<u64>| a.store(std.u64.MAX, std.sync.Ordering.Relaxed))
+        return false
+    }
+    let samples: [i16; 960] = [0; 960]
+    loop {
+        let stop = job.stop.with(|a: std.sync.Atomic<u64>| a.load(std.sync.Ordering.Relaxed))
+        if stop != 0 { break }
+        let got: Result<u64, sound.Error> = try sound.AlsaDevice.read(device, mut samples)
+        match got {
+            .Ok(_) => {
+                let level = meter_level(samples)
+                job.value.with(|a: std.sync.Atomic<u64>| a.store(level.to_u64(), std.sync.Ordering.Relaxed))
+            }
+            .Err(_) => {
+                job.value.with(|a: std.sync.Atomic<u64>| a.store(std.u64.MAX, std.sync.Ordering.Relaxed))
+                break
+            },
+        }
+    }
+    sound.AlsaDevice.close(device)
+    true
+}
+
+priv fn probe_alsa_devices() -> VoiceDevices needs { std.sys.Fs } {
+    let mics: Vec<str> = []
+    let speakers: Vec<str> = []
+    let present: bool = try { std.sys.Fs.exists("/proc/asound/pcm")? } catch { std.sys.IoError { .. } => false }
+    if !present { return VoiceDevices {} }
+    let text: str = try { std.sys.Fs.read_text("/proc/asound/pcm")? } catch { std.sys.IoError { .. } => return VoiceDevices {}, std.Malformed { .. } => return VoiceDevices {} }
+    for line in text.lines() {
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        if colon < 4 { continue }
+        let card = line.byte(0)
+        let device = line.byte(1)
+        let sep = line.byte(2)
+        if sep != '-' || card < '0' || card > '9' || device < '0' || device > '9' { continue }
+        let name = "plughw:${card.to_i64()},${device.to_i64()}"
+        if line.contains("capture") && !mics.contains(name.clone()) && mics.len() < 32 { mics.push(name.clone()) }
+        if line.contains("playback") && !speakers.contains(name.clone()) && speakers.len() < 32 { speakers.push(name) }
+    }
+    VoiceDevices { microphones: mics, speakers, available: mics.len() > 0 && speakers.len() > 0 }
+}
+
+priv fn VoiceHost.start(
+    mut host: VoiceHost, grant: wire.MediaGrant, fallback_host: str, settings: VoiceSettings, muted: bool, deafened: bool,
+) needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+} {
+    let _ = VoiceHost.poll(mut host)
+    let old = std.mem.replace(mut host.active, .None)
+    match old {
+        .Some(active) => {
+            active.stop()
+            place_stopping(mut host, move active)
+        }
+        .None => (),
+    }
+    host.failure = ""
+    host.muted = muted
+    host.deafened = deafened
+    let config = audio_config(settings)
+    let target = if grant.host.len() > 0 { grant.host.clone() } else { fallback_host }
+    let created = call.Call.start(grant, target, config)
+    created.set(call.Voice { muted, deafened })
+    let previous = std.mem.replace(mut host.active, .Some(move created))
+    drop_overflow(move previous)
+}
+
+priv fn VoiceHost.stop(mut host: VoiceHost) needs { std.sys.Net } {
+    let _ = VoiceHost.poll(mut host)
+    let old = std.mem.replace(mut host.active, .None)
+    match old {
+        .Some(active) => {
+            active.stop()
+            place_stopping(mut host, move active)
+        }
+        .None => (),
+    }
+    host.failure = ""
+}
+
+priv fn VoiceHost.set(mut host: VoiceHost, muted: bool, deafened: bool) {
+    host.muted = muted
+    host.deafened = deafened
+    if host.active is .Some(active) {
+        active.set(call.Voice { muted, deafened })
+    }
+}
+
+priv fn VoiceHost.start_loopback(mut host: VoiceHost, settings: VoiceSettings) needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+} {
+    let _ = VoiceHost.poll(mut host)
+    let old = std.mem.replace(mut host.echo, .None)
+    match old {
+        .Some(active) => {
+            active.stop()
+            place_loop_stopping(mut host, move active)
+        }
+        .None => (),
+    }
+    host.loop_failure = ""
+    let config = audio_config(settings)
+    let created = call.Loopback.start(config)
+    let previous = std.mem.replace(mut host.echo, .Some(move created))
+    drop_overflow(move previous)
+}
+
+priv fn VoiceHost.stop_loopback(mut host: VoiceHost) needs { std.sys.Net } {
+    let _ = VoiceHost.poll(mut host)
+    let old = std.mem.replace(mut host.echo, .None)
+    match old {
+        .Some(active) => {
+            active.stop()
+            place_loop_stopping(mut host, move active)
+        }
+        .None => (),
+    }
+    host.loop_failure = ""
+}
+
+priv fn VoiceHost.start_meter(mut host: VoiceHost, settings: VoiceSettings) needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+} {
+    host.meter_stop.with(|a: std.sync.Atomic<u64>| a.store(1, std.sync.Ordering.Relaxed))
+    let old = std.mem.replace(mut host.meter_thread, .None)
+    match old {
+        .Some(handle) => { let _ = std.sys.Thread.join(move handle) },
+        .None => (),
+    }
+    let _ = VoiceHost.poll(mut host)
+    host.meter_missing = false
+    host.meter_active = true
+    host.meter_stop.with(|a: std.sync.Atomic<u64>| a.store(0, std.sync.Ordering.Relaxed))
+    host.meter_value.with(|a: std.sync.Atomic<u64>| a.store(0, std.sync.Ordering.Relaxed))
+    let config = audio_config(settings)
+    let job = MeterJob {
+        backend: config.backend, capture: config.capture.clone(), playback: config.playback.clone()
+        value: std.sync.Shared.share(host.meter_value), stop: std.sync.Shared.share(host.meter_stop)
+    }
+    let spawned = std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("hearth-meter") }, meter_thread_entry)
+    match spawned {
+        .Ok(thread) => {
+            let previous = std.mem.replace(mut host.meter_thread, .Some(move thread))
+            match previous {
+                .Some(handle) => { let _ = std.sys.Thread.join(move handle) },
+                .None => (),
+            }
+        }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            let MeterJob { backend: _, capture: _, playback: _, value, stop } = move arg
+            std.sync.Shared.release_atomic<u64>(move value)
+            std.sync.Shared.release_atomic<u64>(move stop)
+            host.meter_missing = true
+        },
+    }
+}
+
+priv fn VoiceHost.stop_meter(mut host: VoiceHost) {
+    host.meter_stop.with(|a: std.sync.Atomic<u64>| a.store(1, std.sync.Ordering.Relaxed))
+    host.meter_value.with(|a: std.sync.Atomic<u64>| a.store(0, std.sync.Ordering.Relaxed))
+    host.meter_active = false
+}
+
+pub fn VoiceHost.devices() -> VoiceDevices needs { std.sys.Fs } {
+    let listed = probe_alsa_devices()
+    if listed.available { return listed }
+    VoiceDevices { microphones: ["default"], speakers: ["default"], available: false }
+}
+
+priv fn VoiceHost.persist(settings: VoiceSettings) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = voice_config_path()
+    save_voice_settings(path, settings)
+}
+
+priv fn VoiceHost.apply(mut host: VoiceHost, op: VoiceOp) needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+} {
+    match op {
+        .Stop => VoiceHost.stop(mut host),
+        .Set { muted, deafened } => VoiceHost.set(mut host, muted, deafened),
+        .Start { grant, host: fallback, settings, muted, deafened } => VoiceHost.start(mut host, grant, fallback, settings, muted, deafened),
+        .StartLoopback(settings) => VoiceHost.start_loopback(mut host, settings),
+        .StopLoopback => VoiceHost.stop_loopback(mut host),
+        .StartMeter(settings) => VoiceHost.start_meter(mut host, settings),
+        .StopMeter => VoiceHost.stop_meter(mut host),
+        .Persist(settings) => { let _ = VoiceHost.persist(settings) },
+    }
+}
+
+pub fn VoiceHost.shutdown(mut host: VoiceHost) needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Stdio,
+} {
+    if host.active is .Some(active) {
+        if std.sys.Env.var("HEARTH_VOICE_STATS") is .Some(_) {
+            let stats = active.stats()
+            std.sys.Stdio.eprintln("voice stats: sent_frames=${stats.sent_frames} keepalives=${stats.sent_keepalives} received_audio=${stats.received_audio} received_packets=${stats.received_packets} jitter_drops=${stats.jitter_drops} bad_packets=${stats.bad_packets} mic_missing=${stats.mic_missing} speaker_missing=${stats.playback_missing}")
+        }
+    }
+    let old = std.mem.replace(mut host.active, .None)
+    match old {
+        .Some(active) => {
+            active.stop()
+            place_stopping(mut host, move active)
+        }
+        .None => (),
+    }
+    let old_loop = std.mem.replace(mut host.echo, .None)
+    match old_loop {
+        .Some(active) => {
+            active.stop()
+            place_loop_stopping(mut host, move active)
+        }
+        .None => (),
+    }
+    host.meter_stop.with(|a: std.sync.Atomic<u64>| a.store(1, std.sync.Ordering.Relaxed))
+    host.meter_active = false
+    let deadline = std.sys.Clock.now() + 200_000_000
+    loop {
+        let _ = VoiceHost.poll(mut host)
+        let busy = host.stop0 is .Some || host.stop1 is .Some || host.stop2 is .Some || host.stop3 is .Some
+            || host.loop_stop0 is .Some || host.loop_stop1 is .Some || host.meter_thread is .Some
+        if !busy { break }
+        if std.sys.Clock.now() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    host.meter_value.with(|a: std.sync.Atomic<u64>| a.store(0, std.sync.Ordering.Relaxed))
+    host.meter_stop.with(|a: std.sync.Atomic<u64>| a.store(0, std.sync.Ordering.Relaxed))
+}
+
+pub fn VoiceHost.close(move host: VoiceHost) needs { std.sys.Net } {
+    let VoiceHost {
+        active, stop0, stop1, stop2, stop3, failure: _, muted: _, deafened: _, echo, loop_stop0, loop_stop1
+        loop_failure: _, meter_thread, meter_active: _, meter_missing: _, meter_value, meter_stop
+    } = move host
+    drop_overflow(move active)
+    drop_overflow(move stop0)
+    drop_overflow(move stop1)
+    drop_overflow(move stop2)
+    drop_overflow(move stop3)
+    drop_overflow(move echo)
+    drop_overflow(move loop_stop0)
+    drop_overflow(move loop_stop1)
+    match move meter_thread {
+        .Some(handle) => { let _ = std.sys.Thread.join(move handle) },
+        .None => (),
+    }
+    std.sync.Shared.release_atomic<u64>(move meter_value)
+    std.sync.Shared.release_atomic<u64>(move meter_stop)
+}
+
+pub fn apply_voice_ops(mut host: VoiceHost, mut voice: Voice) needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+} {
+    for op in voice.take_ops() {
+        VoiceHost.apply(mut host, op)
+    }
+}

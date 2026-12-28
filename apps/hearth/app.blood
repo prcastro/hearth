@@ -11,6 +11,7 @@ pub struct App {
     pub thread: wire.Id
     pub door: Door
     pub sidebar: Sidebar
+    pub voice: Voice
     pub main: Room
     pub side: Room
     pub overlay: Overlay
@@ -92,6 +93,8 @@ pub enum Act {
     Edit { key: model.ThreadKey, message: wire.Id, body: str }
     Retry { nonce: str }
     Quit
+    VoiceSettings(VoiceSettings)
+    VoiceLoopback { on: bool, settings: VoiceSettings }
 }
 
 pub fn pane_size(app: App, side: Side) -> (u64, u64) {
@@ -112,7 +115,7 @@ pub fn pane_size(app: App, side: Side) -> (u64, u64) {
 pub fn App.new(theme: theme.Theme) -> App {
     let app = App {
         client: client.Client.new(), theme: theme.clone(), here: wire.NONE, thread: wire.NONE
-        door: Door.new(), sidebar: Sidebar.new(), main: Room.new(), side: Room.new(), overlay: .None, now_ms: 0, window_focused: true, wake_fd: -1, zone_offset: 0, window_w: 0.0, window_h: 0.0, widths: Widths.new(), heights: HeightTable.new(), errands: []
+        door: Door.new(), sidebar: Sidebar.new(), voice: Voice.new(), main: Room.new(), side: Room.new(), overlay: .None, now_ms: 0, window_focused: true, wake_fd: -1, zone_offset: 0, window_w: 0.0, window_h: 0.0, widths: Widths.new(), heights: HeightTable.new(), errands: []
         pending_opens: [], opening_community: .None
     }
     app.main.messages.set_active(false)
@@ -129,10 +132,15 @@ pub fn App.key(app: App, side: Side) -> model.ThreadKey {
 /// True while time-dependent state needs a periodic tick: reconnect countdown, typing expiry,
 /// an unconfirmed send or an active voice call.
 pub fn App.needs_tick(app: App) -> bool {
+    if app.voice.needs_fast_tick() { return true }
     if app.client.status is .Waiting { .. } { return true }
     if app.client.state.typing.len() > 0 { return true }
     if app.client.state.pending_sends.len() > 0 { return true }
     in_voice(app.client.state)
+}
+
+pub fn App.tick_ms(app: App) -> u64 {
+    if app.voice.needs_fast_tick() { 100 } else if app.needs_tick() { 1000 } else { 0 }
 }
 
 pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random, Measure } {
@@ -149,7 +157,19 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
     app.side.messages.zone_offset = app.zone_offset
     let acts: Vec<Act> = match msg {
         .Door(door_msg) => app.door.on(door_msg.clone(), app.client)
-        .Sidebar(sidebar_msg) => app.sidebar.on(sidebar_msg, app.client.state)
+        .Sidebar(sidebar_msg) => {
+            if sidebar_msg is .ToggleMute {
+                let _ = app.voice.toggle_mute()
+                app.sync_sidebar_voice()
+                app.voice_state_asks()
+            } else if sidebar_msg is .ToggleDeafen {
+                let _ = app.voice.toggle_deafen()
+                app.sync_sidebar_voice()
+                app.voice_state_asks()
+            } else {
+                app.sidebar.on(sidebar_msg, app.client.state)
+            }
+        }
         .Messages { side: .Main, msg: main_msg } => app.main.messages.on(main_msg.clone(), app.client.state, app.key(.Main))
         .Messages { side: .Thread, msg: thread_msg } => app.side.messages.on(thread_msg.clone(), app.client.state, app.key(.Thread))
         .Composer { side: .Main, msg: inner } => {
@@ -195,6 +215,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             app.door.tick(app.client.status)
             app.refresh(app.client.tick(app.now_ms))
             if !(app.client.status is .Online) { app.connection_lost() }
+            app.try_voice_rejoin()
             app.read_acts()
         }
         .Quit => [.Quit]
@@ -216,13 +237,20 @@ pub fn App.refresh(mut app: App, changes: Vec<model.Change>) {
         app.side.messages.changed(change, app.client.state, app.key(.Thread))
         app.resolve_open(change)
         app.refresh_dialog(change)
+        app.voice_changed(change)
         if app.opening_community is .Some(community) { app.try_open_community(community) }
         if change is .Channel { channel, removed: true } && channel == app.here { app.here = wire.NONE; app.thread = wire.NONE }
     }
     if app.opening_community is .Some(community) { app.try_open_community(community) }
+    app.sync_sidebar_voice()
+    app.sync_sidebar_speaking()
+    app.try_voice_rejoin()
 }
 
 pub fn App.connection_lost(mut app: App) {
+    let _ = app.voice.connection_lost()
+    app.sync_sidebar_voice()
+    app.sync_sidebar_speaking()
     app.pending_opens.clear()
     app.opening_community = .None
     app.main.messages.connection_lost()
@@ -327,6 +355,120 @@ priv fn device_users(state: model.State, target: wire.Id) -> Vec<wire.Id> {
     out
 }
 
+priv fn App.sync_sidebar_voice(mut app: App) {
+    app.sidebar.muted = app.voice.muted
+    app.sidebar.deafened = app.voice.deafened
+}
+
+priv fn App.sync_sidebar_speaking(mut app: App) {
+    if app.voice.call_started || app.voice.speaking.len() > 0 || app.sidebar.speaking.len() > 0 {
+        if app.voice.call_started || app.voice.reaping || app.voice.phase is .Live || app.voice.phase is .Connecting {
+            app.sidebar.speaking = app.voice.speaking.clone()
+        }
+    }
+}
+
+priv fn App.voice_state_asks(mut app: App) -> Vec<Act> {
+    if app.client.status is .Online && (app.voice.in_intent() || app.voice.joining.is_some() || in_voice(app.client.state)) {
+        [.Ask(.SetVoice { muted: app.voice.muted, deafened: app.voice.deafened })]
+    } else {
+        []
+    }
+}
+
+priv fn App.leave_voice_and_ask(mut app: App) {
+    let had = app.voice.leave()
+    app.sync_sidebar_voice()
+    app.sync_sidebar_speaking()
+    if had && app.client.status is .Online && app.client.state.session is .Some(_) {
+        let _ = app.client.ask(.LeaveVoice)
+    }
+}
+
+priv fn App.voice_join(mut app: App, channel: wire.Id) {
+    let community = match app.client.state.channels.get_view(channel) {
+        .Some(info) => info.community
+        .None => wire.NONE,
+    }
+    app.voice.request_join(channel, community)
+    app.sync_sidebar_voice()
+    app.sync_sidebar_speaking()
+    if app.client.status is .Online && app.client.state.session is .Some(_) {
+        let n = app.client.ask(.JoinVoice { channel })
+        app.voice.track_join(n)
+        if app.voice.muted || app.voice.deafened {
+            let _ = app.client.ask(.SetVoice { muted: app.voice.muted, deafened: app.voice.deafened })
+        }
+    }
+}
+
+priv fn App.try_voice_rejoin(mut app: App) {
+    let online = app.client.status is .Online
+    if !app.voice.wants_rejoin(app.client.state, online) { return }
+    let channel = app.voice.want
+    let community = match app.client.state.channels.get_view(channel) {
+        .Some(info) => info.community
+        .None => wire.NONE,
+    }
+    app.voice.community = community
+    app.voice.joining = .None
+    app.voice.call_started = false
+    app.voice.phase = .Connecting
+    app.voice.failure = ""
+    let n = app.client.ask(.JoinVoice { channel })
+    app.voice.track_join(n)
+    if app.voice.muted || app.voice.deafened {
+        let _ = app.client.ask(.SetVoice { muted: app.voice.muted, deafened: app.voice.deafened })
+    }
+}
+
+pub fn App.take_voice_snapshot(mut app: App, snap: VoiceSnapshot) -> bool {
+    let changed = app.voice.apply_snapshot(app.client.state, snap)
+    let before = app.sidebar.speaking.clone()
+    app.sync_sidebar_speaking()
+    changed || before != app.sidebar.speaking
+}
+
+priv fn App.voice_changed(mut app: App, change: model.Change) {
+    match change {
+        .Media { n, grant } => {
+            let _ = app.voice.accept_media(n, grant, app.voice.server_host)
+        }
+        .Fault { n, fault } => {
+            let _ = app.voice.join_failed(n, fault.message.clone())
+        }
+        .Voice { channel, user, removed } => {
+            let me = model.connected_id(app.client.state)
+            if removed && user == me && channel == app.voice.channel && app.voice.joining.is_none() {
+                if app.voice.in_intent() || app.voice.phase is .Live {
+                    let _ = app.voice.leave()
+                }
+            }
+        }
+        .Channel { channel, removed } => {
+            if removed {
+                let _ = app.voice.channel_removed(channel)
+            } else if channel == app.voice.channel || channel == app.voice.want {
+                let valid = match app.client.state.channels.get_view(channel) {
+                    .Some(info) => info.kind is .Voice && info.community.is_some()
+                    .None => false,
+                }
+                if !valid { let _ = app.voice.channel_removed(channel) }
+            }
+        }
+        .Community { community, removed } => {
+            if removed { let _ = app.voice.community_removed(community) }
+        }
+        .Member { community, user, removed } => {
+            let me = model.connected_id(app.client.state)
+            if removed && user == me && community == app.voice.community {
+                let _ = app.voice.community_removed(community)
+            }
+        }
+        _ => ()
+    }
+}
+
 /// Marks what is on screen as read. The main loop calls it after new messages arrived.
 pub fn App.mark_seen(mut app: App) {
     for act in move app.read_acts() {
@@ -384,6 +526,16 @@ priv fn App.track_ask(mut app: App, n: u64) {
 fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random, Measure } {
     match act {
         .Ask(op) => {
+            match op {
+                .JoinVoice { channel } => { app.voice_join(channel); return }
+                .LeaveVoice => { app.leave_voice_and_ask(); return }
+                .SetVoice { muted, deafened } => {
+                    let n = app.client.ask(.SetVoice { muted, deafened })
+                    app.track_ask(n)
+                    return
+                }
+                _ => ()
+            }
             let target: OpenTarget = match op {
                 .CreateCommunity { .. } => .Community,
                 .CreateChannel { .. } | .OpenDirect { .. } => .Channel,
@@ -402,6 +554,11 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Rando
             }
         }
         .Open { channel } => {
+            if app.voice.in_intent() || app.voice.joining.is_some() {
+                if channel != app.voice.channel && channel != app.voice.want {
+                    app.leave_voice_and_ask()
+                }
+            }
             app.here = channel
             app.thread = wire.NONE
             app.overlay = .None
@@ -410,6 +567,11 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Rando
             cmds.focus(composer_id(.Main))
         }
         .OpenThread { channel, root } => {
+            if app.voice.in_intent() || app.voice.joining.is_some() {
+                if channel != app.voice.channel && channel != app.voice.want {
+                    app.leave_voice_and_ask()
+                }
+            }
             app.here = channel
             app.thread = root
             app.load(.Thread)
@@ -422,6 +584,10 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Rando
         }
         .Show(kind) => {
             let dialog = Dialog.new(kind)
+            if kind is .VoiceSettings {
+                dialog.voice_microphone = app.voice.settings.microphone.clone()
+                dialog.voice_speaker = app.voice.settings.speaker.clone()
+            }
             dialog.opened(app.client.state)
             if kind is .Devices { user: target } {
                 let users = device_users(app.client.state, target)
@@ -429,9 +595,18 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Rando
                 dialog.track_load(n)
             }
             app.overlay = .Dialog(move dialog)
+            if kind is .VoiceSettings {
+                app.voice.start_meter(app.voice.settings.clone())
+            }
             cmds.focus(Dialog.focus_id(kind))
         }
-        .Dismiss => app.overlay = .None
+        .Dismiss => {
+            if app.overlay is .Dialog(dialog) && dialog.kind is .VoiceSettings {
+                app.voice.stop_loopback()
+                app.voice.stop_meter()
+            }
+            app.overlay = .None
+        }
         .Copy { text } => app.errands.push(.Copy { text: text.clone() })
         .OpenLink { url } => app.errands.push(.OpenLink { url: url.clone() })
         .Load { .. } => ()
@@ -462,6 +637,20 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Rando
                 app.side.composer.edit(key, message, body, app.client.state)
                 app.side.composer.focus(key)
                 cmds.focus(composer_id(.Thread))
+            }
+        }
+        .VoiceSettings(settings) => {
+            app.voice.persist(settings.clone())
+            app.voice.settings = settings.clone()
+            app.voice.stop_loopback()
+            app.voice.stop_meter()
+            app.overlay = .None
+        }
+        .VoiceLoopback { on, settings } => {
+            if on {
+                app.voice.start_loopback(settings)
+            } else {
+                app.voice.stop_loopback()
             }
         }
         .Quit => cmds.quit()

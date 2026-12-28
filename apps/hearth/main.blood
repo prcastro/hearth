@@ -2,54 +2,87 @@
 /// through a descriptor, so nothing runs while nothing happens.
 namespace hearth
 
+priv struct NetJob {
+    config: link.Config
+    worker: link.Worker
+}
+
+priv fn net_entry(move job: NetJob) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.tasks.Tasks,
+} {
+    let NetJob { config, worker } = move job
+    link.run(config, worker)
+    link.release_worker(move worker)
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ui.WindowHost } {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ui.WindowHost, sound.Dl, sound.AlsaDyn, std.sys.Threads.Live } {
         let args = std.os.args()
         let url = if args.len() > 0 { args[0].clone() } else { "ws://127.0.0.1:8080/gateway" }
         let (net, worker, wake) = link.open() catch { std.sys.IoError { .. } => return 1 }
         let config = link.Config { url: url.clone(), allow_insecure: true, allow_private_ips: true }
-        scope {
-            let network = fork { link.run(config, worker) }
-            show(net, wake, url)
-            let _ = net.close_connection()
-            let _ = std.tasks.Task.join(move network)
+        let spawned = std.sys.Thread.spawn(NetJob { config, worker }, std.sys.Thread.Options { name: .Some("hearth-net") }, net_entry)
+        let network = match spawned {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move err
+                link.release_worker(move arg.worker)
+                net.deinit()
+                wake.close()
+                return 1
+            },
         }
-        link.release_worker(move worker)
+        let host = VoiceHost.new()
+        let app = App.new(theme.Theme.default())
+        app.door.address = url.clone()
+        app.voice.server_host = host_from_address(url)
+        app.voice.settings = load_voice_settings(voice_config_path())
+        app.voice.devices = VoiceHost.devices()
+        app.zone_offset = local_offset(std.sys.Clock.wall())
+        app.wake_fd = wake.raw()
+        let window = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer window.close()
+        let slot = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex<u64>(move slot)
+        let ready = false
+        provide { Measure.Window(slot) } {
+            while window.next(mut app, shell, draw, on) {
+                app.now_ms = now_ms()
+                app.zone_offset = local_offset(std.sys.Clock.wall())
+                app.main.messages.zone_offset = app.zone_offset
+                app.side.messages.zone_offset = app.zone_offset
+                let handle = window.window_handle(ui.app.MAIN)
+                if handle != 0 && !ready {
+                    slot.with_mutex { mut value: u64 => value = handle }
+                    app.main.composer.refresh(app.client.state)
+                    app.side.composer.refresh(app.client.state)
+                    window.invalidate_all()
+                    ready = true
+                }
+                let _ = wake.drain()
+                if app.take_events(net) { app.mark_seen(); window.invalidate_all() }
+                if app.run_errands(handle) { window.invalidate_all() }
+                apply_voice_ops(mut host, mut app.voice)
+                if app.take_voice_snapshot(VoiceHost.poll(mut host)) { window.invalidate_all() }
+                for text in app.client.take_outbox() { let _ = net.send_text(app.client.conn, text) }
+            }
+            apply_voice_ops(mut host, mut app.voice)
+            VoiceHost.shutdown(mut host)
+        }
+        let _ = net.close_connection()
+        VoiceHost.close(move host)
+        let _ = std.sys.Thread.join(move network)
         net.deinit()
         wake.close()
         0
     }
-}
-
-priv fn show(net: link.Client, wake: link.Wake, address: str) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
-    let app = App.new(theme.Theme.default())
-    app.door.address = address.clone()
-    app.zone_offset = local_offset(std.sys.Clock.wall())
-    app.wake_fd = wake.raw()
-    let window = ui.app.Runner.open<ui.app.Main, Msg>()
-    defer window.close()
-    let slot = std.sync.Shared.new_mutex<u64>(0)
-    defer std.sync.Shared.release_mutex<u64>(move slot)
-    let ready = false
-    provide { Measure.Window(slot) } {
-        while window.next(mut app, shell, draw, on) {
-            app.now_ms = now_ms()
-            app.zone_offset = local_offset(std.sys.Clock.wall())
-            app.main.messages.zone_offset = app.zone_offset
-            app.side.messages.zone_offset = app.zone_offset
-            let handle = window.window_handle(ui.app.MAIN)
-            if handle != 0 && !ready {
-                slot.with_mutex { mut value: u64 => value = handle }
-                app.main.composer.refresh(app.client.state)
-                app.side.composer.refresh(app.client.state)
-                window.invalidate_all()
-                ready = true
-            }
-            let _ = wake.drain()
-            if app.take_events(net) { app.mark_seen(); window.invalidate_all() }
-            for text in app.client.take_outbox() { let _ = net.send_text(app.client.conn, text) }
-            if app.run_errands(handle) { window.invalidate_all() }
-        }
     }
 }
 
@@ -57,7 +90,8 @@ fn shell(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
     shell.window(ui.app.MAIN, "Hearth", 1100.0, 720.0)
     shell.on_change { info => .WindowFocus { focused: info.focused, width: info.w, height: info.h } }
     if app.wake_fd >= 0 { shell.fd(app.wake_fd, .NetReady) }
-    if app.needs_tick() { shell.every("tick", std.time.millis(1000), .Tick) }
+    let interval = app.tick_ms()
+    if interval > 0 { shell.every("tick", std.time.millis(interval.to_i64()), .Tick) }
 }
 
 fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random, Measure } { app.update(move msg, mut cmds) }
