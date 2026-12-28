@@ -58,7 +58,7 @@ Hearth is a prototype. The cryptography comes from Blood's `std.crypto` behind o
 
 ## Quick start
 
-Requirements: Blood 0.0.25 and Clang 16 or newer.
+Requirements: Blood 0.0.25 and Clang 19 or newer (`lld` is used when installed).
 
 ```sh
 export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"

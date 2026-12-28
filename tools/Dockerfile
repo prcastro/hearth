@@ -15,12 +15,13 @@ ENV PATH="/root/.blood/toolchains/v0.0.25:${PATH}"
 
 WORKDIR /src
 COPY . .
-RUN tools/build.sh --release
+RUN blood pkg fetch && BLOOD_CC=/src/tools/cc blood build hearthd.main --release -o /hearthd && mkdir /empty
 
-FROM scratch
+FROM debian:trixie-slim
 
-COPY --from=build /src/bin/hearthd /hearthd
+COPY --from=build /hearthd /hearthd
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build --chown=65532:65532 /empty /data
 
 USER 65532:65532
 VOLUME /data
