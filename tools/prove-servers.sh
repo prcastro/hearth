@@ -94,12 +94,13 @@ shot() { import -window "$WINDOW" "$OUT/shots/$1.png"; }
 wide() { xdotool windowsize "$WINDOW" 1100 720; sleep 0.8; }
 narrow() { xdotool windowsize "$WINDOW" 800 720; sleep 0.8; }
 click() { xdotool mousemove "$1" "$2" click 1; sleep "${3:-0.8}"; }
+account_menu() { click 265 692; }
 south() { click 30 "$1" 1.0; click 30 "$2" 0.8; }
 shot 01-hub
 wide; shot 01-hub-wide
 narrow; shot 01-hub-narrow
 wide
-click 266 655
+account_menu
 click 400 658
 sleep 0.5
 shot 02-fleet
@@ -113,7 +114,7 @@ wide; shot 04-node-north-wide
 narrow; shot 04-node-north-narrow
 wide
 click 30 30 1.2
-click 266 655
+account_menu
 click 400 658
 sleep 0.5
 click 400 293 1.2
@@ -144,7 +145,7 @@ south 285 258
 click 110 103 1
 shot 09b-saved-node-with-hub-down
 click 30 28 1.0
-click 266 655
+account_menu
 click 400 658 1
 shot 09c-fleet-hub-down
 xdotool key Escape
@@ -163,7 +164,7 @@ shot 11-node-down
 "$D" --config "$OUT/node2.conf" >> "$OUT/node2.log" 2>&1 & NODE2=$!
 sleep 12
 shot 12-node-restored
-click 266 655
+account_menu
 click 400 690 0.8
 shot 13-remove-confirm
 click 690 409 2
