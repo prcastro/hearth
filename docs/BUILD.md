@@ -7,6 +7,7 @@ Read `docs/DECISIONS.md`, then `pkg/wire/*.blood` and, for server work, `pkg/sto
 - Work only in your worktree and only in the files your task names. Other agents own the rest. Never edit `workspace.blood`, `package.lock` or another package. Need a dependency? Report it.
 - Load the Blood skill files first: /home/ubuntu/.config/opencode/skills/blood/SKILL.md, references/language.md, references/traps.md. Matching source with examples: /tmp/opencode/blood-src-0.0.25 (read only). Working experiments: /tmp/opencode/hearth-r/NN, reports in docs/research. Never guess syntax.
 - 16 cores are shared by about 25 agents. One build or test at a time, always `timeout 300`, always targeted: `blood test pkg/NAME`.
+- Never use `sudo` and never change the machine: no firewall or network rules, system packages, services or files outside your worktree and your folder in /tmp/opencode. If a test seems to need that, put the behaviour in the test program (for example a proxy the client is pointed at) or report it as not proven.
 
 ## Code rules
 - Write NO comments. The only exceptions are a `///` contract line on a public item when the signature cannot say it, and a short note with an external link for a bug in a dependency.

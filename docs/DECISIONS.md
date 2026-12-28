@@ -89,6 +89,20 @@ ChaCha20-Poly1305 everywhere: messages, letters and voice. `std.crypto` can open
 ### Mentions
 The sender's client lists the mentioned IDs, because it already parses the message. For open channels the server keeps only those whose `<@ID>` token is in the text and who may see the channel. `<@everyone>` is claimed with the community's own ID and needs `MENTION_ALL`. The server does not parse Markdown.
 
+### Third-round design (replaces the rules above where they differ)
+
+The third review showed that some rules were wrong by design, not only in code. These are the new rules.
+
+- **Vouching.** A person's new device is vouched for by one of their devices: approving it on the old device signs a statement (user, new device ID, new identity key, new agreement key) with the old device's identity key, and the server stores and serves it with the device record. Another person's client gives keys to a new device only if a device it already trusts for that person vouched for it, directly or through a chain. Honest additions then need nothing from contacts.
+- **A device nobody vouched for waits.** Contacts keep sending to the person's trusted devices and give the waiting device nothing: no new keys, no old keys. The conversation says so. If the person lost every device, the contact can accept the new one after comparing the safety number; that is the only other way in. Messages from a waiting device are shown with a clear "not confirmed" mark and never under a verified mark.
+- **First contact** still accepts the devices the server lists the first time, because nothing better is known. The safety number is what checks this. All later changes follow the two rules above.
+- **What is known about people survives a new login.** Signing in again, for any reason, keeps the known devices, vouches, verified marks, direct pairs, group members and sealed channel IDs of that server account. Only this device's own private keys are new. Losing that file is the only way back to first contact, and the window says so.
+- **Device comparison code.** At least 80 bits, over user ID, device ID and both public keys, in groups that are easy to read aloud. No short codes: a six-digit code can be searched in seconds.
+- **One record of remembered members** for every sealed channel, direct or group, checked for every key hand-out whatever kind or privacy the server reports. A person added to a group is announced in the window and on the command line.
+- **The request decides, not the answer.** A message in an answer or event is used only if its channel and thread match what was asked for or the place it is stored; whether it must be sealed is decided by the place where it will be shown.
+- **Order.** The sealed note carries a number that grows by one for each message of that device in that conversation (channel and thread), across keys, epochs and restarts. The reader compares it with the neighbours it knows from the same device, both before and after, also after a restart and in older history. A disagreement or a repeated number never hides the text: the message is shown with the mark "The order of these messages can't be confirmed". An edit carries the number of the message it changes. The order between messages of different people is chosen by the server and is not protected; the same goes for messages it holds back.
+- **Nothing honest becomes unreadable** because a server was restored from a backup, a letter was lost, a mailbox was full or a device is gone. Lost keys are sent again to any trusted device that had them. A device whose mailbox is full is left out after a few tries, shown as such, and caught up later; it never stops the conversation.
+
 ## What encryption does not protect against
 - The server decides who is a member and which devices exist. It can add or keep a member, or change a device list, and the client will follow what it is told.
 - A new device gets new messages right away, with a notice in the conversation; the first use of a device is trusted until the person checks it.
