@@ -124,7 +124,7 @@ pub fn first_unread_seq(state: model.State, key: model.ThreadKey) -> Option<u64>
     .None
 }
 
-priv fn is_continuation(previous: wire.Message, current: wire.Message) -> bool {
+priv fn is_continuation(previous: wire.Message, current: wire.Message) -> bool needs { std.sys.Clock } {
     if previous.deleted || current.deleted { return false }
     if previous.author != current.author { return false }
     if day_index(previous.sent_at_ms) != day_index(current.sent_at_ms) { return false }
@@ -136,10 +136,27 @@ pub fn reply_root(message: wire.Message) -> wire.Id {
     if message.thread.is_none() { message.id } else { message.thread }
 }
 
-pub fn day_index(ms: u64) -> u64 { ms / 86_400_000 }
+priv fn zone_offset_seconds(ms: u64) -> i64 needs { std.sys.Clock } {
+    let safe_ms = std.num.min(ms, 9_000_000_000_000u64).to_i64()
+    let stamp = std.time.Timestamp { ns: safe_ms * 1_000_000 }
+    let offset = try { std.sys.Clock.zone_offset(stamp)? } catch { std.sys.IoError { .. } => 0i64 }
+    offset
+}
 
-pub fn time_label(ms: u64) -> str {
-    let minutes = (ms / 60_000) % 1_440
+pub fn day_index_at(ms: u64, offset: i64) -> u64 {
+    let secs = (ms / 1_000).to_i64() + offset
+    let day = std.i64.div_floor(secs, 86_400)
+    if day < 0 { 0 } else { day.to_u64() }
+}
+
+priv fn day_index(ms: u64) -> u64 needs { std.sys.Clock } {
+    day_index_at(ms, zone_offset_seconds(ms))
+}
+
+pub fn time_label_at(ms: u64, offset: i64) -> str {
+    let secs = (ms / 1_000).to_i64() + offset
+    let seconds_of_day = std.i64.rem_floor(secs, 86_400)
+    let minutes = (seconds_of_day / 60).to_u64()
     let hour = minutes / 60
     let minute = minutes % 60
     let text = if hour < 10 { "0" } else { "" }
@@ -150,7 +167,20 @@ pub fn time_label(ms: u64) -> str {
     text
 }
 
-pub fn day_label(day: u64, now_ms: u64) -> str {
+priv fn time_label(ms: u64) -> str needs { std.sys.Clock } {
+    time_label_at(ms, zone_offset_seconds(ms))
+}
+
+pub fn day_label_at(day: u64, now_ms: u64, offset: i64) -> str {
+    let today = day_index_at(now_ms, offset)
+    if day == today { return "Today" }
+    if today == day + 1 { return "Yesterday" }
+    let (year, month, date) = civil_from_days(day)
+    let weekday = weekday_name((day + 4) % 7)
+    "${weekday}, ${date} ${month_name(month)} ${year}"
+}
+
+priv fn day_label(day: u64, now_ms: u64) -> str needs { std.sys.Clock } {
     let today = day_index(now_ms)
     if day == today { return "Today" }
     if today == day + 1 { return "Yesterday" }
@@ -258,39 +288,120 @@ pub fn heading_line(level: u64) -> f32 {
     }
 }
 
-priv fn char_width(code: u32, size: f32, mono: bool, bold: bool) -> f32 {
-    let width = if mono {
-        size * 0.61
-    } else if code < 128 {
-        let wide = code == 'M' || code == 'W' || code == 'm' || code == 'w' || code == '@'
-        let narrow = code == 'i' || code == 'l' || code == '.' || code == ',' || code == '\''
-            || code == '!' || code == '|' || code == ':' || code == ';' || code == ' '
-        if wide {
-            size * 0.82
-        } else if narrow {
-            if code == ' ' { size * 0.29 } else { size * 0.31 }
-        } else if code >= 'A' && code <= 'Z' {
-            size * 0.67
-        } else if code >= '0' && code <= '9' {
-            size * 0.58
-        } else {
-            size * 0.53
-        }
-    } else if code >= 0x2E80 {
-        size * 1.0
-    } else {
-        size * 0.62
-    }
-    let scaled = if mono { width } else { width * 1.14 }
-    if bold { scaled * 1.04 } else { scaled }
+pub const WIDTH_CACHE_SIZE: u64 = 2_048
+pub const WIDTH_PROBES: u64 = 64
+pub const METRIC_SLOTS: u64 = 256
+
+pub struct Widths {
+    keys: Vec<std.sync.Atomic<u64>>
+    vals: Vec<std.sync.Atomic<u32>>
+    sums: Vec<std.sync.Atomic<u64>>
+    counts: Vec<std.sync.Atomic<u64>>
 }
 
-priv fn text_width(text: str, size: f32, mono: bool, bold: bool) -> f32 {
+pub struct Metrics {
+    averages: Vec<f32>
+}
+
+pub fn Widths.new() -> Widths {
+    Widths {
+        keys: std.Vec.zeroed_atomic_u64(WIDTH_CACHE_SIZE)
+        vals: std.Vec.zeroed_atomic_u32(WIDTH_CACHE_SIZE)
+        sums: std.Vec.zeroed_atomic_u64(METRIC_SLOTS)
+        counts: std.Vec.zeroed_atomic_u64(METRIC_SLOTS)
+    }
+}
+
+pub fn Metrics.empty() -> Metrics {
+    let averages: Vec<f32> = Vec.with_capacity(METRIC_SLOTS)
+    for _ in 0..METRIC_SLOTS { averages.push(0.0) }
+    Metrics { averages }
+}
+
+pub fn Widths.metrics(widths: Widths) -> Metrics {
+    let averages: Vec<f32> = Vec.with_capacity(METRIC_SLOTS)
+    for i in 0..METRIC_SLOTS {
+        let count = std.sync.Atomic.load(widths.counts[i], std.sync.Ordering.Relaxed)
+        let sum = std.sync.Atomic.load(widths.sums[i], std.sync.Ordering.Relaxed)
+        averages.push(if count > 0 { sum.to_f32() / (count.to_f32() * 64.0) } else { 0.0 })
+    }
+    Metrics { averages }
+}
+
+priv fn font_unit_size(font: ui.Font) -> u64 {
+    let scaled = std.f32.round(font.effective_pt() * 16.0).to_i64()
+    let clamped = std.num.clamp(scaled, 16i64, 65_535i64).to_u64()
+    clamped
+}
+
+priv fn font_face(font: ui.Font) -> u64 {
+    std.num.min(font.face.to_u64(), 7)
+}
+
+priv fn font_slot(font: ui.Font) -> u64 {
+    let pt = std.f32.round(font.effective_pt()).to_i64()
+    let clamped = std.num.clamp(pt, 1i64, 32i64).to_u64()
+    (clamped - 1) * 8 + font_face(font)
+}
+
+priv fn font_width_key(font: ui.Font) -> u64 {
+    (std.num.min(font_unit_size(font), 4_095) << 3) | font_face(font)
+}
+
+pub fn Metrics.width(metrics: Metrics, font: ui.Font) -> f32 {
+    let slot = font_slot(font)
+    let value = metrics.averages[slot]
+    if value > 0.0 { value } else { font.effective_pt() }
+}
+
+@overflow(wrap)
+priv fn mix_key(key: u64) -> u64 {
+    let x = key
+    x ^= x >> 33
+    x *= 0xff51afd7ed558ccd
+    x ^= x >> 33
+    x *= 0xc4ceb9fe1a85ec53
+    x ^ (x >> 33)
+}
+
+priv fn char_key(font: ui.Font, code: u32) -> u64 {
+    (font_width_key(font) << 21) | (code.to_u64() + 1)
+}
+
+pub fn Widths.char_width(widths: Widths, font: ui.Font, code: u32, measure: (str, ui.Font) -> f32) -> f32 {
+    let key = char_key(font, code)
+    let slot = mix_key(key) & (WIDTH_CACHE_SIZE - 1)
+    let probe = 0u64
+    while probe < WIDTH_PROBES {
+        let current = std.sync.Atomic.load(widths.keys[slot], std.sync.Ordering.Relaxed)
+        if current == key {
+            let bits = std.sync.Atomic.load(widths.vals[slot], std.sync.Ordering.Acquire)
+            return f32.from_bits(bits)
+        }
+        if current == 0 {
+            let piece = std.text.from_scalar(code)
+            let width = measure(piece, font)
+            let bits = std.f32.to_bits(width)
+            std.sync.Atomic.store(widths.vals[slot], bits, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store(widths.keys[slot], key, std.sync.Ordering.Release)
+            let metric_slot = font_slot(font)
+            let units = std.f32.round(width * 64.0).to_u64()
+            let _ = std.sync.Atomic.fetch_add(widths.sums[metric_slot], units, std.sync.Ordering.Relaxed)
+            let _ = std.sync.Atomic.fetch_add(widths.counts[metric_slot], 1u64, std.sync.Ordering.Relaxed)
+            return width
+        }
+        slot = (slot + 1) & (WIDTH_CACHE_SIZE - 1)
+        probe += 1
+    }
+    measure(std.text.from_scalar(code), font)
+}
+
+pub fn text_width(widths: Widths, text: str, font: ui.Font, measure: (str, ui.Font) -> f32) -> f32 {
     let width = 0.0
     let at = 0u64
     while at < text.len() {
         let decoded = std.text.decode_char(text, at)
-        width += char_width(decoded.c, size, mono, bold)
+        width += widths.char_width(font, decoded.c, measure)
         at += decoded.len
     }
     width
@@ -325,12 +436,26 @@ priv fn append_run(mut line: Vec<rich.Run>, move run: rich.Run) {
     }
 }
 
+pub fn run_font(run: rich.Run, size: f32, strong: bool) -> ui.Font {
+    let face: u8 = if run.code {
+        ui.FACE_MONO
+    } else if run.bold || strong {
+        ui.FACE_BOLD
+    } else if run.italic {
+        ui.FACE_MEDIUM
+    } else {
+        ui.FACE_REGULAR
+    }
+    ui.Font.sized(size, face)
+}
+
 priv struct WrapState {
     lines: Vec<Vec<rich.Run>>
     line: Vec<rich.Run> = []
     width: f32 = 0.0
     max: f32
     size: f32
+    strong: bool
 }
 
 priv fn WrapState.flush(mut state: WrapState) {
@@ -346,7 +471,7 @@ priv fn WrapState.space(mut state: WrapState, move run: rich.Run, width: f32) {
     state.width += width
 }
 
-priv fn WrapState.word(mut state: WrapState, move run: rich.Run, width: f32) {
+priv fn WrapState.word(mut state: WrapState, move run: rich.Run, width: f32, widths: Widths, measure: (str, ui.Font) -> f32) {
     if state.line.len() > 0 && state.width + width > state.max {
         state.flush()
     }
@@ -355,15 +480,16 @@ priv fn WrapState.word(mut state: WrapState, move run: rich.Run, width: f32) {
         state.width += width
         return
     }
-    state.long_word(move run)
+    state.long_word(move run, widths, measure)
 }
 
-priv fn WrapState.long_word(mut state: WrapState, move run: rich.Run) {
+priv fn WrapState.long_word(mut state: WrapState, move run: rich.Run, widths: Widths, measure: (str, ui.Font) -> f32) {
     let text = run.text.clone()
+    let font = run_font(run, state.size, state.strong)
     let at = 0u64
     while at < text.len() {
         let decoded = std.text.decode_char(text, at)
-        let width = char_width(decoded.c, state.size, run.code, run.bold)
+        let width = widths.char_width(font, decoded.c, measure)
         if state.line.len() > 0 && state.width + width > state.max {
             state.flush()
         }
@@ -374,8 +500,9 @@ priv fn WrapState.long_word(mut state: WrapState, move run: rich.Run) {
     }
 }
 
-priv fn WrapState.feed(mut state: WrapState, run: rich.Run) {
+priv fn WrapState.feed(mut state: WrapState, run: rich.Run, widths: Widths, measure: (str, ui.Font) -> f32) {
     let text = run.text
+    let font = run_font(run, state.size, state.strong)
     let at = 0u64
     while at < text.len() {
         let byte = text.byte(at)
@@ -395,19 +522,19 @@ priv fn WrapState.feed(mut state: WrapState, run: rich.Run) {
         }
         let chunk = text[start..at].clone()
         let piece = with_text(run, chunk)
-        let width = text_width(piece.text, state.size, run.code, run.bold)
+        let width = text_width(widths, piece.text, font, measure)
         if whitespace {
             state.space(move piece, width)
         } else {
-            state.word(move piece, width)
+            state.word(move piece, width, widths, measure)
         }
     }
 }
 
-pub fn wrap_runs(runs: [rich.Run], max_width: f32, size: f32) -> Vec<Vec<rich.Run>> {
-    let state = WrapState { lines: [], line: [], width: 0.0, max: std.num.max(max_width, 20.0), size }
+pub fn wrap_runs(runs: [rich.Run], max_width: f32, size: f32, strong: bool, widths: Widths, measure: (str, ui.Font) -> f32) -> Vec<Vec<rich.Run>> {
+    let state = WrapState { lines: [], line: [], width: 0.0, max: std.num.max(max_width, 20.0), size, strong }
     for run in runs {
-        state.feed(run)
+        state.feed(run, widths, measure)
     }
     if state.line.len() > 0 || state.lines.len() == 0 {
         state.lines.push(state.line)
@@ -415,23 +542,49 @@ pub fn wrap_runs(runs: [rich.Run], max_width: f32, size: f32) -> Vec<Vec<rich.Ru
     state.lines
 }
 
-pub fn runs_height(runs: [rich.Run], max_width: f32, size: f32, line_height: f32) -> f32 {
-    let lines = wrap_runs(runs, max_width, size)
+pub fn runs_height(runs: [rich.Run], max_width: f32, size: f32, strong: bool, line_height: f32, widths: Widths, measure: (str, ui.Font) -> f32) -> f32 {
+    let lines = wrap_runs(runs, max_width, size, strong, widths, measure)
     lines.len().to_f32() * line_height
 }
 
-pub fn code_line_count(text: str, max_width: f32, size: f32) -> u64 {
-    let lines = text.split("\n")
-    let count = if lines.is_empty() { 1u64 } else { lines.len() }
-    let extra = 0.0
-    for line in lines {
-        let width = text_width(line, size, true, false)
-        if width > max_width && max_width > 0.0 {
-            let wrapped = std.f32.ceil(width / max_width).to_u64()
-            if wrapped > 1 { extra += (wrapped - 1).to_f32() }
-        }
+priv fn code_font() -> ui.Font { ui.Font.sized(theme.TEXT_SIZE_LABEL, ui.FACE_MONO) }
+
+pub fn code_chunks(widths: Widths, line: str, max_width: f32, measure: (str, ui.Font) -> f32) -> Vec<(u64, u64)> {
+    let font = code_font()
+    let chunks: Vec<(u64, u64)> = []
+    if line.is_empty() || max_width <= 0.0 {
+        chunks.push((0u64, line.len()))
+        return chunks
     }
-    count + extra.to_u64()
+    let width: f32 = 0.0
+    let start = 0u64
+    let at = 0u64
+    while at < line.len() {
+        let decoded = std.text.decode_char(line, at)
+        let w = widths.char_width(font, decoded.c, measure)
+        if width > 0.0 && width + w > max_width {
+            chunks.push((start, at))
+            start = at
+            width = w
+        } else {
+            width += w
+        }
+        at += decoded.len
+    }
+    chunks.push((start, line.len()))
+    chunks
+}
+
+pub fn code_line_count(widths: Widths, text: str, max_width: f32, measure: (str, ui.Font) -> f32) -> u64 {
+    let lines = text.split("\n")
+    let total = lines.len()
+    let actual = if total > 0 && lines[total - 1].is_empty() { total - 1 } else { total }
+    if actual == 0 { return 1 }
+    let count = 0u64
+    for i in 0..actual {
+        count += code_chunks(widths, lines[i], max_width, measure).len()
+    }
+    if count == 0 { 1u64 } else { count }
 }
 
 pub fn block_width_after_quote(width: f32) -> f32 {
@@ -442,84 +595,86 @@ pub fn list_width(width: f32) -> f32 {
     std.num.max(width - 18.0, 80.0)
 }
 
-pub fn doc_height(doc: rich.Doc, width: f32) -> f32 {
-    blocks_height(doc.blocks.view_of(), width)
+pub fn doc_height(doc: rich.Doc, width: f32, widths: Widths, measure: (str, ui.Font) -> f32) -> f32 {
+    blocks_height(doc.blocks.view_of(), width, widths, measure)
 }
 
-pub fn blocks_height(blocks: [rich.Block], width: f32) -> f32 {
+pub fn blocks_height(blocks: [rich.Block], width: f32, widths: Widths, measure: (str, ui.Font) -> f32) -> f32 {
     let height = 0.0
     let count = 0u64
     for block in blocks {
         if count > 0 { height += BLOCK_GAP }
-        height += block_height(block, width)
+        height += block_height(block, width, widths, measure)
         count += 1
     }
     if count == 0 { BODY_LINE } else { height }
 }
 
-pub fn block_height(block: rich.Block, width: f32) -> f32 {
+pub fn block_height(block: rich.Block, width: f32, widths: Widths, measure: (str, ui.Font) -> f32) -> f32 {
     match block {
-        .Paragraph { runs } => runs_height(runs.view_of(), width, theme.TEXT_SIZE_BODY, BODY_LINE)
+        .Paragraph { runs } => runs_height(runs.view_of(), width, theme.TEXT_SIZE_BODY, false, BODY_LINE, widths, measure)
         .Heading { level, runs } => {
             let size = heading_size(level)
-            runs_height(runs.view_of(), width, size, heading_line(level))
+            runs_height(runs.view_of(), width, size, true, heading_line(level), widths, measure)
         }
         .Quote { blocks: quoted } => {
             let inner = block_width_after_quote(width)
-            blocks_height(quoted.view_of(), inner) + 8.0
+            blocks_height(quoted.view_of(), inner, widths, measure) + 8.0
         }
         .List { items, .. } => {
             let inner = list_width(width)
             let height = 0.0
             for item in items {
-                height += blocks_height(item.blocks.view_of(), inner) + 2.0
+                height += blocks_height(item.blocks.view_of(), inner, widths, measure) + 2.0
             }
             if height == 0.0 { BODY_LINE } else { height }
         }
-        .Code { text, .. } => code_block_height(text, width)
-        .Table { alignments, rows } => table_block_height(alignments, rows, width)
-        .Image { alt, .. } => media_card_height(alt, width)
-        .Video { alt, .. } => media_card_height(alt, width)
+        .Code { text, .. } => code_block_height(text, width, widths, measure)
+        .Table { alignments, rows } => table_block_height(alignments, rows, width, widths, measure)
+        .Image { alt, .. } => media_card_height(alt, width, widths, measure)
+        .Video { alt, .. } => media_card_height(alt, width, widths, measure)
         .Rule => 1.0
     }
 }
 
-pub fn code_block_height(text: str, width: f32) -> f32 {
-    let inner = std.num.max(width - 20.0, 80.0)
-    let count = code_line_count(text, inner, theme.TEXT_SIZE_LABEL)
+pub fn code_block_height(text: str, width: f32, widths: Widths, measure: (str, ui.Font) -> f32) -> f32 {
+    let inner = std.num.max(width - 24.0, 80.0)
+    let count = code_line_count(widths, text, inner, measure)
     26.0 + count.to_f32() * CODE_LINE + 8.0
 }
 
-pub fn table_block_height(alignments: Vec<rich.Align>, rows: Vec<Vec<Vec<rich.Run>>>, width: f32) -> f32 {
+pub fn table_block_height(alignments: Vec<rich.Align>, rows: Vec<Vec<Vec<rich.Run>>>, width: f32, widths: Widths, measure: (str, ui.Font) -> f32) -> f32 {
     let columns = std.num.max(alignments.len(), 1)
     let cell_width = std.num.max(width / columns.to_f32() - 16.0, 48.0)
     let height = 0.0
+    let header = true
     for row in rows {
         let lines = 1u64
         let tallest = 0u64
         for cell in row {
-            let count = wrap_runs(cell.view_of(), cell_width, theme.TEXT_SIZE_LABEL).len()
+            let count = wrap_runs(cell.view_of(), cell_width, theme.TEXT_SIZE_LABEL, header, widths, measure).len()
             if count > tallest { tallest = count }
         }
         let row_lines = if tallest > lines { tallest } else { lines }
         height += row_lines.to_f32() * TABLE_LINE + 8.0
+        header = false
     }
     if height == 0.0 { TABLE_LINE + 8.0 } else { height }
 }
 
-pub fn media_card_height(alt: str, width: f32) -> f32 {
+pub fn media_card_height(alt: str, width: f32, widths: Widths, measure: (str, ui.Font) -> f32) -> f32 {
     let text_width_avail = std.num.max(width - 80.0, 80.0)
     let alt_lines = if alt.is_empty() {
         0u64
     } else {
         let runs = [rich.Run { text: alt.clone() }]
-        wrap_runs(runs, text_width_avail, theme.TEXT_SIZE_LABEL).len()
+        wrap_runs(runs, text_width_avail, theme.TEXT_SIZE_LABEL, false, widths, measure).len()
     }
     let extra = if alt_lines > 0 { 4.0 + alt_lines.to_f32() * META_LINE } else { 0.0 }
     10.0 + 26.0 + extra + 10.0
 }
 
-pub fn estimated_row_height(message: wire.Message, meta: RowMeta) -> u64 {
+pub fn estimated_row_height(message: wire.Message, meta: RowMeta, metrics: Metrics) -> u64 {
     let inner = body_width(meta.width)
     let height = if meta.continuation { ROW_TOP_MORE } else { ROW_TOP_FIRST + HEADER_LINE + 2.0 }
     if meta.show_day { height += DAY_HEIGHT }
@@ -530,7 +685,8 @@ pub fn estimated_row_height(message: wire.Message, meta: RowMeta) -> u64 {
         height += 58.0
     } else {
         let newlines = message.body.count("\n").to_f32()
-        let width = text_width(message.body, theme.TEXT_SIZE_BODY, false, false)
+        let average = metrics.width(ui.Font.sized(theme.TEXT_SIZE_BODY, ui.FACE_REGULAR))
+        let width = message.body.len().to_f32() * average
         let wrapped = std.num.max(std.f32.ceil(width / inner), 1.0)
         height += (wrapped + newlines) * BODY_LINE
     }
@@ -542,7 +698,7 @@ pub fn estimated_row_height(message: wire.Message, meta: RowMeta) -> u64 {
     std.f32.round(height).to_u64()
 }
 
-pub fn row_height(message: wire.Message, parsed: Parsed, meta: RowMeta) -> u64 {
+pub fn row_height(message: wire.Message, parsed: Parsed, meta: RowMeta, widths: Widths, measure: (str, ui.Font) -> f32) -> u64 {
     let inner = body_width(meta.width)
     let height = if meta.continuation { ROW_TOP_MORE } else { ROW_TOP_FIRST + HEADER_LINE + 2.0 }
     if meta.show_day { height += DAY_HEIGHT }
@@ -552,7 +708,7 @@ pub fn row_height(message: wire.Message, parsed: Parsed, meta: RowMeta) -> u64 {
     } else if model.locked(message) {
         height += 58.0
     } else {
-        height += doc_height(parsed.doc, inner)
+        height += doc_height(parsed.doc, inner, widths, measure)
     }
     if message.reactions.len() > 0 { height += 6.0 + REACTION_HEIGHT }
     if message.info is .Some(_) && message.thread.is_none() { height += 6.0 + THREAD_HEIGHT }
@@ -560,4 +716,12 @@ pub fn row_height(message: wire.Message, parsed: Parsed, meta: RowMeta) -> u64 {
     if meta.failed { height += 4.0 + 26.0 }
     height += ROW_BOTTOM
     std.f32.round(height).to_u64()
+}
+
+pub fn row_height_view(message: wire.Message, parsed: Parsed, meta: RowMeta, widths: Widths, mut v: ui.View<Msg>) -> u64 {
+    row_height(message, parsed, meta, widths, { text, font => v.measure_text(text, font) })
+}
+
+pub fn code_chunks_view(widths: Widths, line: str, max_width: f32, mut v: ui.View<Msg>) -> Vec<(u64, u64)> {
+    code_chunks(widths, line, max_width, { text, font => v.measure_text(text, font) })
 }
