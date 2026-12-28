@@ -22,4 +22,7 @@
 
 ## Encryption review (closed on branch r2)
 The direct-chat and group findings are closed and guarded by the tests in `pkg/client/r4_tests.blood`, `pkg/client/r4b_tests.blood`, `pkg/client/hostile_tests.blood`, `pkg/client/client_tests.blood`, `pkg/keyring/r4_tests.blood`, `pkg/chat/messages_tests.blood` and `tools/prove-window.sh`.
-What remains is the threat model itself: the server chooses members and devices, may hold back messages or serve an older edit, and very old replays can fall out of the 20,000 claim window. Those limits are recorded in `docs/DECISIONS.md`.
+What remains is the threat model itself: the server chooses members and devices, may hold back messages or serve an older edit, and very old replays can fall out of the 20,000 claim window. A changed key for an existing device is now refused with a clear warning and no accept, old keys stay for history, and missing or mismatched key files force a fresh login as a new device. Those limits are recorded in `docs/DECISIONS.md`.
+
+## Later
+- `wire.Community.members` is engine-only and left out of JSON. Move it to an engine type so it can never be sent by accident.

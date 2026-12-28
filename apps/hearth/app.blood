@@ -32,12 +32,12 @@ pub struct App {
     pub pending_login: Option<wire.Op>
     pub failure_reason: str
     pub keyring_problem: str
-    pub own_notice: Option<OwnDeviceNotice>
+    pub own_notices: Vec<OwnDeviceNotice>
     pub contact_notices: Vec<ContactNotice>
     pub blocked_sends: Vec<BlockedSend>
     pub verified: Vec<VerifiedContact>
-    pub safety: Option<SafetyScreen>
-    pub leave_confirm: Option<LeaveConfirm>
+    priv verified_loaded: bool
+    priv pending_removals: Vec<PendingRemoval>
     priv pending_opens: Vec<PendingOpen>,
     priv opening_community: Option<wire.Id>
     priv link_pids: Vec<u32>
@@ -69,6 +69,8 @@ pub enum Overlay {
     None
     Switcher(Switcher)
     Dialog(Dialog)
+    Safety(SafetyScreen)
+    ConfirmLeave(LeaveConfirm)
 }
 
 @derive(Copy, Eq, Show)
@@ -127,7 +129,7 @@ pub fn App.new(theme: theme.Theme) -> App {
     let app = App {
         client: client.Client.new(), theme: theme.clone(), here: wire.NONE, thread: wire.NONE
         door: Door.new(), sidebar: Sidebar.new(), voice: Voice.new(), main: Room.new(), side: Room.new(), overlay: .None, now_ms: 0, window_focused: true, wake_fd: -1, zone_offset: 0, window_w: 0.0, window_h: 0.0, widths: Widths.new(), heights: HeightTable.new(), media: MediaStore.new(), allow_private_media: false, errands: []
-        pending_login: .None, failure_reason: "", keyring_problem: "", own_notice: .None, contact_notices: [], blocked_sends: [], verified: [], safety: .None, leave_confirm: .None, pending_opens: [], opening_community: .None, link_pids: []
+        pending_login: .None, failure_reason: "", keyring_problem: "", own_notices: [], contact_notices: [], blocked_sends: [], verified: [], verified_loaded: false, pending_removals: [], pending_opens: [], opening_community: .None, link_pids: []
     }
     app.main.messages.set_active(false)
     app.side.messages.set_active(false)
@@ -215,8 +217,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
         }
         .OpenSwitcher => { app.overlay = .Switcher(Switcher.new()); cmds.focus(Switcher.focus_id()); [] }
         .Dismiss => {
-            let open_overlay: bool = !(app.overlay is .None) || app.safety is .Some(_) || app.leave_confirm is .Some(_)
-            if open_overlay { [.Dismiss] } else { [.CloseThread] }
+            if app.overlay is .None { [.CloseThread] } else { [.Dismiss] }
         }
         .NetReady => []
         .MediaPoll => []
@@ -259,7 +260,7 @@ pub fn App.acknowledge_handover_done(mut app: App, changes: Vec<model.Change>) n
 }
 
 /// Tells the panes what the server changed.
-pub fn App.refresh(mut app: App, changes: Vec<model.Change>) {
+pub fn App.refresh(mut app: App, changes: Vec<model.Change>) needs { client.Store } {
     let metrics = app.widths.metrics()
     app.main.messages.metrics = metrics.clone()
     app.side.messages.metrics = metrics
@@ -268,6 +269,10 @@ pub fn App.refresh(mut app: App, changes: Vec<model.Change>) {
     for change in changes {
         match change {
             .KeyringProblem { message } => app.keyring_problem = message.clone(),
+            .ReloginRequired { message } => {
+                app.keyring_problem = message.clone()
+                app.door.problem = message.clone()
+            },
             .Session { .. } => app.keyring_problem = "",
             _ => ()
         }
@@ -294,6 +299,12 @@ pub fn App.refresh(mut app: App, changes: Vec<model.Change>) {
     app.sync_sidebar_voice()
     app.sync_sidebar_speaking()
     app.try_voice_rejoin()
+    if app.client.state.session is .Some(_) {
+        app.reconcile_verified()
+    } else {
+        app.verified = []
+        app.verified_loaded = false
+    }
 }
 
 pub fn App.connection_lost(mut app: App) {
@@ -311,14 +322,14 @@ pub fn App.connection_lost(mut app: App) {
     app.opening_community = .None
     app.main.messages.connection_lost()
     app.side.messages.connection_lost()
-    app.safety = .None
-    app.leave_confirm = .None
+    app.encryption_connection_lost()
     let overlay = std.mem.replace(mut app.overlay, .None)
     match move overlay {
         .Dialog(dialog) => {
             dialog.connection_lost()
             app.overlay = .Dialog(move dialog)
         }
+        .Safety(_) | .ConfirmLeave(_) => app.overlay = .None
         other => { app.overlay = move other }
     }
     if app.client.state.session is .None && !waiting_for_dial {
@@ -592,6 +603,11 @@ priv fn App.track_ask(mut app: App, n: u64) {
 fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store, std.sys.Random, Measure } {
     match act {
         .Ask(op) => {
+            if op is .RemoveDevice { device } && app.own_notice_removing(device) {
+                let n = app.client.ask(.RemoveDevice { device })
+                app.encryption_removal_sent(device, n)
+                return
+            }
             match op {
                 .JoinVoice { channel } => { app.voice_join(channel); return }
                 .LeaveVoice => { app.leave_voice_and_ask(); return }
@@ -674,8 +690,6 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
                 app.voice.stop_meter()
             }
             app.overlay = .None
-            app.safety = .None
-            app.leave_confirm = .None
         }
         .Copy { text } => app.errands.push(.Copy { text: text.clone() })
         .OpenLink { url } => app.errands.push(.OpenLink { url: url.clone() })
@@ -710,26 +724,28 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
             if changes.len() > 0 { app.refresh(changes) }
         }
         .ShowSafety { user } => {
-            app.safety = .Some(SafetyScreen { user })
+            app.overlay = .Safety(SafetyScreen { user })
         }
         .AcceptDevices { nonce, devices } => {
             let accepted_any = false
             for device in devices {
-                if app.client.accept(device, device.identity) {
+                let matches: bool = match app.client.device(device.id) {
+                    .Some(current) => same_device_key(device, current),
+                    .None => false,
+                }
+                if matches && !app.client.device_key_changed(device) && app.client.accept(device, device.identity) {
                     accepted_any = true
                     let _ = app.client.acknowledge_notice(device.id)
-                    app.encryption_forget_contact_device(device.id)
+                    app.encryption_device_accepted(device)
+                    let before = app.verified.len()
                     app.verified = verified_without(app.verified, device.user)
+                    if app.verified.len() != before { app.save_verified() }
                 }
             }
             let changes = app.client.take_changes()
             if changes.len() > 0 { app.refresh(changes) }
             if accepted_any {
-                let kept: Vec<BlockedSend> = Vec.new()
-                for entry in app.blocked_sends {
-                    if entry.nonce != nonce { kept.push(entry.clone()) }
-                }
-                app.blocked_sends = kept
+                app.blocked_sends = app.blocked_sends.filter { entry => entry.nonce != nonce }
                 app.main.messages.refresh(app.client.state)
                 app.side.messages.refresh(app.client.state)
             }
@@ -738,15 +754,16 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
             if app.client.safety_number(user) is .Some(number) {
                 app.verified = verified_without(app.verified, user)
                 app.verified.push(VerifiedContact { user, number })
+                app.save_verified()
             }
-            app.safety = .None
+            app.overlay = .None
         }
         .ShowLeave { channel } => {
-            app.leave_confirm = .Some(LeaveConfirm { channel })
+            app.overlay = .ConfirmLeave(LeaveConfirm { channel })
         }
         .LeaveGroup { channel } => {
             let _ = app.client.leave_group(channel)
-            app.leave_confirm = .None
+            app.overlay = .None
         }
         .Edit { key, message, body } => {
             if key.thread.is_none() {
@@ -891,8 +908,6 @@ fn App.on_switcher(mut app: App, move msg: SwitcherMsg) -> Vec<Act> {
 }
 
 fn App.on_dialog(mut app: App, move msg: DialogMsg) -> Vec<Act> {
-    app.safety = .None
-    app.leave_confirm = .None
     let overlay = std.mem.replace(mut app.overlay, .None)
     match move overlay {
         .Dialog(dialog) => {

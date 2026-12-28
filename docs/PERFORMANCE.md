@@ -112,3 +112,39 @@ Argon2id runs on one password-worker thread. Sign-up rate is from the account fi
 |---:|---:|---:|---:|
 | 1000 | 55.58 s | 17.99 users/s | 1.8 MB (was 50 MB) |
 | 10000 | 569.84 s | 17.55 users/s | 11 MB (was 2,146 MB) |
+
+## Chat-thread cost on a 10,000-member community
+
+In-engine benchmark on the release build: in-memory SQLite, all 10,000 members connected, only
+`Engine.step` time measured (JSON decode, dispatch, storage and outbox encoding; gate sending is
+excluded). Before is the merged build; after is the median of three runs on the shared host
+(load average roughly 8-14). All numbers are milliseconds on the chat thread:
+
+| Operation | Before | After |
+|---|---:|---:|
+| Create a channel | 0.65 | 2.94 (now also sends `ReadMoved` for the new channel) |
+| Change a role everyone has | 1.54 | 1.60 |
+| Set a channel permission (hidden channel becomes visible to 10,000) | **108.93** | **2.74** |
+| Join | 1.38 | 1.11 |
+| Leave | 1.28 | 1.71 |
+| Kick | 1.25 | 1.72 |
+| `Members` first page | 0.101 | 0.054 |
+| `Members` search with no match | 0.549 | 0.004 |
+| `GetUsers` with 100 IDs | 4.408 | 0.031 |
+| Resume | 0.649 | 0.227 |
+
+No operation is above the 20 ms target after the change. The previous 108.93 ms SetOverwrite case
+came from per-member `Messages.latest` + `Reads.get` queries (20,000 for 10,000 newly visible
+members) and one encoded frame per member; it now loads one latest value and one read-mark query
+per channel and batches identical events into one encoded frame per content. Member search now
+uses lowercased names stored in the name and display indices, binary-searches both prefix ranges
+to reject a no-match search in O(log N), and bounds each search scan to 100,000 entries (returning
+`RateLimited` if exceeded). `GetUsers` and membership checks use `members_by_user`; map/vector
+`values()` loops on the hot paths were replaced with `values_view()` to avoid cloning whole
+communities.
+
+`MemberCount` updates suppressed by the 5 s throttle are remembered and flushed by `tick`; the
+chat thread stays on its 1 s tick while a count is owed. The 200-member presence crossing no
+longer emits a frame burst: the client clears stale presence from `member_count` and keeps only
+directs and communities of at most 200; shrinking refreshes presence through the next `Members`
+page, `GetUsers` answer or presence change.
