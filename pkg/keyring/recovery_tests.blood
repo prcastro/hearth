@@ -86,3 +86,115 @@ test "recovery pages advance beyond one hundred and one starts through a restart
         assert group.open_message(1, messages[102])? is .Text { note, .. } && note.body == "start 103"
     }
 }
+
+test "a resend requires the same private pair and an unrevoked original grant" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-resend-authorization-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let group = Group.new(dir.path(), 2)?
+        let now: u64 = 1_700_000_000_000
+        let pair = direct_channel(4802, 1, group.users)
+        let _ = group.sender_message(0, pair, wire.NONE, "original grant", now)?
+        let target = group.server.device_of(group.devices[1]) ?? fail Error.Corrupt
+        let roster = wire.Op.ListDevices { users: [target.user] }
+        let sender = group.open_keyring(0)?
+        provide { Shelf.File(group.paths[0]) } {
+            let open_channel = wire.Channel { privacy: .Open, ..pair.clone() }
+            let different_pair = wire.Channel { members: [group.users[0], target.user, wire.Id { raw: 909 }], ..pair.clone() }
+            assert answer_resend(mut sender, target, [open_channel], now)?.is_none()
+            assert answer_resend(mut sender, target, [different_pair], now)?.is_none()
+            assert answer_resend(mut sender, target, [pair.clone()], now)?.is_some()
+
+            learn(mut sender, roster, .Devices { devices: [] })?
+            learn(mut sender, roster, .Devices { devices: [target.clone()] })?
+            assert accept(mut sender, target)? && current_device(sender, target) && may_receive_keys(sender, target.id)
+            assert answer_resend(mut sender, target, [pair], now + 60_000)?.is_none()
+        }
+    }
+}
+
+test "a pending mailbox reply cannot settle a grant while the device list is stale" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-mailbox-authorization-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let group = Group.new(dir.path(), 2)?
+        let now: u64 = 1_700_000_000_000
+        let pair = direct_channel(4803, 1, group.users)
+        let _ = group.sender_message(0, pair, wire.NONE, "mailbox delayed", now)?
+        let target = group.server.device_of(group.devices[1]) ?? fail Error.Corrupt
+        let sender = group.open_keyring(0)?
+        let channels: Vec<wire.Channel> = [pair]
+        provide { Shelf.File(group.paths[0]) } {
+            let first = answer_resend(mut sender, target, channels, now)? ?? fail Error.Corrupt
+            let _ = finish_catch_up(mut sender, first, channels, .Full, now)?
+            assert owes_mailbox(sender, target.id)
+            let due = mailbox_due(sender, target.id)
+            let in_flight = next_catch_up(sender, target, channels, due)? ?? fail Error.Corrupt
+            devices_changed(mut sender, target.user)?
+            let _ = finish_catch_up(mut sender, in_flight, channels, .Accepted, due)?
+            assert owes_mailbox(sender, target.id)
+
+            learn(mut sender, .ListDevices { users: [target.user] }, .Devices { devices: [target.clone()] })?
+            let retried = next_catch_up(sender, target, channels, due)? ?? fail Error.Corrupt
+            assert retried.starts == in_flight.starts
+            let _ = finish_catch_up(mut sender, retried, channels, .Accepted, due)?
+            assert !owes_mailbox(sender, target.id)
+        }
+    }
+}
+
+test "a group resend requires a current membership list containing both people once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-group-resend-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let group = Group.new(dir.path(), 2)?
+        let now: u64 = 1_700_000_000_000
+        let channel = wire.Channel { kind: .Group, ..direct_channel(4804, 1, group.users) }
+        let _ = group.sender_message(0, channel, wire.NONE, "group history", now)?
+        let target = group.server.device_of(group.devices[1]) ?? fail Error.Corrupt
+        let sender = group.open_keyring(0)?
+        let without_sender = wire.Channel { members: [target.user], ..channel.clone() }
+        let without_target = wire.Channel { members: [group.users[0]], ..channel.clone() }
+        let repeated_target = wire.Channel { members: [group.users[0], target.user, target.user], ..channel.clone() }
+        provide { Shelf.File(group.paths[0]) } {
+            assert answer_resend(mut sender, target, [without_sender], now)?.is_none()
+            assert answer_resend(mut sender, target, [without_target], now)?.is_none()
+            assert answer_resend(mut sender, target, [repeated_target], now)?.is_none()
+            assert answer_resend(mut sender, target, [channel], now)?.is_some()
+        }
+    }
+}
+
+test "mailbox catch up requires local approval even for a listed own device with a legacy grant" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-legacy-owed-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let group = Group.new(dir.path(), 1)?
+        let user = group.users[0]
+        let own = group.devices[0]
+        let target = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 4805 }, user, "Other laptop")
+        group.server.put_device(target)
+        let list = wire.Op.ListDevices { users: [user] }
+        let devices = wire.Answer.Devices { devices: group.server.devices.clone() }
+        group.learn(0, list, devices)?
+        assert group.accept_device(0, target)?
+        let now: u64 = 1_700_000_000_000
+        let channel = direct_channel(4806, 1, [user])
+        let _ = group.sender_message(0, channel, wire.NONE, "legacy grant", now)?
+        let sender = group.open_keyring(0)?
+        let channels: Vec<wire.Channel> = [channel]
+        provide { Shelf.File(group.paths[0]) } {
+            let post = answer_resend(mut sender, target, channels, now)? ?? fail Error.Corrupt
+            let _ = finish_catch_up(mut sender, post, channels, .Full, now)?
+            assert owes_mailbox(sender, target.id)
+            Shelf.append([device_upsert_record(target, false, false, false)?])?
+            let restarted = Keyring.open_existing(user, own)?
+            learn(mut restarted, list, devices)?
+            assert current_device(restarted, target) && !is_approved(restarted, target.id) && owes_mailbox(restarted, target.id)
+            let due = mailbox_due(restarted, target.id)
+            assert next_catch_up(restarted, target, channels, due)?.is_none()
+            assert accept(mut restarted, target)?
+            assert next_catch_up(restarted, target, channels, due)?.is_some()
+        }
+    }
+}

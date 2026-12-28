@@ -288,7 +288,11 @@ if command -v Xvfb >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
     sleep 0.2
     xdotool key Return
     sleep 2.5
-    xdotool mousemove 130 213 click 1
+    xdotool key ctrl+k
+    sleep 0.3
+    xdotool type --delay 20 window
+    sleep 0.2
+    xdotool key Return
     sleep 1
     import -window root "$WORK/window-02-channel.png"
 

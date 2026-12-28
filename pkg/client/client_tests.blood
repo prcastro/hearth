@@ -928,6 +928,71 @@ test "an unlisted device cannot start a hand over" {
     }
 }
 
+test "confirmation needs a current usable roster entry even when the key is already pinned" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let id = wire.Id { raw: 90 }
+        let device = seal.letter.DeviceKeys.new()?.public(id, ALICE, "Laptop")
+        list_test_device(mut p.a, device, 2_000)
+        assert p.a.device_can_be_confirmed(device)
+        let invalid = wire.Device { signature: "", ..device.clone() }
+        list_test_device(mut p.a, invalid, 2_100)
+        assert p.a.has_current_roster(ALICE) && !p.a.device_key_changed(device)
+        assert !p.a.confirm_device(device, device_code(device), .ReceiveHistory)
+        assert !p.a.is_approved(id)
+
+        list_test_device(mut p.a, device, 2_200)
+        assert p.a.confirm_device(device, device_code(device), .ReceiveHistory)
+        assert p.a.is_approved(id)
+    }
+}
+
+test "an in-flight transfer stops when a key conflict persists after relisting" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let id = wire.Id { raw: 91 }
+        let laptop = seal.letter.DeviceKeys.new()?.public(id, ALICE, "Laptop")
+        let replaced = seal.letter.DeviceKeys.new()?.public(id, ALICE, "New keys")
+        list_test_device(mut p.a, laptop, 2_000)
+        assert p.a.confirm_device(laptop, device_code(laptop), .ShareHistory)
+        let vouch = take_test_vouch(mut p.a, id)?
+        list_test_device(mut p.a, replaced, 2_100)
+        list_test_device(mut p.a, laptop, 2_200)
+        assert p.a.devices(ALICE).any({ listed => same_key(listed, laptop) })
+        assert p.a.is_approved(id) && p.a.device_key_changed(laptop)
+        let failed = p.a.receive_frame(.Reply { n: vouch, answer: .Done }, 2_300)
+        assert failed.any({ change => change is .HandoverFailed { device } && device == id })
+        assert p.a.take_outbox().is_empty()
+    }
+}
+
+test "a history transfer refuses a bundle for a different approved device" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let message = talk(mut p, "retained history")
+        assert !message.sealed.is_empty()
+        let laptop = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 92 }, ALICE, "Laptop")
+        let tablet_keys = seal.letter.DeviceKeys.new()?
+        let tablet = tablet_keys.public(wire.Id { raw: 93 }, ALICE, "Tablet")
+        let list = p.a.ask(.ListDevices { users: [ALICE] })
+        let _ = p.a.take_outbox()
+        let _ = p.a.receive_frame(.Reply { n: list, answer: .Devices { devices: [laptop.clone(), tablet.clone()] } }, 6_000)
+        assert p.a.confirm_device(tablet, device_code(tablet), .ReceiveHistory)
+        assert p.a.is_approved(tablet.id)
+        assert p.a.confirm_device(laptop, device_code(laptop), .ShareHistory)
+        complete_test_vouch(mut p.a, laptop.id, 6_100)?
+        let claim = take_test_claim(mut p.a, laptop.id)?
+        let keys = tablet_keys.one_time_keys()
+        assert !keys.is_empty()
+        let bundle = wire.KeyBundle { device: tablet, one_time: .Some(keys[0].clone()) }
+        let changes = p.a.receive_frame(.Reply { n: claim, answer: .Bundles { bundles: [bundle] } }, 6_200)
+        for text in p.a.take_outbox() {
+            assert !(wire.decode_request(text)?.op is .PostLetters { .. })
+        }
+        assert changes.any({ change => change is .HandoverFailed { device } && device == laptop.id })
+    }
+}
+
 test "a second lock on a server folder is refused and the lock file stays" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new_in("/tmp", "hearth-client-lock-")?
@@ -1017,7 +1082,7 @@ priv fn list_test_device(mut client: Client, device: wire.Device, at_ms: u64) ne
     let _ = client.receive_frame(.Reply { n, answer: .Devices { devices: [device.clone()] } }, at_ms)
 }
 
-priv fn complete_test_vouch(mut client: Client, target: wire.Id, at_ms: u64) needs { Store, std.sys.Random } fails { std.json.Bad } {
+priv fn take_test_vouch(mut client: Client, target: wire.Id) -> u64 fails { std.json.Bad } {
     let sent = client.take_outbox()
     let number: u64 = 0
     for text in sent {
@@ -1026,7 +1091,21 @@ priv fn complete_test_vouch(mut client: Client, target: wire.Id, at_ms: u64) nee
         if request.op is .VouchDevice { device, .. } && device == target { number = request.n }
     }
     assert number != 0
+    number
+}
+
+priv fn complete_test_vouch(mut client: Client, target: wire.Id, at_ms: u64) needs { Store, std.sys.Random } fails { std.json.Bad } {
+    let number = take_test_vouch(mut client, target)?
     let _ = client.receive_frame(.Reply { n: number, answer: .Done }, at_ms)
+}
+
+priv fn take_test_claim(mut client: Client, target: wire.Id) -> u64 fails { std.json.Bad } {
+    for text in client.take_outbox() {
+        let request = wire.decode_request(text)?
+        if request.op is .ClaimKeys { devices } && devices == [target] { return request.n }
+    }
+    assert false
+    0
 }
 
 test "approving a device asks for keys and reports failed and completed hand-overs" {
@@ -1037,36 +1116,22 @@ test "approving a device asks for keys and reports failed and completed hand-ove
         let _ = client.take_outbox()
         let phone = test_signed_device(10u64, wire.Id { raw: 42u64 }, "Phone", 41u8, 42u8)
         list_test_device(mut client, phone, 1_000)
-        assert client.confirm_device(phone, device_code(phone), .ShareHistory)
-        complete_test_vouch(mut client, phone.id, 1_050)?
-        let out = client.take_outbox()
-        let first: Option<wire.Request> = .None
-        for text in out {
-            let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
-            if decoded is .Some(request) { match request.op {
-                .ClaimKeys { devices } => if devices == [phone.id] { first = .Some(request.clone()) },
-                _ => ()
-            } }
-        }
-        let .Some(failed_request) = first else { assert false; return }
-        let failed_changes = client.receive(wire.encode_frame(.Reply { n: failed_request.n, answer: .Bundles { bundles: [] } }), 1_100)
-        assert failed_changes.any({ change => change is .HandoverFailed { device } && device == phone.id })
-        assert client.confirm_device(phone, device_code(phone), .ShareHistory)
-        complete_test_vouch(mut client, phone.id, 1_150)?
-        let out2 = client.take_outbox()
-        let second: Option<wire.Request> = .None
-        for text in out2 {
-            let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
-            if decoded is .Some(request) { match request.op {
-                .ClaimKeys { devices } => if devices == [phone.id] { second = .Some(request.clone()) },
-                _ => ()
-            } }
-        }
-        let .Some(retry_request) = second else { assert false; return }
         let otk: str = ""
         for _ in 0..64u64 { otk.push("a") }
         let bundle = wire.KeyBundle { device: phone.clone(), one_time: .Some(wire.OneTimeKey { id: 1u32, key: otk }) }
-        let done_changes = client.receive(wire.encode_frame(.Reply { n: retry_request.n, answer: .Bundles { bundles: [bundle] } }), 1_200)
+        let refusals: Vec<Vec<wire.KeyBundle>> = [[], [bundle.clone(), bundle.clone()]]
+        for bundles in refusals {
+            assert client.confirm_device(phone, device_code(phone), .ShareHistory)
+            complete_test_vouch(mut client, phone.id, 1_050)?
+            let claim = take_test_claim(mut client, phone.id)?
+            let failed_changes = client.receive_frame(.Reply { n: claim, answer: .Bundles { bundles: bundles.clone() } }, 1_100)
+            assert failed_changes.any({ change => change is .HandoverFailed { device } && device == phone.id })
+            assert client.take_outbox().is_empty()
+        }
+        assert client.confirm_device(phone, device_code(phone), .ShareHistory)
+        complete_test_vouch(mut client, phone.id, 1_150)?
+        let claim = take_test_claim(mut client, phone.id)?
+        let done_changes = client.receive_frame(.Reply { n: claim, answer: .Bundles { bundles: [bundle] } }, 1_200)
         assert done_changes.any({ change => change is .HandoverDone { device } && device == phone.id })
     }
 }
