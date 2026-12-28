@@ -89,6 +89,8 @@ Start with [ARCHITECTURE.md](docs/ARCHITECTURE.md). Then [DESIGN.md](docs/DESIGN
 
 ## Work on it
 
+Before changing code, read [CODING_STANDARDS.md](CODING_STANDARDS.md) for Hearth’s desktop components, package boundaries, Blood conventions and tests.
+
 ```sh
 tools/check.sh           # type check, lint and all tests
 blood test pkg/wire      # the tests of one package
