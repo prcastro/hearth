@@ -179,6 +179,104 @@ pub fn create_invite(path: str, now_ms: u64) -> str
     }
 }
 
+priv fn quoted_ident(name: str) -> str {
+    let out = "\""
+    out.push(name.replace("\"", "\"\""))
+    out.push("\"")
+    out
+}
+
+priv fn quoted_text(text: str) -> str {
+    let out = "'"
+    out.push(text.replace("'", "''"))
+    out.push("'")
+    out
+}
+
+priv fn query_rows(statement: str) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, statement, [], 0)? {
+        sql.BatchOut.Rows { rows } => rows.items,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn query_columns(statement: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, statement, [], 0)? {
+        sql.BatchOut.Rows { rows } => rows.columns,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn cell_text(record: sql.Record, at: u64) -> Option<str> {
+    let .Some(value) = record.vals.get_view(at) else { return .None }
+    match value {
+        .Text(text) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn append_table_source(mut script: str, table: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let columns = query_columns("SELECT * FROM ${quoted_ident(table)} LIMIT 0")?
+    if columns.is_empty() { return false }
+    let prefix = "INSERT INTO ${quoted_ident(table)} VALUES("
+    let parts: Vec<str> = []
+    for column in columns {
+        parts.push("quote(${quoted_ident(column)})")
+    }
+    let select = "SELECT ${quoted_text(prefix)} || ${std.text.join(parts, " || ',' || ")} || ')' FROM ${quoted_ident(table)}"
+    let rows = query_rows(select)?
+    for row in rows {
+        let .Some(statement) = cell_text(row, 0) else { continue }
+        script.push(statement)
+        script.push(";\n")
+    }
+    true
+}
+
+priv fn dump_database(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let outcome: Result<str, sql.Error> = try {
+        let script = provide { sql.sqlite.Open(path, .{ readers: 1, busy_ms: 60_000 }) } {
+            sql.tx_with(sql.TxMode.ReadOnly) { mut tx: sql.Tx =>
+                provide { sql.InTx(tx.id()) } {
+                    let tables = query_rows("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+                    let indexes = query_rows("SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")?
+                    let others = query_rows("SELECT sql FROM sqlite_master WHERE (type = 'view' OR type = 'trigger') AND sql IS NOT NULL ORDER BY name")?
+                    let script: str = ""
+                    let names: Vec<str> = []
+                    for row in tables {
+                        let .Some(name) = cell_text(row.clone(), 0) else { continue }
+                        let .Some(sql) = cell_text(row, 1) else { continue }
+                        script.push(sql)
+                        script.push(";\n")
+                        names.push(name)
+                    }
+                    for name in names {
+                        let _ = append_table_source(mut script, name)?
+                    }
+                    for row in indexes {
+                        let .Some(sql) = cell_text(row, 0) else { continue }
+                        script.push(sql)
+                        script.push(";\n")
+                    }
+                    for row in others {
+                        let .Some(sql) = cell_text(row, 0) else { continue }
+                        script.push(sql)
+                        script.push(";\n")
+                    }
+                    move script
+                }
+            }?
+        }
+        .Ok(script)
+    } catch {
+        _ => .Err(sql.Error.Internal),
+    }
+    match outcome {
+        .Ok(script) => .Some(script),
+        .Err(_) => .None,
+    }
+}
+
 pub fn backup_database(path: str, destination: str)
     needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
     let source_exists: bool = try {
@@ -197,35 +295,18 @@ pub fn backup_database(path: str, destination: str)
     if dest_exists {
         fail BackupError.Exists
     }
-    let outcome: Result<(), BackupError> = try {
-        provide { sql.sqlite.Open(path, .{}) } {
-            sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate) catch {
-                _ => fail BackupError.Failed
-            }
-            let copied: Result<(), BackupError> = try {
-                let _ = sql.tx_write() { mut tx: sql.Tx =>
-                    let _ = tx.id()
-                    std.sys.Fs.copy_file(path, destination) catch {
-                        _ => fail BackupError.Failed
-                    }
-                } catch {
-                    _ => fail BackupError.Failed
-                }
-                .Ok(())
-            } catch {
-                _ => .Err(BackupError.Failed)
-            }
-            match copied {
-                .Ok(()) => (),
-                .Err(err) => fail err,
-            }
+    let dumped = dump_database(path)
+    let .Some(script) = dumped else { fail BackupError.Failed }
+    let outcome: Result<(), sql.Error> = try {
+        provide { sql.sqlite.Open(destination, .{}) } {
+            sql.exec_script(script)?
         }
         .Ok(())
     } catch {
-        _ => .Err(BackupError.Failed)
+        _ => .Err(sql.Error.Internal),
     }
     match outcome {
         .Ok(()) => (),
-        .Err(err) => fail err,
+        .Err(_) => fail BackupError.Failed,
     }
 }
