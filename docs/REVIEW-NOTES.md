@@ -26,3 +26,4 @@ What remains is the threat model itself: the server chooses members and devices,
 
 ## Later
 - `wire.Community.members` is engine-only and left out of JSON. Move it to an engine type so it can never be sent by accident.
+- A password change signs out every other device, but not the bots the account made. Offer to stop those too, because someone who had the account could have made one.

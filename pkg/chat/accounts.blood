@@ -11,6 +11,8 @@ priv const LOGIN_TRIES: u64 = 10
 priv const LOGIN_TRIES_PER_MIN: u64 = 6
 priv const FIRST_INVITE_TTL_MS: u64 = 86_400_000
 priv const DUMMY_HASH: str = r"$argon2id$v=19$m=19456,t=2,p=1$4iCoOXsdza9ueJ5qobll9A$nuZYC86SEqx9f0LUeZCE4e5KSBSAaEzSsJE7w0+CNZY"
+priv const BOT_PASSWORD: str = "bot accounts have no password; manage this bot's token on its server"
+priv const TICKET_PASSWORD: str = "this account has no password on this server; change your password on the server where it was created"
 
 priv fn password_chars(password: str) -> u64 {
     let count: u64 = 0
@@ -83,6 +85,8 @@ fn Engine.drop_waiting(mut engine: Engine, conn: u64) {
             let waiting_conn: u64 = match waiting {
                 .Register { conn: owner, .. } => owner,
                 .Login { conn: owner, .. } => owner,
+                .ChangePassword { conn: owner, .. } => owner,
+                .ResetPassword { conn: owner, .. } => owner,
             }
             if waiting_conn == conn { stale.push(ticket) }
         }
@@ -97,10 +101,14 @@ fn Engine.cancel_waiting(mut engine: Engine, conn: u64) {
             let waiting_conn: u64 = match waiting {
                 .Register { conn: owner, .. } => owner,
                 .Login { conn: owner, .. } => owner,
+                .ChangePassword { conn: owner, .. } => owner,
+                .ResetPassword { conn: owner, .. } => owner,
             }
             let waiting_n: u64 = match waiting {
                 .Register { n: request, .. } => request,
                 .Login { n: request, .. } => request,
+                .ChangePassword { n: request, .. } => request,
+                .ResetPassword { n: request, .. } => request,
             }
             if waiting_conn == conn { stale.push((ticket, waiting_n)) }
         }
@@ -189,9 +197,87 @@ fn Engine.login(mut engine: Engine, peer: Peer, n: u64, name: str, password: str
         n
         name: stored_name
         device: label
+        stored: stored.clone()
     })
     engine.outbox.push(.Check { ticket, password: password.clone(), stored })
     .None
+}
+
+fn Engine.change_password(mut engine: Engine, peer: Peer, n: u64, current: str, new: str) -> Option<wire.Answer>
+    needs { Ports }
+    fails { Problem } {
+    let .Some(account) = engine.people.get_cloned(peer.user) else {
+        fail refuse(.Unauthenticated, "log in first")
+    }
+    if account.user.kind == .Bot { fail refuse(.Forbidden, BOT_PASSWORD) }
+    if account.password.is_empty() { fail refuse(.Forbidden, TICKET_PASSWORD) }
+    if !valid_new_password(new) { fail refuse(.BadRequest, "password must have 8 to 256 characters") }
+    engine.auth_limit(peer.address, account.user.name)?
+    if current.len() > MAX_PASSWORD_BYTES { fail refuse(.Unauthenticated, "current password is wrong") }
+    engine.cancel_waiting(peer.conn)
+    let ticket = engine.next_ticket
+    engine.next_ticket += 1
+    engine.waiting.insert(ticket, .ChangePassword { conn: peer.conn, n, user: peer.user })
+    engine.outbox.push(.Change { ticket, current: current.clone(), new: new.clone(), stored: account.password.clone() })
+    .None
+}
+
+fn Engine.reset_password(mut engine: Engine, peer: Peer, n: u64, name: str, code: str, new: str) -> Option<wire.Answer>
+    needs { Ports }
+    fails { Problem } {
+    if peer.user.is_some() { fail refuse(.BadRequest, "already signed in") }
+    if !valid_new_password(new) { fail refuse(.BadRequest, "password must have 8 to 256 characters") }
+    let canonical: Option<str> = base.check_name(name)
+    if canonical is .Some(found) {
+        engine.auth_limit(peer.address, found)?
+    } else {
+        engine.auth_limit(peer.address, name.trim())?
+    }
+    if code.is_empty() || code.len() > 1_024 { fail refuse(.Unauthenticated, "wrong name or reset code") }
+    let .Some(canonical_name) = canonical else { fail refuse(.Unauthenticated, "wrong name or reset code") }
+    let .Some(user_id) = engine.names.get_cloned(canonical_name) else {
+        fail refuse(.Unauthenticated, "wrong name or reset code")
+    }
+    let .Some(account) = engine.people.get_cloned(user_id) else {
+        fail refuse(.Unauthenticated, "wrong name or reset code")
+    }
+    if account.user.kind == .Bot { fail refuse(.Forbidden, BOT_PASSWORD) }
+    if account.password.is_empty() { fail refuse(.Forbidden, TICKET_PASSWORD) }
+    if engine.is_shut_out(account.user.id)? { fail refuse(.Forbidden, "account is disabled") }
+    let stored = store.Accounts.reset_code(account.user.id) catch { e => fail broken(e) }
+    let .Some(found) = stored else { fail refuse(.Unauthenticated, "wrong name or reset code") }
+    let candidate_hash = vault.token_hash(code)
+    if found.code_hash != candidate_hash { fail refuse(.Unauthenticated, "wrong name or reset code") }
+    if found.expires_at_ms <= engine.now_ms { fail refuse(.Unauthenticated, "reset code has expired") }
+    engine.cancel_waiting(peer.conn)
+    let ticket = engine.next_ticket
+    engine.next_ticket += 1
+    engine.waiting.insert(ticket, .ResetPassword {
+        conn: peer.conn
+        n
+        user: account.user.id
+        code_hash: found.code_hash.clone()
+    })
+    engine.outbox.push(.Hash { ticket, password: new.clone() })
+    .None
+}
+
+fn Engine.finish_password_change(mut engine: Engine, user: wire.Id, hash: str, keep_conn: u64, keep_token: str)
+    needs { Ports }
+    fails { Problem } {
+    let .Some(account) = engine.people.get_cloned(user) else {
+        fail refuse(.Unauthenticated, "log in first")
+    }
+    store.Accounts.set_password(user, hash) catch { e => fail broken(e) }
+    store.Accounts.drop_user_logins(user, keep_token) catch { e => fail broken(e) }
+    let updated = account.clone()
+    updated.password = hash.clone()
+    engine.people.insert(user, updated)
+    let closing: Vec<u64> = []
+    for other in engine.peers.values() {
+        if other.user == user && other.conn != keep_conn { closing.push(other.conn) }
+    }
+    for conn in closing { engine.disconnect(conn, 4001) }
 }
 
 fn Engine.resume(mut engine: Engine, peer: Peer, n: u64, token: str, cursor: u64) -> Option<wire.Answer>
@@ -300,74 +386,93 @@ fn Engine.hashed(mut engine: Engine, ticket: u64, hash: str)
     needs { Ports }
     fails { Problem } {
     let .Some(waiting) = engine.waiting.remove(ticket) else { return }
-    let .Register { conn, n, invite, name, device } = waiting else { return }
-    if hash.is_empty() {
-        if engine.peers.get_view(conn) is .Some(peer) && peer.user.is_none() {
-            engine.fault(conn, n, Refused { code: .Internal, message: "password hashing failed" })
+    match waiting {
+        .Register { conn, n, invite, name, device } => {
+            if hash.is_empty() {
+                if engine.peers.get_view(conn) is .Some(peer) && peer.user.is_none() {
+                    engine.fault(conn, n, Refused { code: .Internal, message: "password hashing failed" })
+                }
+                return
+            }
+            let .Some(peer) = engine.peers.get_cloned(conn) else { return }
+            if peer.user.is_some() { return }
+            if engine.names.contains(name.clone()) {
+                engine.fault(conn, n, Refused { code: .Conflict, message: "name is taken" })
+                return
+            }
+            let .Some(canonical) = base.check_name(name) else {
+                engine.fault(conn, n, Refused { code: .BadRequest, message: "name is not valid" })
+                return
+            }
+            if engine.names.contains(canonical.clone()) {
+                engine.fault(conn, n, Refused { code: .Conflict, message: "name is taken" })
+                return
+            }
+            let user_id = engine.new_id()
+            let device_id = engine.new_id()
+            let token = vault.new_token() catch { _ => fail .Broken { reason: "random" } }
+            let login = store.Login {
+                token_hash: vault.token_hash(token)
+                user: user_id
+                device: device_id
+                label: device.clone()
+                scopes: access.ALL
+                created_at_ms: engine.now_ms
+                seen_at_ms: engine.now_ms
+            }
+            let invitation = store.Accounts.use_invite(vault.token_hash(invite), engine.now_ms) catch { e => fail broken(e) }
+            let .Some(invite_record) = invitation else {
+                engine.fault(conn, n, Refused { code: .NotFound, message: "no such invite" })
+                return
+            }
+            if invite_record.community.is_some() && engine.communities.get_view(invite_record.community) is .None {
+                fail .Broken { reason: "invite names a missing community" }
+            }
+            let account = store.Account {
+                user: wire.User { id: user_id, name: canonical.clone(), display: canonical.clone() }
+                password: hash.clone()
+                admin: invite_record.admin
+            }
+            store.Accounts.add(account) catch { e => fail broken(e) }
+            store.Accounts.add_login(login) catch { e => fail broken(e) }
+            engine.names.insert(canonical, user_id)
+            engine.people.insert(user_id, account)
+            if invite_record.community.is_some() {
+                engine.add_member(invite_record.community, user_id)?
+            }
+            engine.sign_on(conn, login)
+            let .Some(bound) = engine.peers.get_cloned(conn) else {
+                fail .Broken { reason: "registering connection vanished" }
+            }
+            let session = engine.session(bound)?
+            let answered = session
+            answered.token = token
+            engine.reply(conn, n, .Session { session: answered })
         }
-        return
+        .ResetPassword { conn, n, user, code_hash } => {
+            let .Some(peer) = engine.peers.get_cloned(conn) else { return }
+            if peer.user.is_some() { return }
+            if hash.is_empty() {
+                engine.fault(conn, n, Refused { code: .Internal, message: "password hashing failed" })
+                return
+            }
+            let used = store.Accounts.use_reset_code(user, code_hash, engine.now_ms) catch { e => fail broken(e) }
+            if !used {
+                engine.fault(conn, n, Refused { code: .Unauthenticated, message: "reset code is not valid or has expired" })
+                return
+            }
+            engine.reply(conn, n, .Done)
+            engine.finish_password_change(user, hash, conn, "")?
+        }
+        _ => ()
     }
-    let .Some(peer) = engine.peers.get_cloned(conn) else { return }
-    if peer.user.is_some() { return }
-    if engine.names.contains(name.clone()) {
-        engine.fault(conn, n, Refused { code: .Conflict, message: "name is taken" })
-        return
-    }
-    let .Some(canonical) = base.check_name(name) else {
-        engine.fault(conn, n, Refused { code: .BadRequest, message: "name is not valid" })
-        return
-    }
-    if engine.names.contains(canonical.clone()) {
-        engine.fault(conn, n, Refused { code: .Conflict, message: "name is taken" })
-        return
-    }
-    let user_id = engine.new_id()
-    let device_id = engine.new_id()
-    let token = vault.new_token() catch { _ => fail .Broken { reason: "random" } }
-    let login = store.Login {
-        token_hash: vault.token_hash(token)
-        user: user_id
-        device: device_id
-        label: device.clone()
-        scopes: access.ALL
-        created_at_ms: engine.now_ms
-        seen_at_ms: engine.now_ms
-    }
-    let invitation = store.Accounts.use_invite(vault.token_hash(invite), engine.now_ms) catch { e => fail broken(e) }
-    let .Some(invite_record) = invitation else {
-        engine.fault(conn, n, Refused { code: .NotFound, message: "no such invite" })
-        return
-    }
-    if invite_record.community.is_some() && engine.communities.get_view(invite_record.community) is .None {
-        fail .Broken { reason: "invite names a missing community" }
-    }
-    let account = store.Account {
-        user: wire.User { id: user_id, name: canonical.clone(), display: canonical.clone() }
-        password: hash.clone()
-        admin: invite_record.admin
-    }
-    store.Accounts.add(account) catch { e => fail broken(e) }
-    store.Accounts.add_login(login) catch { e => fail broken(e) }
-    engine.names.insert(canonical, user_id)
-    engine.people.insert(user_id, account)
-    if invite_record.community.is_some() {
-        engine.add_member(invite_record.community, user_id)?
-    }
-    engine.sign_on(conn, login)
-    let .Some(bound) = engine.peers.get_cloned(conn) else {
-        fail .Broken { reason: "registering connection vanished" }
-    }
-    let session = engine.session(bound)?
-    let answered = session
-    answered.token = token
-    engine.reply(conn, n, .Session { session: answered })
 }
 
 fn Engine.checked(mut engine: Engine, ticket: u64, matches: bool)
     needs { Ports }
     fails { Problem } {
     let .Some(waiting) = engine.waiting.remove(ticket) else { return }
-    let .Login { conn, n, name, device } = waiting else { return }
+    let .Login { conn, n, name, device, stored } = waiting else { return }
     let .Some(peer) = engine.peers.get_cloned(conn) else { return }
     if peer.user.is_some() { return }
     if !matches {
@@ -389,7 +494,7 @@ fn Engine.checked(mut engine: Engine, ticket: u64, matches: bool)
         engine.fault(conn, n, Refused { code: .Forbidden, message: "account is disabled" })
         return
     }
-    if found.password.is_empty() {
+    if found.password.is_empty() || found.password != stored {
         engine.fault(conn, n, Refused { code: .Unauthenticated, message: "wrong name or password" })
         return
     }
@@ -413,4 +518,23 @@ fn Engine.checked(mut engine: Engine, ticket: u64, matches: bool)
     let answered = session
     answered.token = token
     engine.reply(conn, n, .Session { session: answered })
+}
+
+fn Engine.verified(mut engine: Engine, ticket: u64, matches: bool, hash: str)
+    needs { Ports }
+    fails { Problem } {
+    let .Some(waiting) = engine.waiting.remove(ticket) else { return }
+    let .ChangePassword { conn, n, user } = waiting else { return }
+    let .Some(peer) = engine.peers.get_cloned(conn) else { return }
+    if peer.user != user { return }
+    if !matches {
+        engine.fault(conn, n, Refused { code: .Unauthenticated, message: "current password is wrong" })
+        return
+    }
+    if hash.is_empty() {
+        engine.fault(conn, n, Refused { code: .Internal, message: "password hashing failed" })
+        return
+    }
+    engine.reply(conn, n, .Done)
+    engine.finish_password_change(user, hash, conn, peer.token_hash)?
 }

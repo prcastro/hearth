@@ -351,6 +351,350 @@ priv fn community_invite(mut client: Client, community: wire.Id) -> str
     invite_of(client.answer(.CreateInvite { community, uses: 1, ttl_s: 600 })?)?
 }
 
+priv fn publish_test_device(mut c: Client, user: wire.Id, device: wire.Id, seed: u8)
+    needs { std.sys.Net } fails { std.sys.IoError, TestError } {
+    let identity_seed: [u8; 32] = [seed; 32]
+    let agreement_secret: [u8; 32] = [seed + 1u8; 32]
+    let identity = vault.sign_public(identity_seed)
+    let agreement = vault.agree_public(agreement_secret)
+    let message: Vec<u8> = Vec.with_capacity(72)
+    message.push_bytes(b"hearth-device-v1")
+    message.push_u64_le(user.raw)
+    message.push_u64_le(device.raw)
+    message.push_bytes(agreement)
+    let signature = vault.sign(identity_seed, message.view_of())
+    let answer = c.answer(.PublishKeys {
+        identity: vault.hex_encode(identity)
+        agreement: vault.hex_encode(agreement)
+        signature: vault.hex_encode(signature)
+        one_time: []
+    })?
+    assert answer == .Done
+}
+
+priv fn login_user(port: u16, name: str, password: str, device: str) -> (Client, wire.Session)
+    needs { std.sys.Net } fails { std.sys.IoError, TestError } {
+    let client = client_open(port)?
+    let answer = client.answer(.Login {
+        name: name.clone()
+        password: password.clone()
+        device: device.clone()
+    }) catch {
+        err => {
+            client.close()
+            fail err
+        }
+    }
+    let session = session_of(answer) catch {
+        err => {
+            client.close()
+            fail err
+        }
+    }
+    (client, session)
+}
+
+priv fn refusal_of(frame: wire.Frame) -> (wire.FaultCode, str) fails { TestError } {
+    match frame {
+        .Fault { code, message, .. } => (code, message.clone()),
+        _ => fail TestError.Protocol,
+    }
+}
+
+test "password change cuts other sessions and keeps the requester on a real server" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-password-change")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let server = start(test_config(std.r#test.TempDir.path(dir)))?
+        let port = server.port
+        let admin_invite = server.invite.clone()
+        defer {
+            let code = server.stop()
+            assert code == 0
+        }
+        let .Some(admin_code) = admin_invite else { assert false; return }
+        let (ann, ann_session) = register_user(port, admin_code, "ann")?
+        defer ann.close()
+        publish_test_device(mut ann, ann_session.user.id, ann_session.device, 11)?
+        let (other, other_session) = login_user(port, "ann", "password123", "laptop")?
+        defer other.close()
+        assert other_session.device != ann_session.device
+
+        let wrong = ann.request(.ChangePassword { current: "wrong-password", new: "new-password123" })?
+        let (wrong_code, wrong_message) = refusal_of(wrong)?
+        assert wrong_code == .Unauthenticated
+        assert wrong_message == "current password is wrong"
+        assert other.answer(.Ping)? == .Done
+
+        let changed = ann.request(.ChangePassword { current: "password123", new: "new-password123" })?
+        match changed {
+            .Reply { answer, .. } => assert answer == .Done,
+            _ => assert false
+        }
+        assert read_to_close(mut other)? == 4001
+        assert ann.answer(.Ping)? == .Done
+        let listed = ann.answer(.ListDevices { users: [ann_session.user.id] })?
+        let .Devices { devices } = listed else { fail TestError.Protocol }
+        assert devices.len() == 1u64 && devices[0].id == ann_session.device
+
+        let stale = client_open(port)?
+        defer stale.close()
+        let old_login = stale.request(.Login { name: "ann", password: "password123", device: "old" })?
+        let (old_code, _) = refusal_of(old_login)?
+        assert old_code == .Unauthenticated
+
+        let stale_resume = client_open(port)?
+        defer stale_resume.close()
+        let resume = stale_resume.request(.Resume { token: other_session.token.clone(), cursor: 0 })?
+        let (resume_code, _) = refusal_of(resume)?
+        assert resume_code == .Unauthenticated
+
+        let (fresh, fresh_session) = login_user(port, "ann", "new-password123", "new")?
+        defer fresh.close()
+        assert fresh_session.user.id == ann_session.user.id
+        assert fresh_session.device != ann_session.device
+        assert fresh_session.device != other_session.device
+    }
+}
+
+test "password changes are rate limited per account and address on a real server" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-password-limit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let server = start(test_config(std.r#test.TempDir.path(dir)))?
+        let port = server.port
+        let admin_invite = server.invite.clone()
+        defer {
+            let code = server.stop()
+            assert code == 0
+        }
+        let .Some(admin_code) = admin_invite else { assert false; return }
+        let (ann, _session) = register_user(port, admin_code, "ann")?
+        defer ann.close()
+        for _ in 0..9u64 {
+            let frame = ann.request(.ChangePassword { current: "wrong-password", new: "new-password123" })?
+            let (code, _) = refusal_of(frame)?
+            assert code == .Unauthenticated
+        }
+        let limited = ann.request(.ChangePassword { current: "wrong-password", new: "new-password123" })?
+        let (code, _) = refusal_of(limited)?
+        assert code == .RateLimited
+    }
+}
+
+test "reset password uses a one-time expiring code and signs in as a new device" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-password-reset")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.path(dir)
+        let db_path = database_path(path)
+        let server = start(test_config(path))?
+        let port = server.port
+        let admin_invite = server.invite.clone()
+        defer {
+            let code = server.stop()
+            assert code == 0
+        }
+        let .Some(admin_code) = admin_invite else { assert false; return }
+        let (ann, ann_session) = register_user(port, admin_code, "ann")?
+        defer ann.close()
+        publish_test_device(mut ann, ann_session.user.id, ann_session.device, 21)?
+        let letter = wire.Letter { to_device: ann_session.device, data: "old-letter" }
+        assert ann.answer(.PostLetters { letters: [letter.clone()] })? == .Done
+        let (other, other_session) = login_user(port, "ann", "password123", "laptop")?
+        defer other.close()
+
+        let code = create_reset_code(db_path.clone(), "ann", wall_now_ms())?
+        assert code.len() >= 22u64
+        let reset = client_open(port)?
+        defer reset.close()
+        let answer = reset.answer(.ResetPassword { name: "ann", code: code.clone(), new: "new-password123" })?
+        assert answer == .Done
+        assert read_to_close(mut ann)? == 4001
+        assert read_to_close(mut other)? == 4001
+
+        let old = client_open(port)?
+        defer old.close()
+        let old_frame = old.request(.Login { name: "ann", password: "password123", device: "old" })?
+        let (old_code, _) = refusal_of(old_frame)?
+        assert old_code == .Unauthenticated
+        let old_resume = client_open(port)?
+        defer old_resume.close()
+        let resume = old_resume.request(.Resume { token: other_session.token.clone(), cursor: 0 })?
+        let (resume_code, _) = refusal_of(resume)?
+        assert resume_code == .Unauthenticated
+
+        let (fresh, fresh_session) = login_user(port, "ann", "new-password123", "new")?
+        defer fresh.close()
+        assert fresh_session.device != ann_session.device
+        assert fresh_session.device != other_session.device
+        assert fresh_session.letters.len() == 0u64
+        let listed = fresh.answer(.ListDevices { users: [ann_session.user.id] })?
+        let .Devices { devices } = listed else { fail TestError.Protocol }
+        assert devices.len() == 1u64 && devices[0].id == ann_session.device
+
+        let reused = reset.request(.ResetPassword { name: "ann", code: code.clone(), new: "another-password123" })?
+        let (reuse_code, reuse_message) = refusal_of(reused)?
+        assert reuse_code == .Unauthenticated
+        assert reuse_message == "wrong name or reset code"
+
+        let expired = create_reset_code(db_path.clone(), "ann", wall_now_ms() - 3_600_001u64)?
+        let expired_frame = reset.request(.ResetPassword { name: "ann", code: expired.clone(), new: "expired-password123" })?
+        let (expired_code, expired_message) = refusal_of(expired_frame)?
+        assert expired_code == .Unauthenticated
+        assert expired_message == "reset code has expired"
+        let (still, _) = login_user(port, "ann", "new-password123", "again")?
+        defer still.close()
+    }
+}
+
+priv fn wait_server_done(server: Started) needs { std.sys.Clock } fails { TestError } {
+    let start = wall_now_ms()
+    while !server.done() {
+        if wall_now_ms() > start + 5_000u64 { fail TestError.Protocol }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+priv fn crash_change_phase(path: str) -> (wire.Id, str)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+        std.sys.Threads, std.sys.Unix, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio,
+        std.tasks.Tasks, std.os.Libc, sql.Db,
+    } fails { std.sys.IoError, TestError, StartError } {
+    let server = start(test_config(path.clone()))?
+    defer { let _ = server.stop() }
+    let port = server.port
+    let admin_invite = server.invite.clone()
+    let .Some(admin_code) = admin_invite else { fail TestError.Protocol }
+    let (ann, ann_session) = register_user(port, admin_code, "ann")?
+    defer ann.close()
+    let (other, other_session) = login_user(port, "ann", "password123", "other")?
+    defer other.close()
+    sql.exec_script("CREATE TRIGGER block_change BEFORE DELETE ON logins BEGIN SELECT RAISE(ABORT, 'crash'); END;") catch {
+        _ => fail TestError.Protocol
+    }
+    let n = ann.send_op(.ChangePassword { current: "password123", new: "new-password123" })?
+    assert n > 0
+    wait_server_done(server)?
+    assert server.done()
+    (ann_session.user.id, other_session.token.clone())
+}
+
+priv fn crash_reset_phase(path: str, db_path: str, user_id: wire.Id, token: str) -> str
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+        std.sys.Threads, std.sys.Unix, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio,
+        std.tasks.Tasks, std.os.Libc, sql.Db,
+    } fails { std.sys.IoError, TestError, StartError, ResetError } {
+    let server = start(test_config(path.clone()))?
+    defer { let _ = server.stop() }
+    let port = server.port
+    let old_login = client_open(port)?
+    defer old_login.close()
+    let answer = old_login.answer(.Login { name: "ann", password: "password123", device: "again" })?
+    let old_session = session_of(answer)?
+    assert old_session.user.id == user_id
+    let resumed = client_open(port)?
+    defer resumed.close()
+    let resumed_answer = resumed.answer(.Resume { token: token.clone(), cursor: 0 })?
+    let resumed_session = session_of(resumed_answer)?
+    assert resumed_session.token.len() == 0
+    let wrong_new = client_open(port)?
+    defer wrong_new.close()
+    let wrong_frame = wrong_new.request(.Login { name: "ann", password: "new-password123", device: "new" })?
+    let (wrong_code, _) = refusal_of(wrong_frame)?
+    assert wrong_code == .Unauthenticated
+
+    let reset_code = create_reset_code(db_path, "ann", wall_now_ms())?
+    sql.exec_script("CREATE TRIGGER block_reset BEFORE DELETE ON logins BEGIN SELECT RAISE(ABORT, 'crash'); END;") catch {
+        _ => fail TestError.Protocol
+    }
+    let reset = client_open(port)?
+    defer reset.close()
+    let reset_n = reset.send_op(.ResetPassword { name: "ann", code: reset_code.clone(), new: "reset-password123" })?
+    assert reset_n > 0
+    wait_server_done(server)?
+    assert server.done()
+    reset_code
+}
+
+priv fn crash_recover_phase(path: str, user_id: wire.Id, token: str, reset_code: str)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+        std.sys.Threads, std.sys.Unix, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio,
+        std.tasks.Tasks, std.os.Libc,
+    } fails { std.sys.IoError, TestError, StartError } {
+    let server = start(test_config(path.clone()))?
+    defer { let _ = server.stop() }
+    let port = server.port
+    let still_old = client_open(port)?
+    defer still_old.close()
+    let old_answer = still_old.answer(.Login { name: "ann", password: "password123", device: "still" })?
+    let still_session = session_of(old_answer)?
+    assert still_session.user.id == user_id
+    let resumed = client_open(port)?
+    defer resumed.close()
+    let resumed_answer = resumed.answer(.Resume { token: token.clone(), cursor: 0 })?
+    let resumed_session = session_of(resumed_answer)?
+    assert resumed_session.token.len() == 0
+    let reset_again = client_open(port)?
+    defer reset_again.close()
+    let done = reset_again.answer(.ResetPassword { name: "ann", code: reset_code.clone(), new: "reset-password123" })?
+    assert done == .Done
+    let (final_client, final_session) = login_user(port, "ann", "reset-password123", "final")?
+    defer final_client.close()
+    assert final_session.user.id == user_id
+}
+
+test "a crash during password change or reset rolls the whole change back" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-password-crash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.path(dir)
+        let db_path = database_path(path)
+        provide { sql.sqlite.Open(db_path.clone(), .{ busy_ms: 60_000 }) } {
+            let (user_id, token) = crash_change_phase(path.clone())?
+            sql.exec_script("DROP TRIGGER IF EXISTS block_change;") catch { _ => fail TestError.Protocol }
+            let reset_code = crash_reset_phase(path.clone(), db_path.clone(), user_id, token.clone())?
+            sql.exec_script("DROP TRIGGER IF EXISTS block_reset;") catch { _ => fail TestError.Protocol }
+            crash_recover_phase(path.clone(), user_id, token, reset_code)?
+        }
+    }
+}
+
+test "removing a device immediately ends its login and closes its connection" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-remove-device")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let server = start(test_config(std.r#test.TempDir.path(dir)))?
+        let port = server.port
+        let admin_invite = server.invite.clone()
+        defer {
+            let code = server.stop()
+            assert code == 0
+        }
+        let .Some(admin_code) = admin_invite else { assert false; return }
+        let (ann, ann_session) = register_user(port, admin_code, "ann")?
+        defer ann.close()
+        publish_test_device(mut ann, ann_session.user.id, ann_session.device, 31)?
+        let (other, other_session) = login_user(port, "ann", "password123", "tablet")?
+        defer other.close()
+        publish_test_device(mut other, other_session.user.id, other_session.device, 41)?
+        let answer = ann.answer(.RemoveDevice { device: other_session.device })?
+        assert answer == .Done
+        assert read_to_close(mut other)? == 4001
+        let resume = client_open(port)?
+        defer resume.close()
+        let frame = resume.request(.Resume { token: other_session.token.clone(), cursor: 0 })?
+        let (code, _) = refusal_of(frame)?
+        assert code == .Unauthenticated
+        let listed = ann.answer(.ListDevices { users: [ann_session.user.id] })?
+        let .Devices { devices } = listed else { fail TestError.Protocol }
+        assert devices.len() == 1u64 && devices[0].id == ann_session.device
+    }
+}
+
 test "register login chat and thread work over real WebSocket clients" {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("hearthd-basic")?
