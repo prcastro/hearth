@@ -19,7 +19,15 @@ pub struct App {
     pub wake_fd: i32
     /// Work for the main loop, which alone may touch the desktop.
     pub errands: Vec<Errand>
+    priv pending_opens: Vec<PendingOpen>,
+    priv opening_community: Option<wire.Id>
 }
+
+@derive(Copy, Eq, Show)
+priv enum OpenTarget { None, Channel, Community }
+
+@derive(Copy, Eq, Show)
+priv struct PendingOpen { n: u64, target: OpenTarget }
 
 @derive(Eq, Show)
 pub enum Errand {
@@ -81,6 +89,7 @@ pub fn App.new(theme: theme.Theme) -> App {
     App {
         client: client.Client.new(), theme: theme.clone(), here: wire.NONE, thread: wire.NONE
         door: Door.new(), sidebar: Sidebar.new(), main: Room.new(), side: Room.new(), overlay: .None, now_ms: 0, wake_fd: -1, errands: []
+        pending_opens: [], opening_community: .None
     }
 }
 
@@ -92,10 +101,10 @@ pub fn App.key(app: App, side: Side) -> model.ThreadKey {
 
 pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random } {
     let acts: Vec<Act> = match msg {
-        .Door(msg) => app.door.on(msg.clone(), app.client)
-        .Sidebar(msg) => app.sidebar.on(msg, app.client.state)
-        .Messages { side: .Main, msg } => app.main.messages.on(msg.clone(), app.client.state, app.key(.Main))
-        .Messages { side: .Thread, msg } => app.side.messages.on(msg.clone(), app.client.state, app.key(.Thread))
+        .Door(door_msg) => app.door.on(door_msg.clone(), app.client)
+        .Sidebar(sidebar_msg) => app.sidebar.on(sidebar_msg, app.client.state)
+        .Messages { side: .Main, msg: main_msg } => app.main.messages.on(main_msg.clone(), app.client.state, app.key(.Main))
+        .Messages { side: .Thread, msg: thread_msg } => app.side.messages.on(thread_msg.clone(), app.client.state, app.key(.Thread))
         .Composer { side: .Main, msg: inner } => {
             let acts = app.main.composer.on(inner.clone(), app.client.state, app.client.status, app.key(.Main), .Main, app.now_ms)
             cmds.focus(composer_id(.Main))
@@ -106,12 +115,17 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             cmds.focus(composer_id(.Thread))
             acts
         }
-        .Switcher(msg) => app.on_switcher(msg.clone())
-        .Dialog(msg) => app.on_dialog(msg.clone())
+        .Switcher(switcher_msg) => app.on_switcher(switcher_msg.clone())
+        .Dialog(dialog_msg) => app.on_dialog(dialog_msg.clone())
         .OpenSwitcher => { app.overlay = .Switcher(Switcher.new()); cmds.focus(Switcher.focus_id()); [] }
         .Dismiss => { if app.overlay is .None { [.CloseThread] } else { [.Dismiss] } }
         .NetReady => []
-        .Tick => { app.door.tick(app.client.status); app.refresh(app.client.tick(app.now_ms)); [] }
+        .Tick => {
+            app.door.tick(app.client.status)
+            app.refresh(app.client.tick(app.now_ms))
+            if !(app.client.status is .Online) { app.connection_lost() }
+            []
+        }
         .Quit => [.Quit]
     }
     for act in acts { app.act(act, mut cmds) }
@@ -124,9 +138,102 @@ pub fn App.refresh(mut app: App, changes: Vec<model.Change>) {
         app.sidebar.changed(change, app.client.state)
         app.main.messages.changed(change, app.client.state, app.key(.Main))
         app.side.messages.changed(change, app.client.state, app.key(.Thread))
+        app.resolve_open(change)
         app.refresh_dialog(change)
+        if app.opening_community is .Some(community) { app.try_open_community(community) }
         if change is .Channel { channel, removed: true } && channel == app.here { app.here = wire.NONE; app.thread = wire.NONE }
     }
+    if app.opening_community is .Some(community) { app.try_open_community(community) }
+}
+
+pub fn App.connection_lost(mut app: App) {
+    app.pending_opens.clear()
+    app.opening_community = .None
+    let overlay = std.mem.replace(mut app.overlay, .None)
+    match move overlay {
+        .Dialog(dialog) => {
+            dialog.connection_lost()
+            app.overlay = .Dialog(move dialog)
+        }
+        other => { app.overlay = move other }
+    }
+}
+
+priv fn App.remove_pending_open(mut app: App, n: u64) {
+    let kept: Vec<PendingOpen> = []
+    for pending in app.pending_opens {
+        if pending.n != n { kept.push(pending) }
+    }
+    app.pending_opens = kept
+}
+
+priv fn App.take_pending_open(mut app: App, n: u64) -> Option<OpenTarget> {
+    let target: Option<OpenTarget> = .None
+    let kept: Vec<PendingOpen> = []
+    for pending in app.pending_opens {
+        if pending.n == n {
+            target = .Some(pending.target)
+        } else {
+            kept.push(pending)
+        }
+    }
+    app.pending_opens = kept
+    target
+}
+
+priv fn App.resolve_open(mut app: App, change: model.Change) {
+    match change {
+        .Fault { n, .. } => app.remove_pending_open(n),
+        .Made { n, id } => {
+            let target = app.take_pending_open(n)
+            if target is .Some(opened) {
+                match opened {
+                    .Channel => app.open_channel(id),
+                    .Community => {
+                        app.opening_community = .Some(id)
+                        app.try_open_community(id)
+                    }
+                    .None => ()
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn App.open_channel(mut app: App, channel: wire.Id) {
+    app.here = channel
+    app.thread = wire.NONE
+    app.overlay = .None
+    app.load(.Main)
+    app.main.composer.activate(app.key(.Main))
+}
+
+priv fn App.try_open_community(mut app: App, community_id: wire.Id) {
+    if app.client.state.communities.get_view(community_id) is .Some(found) {
+        let chosen: Option<wire.Id> = .None
+        for channel in found.channels {
+            if channel.kind == .Text {
+                chosen = .Some(channel.id)
+                break
+            }
+        }
+        if chosen is .None && found.channels.len() > 0 {
+            if found.channels.get_view(0) is .Some(channel) { chosen = .Some(channel.id) }
+        }
+        if chosen is .Some(channel) {
+            app.opening_community = .None
+            app.open_channel(channel)
+        }
+    }
+}
+
+priv fn device_users(state: model.State, target: wire.Id) -> Vec<wire.Id> {
+    let out: Vec<wire.Id> = []
+    let me = model.connected_id(state)
+    if me.is_some() { out.push(me) }
+    if target.is_some() && target != me { out.push(target) }
+    out
 }
 
 priv fn App.refresh_dialog(mut app: App, change: model.Change) {
@@ -137,11 +244,14 @@ priv fn App.refresh_dialog(mut app: App, change: model.Change) {
                 app.overlay = .None
                 return
             }
-            if dialog.kind is .Devices && change is .DevicesChanged { user: changed } {
-                let me = model.connected_id(app.client.state)
-                if changed == me {
-                    let n = app.client.ask(.ListDevices { users: [me] })
-                    dialog.track_load(n, me)
+            if dialog.take_reload_devices() {
+                match dialog.kind {
+                    .Devices { user: target } => {
+                        let users = device_users(app.client.state, target)
+                        let n = app.client.ask(.ListDevices { users })
+                        dialog.track_load(n)
+                    }
+                    _ => ()
                 }
             }
             app.overlay = .Dialog(move dialog)
@@ -164,8 +274,14 @@ priv fn App.track_ask(mut app: App, n: u64) {
 fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random } {
     match act {
         .Ask(op) => {
+            let target: OpenTarget = match op {
+                .CreateCommunity { .. } => .Community,
+                .CreateChannel { .. } | .OpenDirect { .. } => .Channel,
+                _ => .None
+            }
             let n = app.client.ask(op)
             app.track_ask(n)
+            if !(target is .None) { app.pending_opens.push(PendingOpen { n, target }) }
         }
         .Say { key, body, mentions, quote } => app.client.say(key, body, mentions, quote)
         .Open { channel } => {
@@ -187,10 +303,10 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Rando
         .Show(kind) => {
             let dialog = Dialog.new(kind)
             dialog.opened(app.client.state)
-            if kind is .Devices {
-                let me = model.connected_id(app.client.state)
-                let n = app.client.ask(.ListDevices { users: [me] })
-                dialog.track_load(n, me)
+            if kind is .Devices { user: target } {
+                let users = device_users(app.client.state, target)
+                let n = app.client.ask(.ListDevices { users })
+                dialog.track_load(n)
             }
             app.overlay = .Dialog(move dialog)
             cmds.focus(Dialog.focus_id(kind))
