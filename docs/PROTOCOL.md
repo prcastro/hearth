@@ -47,7 +47,8 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 - Letters stay on the server until `AckLetters`, and the client acknowledges only after the content is saved. A processed letter that returns in `Session.letters` is acknowledged again. A letter from a device the server removed uses the keyring's known device; one whose sender is gone is acknowledged. The server caps waiting letters per sender.
 - Two programs on one state directory take an exclusive lock per server folder and never remove the lock file; the second reports what to do (`--state`).
 - A storage failure drops the in-memory keyring and reopens it from disk. The safety number is always computed from the keys in use, not from the server's device list.
-- A failed hand-over is reported to the caller and can be repeated for an approved device.
+- Device notices stay on disk and return after a restart until the window or CLI acknowledges them, one device at a time or all together. `Client.accept` takes the exact device and identity shown and refuses when the known key differs.
+- A hand-over reports completion only after the server confirms every letter carrying the keys. A failed hand-over is reported to the caller and can be repeated for an approved device.
 
 ## Limits and faults
 - `RateLimited` carries `retry_ms`. `NotFound` is also the answer for things the user may not see, so that their existence does not leak. `Forbidden` is for things the user can see but not do.
