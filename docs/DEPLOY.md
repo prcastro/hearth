@@ -58,3 +58,16 @@ The log contains the single-use admin invite. The server address is `wss://your-
 - `fly apps destroy "$APP"` stops the charges and deletes the data.
 
 Checked on Fly on 28 December 2026: chat over `wss://`, and a two-way voice call between two desktop apps on one machine in São Paulo to a server in `iad`. Fly no longer accepts new servers in `gru` (São Paulo).
+
+### Deploying from GitHub
+
+A push to `main` deploys after the checks pass, using the `deploy` job in `.github/workflows/check.yml`. It takes a volume snapshot, deploys, then checks `/health`. Deploying restarts the server, which drops calls for a few seconds.
+
+Create the app, addresses and `HEARTH_PUBLIC_HOST` once by hand as above and deploy once so the volume exists. Then connect the repository:
+
+```sh
+gh variable set FLY_APP --body "$APP"
+fly tokens create deploy -a "$APP" --name github-actions --expiry 8760h | gh secret set FLY_API_TOKEN
+```
+
+The token can manage only that app and lasts one year. Delete the `FLY_APP` variable to turn deployments off. Hosts other than Fly are unaffected.
