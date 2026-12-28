@@ -1,0 +1,176 @@
+namespace call
+
+pub const CHIME_FRAMES: u64 = 8
+pub const CHIME_NOTE_FRAMES: u64 = 4
+pub const CHIME_PEAK: i16 = 6000
+pub const CHIME_DRAIN_NS: u64 = 65_000_000
+const CHIME_OPEN_BUDGET_NS: u64 = 100_000_000
+const CHIME_RETRY_STEP_NS: u64 = 20_000_000
+const CHIME_STOP_STEP_NS: u64 = 5_000_000
+
+@derive(Copy)
+priv struct ChimeControl {
+    stopped: bool = false,
+    done: bool = false,
+}
+
+priv struct ChimeJob {
+    control: std.sync.Shared<std.sync.Mutex<ChimeControl>>,
+    backend: Backend,
+    playback: str,
+    api: Option<sound.AlsaApi>,
+}
+
+pub struct Chime {
+    priv control: std.sync.Shared<std.sync.Mutex<ChimeControl>>,
+    priv thread: Option<std.sys.Thread<bool>>,
+}
+
+pub fn Chime.start(config: Config) -> Chime needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+    sound.WasapiNative,
+} {
+    let api = load_alsa(config.backend)
+    let control = std.sync.Shared.new_mutex<ChimeControl>(ChimeControl {})
+    let job = ChimeJob {
+        control: std.sync.Shared.share(control),
+        backend: config.backend,
+        playback: config.playback.clone(),
+        api,
+    }
+    let spawned = std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("hearth-chime") }, chime_entry)
+    let thread: Option<std.sys.Thread<bool>> = match spawned {
+        .Ok(handle) => .Some(handle),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            let ChimeJob { control: shared, backend: _, playback: _, api: _ } = move arg
+            std.sync.Shared.release_mutex<ChimeControl>(move shared)
+            std.sync.Shared.with_mutex<ChimeControl, ()>(control, |mut c: ChimeControl| {
+                c.done = true
+            })
+            .None
+        },
+    }
+    Chime { control, thread }
+}
+
+pub fn Chime.stop(chime: Chime) {
+    std.sync.Shared.with_mutex<ChimeControl, ()>(chime.control, |mut c: ChimeControl| {
+        c.stopped = true
+    })
+}
+
+pub fn Chime.finished(chime: Chime) -> bool {
+    std.sync.Shared.with_mutex<ChimeControl, bool>(chime.control, |mut c: ChimeControl| c.done)
+}
+
+pub fn Chime.reap(move chime: Chime) {
+    let Chime { control, thread } = move chime
+    match move thread {
+        .Some(handle) => { let _ = std.sys.Thread.join(move handle) },
+        .None => (),
+    }
+    std.sync.Shared.release_mutex<ChimeControl>(move control)
+}
+
+pub fn chime_samples(frame: u64, mut out: [i16]) {
+    let note = frame / CHIME_NOTE_FRAMES
+    let within = frame % CHIME_NOTE_FRAMES
+    let freq: f32 = if note == 0 { 880.0 } else { 1174.659 }
+    let note_samples: u64 = CHIME_NOTE_FRAMES * sound.FRAMES_PER_PACKET
+    let attack: u64 = 192
+    let release: u64 = 960
+    for i in 0..sound.FRAMES_PER_PACKET {
+        let pos = within * sound.FRAMES_PER_PACKET + i
+        let envelope: f32 = if pos < attack {
+            pos.to_f32() / attack.to_f32()
+        } else if pos + release > note_samples {
+            (note_samples - pos).to_f32() / release.to_f32()
+        } else {
+            1.0
+        }
+        let phase = std.f32.TAU * freq * pos.to_f32() / sound.RATE_HZ.to_f32()
+        let scaled = std.f32.round(std.f32.sin(phase) * envelope * CHIME_PEAK.to_f32())
+        out[i] = scaled.to_i16()
+    }
+}
+
+priv fn chime_entry(move job: ChimeJob) -> bool needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    sound.AlsaDyn,
+    sound.WasapiNative,
+} {
+    let ok = match job.backend {
+        .Null => provide { sound.Null } { chime_session(job) },
+        .File => provide { sound.File } { chime_session(job) },
+        .Alsa => provide { sound.Null } { chime_session(job) },
+        .Wasapi => provide { sound.Wasapi } { chime_session(job) },
+    }
+    let control = job.control
+    std.sync.Shared.with_mutex<ChimeControl, ()>(control, |mut c: ChimeControl| {
+        c.done = true
+    })
+    let ChimeJob { control: shared, backend: _, playback: _, api: _ } = move job
+    std.sync.Shared.release_mutex<ChimeControl>(move shared)
+    ok
+}
+
+priv fn chime_stopped(control: std.sync.Shared<std.sync.Mutex<ChimeControl>>) -> bool {
+    std.sync.Shared.with_mutex<ChimeControl, bool>(control, |mut c: ChimeControl| c.stopped)
+}
+
+priv fn chime_sleep(control: std.sync.Shared<std.sync.Mutex<ChimeControl>>, ns: u64) -> bool needs { std.sys.Clock } {
+    let remaining = ns
+    while remaining > 0 {
+        if chime_stopped(control) { return true }
+        let step = if remaining > CHIME_STOP_STEP_NS { CHIME_STOP_STEP_NS } else { remaining }
+        std.sys.Clock.sleep(std.time.nanos(step))
+        remaining -= step
+    }
+    chime_stopped(control)
+}
+
+priv fn chime_drain(control: std.sync.Shared<std.sync.Mutex<ChimeControl>>, ns: u64) needs { std.sys.Clock } {
+    let _ = chime_sleep(control, ns)
+}
+
+priv fn chime_session(job: ChimeJob) -> bool needs {
+    sound.Device,
+    std.sys.Clock,
+    sound.AlsaDyn,
+} {
+    let control = job.control
+    let port = new_port(job.backend, job.playback, false, job.api)
+    let deadline = std.sys.Clock.now() + CHIME_OPEN_BUDGET_NS
+    while !port.opened {
+        if chime_stopped(control) { break }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline { break }
+        port_open(mut port, now_ns)
+        if port.opened { break }
+        if port.retry_at == std.u64.MAX { break }
+        let remaining = deadline - now_ns
+        let wait = if remaining > CHIME_RETRY_STEP_NS { CHIME_RETRY_STEP_NS } else { remaining }
+        if chime_sleep(control, wait) { break }
+    }
+    if port.opened {
+        let samples: [i16; 960] = [0; 960]
+        let frame: u64 = 0
+        while frame < CHIME_FRAMES {
+            if chime_stopped(control) { break }
+            chime_samples(frame, mut samples)
+            if !port_write(mut port, samples, std.sys.Clock.now()) { break }
+            frame += 1
+        }
+        if frame == CHIME_FRAMES && !chime_stopped(control) && job.backend is .Wasapi {
+            chime_drain(control, CHIME_DRAIN_NS)
+        }
+        port_close(mut port)
+    }
+    true
+}

@@ -612,8 +612,29 @@ static bool send_notification(void *conn, NotifyJob *job) {
     }
     HNotifIter hints;
     if (ok) {
-        ok = api.iter_open_container(&iter, 'a', "{sv}", &hints) != 0
-            && api.iter_close_container(&iter, &hints) != 0;
+        ok = api.iter_open_container(&iter, 'a', "{sv}", &hints) != 0;
+        if (ok) {
+            HNotifIter entry;
+            ok = api.iter_open_container(&hints, 'e', NULL, &entry) != 0;
+            if (ok) {
+                ok = append_string(&entry, "suppress-sound");
+                HNotifIter variant;
+                if (ok) {
+                    ok = api.iter_open_container(&entry, 'v', "b", &variant) != 0;
+                    if (ok) {
+                        uint32_t suppress = 1;
+                        ok = api.iter_append_basic(&variant, 'b', &suppress) != 0
+                            && api.iter_close_container(&entry, &variant) != 0;
+                    }
+                }
+                if (ok) {
+                    ok = api.iter_close_container(&hints, &entry) != 0;
+                }
+            }
+            if (ok) {
+                ok = api.iter_close_container(&iter, &hints) != 0;
+            }
+        }
     }
     if (ok) {
         ok = append_int(&iter, -1);

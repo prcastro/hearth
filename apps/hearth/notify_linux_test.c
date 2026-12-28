@@ -214,7 +214,38 @@ static bool parse_notify(TApi *api, void *message, char **summary, char **body, 
         return false;
     }
     api->iter_get_basic(&actions, &action);
-    *default_action = action && strcmp(action, "default") == 0;
+    bool suppress_sound = false;
+    if (api->iter_next(&iter) == 0 || api->iter_arg_type(&iter) != 'a') {
+        return false;
+    }
+    TDBusIter hints;
+    api->iter_recurse(&iter, &hints);
+    while (api->iter_arg_type(&hints) == 'e') {
+        TDBusIter entry;
+        api->iter_recurse(&hints, &entry);
+        if (api->iter_arg_type(&entry) != 's') {
+            return false;
+        }
+        const char *key = NULL;
+        api->iter_get_basic(&entry, &key);
+        if (api->iter_next(&entry) == 0 || api->iter_arg_type(&entry) != 'v') {
+            return false;
+        }
+        TDBusIter variant;
+        api->iter_recurse(&entry, &variant);
+        if (key && strcmp(key, "suppress-sound") == 0) {
+            if (api->iter_arg_type(&variant) != 'b') {
+                return false;
+            }
+            uint32_t value = 0;
+            api->iter_get_basic(&variant, &value);
+            suppress_sound = value != 0;
+        }
+        if (api->iter_next(&hints) == 0) {
+            break;
+        }
+    }
+    *default_action = action && strcmp(action, "default") == 0 && suppress_sound;
     *summary = strdup(raw_summary);
     *body = strdup(raw_body);
     return *summary != NULL && *body != NULL;
