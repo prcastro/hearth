@@ -10,9 +10,17 @@ pub enum Status {
 }
 
 @derive(Eq, std.Json)
-priv struct SealedFile {
-    version: u32 = 1
+priv struct SealedAccount {
+    user: wire.Id
     channels: Vec<u64>
+}
+
+@derive(Eq, std.Json)
+priv struct SealedFile {
+    version: u32 = 2
+    user: wire.Id = wire.NONE
+    channels: Vec<u64> = []
+    accounts: Vec<SealedAccount> = []
 }
 
 @derive(Eq, std.Json)
@@ -63,6 +71,8 @@ pub struct Client {
     pending_handovers: Map<u64, wire.Id>
     device_refresh: Vec<wire.Id>
     sealed_loaded: bool
+    sealed_accounts: Vec<SealedAccount>
+    login_records: Vec<keyring.Record>
     awaiting_session: bool
     sealed_retry_at: u64
     handover_failed: Set<u64>
@@ -101,6 +111,8 @@ pub fn Client.new() -> Client {
         pending_handovers: Map.new()
         device_refresh: []
         sealed_loaded: false
+        sealed_accounts: []
+        login_records: []
         awaiting_session: false
         sealed_retry_at: 0
         handover_failed: Set.new()
@@ -171,6 +183,8 @@ pub fn Client.switch_server(mut client: Client, address: str) -> bool needs { St
     client.session_dirty = false
     client.forget_session = false
     client.sealed_loaded = false
+    client.sealed_accounts.clear()
+    client.login_records.clear()
     client.awaiting_session = false
     client.sealed_retry_at = 0
     client.handover_failed.clear()
@@ -184,6 +198,20 @@ pub fn Client.switch_server(mut client: Client, address: str) -> bool needs { St
 priv fn effective_server(client: Client) -> str {
     if !client.server_address.is_empty() { return client.server_address.clone() }
     "default"
+}
+
+priv fn apply_sealed_account(mut client: Client) {
+    client.state.sealed_forever.clear()
+    let user: wire.Id = match client.state.session {
+        .Some(session) => session.user.id,
+        .None => wire.NONE,
+    }
+    for account in client.sealed_accounts {
+        if account.user == user {
+            for id in account.channels { let _ = client.state.sealed_forever.insert(id) }
+            return
+        }
+    }
 }
 
 priv fn load_sealed(mut client: Client) needs { Store } {
@@ -201,12 +229,20 @@ priv fn load_sealed(mut client: Client) needs { Store } {
     let decoded: Option<SealedFile> = try { .Some(std.json.decode<SealedFile>(raw)?) } catch { std.json.Bad { .. } => .None }
     match decoded {
         .Some(file) => {
-            if file.version != 1u32 {
+            if file.version == 1u32 {
+                let user: wire.Id = match client.state.session {
+                    .Some(session) => session.user.id,
+                    .None => wire.NONE,
+                }
+                client.sealed_accounts.push(SealedAccount { user, channels: file.channels })
+            } else if file.version == 2u32 {
+                client.sealed_accounts = file.accounts
+            } else {
                 client.state.sealed_broken = true
                 report_keyring_problem(mut client, "Could not read the sealed-channel record. Sending is blocked until it can be read.")
                 return
             }
-            for id in file.channels { let _ = client.state.sealed_forever.insert(id) }
+            apply_sealed_account(mut client)
         },
         .None => {
             client.state.sealed_broken = true
@@ -217,9 +253,18 @@ priv fn load_sealed(mut client: Client) needs { Store } {
 
 priv fn save_sealed(mut client: Client) -> bool needs { Store } {
     if client.state.sealed_broken { return false }
+    let user: wire.Id = match client.state.session {
+        .Some(session) => session.user.id,
+        .None => wire.NONE,
+    }
     let ids: Vec<u64> = Vec.new()
     for id in client.state.sealed_forever.items_view() { ids.push(id) }
-    let file = SealedFile { version: 1u32, channels: ids }
+    let accounts: Vec<SealedAccount> = Vec.new()
+    for account in client.sealed_accounts {
+        if account.user != user { accounts.push(account.clone()) }
+    }
+    accounts.push(SealedAccount { user, channels: ids })
+    let file = SealedFile { version: 2u32, accounts: accounts.clone() }
     let text: str = std.json.encode<SealedFile>(file)
     let failed: bool = try {
         Store.save_sealed(effective_server(client), text)?
@@ -232,12 +277,14 @@ priv fn save_sealed(mut client: Client) -> bool needs { Store } {
         report_keyring_problem(mut client, "Could not save the sealed-channel record. Sending is blocked until it can be saved.")
         return false
     }
+    client.sealed_accounts = accounts
     true
 }
 
 priv fn sync_sealed_channels(mut client: Client) -> bool needs { Store } {
     load_sealed(mut client)
     if client.state.sealed_broken { return false }
+    apply_sealed_account(mut client)
     let added = false
     let channel_ids: Vec<wire.Id> = client.state.channels.keys()
     for channel in channel_ids {
@@ -365,9 +412,14 @@ priv fn report_keyring_problem(mut client: Client, message: str) {
 priv fn kr_open(mut client: Client, user: wire.Id, device: wire.Id) -> Result<bool, keyring.Error> needs { Store, std.sys.Random } {
     if client.keyring is .Some(_) { return Result.Ok(true) }
     let server: str = effective_server(client)
+    let previous: Vec<keyring.Record> = std.mem.take(mut client.login_records)
     let outcome: Result<keyring.Keyring, keyring.Error> = try {
         provide { StoreShelf(server) } {
-            let opened: keyring.Keyring = keyring.Keyring.open(user, device)?
+            let opened: keyring.Keyring = if previous.len() > 0u64 {
+                keyring.Keyring.open_login(user, device, previous)?
+            } else {
+                keyring.Keyring.open(user, device)?
+            }
             opened
         }
     }
@@ -884,6 +936,7 @@ priv fn require_new_device_login(mut client: Client) {
     client.pending_handovers.clear()
     client.device_refresh.clear()
     client.device_added_ms = 0
+    client.login_records.clear()
     client.pending_changes.push(.ReloginRequired { message: "The key file for this device is missing or belongs to another device. Log in again to sign in as a new device." })
 }
 
@@ -902,8 +955,12 @@ priv fn setup_session(mut client: Client, old_token: str, fresh_login: bool) nee
     client.state.session = .Some(updated)
     client.saved_token = token
     client.session_dirty = true
+    apply_sealed_account(mut client)
     if fresh_login {
         let key: str = effective_server(client)
+        let previous: Vec<keyring.Record> = Store.load_keyring(key) catch {
+            StoreError.Storage => Vec.new()
+        }
         let failed: bool = try {
             Store.archive_keyring(key)?
             false
@@ -915,6 +972,7 @@ priv fn setup_session(mut client: Client, old_token: str, fresh_login: bool) nee
             report_keyring_problem(mut client, "Could not move the old key file aside for the new login. Check disk space and permissions.")
             return
         }
+        client.login_records = previous
         client.keyring = .None
         client.devices.clear()
         client.requested_users.clear()
