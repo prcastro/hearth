@@ -98,12 +98,13 @@ shot() { import -window "$WINDOW" "$OUT/shots/$1.png"; }
 wide() { xdotool windowsize "$WINDOW" 1100 720; sleep 0.8; }
 narrow() { xdotool windowsize "$WINDOW" 800 720; sleep 0.8; }
 click() { xdotool mousemove "$1" "$2" click 1; sleep "${3:-0.8}"; }
+south() { click 30 258 1.0; click 30 258 0.8; }
 shot 01-hub
 wide; shot 01-hub-wide
 narrow; shot 01-hub-narrow
 wide
 click 189 660
-click 356 124
+click 400 654
 sleep 0.5
 shot 02-fleet
 click 400 245 1.2
@@ -117,7 +118,7 @@ narrow; shot 04-node-north-narrow
 wide
 click 30 30 1.2
 click 189 660
-click 356 124
+click 400 654
 sleep 0.5
 click 400 293 1.2
 click 707 430 3
@@ -127,7 +128,7 @@ click 110 103 1
 wide; shot 05-multi-wide
 narrow; shot 05-multi-narrow
 wide
-click 30 522 1.0
+south
 click 110 103 1
 shot 06-south
 kill "$HUB"
@@ -135,7 +136,7 @@ sleep 2
 shot 07-hub-down-south
 click 30 28 1.2
 shot 08-hub-reconnecting
-click 30 522 1.0
+south
 click 110 103 1
 shot 09-south-while-hub-down
 kill "$APP"
@@ -143,16 +144,16 @@ sleep 0.8
 XDG_DATA_HOME="$OUT/ann" XDG_CONFIG_HOME="$OUT/cfg" "$W" "$HUB_URL" > "$OUT/app2.log" 2>&1 & APP=$!
 sleep 3
 WINDOW=$(xdotool search --name '^Hearth$' | head -1)
-click 30 522 1.0
+south
 click 110 103 1
 shot 09b-saved-node-with-hub-down
 click 30 28 1.0
 click 189 660
-click 356 124 1
+click 400 654 1
 shot 09c-fleet-hub-down
 xdotool key Escape
 sleep 0.5
-click 30 522 1.0
+south
 click 110 103 1
 "$D" --config "$OUT/hub.conf" >> "$OUT/hub.log" 2>&1 & HUB=$!
 sleep 4
@@ -160,14 +161,14 @@ click 30 28 1.2
 shot 10-hub-restored
 kill "$NODE2"
 sleep 2
-click 30 522 1.2
+south
 click 110 103 1
 shot 11-node-down
 "$D" --config "$OUT/node2.conf" >> "$OUT/node2.log" 2>&1 & NODE2=$!
 sleep 4
 shot 12-node-restored
 click 189 660
-click 356 157 0.8
+click 400 686 0.8
 shot 13-remove-confirm
 click 690 409 2
 sleep 1
@@ -178,4 +179,5 @@ assert len(m["servers"])==2, m
 assert not any("${N2_PORT}" in s["address"] for s in m["servers"]), m
 PY
 shot 14-after-remove
+sha256sum "$D" "$C" "$W"
 echo "PASS servers proof screenshots in $OUT/shots"

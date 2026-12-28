@@ -31,7 +31,7 @@ pub enum Errand {
     LoadMedia { url: str, video: bool }
     Paste { side: Side }
     ReadClipboard { field: SecretField }
-    Connect { address: str, op: wire.Op }
+    Connect { server: ServerKey, address: str, op: wire.Op }
     RemoveServerData { address: str }
 }
 
@@ -84,6 +84,7 @@ pub enum Msg {
     EnterOfferCancel
     RemoveServerConfirm { server: ServerKey }
     RemoveServerCancel
+    ServerTryAgain
     JoinVoiceAccept
     JoinVoiceCancel
 }
@@ -164,13 +165,14 @@ pub fn App.shown_server(app: App) -> view Server from { app } {
     app.servers[app.slot()]
 }
 
-pub fn App.add_server_at(mut app: App, address: str, hub_address: str) -> ServerKey {
+pub fn App.add_server_at(mut app: App, address: str, hub_address: str) -> ServerKey needs { client.Store } {
     let key = ServerKey.from_raw(app.next_key)
     app.next_key += 1
     let server = Server.new(key, address)
     app.servers.push(move server)
     let slot = app.servers.len() - 1
     app.servers[slot].hub_address = hub_address.clone()
+    let _ = app.servers[slot].lock_now()
     key
 }
 
@@ -358,6 +360,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
         .EnterOfferCancel => { app.servers[app.shown].overlay = .None; [] }
         .RemoveServerConfirm { server } => { app.confirm_remove_server(server); [] }
         .RemoveServerCancel => { app.servers[app.shown].overlay = .None; [] }
+        .ServerTryAgain => { app.server_try_again(); [] }
         .JoinVoiceAccept => { app.accept_join_voice(); [] }
         .JoinVoiceCancel => { app.servers[app.shown].overlay = .None; [] }
         .Quit => [.Quit]
@@ -382,10 +385,9 @@ pub fn App.receive_server(mut app: App, key: ServerKey, text: str) -> bool needs
     let fleet_changed = false
     let enter_problem = ""
     let logged_in = false
-    let ended_login = false
-    match decoded {
-        .Some(frame) => {
-            match frame {
+    if decoded is .Some(_) {
+        let .Some(frame) = decoded else { return false }
+        match frame.clone() {
                 .Reply { n, answer: .Servers { servers } } => {
                     if app.servers[slot].fleet_request == .Some(n) || app.servers[slot].fleet_request is .None {
                         app.servers[slot].fleet_request = .None
@@ -426,9 +428,6 @@ pub fn App.receive_server(mut app: App, key: ServerKey, text: str) -> bool needs
                     }
                 },
                 .Fault { n, code, message, .. } => {
-                    if app.servers[slot].client.state.session is .Some(_) && (code is .Unauthenticated || code is .Forbidden) {
-                        ended_login = true
-                    }
                     if app.servers[slot].fleet_request == .Some(n) {
                         app.servers[slot].fleet_request = .None
                         app.servers[slot].fleet_loaded = true
@@ -458,18 +457,24 @@ pub fn App.receive_server(mut app: App, key: ServerKey, text: str) -> bool needs
                     fleet_changed = true
                 },
                 .Event { event: .PersonBlocked { user, blocked } } => {
-                    if blocked && user == model.connected_id(app.servers[slot].client.state) {
-                        app.servers[slot].blocked = true
-                        app.servers[slot].failure_reason = "This account is blocked."
+                    if user == model.connected_id(app.servers[slot].client.state) {
+                        if blocked {
+                            app.servers[slot].blocked = true
+                            app.servers[slot].failure_reason = "This account is blocked on this server."
+                        } else {
+                            app.servers[slot].blocked = false
+                            app.servers[slot].failure_reason = ""
+                        }
                         fleet_changed = true
                     }
                 },
                 _ => ()
-            }
-        },
-        .None => ()
+        }
     }
-    let changes: Vec<model.Change> = app.servers[slot].client.receive(text, app.now_ms)
+    let changes: Vec<model.Change> = match decoded {
+        .Some(frame) => app.servers[slot].client.receive_frame(frame, app.now_ms),
+        .None => Vec.new(),
+    }
     let any_changes = changes.len() > 0 || logged_in
     if any_changes {
         app.refresh_server(slot, changes)
@@ -482,9 +487,6 @@ pub fn App.receive_server(mut app: App, key: ServerKey, text: str) -> bool needs
         app.servers[slot].pending_login = .None
         app.servers[slot].ticket_retried = false
         app.manifest_dirty = true
-    }
-    if ended_login {
-        app.login_ended(slot)
     }
     if !enter_problem.is_empty() {
         if app.servers[slot].entering is .Some(state) {
@@ -517,25 +519,64 @@ priv fn App.retry_enter_existing(mut app: App, hub: ServerKey, node_id: wire.Id,
     false
 }
 
-pub fn App.login_ended(mut app: App, slot: u64) {
+pub fn App.login_ended(mut app: App, slot: u64, reason: str) {
     if slot >= app.servers.len() { return }
+    let clean = reason.trim().clone()
+    let lower = std.text.lower(clean)
+    let server_reason: str = if clean.is_empty() { "Your login ended. Sign in again." } else { clean.clone() }
+    let says_blocked = lower.contains("blocked") || lower.contains("disabled") || lower.contains("shut out")
+    let name = if !app.servers[slot].account_name.trim().is_empty() { app.servers[slot].account_name.clone() } else { app.servers[slot].door.name.clone() }
+    if !name.trim().is_empty() { app.servers[slot].door.name = name }
+    app.servers[slot].client.forget_saved_session()
+    app.servers[slot].keyring_problem = ""
+    app.servers[slot].door.password = ""
+    app.servers[slot].door.invite = ""
+    app.servers[slot].door.registering = false
+    app.servers[slot].door.busy = false
+    app.servers[slot].door.awaiting_link = false
+    if says_blocked {
+        app.servers[slot].blocked = true
+        app.servers[slot].failure_reason = "This account is blocked on this server: ${server_reason}."
+        app.servers[slot].door.problem = server_reason
+        return
+    }
+    app.servers[slot].blocked = false
+    app.servers[slot].failure_reason = ""
+    app.servers[slot].door.problem = server_reason
     let is_node = !app.servers[slot].hub_address.is_empty()
     if is_node {
-        if app.servers[slot].ticket_retried {
-            app.servers[slot].client.state.session = .None
+        if !app.servers[slot].ticket_retried {
+            app.servers[slot].ticket_retried = true
+            app.servers[slot].door.problem = "Your saved login on this server ended. Asking the hub for a new ticket."
+            app.request_ticket_auto(slot)
+        } else {
             app.servers[slot].door.problem = "Your saved login on this server ended. Enter it again from the hub."
-            app.servers[slot].door.changed(.ReloginRequired { message: app.servers[slot].door.problem.clone() })
-            return
         }
-        app.servers[slot].ticket_retried = true
-        app.servers[slot].client.state.session = .None
-        app.servers[slot].door.problem = "Your saved login on this server ended. Asking the hub for a new ticket."
-        app.request_ticket_auto(slot)
-    } else {
-        app.servers[slot].blocked = true
-        app.servers[slot].failure_reason = "This account is blocked on this server."
-        app.servers[slot].client.state.session = .None
     }
+}
+
+pub fn App.server_try_again(mut app: App) {
+    if app.servers.len() == 0 { return }
+    let slot = app.slot()
+    let reason = app.servers[slot].failure_reason.clone()
+    app.servers[slot].blocked = false
+    app.servers[slot].failure_reason = ""
+    app.servers[slot].keyring_problem = ""
+    if app.servers[slot].client.state.session is .Some(_) {
+        app.servers[slot].door.problem = ""
+        return
+    }
+    let is_node = !app.servers[slot].hub_address.is_empty()
+    if is_node {
+        app.servers[slot].ticket_retried = true
+        app.servers[slot].door.problem = "Asking the hub for a new ticket."
+        app.request_ticket_auto(slot)
+        return
+    }
+    if app.servers[slot].door.name.is_empty() && !app.servers[slot].account_name.is_empty() {
+        app.servers[slot].door.name = app.servers[slot].account_name.clone()
+    }
+    app.servers[slot].door.problem = reason
 }
 
 priv fn App.request_ticket_auto(mut app: App, node_slot: u64) {
@@ -570,7 +611,7 @@ priv fn ticket_problem(code: wire.FaultCode, message: str) -> str {
     match code {
         .NotFound => "That server is no longer in the fleet.",
         .Unavailable => "That server is offline.",
-        .Forbidden => "Ticket refused.",
+        .Forbidden => if message.trim().is_empty() { "Ticket refused." } else { "Ticket refused: ${message}" },
         .RateLimited => "Too many ticket requests. Wait a moment.",
         .Conflict => "That account already exists on the server with a password.",
         _ => if message.trim().is_empty() { "Could not get a ticket." } else { message.clone() },
@@ -579,14 +620,26 @@ priv fn ticket_problem(code: wire.FaultCode, message: str) -> str {
 
 priv fn enter_fault_problem(code: wire.FaultCode, message: str) -> str {
     let lower = std.text.lower(message)
-    if lower.contains("blocked") || code is .Forbidden {
+    if lower.contains("blocked") || lower.contains("disabled") || lower.contains("shut out") {
         "This account is blocked on that server."
-    } else if lower.contains("expired") || lower.contains("clock") {
+    } else if lower.contains("clock") {
         "Your clock is too different from the server."
+    } else if lower.contains("expired") {
+        "That ticket has expired. Get a new one from the hub."
+    } else if lower.contains("another address") {
+        "That ticket is for another server address."
+    } else if lower.contains("another server") {
+        "That ticket is for another server."
+    } else if lower.contains("already used") {
+        "That ticket was already used. Get a new one from the hub."
+    } else if lower.contains("bot") {
+        "Bots cannot enter servers."
     } else if code is .Conflict {
         "That account already has a password on this server."
     } else if code is .Unavailable {
         "That server is offline."
+    } else if code is .Forbidden {
+        if message.trim().is_empty() { "That server refused entry." } else { message.clone() }
     } else if lower.contains("ticket") || code is .BadRequest {
         "The ticket was refused. Try again from the hub."
     } else if message.trim().is_empty() {
@@ -653,12 +706,9 @@ pub fn App.handle_net_event(mut app: App, key: ServerKey, move event: link.Event
             }
         },
         .Down { reason } => {
-            let lower = std.text.lower(reason)
-            let session_ended = lower.contains("4001") || lower.contains("session ended")
             app.servers[slot].failure_reason = reason.clone()
             app.servers[slot].client.link_down(app.now_ms)
             app.connection_lost_at(slot)
-            if session_ended { app.login_ended(slot) }
             true
         },
         .Retry { in_ms } => {
@@ -694,8 +744,7 @@ pub fn App.refresh(mut app: App, changes: Vec<model.Change>) needs { client.Stor
         match change {
             .KeyringProblem { message } => app.servers[app.shown].keyring_problem = message.clone(),
             .ReloginRequired { message } => {
-                app.servers[app.shown].keyring_problem = message.clone()
-                app.servers[app.shown].door.problem = message.clone()
+                app.login_ended(app.shown, message)
             },
             .Hello { server, .. } => {
                 if app.servers[app.shown].saved_name != server {
@@ -709,6 +758,13 @@ pub fn App.refresh(mut app: App, changes: Vec<model.Change>) needs { client.Stor
                 app.servers[app.shown].entering = .None
                 app.servers[app.shown].blocked = false
                 app.servers[app.shown].failure_reason = ""
+                if app.servers[app.shown].client.state.session is .Some(session) {
+                    let name = session.user.name.clone()
+                    if !name.trim().is_empty() {
+                        app.servers[app.shown].account_name = name.clone()
+                        app.servers[app.shown].door.name = name
+                    }
+                }
                 app.manifest_dirty = true
             },
             _ => ()
@@ -1340,7 +1396,8 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
             app.servers[slot].pending_login = .Some(op.clone())
             app.servers[slot].door.linked = address.clone()
             app.servers[slot].client.link_down(app.now_ms)
-            app.errands.push(.Connect { address: address.clone(), op: op.clone() })
+            let key = app.servers[slot].key
+            app.errands.push(.Connect { server: key, address: address.clone(), op: op.clone() })
         }
         .ShowFleet => app.open_fleet()
         .AddServer => { app.servers[app.shown].overlay = .AddServer(AddServerForm {}) }
@@ -1472,7 +1529,7 @@ priv fn clip_server_address(text: str) -> str {
     if text.len() <= 256 { text.clone() } else { text[0..text.floor_char_boundary(256)].clone() }
 }
 
-pub fn App.add_server_submit(mut app: App) {
+pub fn App.add_server_submit(mut app: App) needs { client.Store } {
     let overlay = std.mem.replace(mut app.servers[app.shown].overlay, .None)
     let form = match move overlay {
         .AddServer(value) => value,
@@ -1553,7 +1610,7 @@ pub fn App.request_ticket(mut app: App, hub: ServerKey, server: wire.Id) {
     app.servers[slot].ticket_auto = false
 }
 
-pub fn App.accept_enter_offer(mut app: App, hub: ServerKey) {
+pub fn App.accept_enter_offer(mut app: App, hub: ServerKey) needs { client.Store } {
     let .Some(hub_slot) = app.server_slot(hub) else { return }
     let overlay = std.mem.replace(mut app.servers[hub_slot].overlay, .None)
     let offer = match move overlay {
@@ -1574,12 +1631,18 @@ pub fn App.accept_enter_offer(mut app: App, hub: ServerKey) {
     let slot = app.server_slot(key) ?? 0
     app.servers[slot].temporary = true
     app.servers[slot].hub_node = offer.node.id
+    app.servers[slot].return_to = .Some(hub)
+    app.shown = slot
+    if !app.servers[slot].locked {
+        let problem = lock_problem_sentence()
+        app.servers[slot].entering = .Some(EnteringState { hub, address: offer.address.clone(), problem })
+        app.servers[slot].door.problem = lock_problem_sentence()
+        return
+    }
     app.servers[slot].entering = .Some(EnteringState { hub, address: offer.address.clone() })
     app.servers[slot].pending_login = .Some(.Enter { ticket: offer.ticket, device: "Desktop" })
     app.servers[slot].door.linked = offer.address
     app.servers[slot].ticket_retried = false
-    app.servers[slot].return_to = .Some(hub)
-    app.shown = slot
 }
 
 priv fn App.queue_closing(mut app: App, key: ServerKey, slot: u64) {
@@ -1594,7 +1657,7 @@ priv fn App.queue_closing(mut app: App, key: ServerKey, slot: u64) {
     }
 }
 
-pub fn App.confirm_remove_server(mut app: App, server: ServerKey) needs { client.Store } {
+pub fn App.confirm_remove_server(mut app: App, server: ServerKey) {
     let .Some(slot) = app.server_slot(server) else { return }
     let address = app.servers[slot].address.clone()
     if app.voice.server == .Some(server) || app.voice.in_intent() {
@@ -1613,9 +1676,11 @@ pub fn App.confirm_remove_server(mut app: App, server: ServerKey) needs { client
         let _ = app.servers[slot].client.ask(.Logout)
         app.queue_closing(server, slot)
     }
+    let held = app.servers[slot].client.locked()
     app.servers[slot].client.forget_saved_session()
-    client.Store.unlock(address)
-    app.errands.push(.RemoveServerData { address: address.clone() })
+    if held {
+        app.errands.push(.RemoveServerData { address })
+    }
     app.remove_server_key(server)
     app.manifest_dirty = true
 }
