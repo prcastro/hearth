@@ -8,6 +8,10 @@ pub const SLOT_TIMEOUT_MS: u64 = 10_000
 pub const ANSWER_TIMEOUT_MS: u64 = 10_000
 pub const ALSA_LIBRARY: str = "libasound.so.2"
 pub const ALSA_DEFAULT_DEVICE: str = "default"
+pub const VOLUME_MIN: u16 = 0
+pub const VOLUME_DEFAULT: u16 = 100
+pub const VOLUME_MAX: u16 = 200
+pub const VOLUME_STEP: u16 = 5
 
 priv const KEEPALIVE_NS: u64 = 1_000_000_000
 priv const ANSWER_TIMEOUT_NS: u64 = 10_000_000_000
@@ -33,6 +37,8 @@ pub struct Config {
     pub capture: str = ""
     pub playback: str = ""
     pub backend: Backend = .Null
+    pub playback_volume: u16 = VOLUME_DEFAULT
+    pub microphone_volume: u16 = VOLUME_DEFAULT
 }
 
 @derive(Copy, Eq, Show)
@@ -77,6 +83,13 @@ priv struct SpeakerMark {
     until_ms: u64 = 0,
 }
 
+@derive(Copy)
+priv struct SourceVolume {
+    used: bool = false,
+    source: u32 = 0,
+    volume: u16 = VOLUME_DEFAULT,
+}
+
 priv struct Control {
     own_source: u32 = 0,
     voice: Voice = Voice {},
@@ -93,6 +106,9 @@ priv struct Control {
     audio_capture: str = "",
     audio_playback: str = "",
     audio_epoch: u64 = 0,
+    playback_volume: u16 = VOLUME_DEFAULT,
+    microphone_volume: u16 = VOLUME_DEFAULT,
+    source_volumes: [SourceVolume; 25] = [SourceVolume {}; 25],
     challenge_pending: bool = false,
     challenge_sequence: u16 = 0,
     challenge_timestamp: u32 = 0,
@@ -108,6 +124,7 @@ priv struct Flags {
     stopped: bool,
     muted: bool,
     deafened: bool,
+    microphone_volume: u16 = VOLUME_DEFAULT,
 }
 
 pub struct Call {
@@ -206,6 +223,35 @@ priv fn load_alsa(backend: Backend) -> Option<sound.AlsaApi> needs { sound.Dl } 
 
 pub fn Call.state(call: Call) -> State {
     std.sync.Shared.with_mutex(call.control, |c| c.state.clone())
+}
+
+pub fn clamp_volume(volume: u16) -> u16 {
+    if volume > VOLUME_MAX { VOLUME_MAX } else { volume }
+}
+
+pub fn volume_gain(volume: u16) -> f32 {
+    clamp_volume(volume).to_f32() / 100.0
+}
+
+pub fn Call.set_playback_volume(call: Call, volume: u16) {
+    let clamped = clamp_volume(volume)
+    std.sync.Shared.with_mutex(call.control, |mut c| {
+        c.playback_volume = clamped
+    })
+}
+
+pub fn Call.set_microphone_volume(call: Call, volume: u16) {
+    let clamped = clamp_volume(volume)
+    std.sync.Shared.with_mutex(call.control, |mut c| {
+        c.microphone_volume = clamped
+    })
+}
+
+pub fn Call.set_participant_volume(call: Call, source: u32, volume: u16) {
+    let clamped = clamp_volume(volume)
+    std.sync.Shared.with_mutex(call.control, |mut c| {
+        set_source_volume(mut c, source, clamped)
+    })
 }
 
 pub fn Call.set(call: Call, voice: Voice) needs { std.sys.Net } {
@@ -384,9 +430,70 @@ priv fn mark_speaking(mut c: Control, source: u32, now_ms: u64, hold_ms: u64) ->
     false
 }
 
+priv fn set_source_volume(mut c: Control, source: u32, volume: u16) {
+    let free: u64 = MAX_SOURCES
+    for i in 0..MAX_SOURCES {
+        if c.source_volumes[i].used && c.source_volumes[i].source == source {
+            c.source_volumes[i].volume = volume
+            return
+        }
+        if !c.source_volumes[i].used && free == MAX_SOURCES {
+            free = i
+        }
+    }
+    if free < MAX_SOURCES {
+        c.source_volumes[free] = SourceVolume { used: true, source, volume }
+    }
+}
+
+priv fn clear_source_volume(mut c: Control, source: u32) {
+    for i in 0..MAX_SOURCES {
+        if c.source_volumes[i].used && c.source_volumes[i].source == source {
+            c.source_volumes[i] = SourceVolume {}
+        }
+    }
+}
+
+priv fn lookup_source_volume(c: Control, source: u32) -> u16 {
+    for i in 0..MAX_SOURCES {
+        if c.source_volumes[i].used && c.source_volumes[i].source == source {
+            return c.source_volumes[i].volume
+        }
+    }
+    VOLUME_DEFAULT
+}
+
 priv fn read_flags(control: std.sync.Shared<std.sync.Mutex<Control>>) -> Flags {
     std.sync.Shared.with_mutex(control, |c| {
-        Flags { stopped: c.stopped, muted: c.voice.muted, deafened: c.voice.deafened }
+        Flags { stopped: c.stopped, muted: c.voice.muted, deafened: c.voice.deafened, microphone_volume: c.microphone_volume }
+    })
+}
+
+priv fn read_playback_levels(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    sources: [u32; 25],
+) -> (u16, [u16; 25]) {
+    std.sync.Shared.with_mutex(control, |c| {
+        let gains: [u16; 25] = [VOLUME_DEFAULT; 25]
+        for i in 0..MAX_SOURCES {
+            if sources[i] != 0 {
+                gains[i] = lookup_source_volume(c, sources[i])
+            }
+        }
+        (c.playback_volume, gains)
+    })
+}
+
+priv fn clear_expired_source_volumes(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    expired: [u32; 25],
+) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        for i in 0..MAX_SOURCES {
+            if expired[i] != 0 {
+                clear_source_volume(mut c, expired[i])
+            }
+        }
     })
 }
 
@@ -694,6 +801,8 @@ priv fn start_engine(
     control.audio_capture = config.capture.clone()
     control.audio_playback = config.playback.clone()
     control.audio_epoch = 1
+    control.playback_volume = clamp_volume(config.playback_volume)
+    control.microphone_volume = clamp_volume(config.microphone_volume)
     let control_ref = std.sync.Shared.new_mutex<Control>(control)
     let mic_job = MicJob {
         control: std.sync.Shared.share(control_ref),

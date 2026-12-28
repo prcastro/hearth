@@ -483,6 +483,231 @@ test "changing microphone and speaker during a call reconfigures it without rest
     }
 }
 
+test "volume helpers keep defaults, clamp bounds and step by five" {
+    let settings = VoiceSettings {}
+    assert settings.microphone_volume == 100 && settings.playback_volume == 100
+    assert clamp_volume(250) == 200 && clamp_volume(0) == 0 && clamp_volume(73) == 73
+    assert volume_text(0) == "0%" && volume_text(150) == "150%" && volume_text(999) == "200%"
+    assert volume_step_by(100, 1) == 105
+    assert volume_step_by(0, -1) == 0
+    assert volume_step_by(200, 1) == 200
+    assert volume_step_by(100, 10) == 150
+    assert volume_step_by(100, -10) == 50
+    assert volume_from_ratio(0.0) == 0
+    assert volume_from_ratio(0.5) == 100
+    assert volume_from_ratio(1.0) == 200
+    assert volume_from_ratio(0.512) == 100
+    assert volume_from_ratio(0.513) == 105
+    assert volume_from_ratio(-1.0) == 0 && volume_from_ratio(2.0) == 200
+}
+
+test "voice settings load old files with default volumes and clamp stored levels" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-voice-volume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "voice.json")
+        std.sys.write_text(path, "{\"microphone\":\"mic-a\",\"speaker\":\"spk-b\"}")?
+        let old = load_voice_settings(path)
+        assert old.microphone == "mic-a" && old.speaker == "spk-b"
+        assert old.microphone_volume == 100 && old.playback_volume == 100
+        std.sys.write_text(
+            path,
+            "{\"microphone\":\"mic-a\",\"speaker\":\"spk-b\",\"microphone_volume\":250,\"playback_volume\":35}",
+        )?
+        let clamped = load_voice_settings(path)
+        assert clamped.microphone_volume == 200 && clamped.playback_volume == 35
+        assert save_voice_settings(
+            path,
+            VoiceSettings { microphone: "mic-c", speaker: "spk-d", microphone_volume: 0, playback_volume: 999 },
+        )
+        let saved = load_voice_settings(path)
+        assert saved.microphone == "mic-c" && saved.speaker == "spk-d"
+        assert saved.microphone_volume == 0 && saved.playback_volume == 200
+    }
+}
+
+test "participant and overall volumes emit local ops without changing each other" {
+    let voice = Voice.new()
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(3)
+    assert voice.accept_media(3, voice_test_grant(), "chat.example")
+    let _ = voice.take_ops()
+    assert voice.participant_volume(vid(2)) == 100
+    voice.set_participant_volume(vid(2), .Some(7), 45)
+    assert voice.participant_volume(vid(2)) == 45
+    assert voice.participant_volume(vid(3)) == 100
+    let ops = voice.take_ops()
+    assert ops.len() == 1 && ops[0] == .SetParticipantVolume { source: 7, volume: 45 }
+    voice.set_levels(80, 130)
+    let ops2 = voice.take_ops()
+    assert ops2.len() == 1 && ops2[0] == .SetLevels { playback_volume: 80, microphone_volume: 130 }
+    voice.set_participant_volume(vid(2), .Some(7), 999)
+    voice.set_participant_volume(vid(3), .Some(8), 20)
+    let ops3 = voice.take_ops()
+    assert ops3.len() == 2
+    match ops3[0] { .SetParticipantVolume { source, volume } => assert source == 7 && volume == 200, _ => assert false }
+    match ops3[1] { .SetParticipantVolume { source, volume } => assert source == 8 && volume == 20, _ => assert false }
+    assert voice.participant_volume(vid(2)) == 200 && voice.participant_volume(vid(3)) == 20
+}
+
+test "stored participant volume follows a later snapshot and applies original local level" {
+    let state = voice_test_app().servers[0].client.state
+    let voice = Voice.new()
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(4)
+    assert voice.accept_media(4, voice_test_grant(), "chat.example")
+    let _ = voice.take_ops()
+    voice.set_participant_volume(vid(2), .None, 60)
+    assert voice.ops.is_empty() && voice.participant_volume(vid(2)) == 60
+    assert voice.apply_snapshot(state, VoiceSnapshot { phase: .Live })
+    let ops = voice.take_ops()
+    assert ops.len() == 1 && ops[0] == .SetParticipantVolume { source: 7, volume: 60 }
+    let _ = voice.apply_snapshot(state, VoiceSnapshot { phase: .Live })
+    assert voice.ops.is_empty()
+}
+
+test "saving voice levels during a call persists without stopping and reconfigures" {
+    let voice = Voice.new()
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(5)
+    assert voice.accept_media(5, voice_test_grant(), "chat.example")
+    let _ = voice.take_ops()
+    voice.change_settings(VoiceSettings {
+        microphone: "default",
+        speaker: "default",
+        microphone_volume: 140,
+        playback_volume: 70,
+    })
+    let ops = voice.take_ops()
+    let persisted = false
+    let reconfigured = false
+    for op in ops {
+        match op {
+            .Persist(settings) => {
+                persisted = settings.microphone_volume == 140 && settings.playback_volume == 70
+            }
+            .Reconfigure(settings) => {
+                reconfigured = settings.microphone_volume == 140 && settings.playback_volume == 70
+            }
+            .Stop => assert false,
+            _ => ()
+        }
+    }
+    assert persisted && reconfigured
+    voice.change_settings(VoiceSettings {
+        microphone: "default",
+        speaker: "default",
+        microphone_volume: 140,
+        playback_volume: 70,
+    })
+    let same = voice.take_ops()
+    let persists_only = true
+    for op in same {
+        if op is .Reconfigure(_) || op is .Stop { persists_only = false }
+    }
+    assert persists_only
+}
+
+test "voice settings sliders preview levels and save in the call" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_in_call()
+        let setup: ui.Cmds<Msg> = ui.Cmds.new()
+        app.act(.Show(.VoiceSettings), mut setup)
+        let _ = app.voice.take_ops()
+        let w = ui.Scene.open<Msg>(256, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+        let body = ui.key("root").child("dialog").child("center").child("panel").child("body")
+        let mic = body.child("mic_volume_row").child("mic_volume").child("action")
+        let playback = body.child("playback_volume_row").child("playback_volume").child("action")
+        assert w.rect_of(mic) is .Some(_) && w.rect_of(playback) is .Some(_)
+        w.input_with(mut app, .Focus { id: mic }, voice_test_draw, voice_test_on)
+        w.input_with(mut app, .Key { key: .Right }, voice_test_draw, voice_test_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+        let preview = app.voice.take_ops()
+        assert preview.len() == 1 && preview[0] == .SetLevels { playback_volume: 100, microphone_volume: 105 }
+        let .Dialog(dialog) = app.servers[app.shown].overlay else { assert false; return }
+        assert dialog.voice.microphone_volume == 105 && dialog.voice.playback_volume == 100
+        w.input_with(mut app, .Focus { id: playback }, voice_test_draw, voice_test_on)
+        w.input_with(mut app, .Key { key: .Left }, voice_test_draw, voice_test_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+        let preview2 = app.voice.take_ops()
+        assert preview2.len() == 1 && preview2[0] == .SetLevels { playback_volume: 95, microphone_volume: 105 }
+        let confirm: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.Confirm), mut confirm)
+        assert app.voice.settings.microphone_volume == 105 && app.voice.settings.playback_volume == 95
+        let ops = app.voice.take_ops()
+        let persisted = false
+        let reconfigured = false
+        for op in ops {
+            match op {
+                .Persist(settings) => {
+                    persisted = settings.microphone_volume == 105 && settings.playback_volume == 95
+                }
+                .Reconfigure(settings) => {
+                    reconfigured = settings.microphone_volume == 105 && settings.playback_volume == 95
+                }
+                _ => ()
+            }
+        }
+        assert persisted && reconfigured
+    }
+}
+
+test "cancelling voice settings reverts unsaved level previews" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_in_call()
+        let setup: ui.Cmds<Msg> = ui.Cmds.new()
+        app.act(.Show(.VoiceSettings), mut setup)
+        let _ = app.voice.take_ops()
+        let preview_cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.VoiceMicrophoneVolume(160)), mut preview_cmds)
+        let preview = app.voice.take_ops()
+        assert preview.len() == 1 && preview[0] == .SetLevels { playback_volume: 100, microphone_volume: 160 }
+        let cancel: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dismiss, mut cancel)
+        assert app.servers[app.shown].overlay is .None
+        assert app.voice.settings.microphone_volume == 100 && app.voice.settings.playback_volume == 100
+        let ops = app.voice.take_ops()
+        let reverted = false
+        let stopped_meter = false
+        for op in ops {
+            match op {
+                .SetLevels { playback_volume, microphone_volume } => {
+                    if playback_volume == 100 && microphone_volume == 100 { reverted = true }
+                }
+                .StopMeter => { stopped_meter = true }
+                _ => ()
+            }
+        }
+        assert reverted && stopped_meter
+    }
+}
+
+test "voice room volume slider changes one participant locally" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_in_call()
+        app.servers[app.shown].here = vid(103)
+        let _ = app.voice.take_ops()
+        let w = ui.Scene.open<Msg>(256, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+        let main = ui.key("root").child("app").child("body").child("rooms").child("main")
+        let people = main.child("voice_stage").child("voice_body").child("voice_people")
+        let slider = people.child("voice_member").index(2).child("who").child("volume_row").child("volume").child("action")
+        let other = people.child("voice_member").index(3).child("who").child("volume_row").child("volume").child("action")
+        assert w.rect_of(slider) is .Some(_) && w.rect_of(other) is .Some(_)
+        w.input_with(mut app, ui.Input.Activate { id: slider }, voice_test_draw, voice_test_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+        assert app.voice.participant_volume(vid(2)) == 105
+        assert app.voice.participant_volume(vid(3)) == 100
+        let ops = app.voice.take_ops()
+        assert ops.len() == 1 && ops[0] == .SetParticipantVolume { source: 7, volume: 105 }
+        let text = people.child("voice_member").index(2).child("who").child("volume_row").child("volume_value")
+        assert w.a11y.speak(text).contains("105%")
+    }
+}
+
 test "keyboard shortcuts toggle mute and deafen through the window" {
     let app = voice_test_app()
     let w = ui.Scene.open<Msg>(256, 1100.0, 720.0)
