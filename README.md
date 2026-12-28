@@ -100,4 +100,4 @@ tools/prove-window.sh    # drives the real app against a real server
 
 ## Licences
 
-The project has no licence of its own yet. The emoji font is [Noto Emoji](assets/fonts/NotoEmoji-OFL.txt), under the SIL Open Font License 1.1.
+Hearth is licensed under the [MIT License](LICENSE). The bundled [Noto Emoji font](assets/fonts/NotoEmoji-OFL.txt) is licensed separately under the SIL Open Font License 1.1.
