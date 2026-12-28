@@ -2684,3 +2684,476 @@ test "replies queued just before stop reach clients on worker threads" {
         assert (got ?? "") == "last words"
     }
 }
+
+priv fn t_tune_buffers(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let send = try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 8_192)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let receive = try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 8_192)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    send && receive
+}
+
+test "a fast reader keeps its connection when one batch holds more than 256 KiB" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        let (listener, port) = t_listen()?
+        let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(0)
+        defer std.sync.Channel.release<Inbound>(move events)
+        let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(0)
+        let outbound_sink: std.sync.Sink<Outbound> = outbound.sink()
+        defer std.sync.Sink.release<Outbound>(move outbound_sink)
+        let (gate, waker) = Gate.open(move listener, move Config { idle_timeout_ms: 30_000, ping_ms: 0 }, events.sink(), outbound)?
+        let server = match (try t_spawn_gate(move gate)) {
+            .Ok(thread) => thread,
+            .Err(err) => { std.sys.Waker.release(move waker); fail err }
+        }
+        defer {
+            let _ = outbound_sink.try_send(Outbound.Stop)
+            waker.wake()
+            let _ = std.sys.Thread.join(move server)
+            std.sys.Waker.release(move waker)
+        }
+        let fd: std.os.Fd = t_connect(port)?
+        defer t_close(move fd)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (t_upgrade(fd, mut rx, "")?).starts_with("HTTP/1.1 101")
+        let conn: u64 = match t_wait_opened(events, T_SECOND) { .Some((c, _)) => c, .None => 0 }
+        let chunk: str = std.text.repeat("x", 16_384)
+        for _i in 0..30 {
+            let bytes: Vec<u8> = std.bytes.of_str(chunk)
+            let _ = outbound_sink.try_send(Outbound.Send { conn, bytes })
+        }
+        waker.wake()
+        let got: u64 = 0
+        let reading = true
+        while reading && got < 30 {
+            match (try t_recv_text(fd, mut rx)) {
+                .Ok(.Some(_)) => got += 1,
+                _ => reading = false,
+            }
+        }
+        assert got == 30
+    }
+}
+
+test "a slow link that keeps reading gets a burst larger than 256 KiB" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        let (listener, port) = t_listen()?
+        assert t_tune_buffers(listener)
+        let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(0)
+        defer std.sync.Channel.release<Inbound>(move events)
+        let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(1024)
+        let outbound_sink: std.sync.Sink<Outbound> = outbound.sink()
+        defer std.sync.Sink.release<Outbound>(move outbound_sink)
+        let (gate, waker) = Gate.open(move listener, move Config { idle_timeout_ms: 30_000, ping_ms: 0 }, events.sink(), outbound)?
+        let server = match (try t_spawn_gate(move gate)) {
+            .Ok(thread) => thread,
+            .Err(err) => { std.sys.Waker.release(move waker); fail err }
+        }
+        defer {
+            let _ = outbound_sink.try_send(Outbound.Stop)
+            waker.wake()
+            let _ = std.sys.Thread.join(move server)
+            std.sys.Waker.release(move waker)
+        }
+        let fd: std.os.Fd = t_connect(port)?
+        defer t_close(move fd)
+        assert t_tune_buffers(fd)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (t_upgrade(fd, mut rx, "")?).starts_with("HTTP/1.1 101")
+        let conn: u64 = match t_wait_opened(events, T_SECOND) { .Some((c, _)) => c, .None => 0 }
+        let chunk: str = std.text.repeat("s", 16_000)
+        for _i in 0..20 {
+            let bytes: Vec<u8> = std.bytes.of_str(chunk)
+            assert t_push(outbound_sink, waker, Outbound.Send { conn, bytes })
+        }
+        std.sys.Net.set_nonblocking(fd, true)?
+        let got: u64 = 0
+        let deadline: u64 = std.perf.now_ns() + 8_000_000_000
+        t_pause(200_000_000)
+        while got < 20 && std.perf.now_ns() < deadline {
+            let read_result: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(fd, mut rx, 12_500)?)
+            } catch {
+                err => .Err(err),
+            }
+            match read_result {
+                .Ok(0) => break,
+                .Ok(_) => (),
+                .Err(err) => if !(err.kind is .WouldBlock) { break },
+            }
+            loop {
+                let decoded: http.WsDecoded = http.ws_decode_frame(rx.view_of(), 32_768)
+                match move decoded {
+                    .Frame { frame, consumed } => {
+                        rx.consume(consumed)
+                        if frame.opcode == http.WS_OPCODE_TEXT && frame.payload.len() == 16_000 { got += 1 }
+                    }
+                    .Incomplete => break,
+                    .Malformed | .TooLarge { .. } => break,
+                }
+            }
+            t_pause(100_000_000)
+        }
+        assert got == 20
+    }
+}
+
+priv fn t_addresses_opened(first: str, second: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, std.sys.Threads } fails { std.sys.IoError } {
+    let (listener, port) = t_listen()?
+    let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(0)
+    defer std.sync.Channel.release<Inbound>(move events)
+    let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(0)
+    let outbound_sink: std.sync.Sink<Outbound> = outbound.sink()
+    defer std.sync.Sink.release<Outbound>(move outbound_sink)
+    let (gate, waker) = Gate.open(move listener, move Config { trusted_proxy: .Some("127.0.0.1"), max_per_address: 1, ping_ms: 0 }, events.sink(), outbound)?
+    let server = match (try t_spawn_gate(move gate)) {
+        .Ok(thread) => thread,
+        .Err(err) => { std.sys.Waker.release(move waker); fail err }
+    }
+    defer {
+        let _ = outbound_sink.try_send(Outbound.Stop)
+        waker.wake()
+        let _ = std.sys.Thread.join(move server)
+        std.sys.Waker.release(move waker)
+    }
+    let a: std.os.Fd = t_connect(port)?
+    defer t_close(move a)
+    let rxa: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ha = t_upgrade(a, mut rxa, "X-Forwarded-For: ${first}\r\n")?
+    let b: std.os.Fd = t_connect(port)?
+    defer t_close(move b)
+    let rxb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hb = t_upgrade(b, mut rxb, "X-Forwarded-For: ${second}\r\n")?
+    let n: u64 = 0
+    if ha.starts_with("HTTP/1.1 101") { n += 1 }
+    if hb.starts_with("HTTP/1.1 101") { n += 1 }
+    n
+}
+
+test "two addresses of one IPv6 /64 share the address limit" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        assert t_addresses_opened("2001:db8:1:2::1", "2001:db8:1:2::1")? == 1
+        assert t_addresses_opened("2001:db8:1:2::1", "2001:db8:1:2::2")? == 1
+    }
+}
+
+test "the close code arrives although the client is still sending" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        let (listener, port) = t_listen()?
+        let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(0)
+        defer std.sync.Channel.release<Inbound>(move events)
+        let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(0)
+        let outbound_sink: std.sync.Sink<Outbound> = outbound.sink()
+        defer std.sync.Sink.release<Outbound>(move outbound_sink)
+        let (gate, waker) = Gate.open(move listener, move Config { ping_ms: 0 }, events.sink(), outbound)?
+        let server = match (try t_spawn_gate(move gate)) {
+            .Ok(thread) => thread,
+            .Err(err) => { std.sys.Waker.release(move waker); fail err }
+        }
+        defer {
+            let _ = outbound_sink.try_send(Outbound.Stop)
+            waker.wake()
+            let _ = std.sys.Thread.join(move server)
+            std.sys.Waker.release(move waker)
+        }
+        let fd: std.os.Fd = t_connect(port)?
+        defer t_close(move fd)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (t_upgrade(fd, mut rx, "")?).starts_with("HTTP/1.1 101")
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let mask: [u8; 4] = [1, 2, 3, 4]
+        let bin: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, b"x", Option.Some(mask))
+        out.push_bytes(bin.view_of())
+        let chunk: Vec<u8> = Vec.filled(60_000u64, 97u8)
+        for _i in 0..4 {
+            let more: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, chunk.view_of(), Option.Some(mask))
+            out.push_bytes(more.view_of())
+        }
+        let _ = try t_send(fd, out.view_of())
+        t_pause(50_000_000)
+        let code: u16 = match (try t_expect_close(fd, mut rx)) { .Ok(c) => c, .Err(_) => 1 }
+        assert code == 1003
+    }
+}
+
+test "closed connections release the total connection limit" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        let (listener, port) = t_listen()?
+        let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(8)
+        defer std.sync.Channel.release<Inbound>(move events)
+        let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(0)
+        let outbound_sink: std.sync.Sink<Outbound> = outbound.sink()
+        defer std.sync.Sink.release<Outbound>(move outbound_sink)
+        let (gate, waker) = Gate.open(move listener, move Config { max_connections: 1, max_per_address: 8, idle_timeout_ms: 5000, ping_ms: 0 }, events.sink(), outbound)?
+        let server = match (try t_spawn_gate(move gate)) {
+            .Ok(thread) => thread,
+            .Err(err) => { std.sys.Waker.release(move waker); fail err }
+        }
+        defer {
+            let _ = outbound_sink.try_send(Outbound.Stop)
+            waker.wake()
+            let _ = std.sys.Thread.join(move server)
+            std.sys.Waker.release(move waker)
+        }
+        for _i in 0..4 {
+            let fd: std.os.Fd = t_connect(port)?
+            defer t_close(move fd)
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let head: str = t_upgrade(fd, mut rx, "")?
+            assert head.starts_with("HTTP/1.1 101")
+            assert t_wait_opened(events, T_SECOND) is .Some(_)
+            std.sys.Net.shutdown_write(fd)?
+            assert t_wait_closed(events, T_SECOND) is .Some(_)
+        }
+    }
+}
+
+test "pending inbound events keep their order through a full channel" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        let (listener, port) = t_listen()?
+        let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(1)
+        defer std.sync.Channel.release<Inbound>(move events)
+        let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(0)
+        let outbound_sink: std.sync.Sink<Outbound> = outbound.sink()
+        defer std.sync.Sink.release<Outbound>(move outbound_sink)
+        let (gate, waker) = Gate.open(move listener, move Config { idle_timeout_ms: 5000, ping_ms: 0 }, events.sink(), outbound)?
+        let server = match (try t_spawn_gate(move gate)) {
+            .Ok(thread) => thread,
+            .Err(err) => { std.sys.Waker.release(move waker); fail err }
+        }
+        defer {
+            let _ = outbound_sink.try_send(Outbound.Stop)
+            waker.wake()
+            let _ = std.sys.Thread.join(move server)
+            std.sys.Waker.release(move waker)
+        }
+        let fd: std.os.Fd = t_connect(port)?
+        defer t_close(move fd)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (t_upgrade(fd, mut rx, "")?).starts_with("HTTP/1.1 101")
+        assert t_wait_opened(events, T_SECOND) is .Some(_)
+        let mask: [u8; 4] = [1, 2, 3, 4]
+        let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+        for i in 0..5 {
+            let text: str = "ordered-${i}"
+            let payload: Vec<u8> = std.bytes.of_str(text)
+            http.ws_encode_frame_into(mut wire, true, http.WS_OPCODE_TEXT, payload.view_of(), Option.Some(mask))
+        }
+        t_send(fd, wire.view_of())?
+        t_pause(50_000_000)
+        for i in 0..5 {
+            match t_wait_text(events, T_SECOND) {
+                .Some((_, text)) => assert text == "ordered-${i}",
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "an oversized outgoing frame closes with 1009" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        let (listener, port) = t_listen()?
+        let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(0)
+        defer std.sync.Channel.release<Inbound>(move events)
+        let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(0)
+        let outbound_sink: std.sync.Sink<Outbound> = outbound.sink()
+        defer std.sync.Sink.release<Outbound>(move outbound_sink)
+        let (gate, waker) = Gate.open(move listener, move Config { idle_timeout_ms: 5000, ping_ms: 0 }, events.sink(), outbound)?
+        let server = match (try t_spawn_gate(move gate)) {
+            .Ok(thread) => thread,
+            .Err(err) => { std.sys.Waker.release(move waker); fail err }
+        }
+        defer {
+            let _ = outbound_sink.try_send(Outbound.Stop)
+            waker.wake()
+            let _ = std.sys.Thread.join(move server)
+            std.sys.Waker.release(move waker)
+        }
+        let fd: std.os.Fd = t_connect(port)?
+        defer t_close(move fd)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (t_upgrade(fd, mut rx, "")?).starts_with("HTTP/1.1 101")
+        let conn: u64 = match t_wait_opened(events, T_SECOND) { .Some((c, _)) => c, .None => 0 }
+        assert conn != 0
+        let bytes: Vec<u8> = Vec.filled(MAX_OUTGOING + 1, 97u8)
+        assert t_push(outbound_sink, waker, Outbound.Send { conn, bytes })
+        assert t_expect_close_within(fd, mut rx, 2000) is .Some(1009)
+    }
+}
+
+priv fn t_read_text_size_within(fd: std.os.Fd, mut rx: std.bytes.Bytes, want_len: u64, timeout_ms: u64) -> bool needs { std.sys.Net } {
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => return false }
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000
+    while std.perf.now_ns() < deadline {
+        let decoded: http.WsDecoded = http.ws_decode_frame(rx.view_of(), 8_388_608)
+        match move decoded {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_TEXT && frame.payload.len() == want_len {
+                    return true
+                }
+            }
+            .Incomplete => {
+                let result: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, 16_384)
+                match result {
+                    .Ok(n) => if n == 0 { return false },
+                    .Err(err) => if !(err.kind is .WouldBlock) { return false },
+                }
+                t_pause(1_000_000)
+            }
+            .Malformed | .TooLarge { .. } => return false,
+        }
+    }
+    false
+}
+
+test "a stalled reader closes after a second without progress" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        let (listener, port) = t_listen()?
+        assert t_tune_buffers(listener)
+        let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(0)
+        defer std.sync.Channel.release<Inbound>(move events)
+        let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(0)
+        let outbound_sink: std.sync.Sink<Outbound> = outbound.sink()
+        defer std.sync.Sink.release<Outbound>(move outbound_sink)
+        let (gate, waker) = Gate.open(move listener, move Config { idle_timeout_ms: 30_000, ping_ms: 0 }, events.sink(), outbound)?
+        let server = match (try t_spawn_gate(move gate)) {
+            .Ok(thread) => thread,
+            .Err(err) => { std.sys.Waker.release(move waker); fail err }
+        }
+        defer {
+            let _ = outbound_sink.try_send(Outbound.Stop)
+            waker.wake()
+            let _ = std.sys.Thread.join(move server)
+            std.sys.Waker.release(move waker)
+        }
+        let fd: std.os.Fd = t_connect(port)?
+        defer t_close(move fd)
+        assert t_tune_buffers(fd)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (t_upgrade(fd, mut rx, "")?).starts_with("HTTP/1.1 101")
+        let conn: u64 = match t_wait_opened(events, T_SECOND) { .Some((c, _)) => c, .None => 0 }
+        assert conn != 0
+        let bytes: Vec<u8> = Vec.filled(4_000_000, 97u8)
+        let begun: u64 = std.perf.now_ns()
+        assert t_push(outbound_sink, waker, Outbound.Send { conn, bytes })
+        assert t_wait_closed(events, 500_000_000) is .None
+        assert t_wait_closed(events, 3_000_000_000) is .Some(_)
+        let elapsed_ms: u64 = (std.perf.now_ns() - begun) / 1_000_000
+        assert elapsed_ms >= 700
+    }
+}
+
+test "pausing a full inbound queue keeps writing to a connection waiting for writable" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        let (listener, port) = t_listen()?
+        assert t_tune_buffers(listener)
+        let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(1)
+        defer std.sync.Channel.release<Inbound>(move events)
+        let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(64)
+        let outbound_sink: std.sync.Sink<Outbound> = outbound.sink()
+        defer std.sync.Sink.release<Outbound>(move outbound_sink)
+        let (gate, waker) = Gate.open(move listener, move Config { idle_timeout_ms: 30_000, ping_ms: 0 }, events.sink(), outbound)?
+        let server = match (try t_spawn_gate(move gate)) {
+            .Ok(thread) => thread,
+            .Err(err) => { std.sys.Waker.release(move waker); fail err }
+        }
+        defer {
+            let _ = outbound_sink.try_send(Outbound.Stop)
+            waker.wake()
+            let _ = std.sys.Thread.join(move server)
+            std.sys.Waker.release(move waker)
+        }
+        let fd: std.os.Fd = t_connect(port)?
+        defer t_close(move fd)
+        assert t_tune_buffers(fd)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (t_upgrade(fd, mut rx, "")?).starts_with("HTTP/1.1 101")
+        let conn: u64 = match t_wait_opened(events, T_SECOND) { .Some((c, _)) => c, .None => 0 }
+        assert conn != 0
+        t_write_text(fd, "first")?
+        t_write_text(fd, "second")?
+        t_pause(100_000_000)
+        let bytes: Vec<u8> = Vec.filled(300_000, 98u8)
+        assert t_push(outbound_sink, waker, Outbound.Send { conn, bytes })
+        t_pause(50_000_000)
+        assert t_wait_text(events, T_SECOND) is .Some(_)
+        assert t_wait_text(events, T_SECOND) is .Some(_)
+        assert t_read_text_size_within(fd, mut rx, 300_000, 3000)
+    }
+}
+
+test "queued inbound events keep FIFO order while the channel is full" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        let (listener, _) = t_listen()?
+        let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(1)
+        defer std.sync.Channel.release<Inbound>(move events)
+        let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(0)
+        let (gate, waker) = Gate.open(move listener, move Config { idle_timeout_ms: 5000, ping_ms: 0 }, events.sink(), outbound)?
+        defer gate.close()
+        defer std.sys.Waker.release(move waker)
+        gate.deliver(Inbound.Text { conn: 1, text: "first" })
+        gate.deliver(Inbound.Text { conn: 1, text: "second" })
+        gate.deliver(Inbound.Text { conn: 1, text: "third" })
+        let drained: Vec<str> = []
+        for _i in 0..3 {
+            gate.flush_inbound()
+            match events.try_recv() {
+                .Ok(.Text { text, .. }) => drained.push(text),
+                _ => assert false,
+            }
+        }
+        assert drained.len() == 3
+        assert drained[0] == "first" && drained[1] == "second" && drained[2] == "third"
+    }
+}
+
+priv fn t_done_worker(move _value: u64) -> bool { true }
+
+test "a failed hand-off releases the connection limit" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.sys.Threads.Live } {
+        let (listener, port) = t_listen()?
+        let events: std.sync.Channel<Inbound> = std.sync.Channel.new<Inbound>(0)
+        defer std.sync.Channel.release<Inbound>(move events)
+        let outbound: std.sync.Channel<Outbound> = std.sync.Channel.new<Outbound>(0)
+        let outbound_sink: std.sync.Sink<Outbound> = outbound.sink()
+        defer std.sync.Sink.release<Outbound>(move outbound_sink)
+        let (gate, waker) = Gate.open(move listener, move Config { max_connections: 1, max_per_address: 8, idle_timeout_ms: 5000, ping_ms: 0, threads: 2 }, events.sink(), outbound)?
+        defer gate.close()
+        defer std.sys.Waker.release(move waker)
+        let helper_poller = std.sys.Poll.open()?
+        defer { let _ = std.sys.Poll.close(mut helper_poller) ?? () }
+        let helper_waker = helper_poller.waker(std.sys.Token { raw: 1 })?
+        let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded<WorkerCommand>()
+        let sink: std.sync.Sink<WorkerCommand> = commands.sink()
+        std.sync.Channel.close_drain<WorkerCommand>(move commands, |move command: WorkerCommand| {
+            WorkerCommand.discard(move command)
+        })
+        let handle = match std.sys.Thread.spawn(0u64, std.sys.Thread.Options {}, t_done_worker) {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: _, error } = move err
+                std.sync.Sink.release<WorkerCommand>(move sink)
+                std.sys.Waker.release(move helper_waker)
+                fail error
+            },
+        }
+        gate.workers.push(WorkerLink { sink, waker: helper_waker, handle })
+        gate.next_shard = 1
+        let first: std.os.Fd = t_connect(port)?
+        t_close(move first)
+        gate.accept_all()
+        let second: std.os.Fd = t_connect(port)?
+        defer t_close(move second)
+        gate.accept_all()
+        assert gate.open_total == 1
+    }
+}

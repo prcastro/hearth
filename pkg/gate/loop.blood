@@ -18,9 +18,39 @@ priv fn worker_join(move w: WorkerLink) {
     std.sys.Waker.release(move waker)
 }
 
-priv fn worker_close(move w: WorkerLink) needs { std.sys.Net } {
-    worker_signal(w)
-    worker_join(move w)
+priv fn Gate.create(
+    move config: Config,
+    move inbound: std.sync.Sink<Inbound>,
+    move outbound: std.sync.Channel<Outbound>,
+    move poller: std.sys.Poller,
+    move limits: std.sync.Shared<std.sync.Mutex<LimitState>>,
+    move listener: Option<std.os.Fd>,
+    shard: u64,
+    threads: u64,
+) -> Gate {
+    Gate {
+        listener,
+        config,
+        inbound,
+        outbound,
+        poller,
+        slots: Vec.new<Conn>(),
+        fds: Vec.new_linear<Option<std.os.Fd>>(),
+        free: Vec.new<u64>(),
+        limits,
+        unsent_total: 0,
+        pending: std.VecDeque.new<Inbound>(),
+        dirty_slots: Vec.new<u64>(),
+        open_total: 0,
+        next_gen: 1,
+        next_timers_ms: now_ms() + timer_interval_ms(config),
+        polling_paused: false,
+        listener_paused: false,
+        shard,
+        threads,
+        next_shard: 0,
+        workers: Vec.new<WorkerLink>(),
+    }
 }
 
 pub fn Gate.open(
@@ -38,71 +68,11 @@ pub fn Gate.open(
     let poller: std.sys.Poller = std.sys.Poll.open()?
     errdefer { let _ = std.sys.Poll.close(mut poller) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
-    std.sys.Poll.register_fd(
-        mut poller,
-        listener.borrow(),
-        std.sys.Token { raw: LISTENER_TOKEN },
-        std.sys.Interest.of(.Readable),
-    )?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
     let waker: std.sys.Waker = poller.waker(std.sys.WAKE_TOKEN)?
-    let fds: Vec<Option<std.os.Fd>> = Vec.new_linear<Option<std.os.Fd>>()
-    let threads: u64 = clamp_threads(config.threads)
-    let gate: Gate = Gate {
-        listener: .Some(listener),
-        config,
-        inbound,
-        outbound,
-        poller,
-        slots: Vec.new<Conn>(),
-        fds,
-        free: Vec.new<u64>(),
-        limits,
-        pending: std.VecDeque.new<Inbound>(),
-        dirty_slots: Vec.new<u64>(),
-        open_total: 0,
-        next_gen: 1,
-        next_timers_ms: now_ms() + timer_interval_ms(config),
-        polling_paused: false,
-        listener_paused: false,
-        shard: 0,
-        threads,
-        next_shard: 0,
-        workers: Vec.new<WorkerLink>(),
-    }
+    let threads = clamp_threads(config.threads)
+    let gate = Gate.create(move config, move inbound, move outbound, move poller, move limits, .Some(move listener), 0, threads)
     (gate, waker)
-}
-
-priv fn Gate.new_shard(
-    config: Config,
-    move inbound: std.sync.Sink<Inbound>,
-    move poller: std.sys.Poller,
-    shard: u64,
-    threads: u64,
-    move limits: std.sync.Shared<std.sync.Mutex<LimitState>>,
-    move outbound: std.sync.Channel<Outbound>,
-) -> Gate {
-    Gate {
-        listener: .None,
-        config: config.clone(),
-        inbound,
-        outbound,
-        poller,
-        slots: Vec.new<Conn>(),
-        fds: Vec.new_linear<Option<std.os.Fd>>(),
-        free: Vec.new<u64>(),
-        limits,
-        pending: std.VecDeque.new<Inbound>(),
-        dirty_slots: Vec.new<u64>(),
-        open_total: 0,
-        next_gen: 1,
-        next_timers_ms: now_ms() + timer_interval_ms(config),
-        polling_paused: false,
-        listener_paused: false,
-        shard,
-        threads,
-        next_shard: 0,
-        workers: Vec.new<WorkerLink>(),
-    }
 }
 
 priv fn cleanup_worker_args(move args: WorkerArgs) needs { std.sys.Net, std.sys.Poll } {
@@ -142,7 +112,7 @@ priv fn Gate.start_workers(mut g: Gate) -> bool needs { std.sys.Net, std.sys.Pol
         let inbound: std.sync.Sink<Inbound> = std.sync.Sink.share(g.inbound)
         let limits: std.sync.Shared<std.sync.Mutex<LimitState>> = std.sync.Shared.share(g.limits)
         let dummy: std.sync.Channel<Outbound> = std.sync.Channel.unbounded<Outbound>()
-        let shard: Gate = Gate.new_shard(g.config.clone(), move inbound, move poller, shard_id, g.threads, move limits, move dummy)
+        let shard: Gate = Gate.create(g.config.clone(), move inbound, move dummy, move poller, move limits, .None, shard_id, g.threads)
         let args = WorkerArgs { shard, commands }
         match std.sys.Thread.spawn(args, std.sys.Thread.Options {}, worker_entry) {
             .Ok(handle) => {
@@ -203,12 +173,8 @@ priv fn Gate.wait_timeout_ns(g: Gate, now: u64) -> Option<u64> {
     if g.open_total == 0u64 && !g.listener_paused {
         return .None
     }
-    let wait_ms: u64 = if g.next_timers_ms > now {
-        let diff: u64 = g.next_timers_ms - now
-        if diff < MAX_WAIT_MS { diff } else { MAX_WAIT_MS }
-    } else {
-        0
-    }
+    let diff: u64 = g.next_timers_ms.saturating_sub(now)
+    let wait_ms: u64 = if diff < MAX_WAIT_MS { diff } else { MAX_WAIT_MS }
     .Some(wait_ms * 1_000_000)
 }
 
@@ -359,6 +325,10 @@ pub fn Gate.run_timers(mut g: Gate, now: u64) needs { std.sys.Net, std.sys.Poll 
             }
             continue
         }
+        if g.slots[i].tx.len() > UNSENT_CAP && g.stalled(i, now) {
+            g.close_slot(i)
+            continue
+        }
         if g.config.idle_timeout_ms > 0 && now >= g.slots[i].last_in_ms && now - g.slots[i].last_in_ms >= g.config.idle_timeout_ms {
             g.send_close_code(i, 1001)
             continue
@@ -366,7 +336,7 @@ pub fn Gate.run_timers(mut g: Gate, now: u64) needs { std.sys.Net, std.sys.Poll 
         if g.config.ping_ms > 0 && now >= g.slots[i].last_ping_ms && now - g.slots[i].last_ping_ms >= g.config.ping_ms {
             g.slots[i].last_ping_ms = now
             let ping: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PING, b"", Option.None)
-            let _ = g.enqueue_frame(i, ping.view_of())
+            let _ = g.queue_frame(i, ping.view_of(), true)
         }
     }
 }
@@ -380,7 +350,10 @@ priv fn finish(move g: Gate) needs { std.sys.Net, std.sys.Poll } {
         },
         .None => (),
     }
-    Vec.drain_with<WorkerLink>(move workers, |move link: WorkerLink| { worker_close(move link) })
+    Vec.drain_with<WorkerLink>(move workers) { move link: WorkerLink =>
+        worker_signal(link)
+        worker_join(move link)
+    }
     Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
         match move opt {
             .Some(fd) => std.sys.Net.close_quiet(move fd),
