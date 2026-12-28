@@ -148,3 +148,15 @@ chat thread stays on its 1 s tick while a count is owed. The 200-member presence
 longer emits a frame burst: the client clears stale presence from `member_count` and keeps only
 directs and communities of at most 200; shrinking refreshes presence through the next `Members`
 page, `GetUsers` answer or presence change.
+
+## Several connection threads (commit `eb8a21e`)
+
+Default settings on the shared 16-core machine (8 connection threads), 20 messages a second for 10 s, server and load tool on the same machine:
+
+| Users | Deliveries | p50 | p99 | Max | Confirmation p99 | Peak memory |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 200,000 | 5.4 ms | 13.9 ms | 17.9 ms | 14.0 ms | 23 MB |
+| 10,000, run 1 | 2,000,000 | 9.6 ms | 31.4 ms | 50.1 ms | 24.7 ms | 111 MB |
+| 10,000, run 2 | 2,000,000 | 9.1 ms | 17.1 ms | 32.9 ms | 17.5 ms | 111 MB |
+
+Nothing was lost, repeated or out of order. With one connection thread the 10,000-user p99 was 852 ms before the change.
