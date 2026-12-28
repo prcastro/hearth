@@ -11,7 +11,7 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 - **Channels, direct messages and group chats,** with threads, mentions, reactions, quotes, edits and unread marks
 - **Rich text:** tables, lists, highlighted code, linked images and video that load only when you click
 - **Image messages:** click the paperclip, choose a PNG or JPEG (up to 8 MiB and 16 megapixels), preview the resized copy and select **Send image**. Community members need **Attach files** permission. Use the paper airplane or Enter to send text.
-- **Voice channels** with automatic speech levels. In voice settings, turn on **Noise suppression** to reduce fans and typing. Use **Hear yourself** to check the result. Suppression adds about 20 ms and starts off.
+- **Voice channels** with automatic speech levels. Click the gear at the bottom of the sidebar and choose **Voice settings**. Turn on **Noise suppression** to reduce fan and keyboard noise. Use **Hear yourself** to check the result. Suppression adds about 20 ms and starts off.
 - **Roles and permissions,** per community and per channel
 - **Several servers in one window,** standing alone or linked through a central server
 - **A command line client** for scripts, bots and tests
@@ -20,7 +20,7 @@ Not built yet: general file sharing, search, game streaming, and apps for macOS 
 
 | Voice channel | Quick switcher |
 |---|---|
-| ![Four people in a voice channel](docs/images/call.png) | ![Finding a channel or person by name](docs/images/switcher.png) |
+| ![Four people in a voice channel, with mute, deafen, settings and hang-up controls beside your name](docs/images/call.png) | ![Finding a channel or person by name](docs/images/switcher.png) |
 
 ![Choosing between two servers linked to one central server](docs/images/fleet.png)
 
