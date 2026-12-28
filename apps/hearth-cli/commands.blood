@@ -204,6 +204,59 @@ priv fn find_timeline_message(state: model.State, key: model.ThreadKey, id: wire
     }
 }
 
+priv fn find_message_thread(mut conn: Conn, channel: wire.Id, message: wire.Id) -> wire.Id
+    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random } {
+    if conn.client.message_thread(channel, message) is .Some(thread) { return thread }
+    let sealed: bool = match conn.client.state.channels.get_view(channel) {
+        .Some(found) => model.channel_is_sealed(found),
+        .None => true,
+    }
+    if !sealed { return wire.NONE }
+    let answer: Option<wire.Answer> = try {
+        .Some(ask_answer(mut conn, .History { channel, thread: wire.NONE, before: 0, after: 0, limit: wire.MAX_PAGE })?)
+    } catch {
+        Failure { .. } => .None,
+    }
+    let _ = try { wait_pending_clear(mut conn)?; true } catch { Failure { .. } => false }
+    if answer is .Some(.Page { messages, .. }) {
+        let .Some(.Page { messages: rows, .. }) = answer else { return wire.NONE }
+        for row in rows {
+            if row.id == message { return row.thread }
+        }
+    }
+    let roots: Vec<wire.Id> = Vec.new()
+    for item in model.followed_threads(conn.client.state) {
+        if item.channel == channel && !roots.contains(item.root) { roots.push(item.root) }
+    }
+    let listed: Option<wire.Answer> = try {
+        .Some(ask_answer(mut conn, .Threads { limit: 50 })?)
+    } catch {
+        Failure { .. } => .None,
+    }
+    let _ = try { wait_pending_clear(mut conn)?; true } catch { Failure { .. } => false }
+    if listed is .Some(.ThreadList { roots: entries, .. }) {
+        let .Some(.ThreadList { roots: entries, .. }) = listed else { return wire.NONE }
+        for root in entries {
+            if root.channel == channel && !roots.contains(root.id) { roots.push(root.id) }
+        }
+    }
+    for root in roots {
+        let page: Option<wire.Answer> = try {
+            .Some(ask_answer(mut conn, .History { channel, thread: root, before: 0, after: 0, limit: wire.MAX_PAGE })?)
+        } catch {
+            Failure { .. } => .None,
+        }
+        let _ = try { wait_pending_clear(mut conn)?; true } catch { Failure { .. } => false }
+        if page is .Some(.Page { .. }) {
+            let .Some(.Page { messages: rows, .. }) = page else { return wire.NONE }
+            for row in rows {
+                if row.id == message { return row.thread }
+            }
+        }
+    }
+    wire.NONE
+}
+
 priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Message
     needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random }
     fails { Failure } {
@@ -421,7 +474,8 @@ priv fn execute_prepared(
         .Edit { channel, message, .. } => {
             let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
             let .Some(message_id) = parse_id(message) else { fail Failure.runtime("MESSAGE must be a message id") }
-            let key = model.ThreadKey { channel: channel_id, thread: wire.NONE }
+            let thread: wire.Id = find_message_thread(mut conn, channel_id, message_id)
+            let key = model.ThreadKey { channel: channel_id, thread }
             clear_events(mut conn)
             conn.client.edit(key, message_id, body.clone(), [])
             flush_outbox(mut conn)?
@@ -431,7 +485,8 @@ priv fn execute_prepared(
         .React { channel, message, emoji } => {
             let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
             let .Some(message_id) = parse_id(message) else { fail Failure.runtime("MESSAGE must be a message id") }
-            let key = model.ThreadKey { channel: channel_id, thread: wire.NONE }
+            let thread: wire.Id = find_message_thread(mut conn, channel_id, message_id)
+            let key = model.ThreadKey { channel: channel_id, thread }
             clear_events(mut conn)
             conn.client.react(key, message_id, emoji.clone(), true)
             flush_outbox(mut conn)?
@@ -521,7 +576,11 @@ priv fn execute_prepared(
             let .Some(device_record) = conn.client.device(device_id) else {
                 fail Failure.runtime("no device with id ${device}")
             }
-            let trusted: bool = conn.client.accept(device_record.clone())
+            if conn.client.device_key_changed(device_record) {
+                fail Failure.runtime("device ${device} changed keys unexpectedly; the server may be dishonest or damaged. Log in as a new device")
+            }
+            let already_approved: bool = conn.client.is_approved(device_id)
+            let trusted: bool = if already_approved { true } else { conn.client.accept(device_record, device_record.identity) }
             if !trusted { fail Failure.runtime("device ${device} is not waiting for trust") }
             let handed_over: bool = false
             if device_record.user == me {
@@ -542,6 +601,7 @@ priv fn execute_prepared(
                     _ => fail Failure.runtime("unexpected answer to claim-keys"),
                 }
             }
+            let _ = conn.client.acknowledge_notice(device_id)
             emit_json<TrustLine>(TrustLine { device: device_id, trusted: true, handed_over })?
         }
         .LeaveGroup { channel } => {
@@ -648,6 +708,14 @@ priv fn run_client(command: Command, root: str) -> Result<(), Failure>
         std.tasks.Tasks,
         http.HostLookup,
     } {
+    let lock_key: str = command.url.clone()
+    let locked: bool = client.Store.lock(lock_key) catch {
+        client.StoreError.Storage => false,
+    }
+    if !locked {
+        return .Err(Failure.runtime("another Hearth client is using this data directory; close it or pass a different --state"))
+    }
+    defer client.Store.unlock(lock_key)
     let result: Result<(), Failure> = try {
         let raw_info: (u64, bool) = raw_request_info(command.kind)?
         let raw_n: u64 = raw_info.0

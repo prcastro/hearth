@@ -64,7 +64,7 @@ Applies to every DM and group. Community channels stay readable by the server. B
 - Channel `epoch` grows when members or their devices change. The server refuses a sealed message with an old epoch (`StaleEpoch`), so a removed person never receives a usable key. Senders make a new key at every epoch, and also after 500 messages or 7 days.
 - New members cannot read earlier messages. A new device of the same person gets the stored sender keys from one of that person's online devices, then reads history from the server's ciphertext.
 - The client stores sender keys, not a message database. Someone who steals an unlocked device can read what it could read, as with any messenger that keeps history. Losing every device loses the history. A recovery key comes later.
-- Trust: first use is accepted, both people can compare a safety number, and a new or changed device shows a notice in the conversation.
+- Trust: first use is accepted, both people can compare a safety number, and a new device shows a notice in the conversation. A changed key under a known device ID is never accepted: the server refuses a different identity, the client keeps the old key for history and warns that the server may be dishonest or damaged. A lost or mismatched key file with a saved session requires signing in as a new device.
 - Reactions in sealed channels are encrypted too: `emoji` carries ciphertext and clients group after decrypting.
 - The server still sees members, group name, times, sizes, thread and quote IDs, and the mention list the sender supplies.
 - Not possible in sealed channels: server search, moderation by reading, link scanning, compliance export. A bot must be a member with its own keys.

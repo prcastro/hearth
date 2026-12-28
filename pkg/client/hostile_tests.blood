@@ -1,0 +1,335 @@
+namespace client
+
+priv const H_ALICE: wire.Id = wire.Id { raw: 42 }
+priv const H_BOB: wire.Id = wire.Id { raw: 43 }
+priv const H_ADEV: wire.Id = wire.Id { raw: 9 }
+priv const H_BDEV: wire.Id = wire.Id { raw: 8 }
+priv const H_DM: wire.Id = wire.Id { raw: 500 }
+priv const H_GROUP: wire.Id = wire.Id { raw: 501 }
+priv const H_DMKEY: model.ThreadKey = model.ThreadKey { channel: wire.Id { raw: 500 }, thread: wire.Id { raw: 0 } }
+priv const H_GROUPKEY: model.ThreadKey = model.ThreadKey { channel: wire.Id { raw: 501 }, thread: wire.Id { raw: 0 } }
+
+priv struct HostilePair {
+    hub: TestHub
+    a: Client
+    b: Client
+}
+
+priv struct AllowedMessage {
+    id: wire.Id
+    channel: wire.Id
+    thread: wire.Id
+    author: wire.Id
+    device: wire.Id
+    sent_at_ms: u64
+    body: str
+    quote: wire.Id
+    mentions: Vec<wire.Id>
+}
+
+@overflow(wrap)
+priv fn hostile_next(state: u64) -> u64 {
+    state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+}
+
+priv fn hostile_session(user_id: u64, device_id: u64, token: str) -> wire.Session {
+    let me = wire.Id { raw: user_id }
+    let other = wire.Id { raw: if user_id == 42u64 { 43u64 } else { 42u64 } }
+    wire.Session {
+        user: wire.User { id: me, name: "ann", display: "Ann" }
+        server: "Hub"
+        device: wire.Id { raw: device_id }
+        token: token.clone()
+        cursor: 0
+        users: [wire.User { id: me, name: "ann", display: "Ann" }, wire.User { id: other, name: "bob", display: "Bob" }]
+        communities: []
+        directs: [
+            wire.Channel { id: H_DM, community: wire.NONE, kind: .Direct, name: "bob", privacy: .Sealed, members: [H_ALICE, H_BOB], epoch: 1 }
+            wire.Channel { id: H_GROUP, community: wire.NONE, kind: .Group, name: "club", privacy: .Open, members: [H_ALICE, H_BOB], epoch: 1 }
+        ]
+        reads: []
+        voice: []
+        letters: []
+    }
+}
+
+priv fn hostile_feed(mut c: Client, frame: wire.Frame, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
+    c.receive(wire.encode_frame(frame), now_ms)
+}
+
+priv fn hostile_setup() -> HostilePair needs { Store, std.sys.Random } {
+    let hub = test_hub()
+    let a = Client.new_for_server("ws://hostile-a")
+    let b = Client.new_for_server("ws://hostile-b")
+    a.link_up(1)
+    b.link_up(2)
+    let na = a.ask(.Login { name: "ann", password: "x", device: "Desktop" })
+    let _ = a.take_outbox()
+    let _ = hostile_feed(mut a, .Reply { n: na, answer: .Session { session: hostile_session(42, 9, "ta") } }, 1_000)
+    let nb = b.ask(.Login { name: "bob", password: "x", device: "Laptop" })
+    let _ = b.take_outbox()
+    let _ = hostile_feed(mut b, .Reply { n: nb, answer: .Session { session: hostile_session(43, 8, "tb") } }, 1_000)
+    let _ = hub_pump(mut hub, mut a, H_ALICE, H_ADEV, 1_100)
+    let _ = hub_pump(mut hub, mut b, H_BOB, H_BDEV, 1_100)
+    let _ = b.ask(.ListDevices { users: [H_ALICE] })
+    let _ = hub_pump(mut hub, mut b, H_BOB, H_BDEV, 1_200)
+    let _ = a.ask(.ListDevices { users: [H_BOB] })
+    let _ = hub_pump(mut hub, mut a, H_ALICE, H_ADEV, 1_200)
+    model.open_timeline(mut a.state, H_DMKEY)
+    model.open_timeline(mut a.state, H_GROUPKEY)
+    model.open_timeline(mut b.state, H_DMKEY)
+    model.open_timeline(mut b.state, H_GROUPKEY)
+    HostilePair { hub, a, b }
+}
+
+priv fn hostile_deliver(mut p: HostilePair, now_ms: u64) needs { Store, std.sys.Random } {
+    for letter in p.hub.letters.clone() {
+        if letter.to_device == H_BDEV {
+            let _ = hostile_feed(mut p.b, .Event { at: 0, event: .LetterCame { letter: letter.clone() } }, now_ms)
+        }
+    }
+    let _ = hub_pump(mut p.hub, mut p.b, H_BOB, H_BDEV, now_ms)
+    let _ = p.b.persist()
+}
+
+priv fn hostile_last_sent(p: HostilePair, channel: wire.Id) -> wire.Message {
+    let found = sample_message(channel, H_ALICE)
+    for event in p.hub.events {
+        if event is .MessageSent { message, .. } {
+            if message.channel == channel { found = message.clone() }
+        }
+    }
+    found
+}
+
+priv fn hostile_peer_send(mut p: HostilePair, key: model.ThreadKey, body: str, mentions: Vec<wire.Id>, quote: wire.Id, now_ms: u64) -> wire.Message needs { Store, std.sys.Random } {
+    p.a.state.now_ms = now_ms
+    p.a.say(key, body, mentions, quote)
+    let _ = hub_pump(mut p.hub, mut p.a, H_ALICE, H_ADEV, now_ms)
+    let message = hostile_last_sent(p, key.channel)
+    hostile_deliver(mut p, now_ms)
+    let _ = hostile_feed(mut p.b, .Event { at: 0, event: .MessageSent { message: message.clone(), nonce: "" } }, now_ms)
+    hostile_deliver(mut p, now_ms + 10)
+    message
+}
+
+priv fn hostile_shown(p: HostilePair, key: model.ThreadKey, seq: u64) -> str {
+    match model.message_at(p.b.state, key, seq) { .Some(m) => m.body.clone(), .None => "" }
+}
+
+priv fn allowed_of(message: wire.Message, sent_at_ms: u64) -> AllowedMessage {
+    AllowedMessage {
+        id: message.id
+        channel: message.channel
+        thread: message.thread
+        author: message.author
+        device: message.device
+        sent_at_ms
+        body: message.body.clone()
+        quote: message.quote
+        mentions: message.mentions.clone()
+    }
+}
+
+priv fn assert_only_allowed(p: HostilePair, allowed: Vec<AllowedMessage>) {
+    for entry in p.b.state.timelines.entries() {
+        let timeline = entry.1.clone()
+        for row in timeline.messages {
+            if row.body.is_empty() { continue }
+            let matched = false
+            for item in allowed {
+                if row.body == item.body {
+                    matched = true
+                    assert row.id == item.id
+                    assert row.channel == item.channel
+                    assert row.thread == item.thread
+                    assert row.author == item.author
+                    assert row.device == item.device
+                    assert row.sent_at_ms == item.sent_at_ms
+                    assert row.quote == item.quote
+                    assert row.mentions == item.mentions
+                }
+            }
+            assert matched
+            for reaction in row.reactions {
+                assert reaction.emoji == "OK"
+                assert reaction.users == [H_ALICE]
+            }
+        }
+    }
+}
+
+priv fn assert_no_plain(frames: Vec<str>, forbidden: Vec<str>) {
+    for frame in frames {
+        for marker in forbidden {
+            assert !frame.contains(marker)
+        }
+    }
+}
+
+priv fn hostile_attempt_outgoing(mut p: HostilePair, marker: str) needs { Store, std.sys.Random } {
+    p.b.say(H_DMKEY, marker, [], wire.NONE)
+    p.b.say(H_GROUPKEY, marker, [], wire.NONE)
+    let .Some(first) = model.message_at(p.b.state, H_DMKEY, 1u64) else { return }
+    p.b.edit(H_DMKEY, first.id, marker, [])
+    p.b.react(H_DMKEY, first.id, "X", true)
+    let _ = p.b.ask(.Edit { channel: H_DM, message: first.id, body: marker.clone(), mentions: [] })
+    let _ = p.b.ask(.React { channel: H_DM, message: first.id, emoji: marker.clone(), on: true })
+    let _ = p.b.ask(.Send { channel: H_DM, thread: wire.NONE, nonce: "n", body: marker.clone(), mentions: [], quote: wire.NONE })
+}
+
+test "hostile server cannot make plain text go out or forge what is shown in sealed chats" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = hostile_setup()
+        let dm_one = hostile_peer_send(mut p, H_DMKEY, "peer dm one", [], wire.NONE, 2_000)
+        assert hostile_shown(p, H_DMKEY, dm_one.seq) == "peer dm one"
+        let dm_quoted = hostile_peer_send(mut p, H_DMKEY, "peer dm quoted", [H_BOB], dm_one.id, 2_100)
+        assert hostile_shown(p, H_DMKEY, dm_quoted.seq) == "peer dm quoted"
+        let group_one = hostile_peer_send(mut p, H_GROUPKEY, "peer group one", [], wire.NONE, 2_200)
+        assert hostile_shown(p, H_GROUPKEY, group_one.seq) == "peer group one"
+        p.a.react(H_DMKEY, dm_one.id, "OK", true)
+        let sealed_reaction = ""
+        for text in p.a.take_outbox() {
+            let request = wire.decode_request(text)?
+            if request.op is .React { emoji, .. } { sealed_reaction = emoji.clone() }
+            let _ = hostile_feed(mut p.a, .Reply { n: request.n, answer: .Done }, 2_300)
+        }
+        assert sealed_reaction.len() > 60
+
+        let allowed: Vec<AllowedMessage> = [allowed_of(dm_one.clone(), 2_000), allowed_of(dm_quoted.clone(), 2_100), allowed_of(group_one.clone(), 2_200)]
+        let forbidden: Vec<str> = [
+            "peer dm one", "peer dm quoted", "peer group one",
+            "FORGED PLAIN MARKER", "BODY BESIDE MARKER", "OUTGOING SECRET MARKER", "UNKNOWN CHANNEL MARKER"
+        ]
+        let setup_frames: Vec<str> = p.b.take_outbox()
+        assert_no_plain(setup_frames, forbidden.clone())
+        for frame in p.a.take_outbox() { let _ = frame }
+
+        let plain = wire.Message { id: wire.Id { raw: 9001 }, channel: H_DM, seq: 90, author: H_ALICE, sent_at_ms: 9_000, body: "FORGED PLAIN MARKER", device: H_ADEV, info: .None }
+        let _ = hostile_feed(mut p.b, .Event { at: 0, event: .MessageSent { message: plain, nonce: "" } }, 3_000)
+        assert hostile_shown(p, H_DMKEY, 90).is_empty()
+
+        let forged_reaction = wire.Message { reactions: [wire.Reaction { emoji: "FORGED_REACT", users: [H_ALICE] }], ..dm_one.clone() }
+        let _ = hostile_feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: forged_reaction } }, 3_010)
+        let .Some(row) = model.message_at(p.b.state, H_DMKEY, dm_one.seq) else { return }
+        assert !row.reactions.any({ r => r.emoji == "FORGED_REACT" })
+
+        let sealed_reaction_message = wire.Message {
+            reactions: [wire.Reaction { emoji: sealed_reaction.clone(), users: [H_ALICE] }],
+            ..dm_one.clone()
+        }
+        let _ = hostile_feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: sealed_reaction_message } }, 3_020)
+        let .Some(with_ok) = model.message_at(p.b.state, H_DMKEY, dm_one.seq) else { return }
+        assert with_ok.reactions.any({ r => r.emoji == "OK" && r.users == [H_ALICE] })
+        let wrong_user = wire.Message {
+            reactions: [wire.Reaction { emoji: sealed_reaction.clone(), users: [H_BOB] }],
+            ..dm_one.clone()
+        }
+        let _ = hostile_feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: wrong_user } }, 3_030)
+        let .Some(no_wrong_user) = model.message_at(p.b.state, H_DMKEY, dm_one.seq) else { return }
+        assert !no_wrong_user.reactions.any({ r => r.emoji == "OK" && r.users.contains(H_BOB) })
+        let copied_reaction = wire.Message {
+            reactions: [wire.Reaction { emoji: sealed_reaction.clone(), users: [H_ALICE] }],
+            ..dm_quoted.clone()
+        }
+        let _ = hostile_feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: copied_reaction } }, 3_040)
+        let .Some(dm_quoted_reactions) = model.message_at(p.b.state, H_DMKEY, dm_quoted.seq) else { return }
+        assert !dm_quoted_reactions.reactions.any({ r => r.emoji == "OK" })
+
+        let beside = wire.Message { body: "BODY BESIDE MARKER", ..dm_one.clone() }
+        let _ = hostile_feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: beside } }, 3_050)
+        assert hostile_shown(p, H_DMKEY, dm_one.seq) == "peer dm one"
+
+        let outer = wire.Message {
+            body: "FORGED PLAIN MARKER"
+            quote: wire.Id { raw: 12_345 }
+            mentions: []
+            sent_at_ms: 1
+            ..dm_quoted.clone()
+        }
+        let _ = hostile_feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: outer } }, 3_060)
+        let .Some(quoted_now) = model.message_at(p.b.state, H_DMKEY, dm_quoted.seq) else { return }
+        assert quoted_now.body == "peer dm quoted"
+        assert quoted_now.quote == dm_one.id
+        assert quoted_now.mentions == [H_BOB]
+        assert quoted_now.sent_at_ms == 2_100u64
+
+        let dm_open = hostile_session(42, 9, "").directs[0].clone()
+        dm_open.privacy = .Open
+        let group_open = hostile_session(42, 9, "").directs[1].clone()
+        group_open.privacy = .Open
+        let _ = hostile_feed(mut p.b, .Event { at: 0, event: .ChannelSet { channel: dm_open } }, 3_070)
+        let _ = hostile_feed(mut p.b, .Event { at: 0, event: .ChannelSet { channel: group_open } }, 3_071)
+        let .Some(dm_channel) = p.b.state.channels.get_cloned(H_DM) else { return }
+        let .Some(group_channel) = p.b.state.channels.get_cloned(H_GROUP) else { return }
+        assert dm_channel.privacy is .Sealed
+        assert group_channel.privacy is .Sealed
+        hostile_attempt_outgoing(mut p, "OUTGOING SECRET MARKER")
+        assert hostile_shown(p, H_DMKEY, 1u64) != "OUTGOING SECRET MARKER"
+        let unknown = model.ThreadKey { channel: wire.Id { raw: 9999 }, thread: wire.NONE }
+        p.b.say(unknown, "UNKNOWN CHANNEL MARKER", [], wire.NONE)
+
+        let token_before = match p.b.state.session { .Some(session) => session.token.clone(), .None => "" }
+        let identity_before = Client.devices(p.b, H_BOB)[0].identity.clone()
+        let _ = hostile_feed(mut p.b, .Reply { n: 999_999, answer: .Session { session: hostile_session(43, 8, "evil") } }, 3_100)
+        let token_after = match p.b.state.session { .Some(session) => session.token.clone(), .None => "" }
+        assert token_before == token_after
+        assert Client.devices(p.b, H_BOB)[0].identity == identity_before
+
+        let real_alice = hub_device(p.hub, H_ADEV) ?? return
+        let fake_alice = seal.letter.DeviceKeys.new()?.public(H_ADEV, H_ALICE, "fake")
+        let ask = p.b.ask(.ListDevices { users: [H_ALICE] })
+        let changes = hostile_feed(mut p.b, .Reply { n: ask, answer: .Devices { devices: [fake_alice.clone()] } }, 3_200)
+        assert changes.any({ change =>
+            match change {
+                .DeviceNotice { device, changed } => device.id == H_ADEV && changed && device.identity == fake_alice.identity,
+                _ => false,
+            }
+        })
+        let used = Client.devices(p.b, H_ALICE)
+        assert used[0].identity == real_alice.identity
+        let on_screen = p.b.state.devices.get_cloned(H_ADEV) ?? return
+        assert on_screen.identity == used[0].identity
+        assert p.b.safety_number(H_ALICE) is .Some(number) && number.len() == 60u64
+        let ask2 = p.b.ask(.ListDevices { users: [H_ALICE] })
+        let _ = hostile_feed(mut p.b, .Reply { n: ask2, answer: .Devices { devices: [real_alice.clone()] } }, 3_210)
+
+        let mut_seed: u64 = 13_370_001u64
+        for round in 0..80u64 {
+            mut_seed = hostile_next(mut_seed)
+            let mutated = dm_quoted.clone()
+            match mut_seed % 8u64 {
+                0u64 => mutated.author = H_BOB,
+                1u64 => mutated.device = H_BDEV,
+                2u64 => mutated.edited_at_ms = 1u64,
+                3u64 => mutated.sealed = "BROKEN",
+                4u64 => mutated.quote = wire.Id { raw: 77_777 },
+                5u64 => mutated.mentions = [H_ALICE],
+                6u64 => mutated.sent_at_ms = 1u64,
+                _ => mutated.body = "FORGED PLAIN MARKER",
+            }
+            let _ = hostile_feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: mutated } }, 4_000 + round)
+            assert_only_allowed(p, allowed)
+            if round % 4u64 == 0u64 {
+                let _ = hostile_feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: dm_quoted.clone() } }, 4_100 + round)
+                assert_only_allowed(p, allowed)
+                let .Some(row) = model.message_at(p.b.state, H_DMKEY, dm_quoted.seq) else { return }
+                assert row.body == "peer dm quoted"
+                assert row.author == H_ALICE
+                assert row.quote == dm_one.id
+                assert row.mentions == [H_BOB]
+            }
+            let marker = "OUTGOING SECRET MARKER ${round}"
+            hostile_attempt_outgoing(mut p, marker)
+            let drained = p.b.take_outbox()
+            let mut_forbidden: Vec<str> = []
+            for item in forbidden { mut_forbidden.push(item.clone()) }
+            mut_forbidden.push(marker)
+            assert_no_plain(drained, mut_forbidden)
+            for frame in drained { let _ = frame }
+        }
+        let last = p.b.take_outbox()
+        assert_no_plain(last, forbidden)
+        assert_only_allowed(p, allowed)
+    }
+}
