@@ -181,14 +181,36 @@ run_cli "$OUT/ben" read "$DID" --limit 5 | grep -Fq '"body":"from cli secret"'
 echo "PASS window reopen restored channels, history and dm without login"
 
 kill "$GUI"; sleep 0.6; GUI=""
-run_cli "$OUT/ann2" --password-file "$OUT/pw" login ann --device Phone > "$OUT/phone-login.json"
-PHONE_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/phone-login.json")
-PHONE_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/phone-login.json")
 run_cli "$OUT/ann" whoami > "$OUT/ann-desktop.json"
 ANN_DEVICE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/ann-desktop.json")
 ANN_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/ann-desktop.json")
-run_cli "$OUT/ann" trust "$PHONE_ID" "$PHONE_CODE" > "$OUT/trust-phone.json"
-grep -Fq '"handed_over":true' "$OUT/trust-phone.json"
+start_window
+open_dm
+run_cli "$OUT/ann2" --password-file "$OUT/pw" login ann --device Phone > "$OUT/phone-login.json"
+PHONE_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/phone-login.json")
+sleep 1.5
+import -window root "$OUT/window-before-device-click.png"
+assert_phone_waiting() {
+  test "$(sqlite3 "$OUT/server/hearth.db" "SELECT vouched_by FROM devices WHERE id=$PHONE_ID;")" = 0
+  test "$(sqlite3 "$OUT/server/hearth.db" "SELECT count(*) FROM letters WHERE to_device_id=$PHONE_ID;")" = 0
+}
+assert_phone_waiting
+xdotool mousemove 160 78 click 1
+sleep 0.6
+import -window root "$OUT/window-misplaced-device-click.png"
+assert_phone_waiting
+xdotool key Escape
+xdotool mousemove 90 71 click 1
+sleep 0.6
+import -window root "$OUT/window-compare-devices.png"
+assert_phone_waiting
+xdotool key Tab Return
+sleep 1.2
+test "$(sqlite3 "$OUT/server/hearth.db" "SELECT vouched_by FROM devices WHERE id=$PHONE_ID;")" = "$ANN_DEVICE"
+test "$(sqlite3 "$OUT/server/hearth.db" "SELECT count(*) FROM letters WHERE to_device_id=$PHONE_ID;")" -gt 0
+import -window root "$OUT/window-history-approved.png"
+echo "PASS misplaced click leaves the device waiting; explicit window confirmation sends history"
+kill "$GUI"; sleep 0.6; GUI=""
 run_cli "$OUT/ann2" read "$DID" --limit 5 > "$OUT/phone-before-confirmation.jsonl"
 if grep -Eq '"body":"(edited from window secret|from cli secret)"' "$OUT/phone-before-confirmation.jsonl"; then
   echo "FAIL phone opened history before confirming the desktop" >&2
