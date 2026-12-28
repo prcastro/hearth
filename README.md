@@ -24,7 +24,7 @@ SQLite is used through `bsqlite` behind a storage port: one writer, WAL, `synchr
 
 IDs are 64-bit snowflakes plus a per-channel `seq`, written as strings in JSON. Messages are encoded as JSON with `std.Json`, pinned by golden files, encoded once per event and sent as the same bytes to every recipient. The server never fetches URLs posted by users.
 
-One SQLite database is used per deployed server, with a separate small one for the hub. Every record carries its community ID. The `sql.sqlite` adapter is used. Messages are clustered `WITHOUT ROWID` with primary key `(channel_id, thread_id, seq)`, and hot paging reads through that primary key rather than a secondary index; a test guards this.
+One SQLite database is used per deployed server, with a separate small one for the hub. Channels, roles and members carry their community ID; messages carry only their channel ID. The `sql.sqlite` adapter is used. Messages are clustered `WITHOUT ROWID` with primary key `(channel_id, thread_id, seq)`, and hot paging reads through that primary key rather than a secondary index; a test guards this.
 
 ## Permissions and accounts
 
