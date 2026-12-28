@@ -15,3 +15,13 @@ No apps under `apps/`; nothing measured.
 | hearth-demo | 3347952 | 21.972 | 0.996 |
 | hearthd | 6490304 | 26.292 | 1.731 |
 
+## 2026-12-28 - commit `89bd0356829c15ac19bad02e14b8128a6bf21fa4`
+
+Linux arm64, eight build jobs on a shared host. The desktop links Opus and RNNoise statically and uses the system wgpu library. Timings exclude fetching dependencies and compiling the two native libraries.
+
+| App | Stripped bytes | Cold build (s) | Rebuild (s) |
+|---|---:|---:|---:|
+| hearth | 9759176 | 30.554 | 2.716 |
+| hearth-cli | 3167808 | 17.370 | 1.072 |
+| hearth-demo | 5315368 | 26.296 | 2.586 |
+| hearthd | 7660744 | 43.879 | 27.870 |

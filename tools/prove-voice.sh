@@ -27,7 +27,7 @@ done
 
 rm -rf "$OUT/server" "$OUT/ann" "$OUT/ben" "$OUT/live"
 mkdir -p "$OUT/server" "$OUT/ann" "$OUT/ben" "$OUT/live"
-rm -f "$OUT/ann_out.raw" "$OUT/ben_out.raw" "$OUT/proxy.log" "$OUT/window-ann.log" "$OUT/window-ben.log"
+rm -f "$OUT/ann_out.raw" "$OUT/ben_out.raw" "$OUT/proxy.log" "$OUT/window-ann.log" "$OUT/window-ben.log" "$OUT/server.out"
 
 cat > "$OUT/udp_proxy.py" <<'PY'
 import selectors, socket, struct, random, time, sys, heapq, signal, json
@@ -220,8 +220,16 @@ trap cleanup EXIT
 
 VOICE_PROOF_MEDIA_PORT="$PROXY_PORT" "$BIN/hearthd" --listen "127.0.0.1:${PORT}" --media-port "$MEDIA" --public-host 127.0.0.2 --name Hearth --data-dir "$OUT/server" >"$OUT/server.out" 2>"$OUT/server.err" &
 SPID=$!
-sleep 1.2
+for ((attempt=0; attempt<100; attempt++)); do
+  if [ -f "$OUT/server.out" ] && grep -q '^admin invite: .' "$OUT/server.out"; then break; fi
+  kill -0 "$SPID" || break
+  sleep 0.1
+done
 INV=$(sed -n 's/^admin invite: //p' "$OUT/server.out")
+if [ -z "$INV" ]; then
+  echo "hearthd printed no admin invite" >&2
+  exit 1
+fi
 printf 'password123\n' > "$OUT/pw"
 XDG_DATA_HOME="$OUT/ann" "$BIN/hearth-cli" "$URL" --password-file "$OUT/pw" register ann "$INV" --device Desktop > "$OUT/ann-reg.out"
 COMM=$(XDG_DATA_HOME="$OUT/ann" "$BIN/hearth-cli" "$URL" create-community Club | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')

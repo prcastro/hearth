@@ -71,7 +71,7 @@ Fast frame-by-frame gain adjustment exaggerated dips and reduced the loud record
 
 Processing and encoding 12 seconds of speech mixed with fan noise and typing took about 0.10 seconds with suppression off and 0.21 seconds with it on. These are elapsed times for one microphone on this machine.
 
-On unmute or when raising the microphone volume from zero, the app reopens hardware capture and resets the processing state to discard queued audio. The jitter buffer protects the first three packets of a new utterance from depth correction. To check for sustained audio under packet loss, [the two-client test](../../tools/prove-voice.sh) measures the remote tone in 50 ms windows. Measuring a full second as one waveform let phase changes after a dropped packet cancel audible parts of the tone.
+On unmute or when raising the microphone volume from zero, the app reopens hardware capture and resets the processing state to discard queued audio. The jitter buffer protects the first three packets of a new utterance from depth correction. It tolerates one extra buffered frame so a start delayed by a single playback tick does not cut out the next syllable. To check for sustained audio under packet loss, [the two-client test](../../tools/prove-voice.sh) measures the remote tone in 50 ms windows. Measuring a full second as one waveform let phase changes after a dropped packet cancel audible parts of the tone.
 
 ## When to move to WebRTC
 

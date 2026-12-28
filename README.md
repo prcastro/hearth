@@ -31,12 +31,12 @@ Not built yet: general file sharing, search, game streaming, and apps for macOS 
 | | |
 |---|---|
 | Server program | 7.7 MB |
-| Desktop app, with its emoji font | 7.4 MB |
+| Desktop app, with its emoji font, Opus and RNNoise | 9.8 MB |
 | Server memory, 1,000 people connected | 23 MB |
 | Server memory, 10,000 people connected | 111 MB |
 | Delivery to 10,000 people at 20 messages a second | half within about 9 ms, 99% within about 15 to 27 ms |
 
-Measured on one 16-core ARM Linux machine with release builds; the test clients ran on the same machine, so there is no network delay in these numbers. See [PERFORMANCE.md](docs/PERFORMANCE.md) for the method.
+Measured on one 16-core ARM Linux machine with release builds; the test clients ran on the same machine, so there is no network delay in these numbers. See [MEASUREMENTS.md](docs/MEASUREMENTS.md) for stripped sizes and [PERFORMANCE.md](docs/PERFORMANCE.md) for the load test.
 
 ## Try it
 
