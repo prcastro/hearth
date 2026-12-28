@@ -86,7 +86,7 @@ tools/measure.sh          # appends stripped size and build times to docs/MEASUR
 tools/package-linux.sh    # release binaries and deployment files into bin/hearth-*.tar.gz
 ```
 
-Deployment files are in `tools/`: `hearth.service` (systemd), `Dockerfile` (scratch runtime image) and `Caddyfile.example` (reverse proxy). CI runs `tools/check.sh` from `.github/workflows/check.yml`.
+Deployment files are in `tools/`: `hearth.service` (systemd), `Dockerfile` (small Debian image; set `HEARTH_ALLOW_PLAIN=true` for a trusted network, or put it behind a proxy with `HEARTH_TRUSTED_PROXY`) and `Caddyfile.example` (reverse proxy). CI runs `tools/check.sh` from `.github/workflows/check.yml`.
 
 ## Try it on one machine
 
