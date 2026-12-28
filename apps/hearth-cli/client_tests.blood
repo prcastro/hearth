@@ -199,7 +199,6 @@ priv fn respond_fake(
         }
         .Ping => write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?,
         .Send { channel, thread, nonce, body, sealed, epoch, mentions, quote } => {
-            let _ = sealed
             let _ = epoch
             if body == "deny" {
                 reply_fault(mut sock, deadline, n, .Forbidden, "cannot send here")?
@@ -212,6 +211,7 @@ priv fn respond_fake(
                     author: fake_id(42)
                     sent_at_ms: 1_000
                     body: body.clone()
+                    sealed: sealed.clone()
                     device: fake_id(9)
                     mentions: mentions.clone()
                     quote
@@ -257,12 +257,12 @@ priv fn respond_fake(
         .PublishKeys { .. } | .PostLetters { .. } | .AckLetters { .. } => {
             write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?
         }
-        .ListDevices { .. } => {
-            let devices: Vec<wire.Device> = if device_bundle is .Some(bundle) { [bundle.device.clone()] } else { [] }
+        .ListDevices { users } => {
+            let devices: Vec<wire.Device> = if device_bundle is .Some(bundle) && users.contains(bundle.device.user) { [bundle.device.clone()] } else { [] }
             write_server_frame(mut sock, deadline, .Reply { n, answer: .Devices { devices } })?
         }
-        .ClaimKeys { .. } => {
-            let bundles: Vec<wire.KeyBundle> = if device_bundle is .Some(bundle) { [bundle.clone()] } else { [] }
+        .ClaimKeys { devices } => {
+            let bundles: Vec<wire.KeyBundle> = if device_bundle is .Some(bundle) && devices.contains(bundle.device.id) { [bundle.clone()] } else { [] }
             write_server_frame(mut sock, deadline, .Reply { n, answer: .Bundles { bundles } })?
         }
         .VouchDevice { device, .. } if device_bundle is .Some(bundle) && bundle.device.id == device =>
@@ -292,6 +292,7 @@ priv fn handle_fake_connection(
     password: str,
     device_bundle: Option<wire.KeyBundle>,
     mut device_ops: Vec<wire.Op>,
+    delay_private_send: bool = false,
 ) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
@@ -300,6 +301,7 @@ priv fn handle_fake_connection(
     write_upgrade(mut sock, key, deadline)?
     write_server_frame(mut sock, deadline, .Welcome { version: wire.VERSION, server: "fake" })?
     let rx = std.bytes.Bytes.new()
+    let delayed: Option<(u64, str, u64)> = .None
     loop {
         let chunk = std.bytes.Bytes.new()
         let n: u64 = sock.read(mut chunk, 4096, deadline)?
@@ -326,7 +328,19 @@ priv fn handle_fake_connection(
                                 _ => (),
                             }
                         }
-                        respond_fake(mut sock, deadline, request, password, device_bundle)?
+                        if delay_private_send && request.op is .Send { nonce, sealed, .. } {
+                            assert !sealed.is_empty()
+                            if delayed is .Some((first_n, first_nonce, sent_at)) {
+                                assert request.n != first_n && nonce == first_nonce
+                                assert now_ns() >= sat_add_ms(sent_at, 11_000)
+                                respond_fake(mut sock, deadline, request, password, device_bundle)?
+                            } else {
+                                delayed = .Some((request.n, nonce.clone(), now_ns()))
+                                write_server_frame(mut sock, deadline, .Fault { n: request.n, code: .RateLimited, message: "wait", retry_ms: 11_000 })?
+                            }
+                        } else {
+                            respond_fake(mut sock, deadline, request, password, device_bundle)?
+                        }
                     } else if frame.opcode == http.WS_OPCODE_PING {
                         let pong: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
                         sock.write_all(pong.view_of(), deadline)?
@@ -344,9 +358,9 @@ priv fn handle_fake_connection(
     }
 }
 
-priv fn fake_server(listener: std.os.Fd, connections: u64, password: str) -> str
+priv fn fake_server(listener: std.os.Fd, connections: u64, password: str, bundle: Option<wire.KeyBundle> = .None, delay_private_send: bool = false) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), if delay_private_send { 25_000 } else { 10_000 })
     try {
         for _ in 0..connections {
             let accepted: Option<std.os.Fd> = accept_until(listener, deadline)
@@ -354,7 +368,7 @@ priv fn fake_server(listener: std.os.Fd, connections: u64, password: str) -> str
             let sock: http.Socket = http.Socket.from_fd(move fd)?
             defer sock.close_before(deadline)
             let skipped: Vec<wire.Op> = []
-            let outcome: str = handle_fake_connection(mut sock, deadline, password, .None, mut skipped)?
+            let outcome: str = handle_fake_connection(mut sock, deadline, password, bundle, mut skipped, delay_private_send)?
             if outcome.len() > 0 { return outcome }
         }
         ""
@@ -717,6 +731,43 @@ test "send reply read and raw exchange requests with the server" {
             let raw_out: str = std.sys.Stdio.Capture.stdout_text()?
             assert raw_out.contains("\"n\":77")
             assert raw_out.contains("\"t\":\"Reply\"")
+        }
+    }
+}
+
+test "a private CLI send waits past the usual timeout and returns one confirmed row" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-limited")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "ws://127.0.0.1:${port}/gateway"
+        seed_saved_session(state_path.clone(), url.clone(), "ann", "tok-ann")?
+        let keys = seal.letter.DeviceKeys.new()?
+        let device = keys.public(fake_id(11), fake_id(43), "Bob's laptop")
+        let bundle = wire.KeyBundle { device, one_time: .Some(keys.one_time_keys()[0].clone()) }
+        scope {
+            let server_task = fork { fake_server(listener, 1, "x", .Some(bundle.clone()), true) }
+            defer { assert std.tasks.Task.join_ok<str>(move server_task).is_empty() }
+            assert run([url.clone(), "--state", state_path.clone(), "send", "300", "delayed text"]) == 0
+            let output = std.sys.Stdio.Capture.stdout_text()?.trim()
+            assert output.lines().len() == 1 && output.contains("\"body\":\"delayed text\"")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("We’ll try again automatically.")
         }
     }
 }

@@ -18,8 +18,64 @@ priv struct ChannelSending {
     blocked: bool = false
     blocked_devices: Vec<wire.Device> = []
     blocked_users: Vec<wire.Id> = []
-    waiting_retry: bool = false
+    retry: ActionRetry = .None
     stale_tries: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum ActionRetry {
+    None
+    Manual
+    At { due_ms: u64 }
+}
+
+pub fn Client.retry_scheduled(client: Client, channel: wire.Id) -> bool {
+    let .Some(index) = channel_index(client, channel) else { return false }
+    client.sending[index].retry is .At { .. }
+}
+
+priv fn retire_action_number(mut client: Client, n: u64) {
+    if client.retired_actions.contains(n) { return }
+    if client.retired_actions.len() >= 512 { client.retired_actions.drop_front(1) }
+    client.retired_actions.push(n)
+}
+
+priv fn defer_limited(mut client: Client, n: u64, retry_ms: u64, now_ms: u64) -> bool needs { Store, std.sys.Random } {
+    let .Some(op) = client.state.pending_requests.get_cloned(n) else { return false }
+    let pending = client.pending_keyring_ops.get_cloned(n)
+    let channel = if pending is .Some(work) {
+        let .Channel { channel } = work.purpose else { return false }
+        if work.op != op { return false }
+        channel
+    } else {
+        match op {
+            .Send { channel, .. } | .Edit { channel, .. } | .React { channel, .. } => channel,
+            _ => return false,
+        }
+    }
+    let .Some(index) = channel_index(client, channel) else { return false }
+    let .Some(action) = client.sending[index].actions.get_cloned(0) else { return false }
+    let nonce = action_nonce(action)
+    if pending.is_some() {
+        if !client.sending[index].op_ns.contains(n) { return false }
+        let _ = client.pending_keyring_ops.remove(n)
+        release_channel_op(mut client, channel, n)
+        let _ = keyring_call(mut client, .DeferOp { channel, op: op.clone() })
+    } else if op is .Send { nonce: sent_nonce, .. } {
+        if nonce.is_empty() || sent_nonce != nonce || !client.sending[index].waiting_send { return false }
+        let _ = model.restart_sealed_send(mut client.state, nonce)
+        client.sending[index].waiting_send = false
+    } else {
+        if client.sending[index].request_n != .Some(n) { return false }
+        client.sending[index].request_n = .None
+    }
+    let _ = client.state.pending_requests.remove(n)
+    retire_action_number(mut client, n)
+    let due = retry_due(now_ms, retry_ms)
+    let deadline = if client.sending[index].retry is .At { due_ms } { std.num.max(due, due_ms) } else { due }
+    client.sending[index].retry = .At { due_ms: deadline }
+    client.pending_changes.push(.RetryScheduled { channel, nonce, due_ms: deadline })
+    true
 }
 
 priv fn channel_index(client: Client, channel: wire.Id) -> Option<u64> {
@@ -183,7 +239,7 @@ priv fn handle_send_failure(mut client: Client, nonce: str, fault: model.FaultIn
             pop_channel_action(mut client, index)
             return true
         }
-        client.sending[index].waiting_retry = true
+        client.sending[index].retry = .Manual
         return false
     }
     false
@@ -198,13 +254,15 @@ priv fn reset_channel_flags(mut client: Client, index: u64) {
     client.sending[index].blocked = false
     client.sending[index].blocked_devices.clear()
     client.sending[index].blocked_users.clear()
-    client.sending[index].waiting_retry = false
+    client.sending[index].retry = .None
     client.sending[index].stale_tries = 0
 }
 
 priv fn pop_channel_action(mut client: Client, index: u64) {
     if index >= client.sending.len() { return }
     if client.sending[index].actions.len() > 0 {
+        let nonce = action_nonce(client.sending[index].actions[0])
+        if !nonce.is_empty() { let _ = client.pending_send_orders.remove(nonce) }
         let _ = client.sending[index].actions.try_remove(0)
     }
     reset_channel_flags(mut client, index)
@@ -261,9 +319,10 @@ pub fn Client.retry(mut client: Client, nonce: str) -> bool {
             let .Some(action_at) = channel_index(client, channel) else { return false }
             if client.sending[action_at].actions.len() == 0 { return false }
             if action_nonce(client.sending[action_at].actions[0]) != nonce { return false }
+            if !(client.sending[action_at].retry is .Manual) { return false }
             client.state.pending_sends[index].failed = .None
             client.sending[action_at].waiting_send = false
-            client.sending[action_at].waiting_retry = false
+            client.sending[action_at].retry = .None
             client.sending[action_at].request_n = .None
             return true
         }
@@ -301,31 +360,35 @@ priv fn action_safety(mut client: Client, key: model.ThreadKey, nonce: str) -> O
 }
 
 pub fn Client.say(mut client: Client, key: model.ThreadKey, body: str, mentions: Vec<wire.Id>, quote: wire.Id) needs { Store, std.sys.Random } {
+    let _ = Client.enqueue_message(mut client, key, body, mentions, quote)
+}
+
+pub fn Client.enqueue_message(mut client: Client, key: model.ThreadKey, body: str, mentions: Vec<wire.Id>, quote: wire.Id) -> Option<str> needs { Store, std.sys.Random } {
     let safety: bool = match action_safety(mut client, key, "") {
         .Some(value) => value
-        .None => return
+        .None => return .None
     }
     let nonce: str = vault.new_token() catch {
         vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => {
             report_send_failure(mut client, key.channel, key.thread, "", "Could not generate a random message nonce.", false)
-            return
+            return .None
         }
     }
     if !safety {
         let op: wire.Op = .Send { channel: key.channel, thread: key.thread, nonce: nonce.clone(), body: body.clone(), mentions: mentions.clone(), quote }
         let request = model.begin(mut client.state, op, nonce, body)
         client.queue(request)
-        return
+        return .Some(nonce)
     }
     if client.keyring is .None {
         model.queue_sealed_send(mut client.state, key.channel, key.thread, nonce, body, mentions, quote)
         report_send_failure(mut client, key.channel, key.thread, nonce, "Encryption keys are not available for this device.", true)
-        return
+        return .Some(nonce)
     }
     model.queue_sealed_send(mut client.state, key.channel, key.thread, nonce, body, mentions, quote)
     let index: u64 = ensure_channel_index(mut client, key.channel)
     client.sending[index].actions.push(.Send {
-        nonce
+        nonce: nonce.clone()
         channel: key.channel
         thread: key.thread
         body: body.clone()
@@ -333,6 +396,7 @@ pub fn Client.say(mut client: Client, key: model.ThreadKey, body: str, mentions:
         quote
     })
     drive_actions(mut client, client.state.now_ms)
+    .Some(nonce)
 }
 
 pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, body: str, mentions: Vec<wire.Id>) needs { Store, std.sys.Random } {
@@ -376,15 +440,7 @@ pub fn Client.react(mut client: Client, key: model.ThreadKey, message: wire.Id, 
         client.queue(request)
         return
     }
-    if !on {
-        if stored_sent_reaction(mut client, message, emoji) is .Some(sealed) {
-            let op: wire.Op = .React { channel: key.channel, message, emoji: sealed, on: false }
-            let request = model.begin(mut client.state, op, "", "")
-            client.queue(request)
-            return
-        }
-    }
-    if client.keyring is .None {
+    if on && client.keyring is .None {
         report_send_failure(mut client, key.channel, thread, "", "Encryption keys are not available for this device.", false)
         return
     }
@@ -413,9 +469,14 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
     let active: bool = client.sending[index].actions.len() > 0
     if !active || client.sending[index].waiting_keyring || client.sending[index].waiting_send
         || client.sending[index].request_n is .Some(_) || client.sending[index].blocked
-        || client.sending[index].waiting_retry
     {
         return
+    }
+    match client.sending[index].retry {
+        .Manual => return,
+        .At { due_ms } if now_ms < due_ms => return,
+        .At { .. } => client.sending[index].retry = .None,
+        .None => (),
     }
     let action: SealedAction = client.sending[index].actions[0].clone()
     let channel_id: wire.Id = action_channel(action)
@@ -430,6 +491,16 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
     if !direct_pair_matches(client, channel) {
         report_send_failure(mut client, channel_id, action_thread(action), action_nonce(action), "This direct conversation’s members changed. Your message was not sent.", true)
         pop_channel_action(mut client, index)
+        return
+    }
+    if action is .React { message, emoji, on: false, .. } {
+        if stored_sent_reaction(mut client, message, emoji) is .Some(sealed) {
+            let op: wire.Op = .React { channel: channel_id, message, emoji: sealed, on: false }
+            send_sealed_action(mut client, index, action, op)
+        } else {
+            report_send_failure(mut client, channel_id, action_thread(action), "", "This device can’t remove that reaction.", false)
+            pop_channel_action(mut client, index)
+        }
         return
     }
     if client.keyring is .None {
@@ -449,7 +520,7 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
         if !reopened {
             let nonce: str = action_nonce(action)
             report_send_failure(mut client, channel_id, action_thread(action), nonce, "Encryption keys are not available for this device.", nonce.len() > 0)
-            if index < client.sending.len() { client.sending[index].waiting_retry = true }
+            if index < client.sending.len() { client.sending[index].retry = .Manual }
             return
         }
         client.keyring_lost = false
@@ -485,29 +556,20 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
         },
         .Ok(keyring.Sealing.Ready { sealed, epoch }) => {
             match action {
-                .Send { nonce, channel: target_channel, thread, body, mentions, quote } => {
+                .Send { nonce, channel: target_channel, thread, mentions, quote, .. } => {
                     let order: u64 = kr_current_order(mut client, target_channel, thread)
                     client.pending_send_orders.insert(nonce.clone(), order)
                     let op: wire.Op = .Send { channel: target_channel, thread, nonce: nonce.clone(), body: "", sealed: sealed.clone(), epoch, mentions: mentions.clone(), quote }
-                    let request = model.begin(mut client.state, op, nonce, body)
-                    client.queue(request)
-                    client.sending[index].waiting_send = true
-                    client.sending[index].waiting_retry = false
+                    send_sealed_action(mut client, index, action, op)
                 },
-                .Edit { channel: target_channel, thread, message, body, mentions, .. } => {
+                .Edit { channel: target_channel, message, mentions, .. } => {
                     let op: wire.Op = .Edit { channel: target_channel, message, body: "", sealed: sealed.clone(), epoch, mentions: mentions.clone() }
-                    let request = model.begin(mut client.state, op, "", "")
-                    client.queue(request)
-                    client.sending[index].request_n = .Some(request.n)
-                    client.sending[index].waiting_retry = false
+                    send_sealed_action(mut client, index, action, op)
                 },
                 .React { channel: target_channel, message, emoji, on } => {
                     if on { remember_sent_reaction(mut client, message, emoji, sealed.clone()) }
                     let op: wire.Op = .React { channel: target_channel, message, emoji: sealed.clone(), on }
-                    let request = model.begin(mut client.state, op, "", "")
-                    client.queue(request)
-                    client.sending[index].request_n = .Some(request.n)
-                    client.sending[index].waiting_retry = false
+                    send_sealed_action(mut client, index, action, op)
                 },
             }
         },
@@ -536,9 +598,26 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             } else if index < client.sending.len() {
                 client.sending[index].waiting_send = false
                 client.sending[index].request_n = .None
-                client.sending[index].waiting_retry = true
+                client.sending[index].retry = .Manual
             }
         },
+    }
+}
+
+priv fn send_sealed_action(mut client: Client, index: u64, action: SealedAction, op: wire.Op) {
+    let nonce = action_nonce(action)
+    if !outgoing_allowed(client, op) {
+        report_send_failure(mut client, action_channel(action), action_thread(action), nonce, "Refused to send unsealed content to an encrypted channel.", !nonce.is_empty())
+        pop_channel_action(mut client, index)
+        return
+    }
+    let body = if action is .Send { body, .. } { body.clone() } else { "" }
+    let request = model.begin(mut client.state, op, nonce, body)
+    client.queue(request)
+    if action is .Send { .. } {
+        client.sending[index].waiting_send = true
+    } else {
+        client.sending[index].request_n = .Some(request.n)
     }
 }
 
@@ -573,7 +652,10 @@ priv fn release_channel_op(mut client: Client, channel: wire.Id, n: u64) {
 priv fn complete_request_action(mut client: Client, n: u64) {
     for index in 0..client.sending.len() {
         if client.sending[index].request_n is .Some(request) && request == n {
+            let channel = client.sending[index].channel
             pop_channel_action(mut client, index)
+            retire_action_number(mut client, n)
+            client.pending_changes.push(.ActionDone { channel, n })
             return
         }
     }
@@ -583,6 +665,12 @@ priv fn complete_action_by_nonce(mut client: Client, nonce: str) {
     for index in 0..client.sending.len() {
         if client.sending[index].actions.len() == 0 { continue }
         if action_nonce(client.sending[index].actions[0]) == nonce {
+            for n in client.state.pending_requests.keys() {
+                if client.state.pending_requests.get_view(n) is .Some(.Send { nonce: waiting, .. }) && waiting == nonce {
+                    let _ = client.state.pending_requests.remove(n)
+                    retire_action_number(mut client, n)
+                }
+            }
             pop_channel_action(mut client, index)
             return
         }
@@ -633,8 +721,10 @@ priv fn handle_action_fault(mut client: Client, n: u64, fault: model.FaultInfo) 
                 let nonce: str = action_nonce(client.sending[index].actions[0])
                 return stale_failure(mut client, index, nonce)
             }
+            let action = client.sending[index].actions[0].clone()
             pop_channel_action(mut client, index)
-            return .None
+            retire_action_number(mut client, n)
+            return .Some(.SendFailed { channel: action_channel(action), thread: action_thread(action), nonce: "", fault: fault.clone() })
         }
     }
     .None
@@ -642,12 +732,21 @@ priv fn handle_action_fault(mut client: Client, n: u64, fault: model.FaultInfo) 
 
 priv fn reset_sending_after_loss(mut client: Client) {
     for index in 0..client.sending.len() {
+        if client.sending[index].request_n is .Some(n) && client.sending[index].actions.get_cloned(0) is .Some(action) {
+            retire_action_number(mut client, n)
+            report_send_failure(mut client, action_channel(action), action_thread(action), "", "Check the conversation before trying again. The server didn’t confirm your change.", false)
+            pop_channel_action(mut client, index)
+        }
         client.sending[index].waiting_keyring = false
         client.sending[index].op_ns.clear()
         client.sending[index].request_n = .None
-        client.sending[index].waiting_retry = false
-        if client.sending[index].actions.len() > 0 {
+        if client.sending[index].actions.len() > 0 && !(client.sending[index].retry is .Manual) {
             if client.sending[index].actions[0] is .Send { nonce, .. } {
+                for n in client.state.pending_requests.keys() {
+                    if client.state.pending_requests.get_view(n) is .Some(.Send { nonce: waiting, .. }) && waiting == nonce {
+                        retire_action_number(mut client, n)
+                    }
+                }
                 let _ = model.restart_sealed_send(mut client.state, nonce.clone())
             }
         }

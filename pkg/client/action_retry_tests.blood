@@ -1,0 +1,252 @@
+namespace client
+
+priv fn take_private_sends(mut client: Client, channel: wire.Id) -> Vec<wire.Request> fails { std.json.Bad } {
+    let sends: Vec<wire.Request> = []
+    for text in client.take_outbox() {
+        let request = wire.decode_request(text)?
+        if request.op is .Send { channel: target, .. } && target == channel { sends.push(request) }
+    }
+    sends
+}
+
+priv fn exercise_limited_fifo(count: u64, thread: wire.Id) needs { Store, std.sys.Random } fails { std.json.Bad } {
+    let pair = ready_pair()
+    let _ = talk(mut pair, "warm")
+    let key = model.ThreadKey { channel: DM, thread }
+    model.open_timeline(mut pair.b.state, key)
+    for index in 0..count { pair.a.say(key, "queued ${index}", [], wire.NONE) }
+    let attempted = take_private_sends(mut pair.a, DM)?
+    assert attempted.len() == 1
+    let .Send { nonce, sealed, .. } = attempted[0].op else { assert false; return }
+    let fault: wire.Frame = .Fault { n: attempted[0].n, code: .RateLimited, message: "slow", retry_ms: 1_000 }
+    let _ = pair.a.receive_frame(fault, 10_000)
+    let _ = pair.a.tick(10_999)
+    assert take_private_sends(mut pair.a, DM)?.is_empty()
+    let _ = pair.a.tick(11_000)
+    let _ = pair.a.tick(11_000)
+    let retry = take_private_sends(mut pair.a, DM)?
+    assert retry.len() == 1
+    assert retry[0].n != attempted[0].n
+    assert retry[0].op is .Send { nonce: repeated, sealed: next, .. } && repeated == nonce && next != sealed
+
+    let _ = pair.a.receive_frame(wire.Frame.Fault { n: attempted[0].n, code: .RateLimited, message: "late", retry_ms: 60_000 }, 11_000)
+    assert take_private_sends(mut pair.a, DM)?.is_empty()
+    let completed: Vec<wire.Message> = []
+    let current = retry[0].clone()
+    for index in 0..count {
+        let answer = hub_handle(mut pair.hub, ALICE, ADEV, current.op)
+        let .Sent { message } = answer else { assert false; return }
+        completed.push(message.clone())
+        let _ = pair.a.receive_frame(.Reply { n: current.n, answer }, 11_001 + index)
+        let next = take_private_sends(mut pair.a, DM)?
+        if index + 1 == count {
+            assert next.is_empty()
+        } else {
+            assert next.len() == 1
+            current = next[0].clone()
+        }
+    }
+    assert pair.a.state.pending_sends.is_empty()
+    deliver(mut pair)
+    for index in 0..count {
+        let message = completed[index]
+        assert message.thread == thread
+        let _ = pair.b.receive_frame(.Event { at: 0, event: .MessageSent { message: message.clone(), nonce: "" } }, 12_000)
+        let .Some(opened) = model.message_at(pair.b.state, key, message.seq) else { assert false; return }
+        assert opened.body == "queued ${index}"
+    }
+}
+
+test "three rate limited private messages retry once at the deadline and stay in order" {
+    provide { Store.Memory, std.sys.Random.Live } { exercise_limited_fifo(3, wire.NONE)? }
+}
+
+test "five rate limited private replies retry once at the deadline and stay in order" {
+    provide { Store.Memory, std.sys.Random.Live } { exercise_limited_fifo(5, wire.Id { raw: 711 })? }
+}
+
+test "a private reply nonce cannot confirm a message from the wrong author or conversation" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let pair = ready_pair()
+        let warm = talk(mut pair, "warm")
+        pair.a.say(DMKEY, "still waiting", [], wire.NONE)
+        let sends = take_private_sends(mut pair.a, DM)?
+        assert sends.len() == 1
+        let .Send { nonce, .. } = sends[0].op else { assert false; return }
+        let wrong_author = wire.Message { id: wire.Id { raw: 9_001 }, author: BOB, device: BDEV, ..warm.clone() }
+        let wrong_thread = wire.Message { id: wire.Id { raw: 9_002 }, thread: wire.Id { raw: 711 }, ..warm.clone() }
+        for message in [wrong_author, wrong_thread] {
+            let changes = pair.a.receive_frame(.Event { at: 0, event: .MessageSent { message: message.clone(), nonce: nonce.clone() } }, 10_000)
+            assert !changes.any({ change => change is .SendConfirmed { .. } })
+            assert pair.a.state.pending_sends.len() == 1
+        }
+        let answer = hub_handle(mut pair.hub, ALICE, ADEV, sends[0].op)
+        let .Sent { message } = answer else { assert false; return }
+        let confirmed = pair.a.receive_frame(.Event { at: 0, event: .MessageSent { message, nonce: nonce.clone() } }, 10_001)
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert pair.a.state.pending_sends.is_empty()
+        let late = pair.a.receive_frame(.Fault { n: sends[0].n, code: .RateLimited, message: "late", retry_ms: 1_000 }, 10_002)
+        assert late.is_empty()
+    }
+}
+
+test "an explicitly limited private send survives reset and retries at the new epoch" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let pair = ready_pair()
+        let _ = talk(mut pair, "warm")
+        pair.a.say(DMKEY, "try again", [], wire.NONE)
+        let sent = take_private_sends(mut pair.a, DM)?
+        assert sent.len() == 1
+        let .Send { nonce, .. } = sent[0].op else { assert false; return }
+        let _ = pair.a.receive_frame(.Fault { n: sent[0].n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        pair.a.link_down(10_100)
+        pair.a.link_up(7)
+        let resume = fixture_snapshot_number(mut pair.a)
+        let snapshot = pair_session(42, 9, "ta", 500)
+        snapshot.directs[0].epoch = 2
+        let _ = pair.a.receive_frame(.Reply { n: resume, answer: .Session { session: snapshot } }, 10_200)
+        assert pair.a.ready() && !pair.a.retry(nonce)
+        let _ = pair.a.tick(10_999)
+        let _ = hub_pump(mut pair.hub, mut pair.a, ALICE, ADEV, 10_999)
+        assert pair.a.state.pending_sends.len() == 1
+        assert last_sent(pair).seq == 1
+        let _ = pair.a.tick(11_000)
+        let retry: Option<wire.Request> = .None
+        for _ in 0..24u64 {
+            let outbox = pair.a.take_outbox()
+            if outbox.is_empty() { break }
+            for text in outbox {
+                let request = wire.decode_request(text)?
+                if request.op is .Send { .. } {
+                    assert retry.is_none()
+                    retry = .Some(request.clone())
+                }
+                let answer = hub_handle(mut pair.hub, ALICE, ADEV, request.op)
+                let _ = pair.a.receive_frame(.Reply { n: request.n, answer }, 11_000)
+            }
+        }
+        assert retry is .Some(found) && found.n != sent[0].n
+            && found.op is .Send { nonce: retried, epoch: 2, .. } && retried == nonce
+        assert pair.a.state.pending_sends.is_empty() && last_sent(pair).seq == 2
+    }
+}
+
+priv fn take_reaction(mut client: Client) -> Option<wire.Request> fails { std.json.Bad } {
+    for text in client.take_outbox() {
+        let request = wire.decode_request(text)?
+        if request.op is .React { .. } { return .Some(request) }
+    }
+    .None
+}
+
+test "a reaction removal waits behind a limited message and retries the original ciphertext" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let pair = ready_pair()
+        let message = talk(mut pair, "react to this")
+        pair.a.react(DMKEY, message.id, "yes", true)
+        let .Some(add) = take_reaction(mut pair.a)? else { assert false; return }
+        let .React { emoji: cipher, on: true, .. } = add.op else { assert false; return }
+        let _ = pair.a.receive_frame(.Reply { n: add.n, answer: .Done }, 9_000)
+        pair.a.say(DMKEY, "first", [], wire.NONE)
+        let initial = take_private_sends(mut pair.a, DM)?
+        assert initial.len() == 1
+        let _ = pair.a.receive_frame(.Fault { n: initial[0].n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        pair.a.react(DMKEY, message.id, "yes", false)
+        assert take_reaction(mut pair.a)?.is_none()
+        let _ = pair.a.tick(11_000)
+        let sent = take_private_sends(mut pair.a, DM)?
+        assert sent.len() == 1
+        let answer = hub_handle(mut pair.hub, ALICE, ADEV, sent[0].op)
+        let _ = pair.a.receive_frame(.Reply { n: sent[0].n, answer }, 11_001)
+        let .Some(remove) = take_reaction(mut pair.a)? else { assert false; return }
+        assert remove.op is .React { emoji, on: false, .. } && emoji == cipher
+        let _ = pair.a.receive_frame(.Fault { n: remove.n, code: .RateLimited, message: "wait again", retry_ms: 1_000 }, 12_000)
+        let _ = pair.a.tick(12_999)
+        assert take_reaction(mut pair.a)?.is_none()
+        let _ = pair.a.tick(13_000)
+        let .Some(retry) = take_reaction(mut pair.a)? else { assert false; return }
+        assert retry.n != remove.n && retry.op == remove.op
+        let _ = pair.a.receive_frame(.Reply { n: retry.n, answer: .Done }, 13_001)
+        assert !pair.a.is_sealing()
+    }
+}
+
+priv enum LimitedPreparation {
+    List
+    Claim
+    Post
+}
+
+priv fn matches_preparation(phase: LimitedPreparation, op: wire.Op) -> bool {
+    match phase {
+        .List => op is .ListDevices { .. },
+        .Claim => op is .ClaimKeys { .. },
+        .Post => op is .PostLetters { .. },
+    }
+}
+
+priv fn limit_preparation(phase: LimitedPreparation) needs { Store, std.sys.Random } fails { std.json.Bad } {
+    let pair = ready_pair()
+    pair.a.say(DMKEY, "first", [], wire.NONE)
+    pair.a.say(DMKEY, "second", [], wire.NONE)
+    let limited: Option<wire.Request> = .None
+    for _ in 0..24u64 {
+        let outbox = pair.a.take_outbox()
+        if outbox.is_empty() { break }
+        for text in outbox {
+            let request = wire.decode_request(text)?
+            if limited.is_none() && matches_preparation(phase, request.op) {
+                limited = .Some(request.clone())
+                let _ = pair.a.receive_frame(.Fault { n: request.n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+            } else {
+                let answer = hub_handle(mut pair.hub, ALICE, ADEV, request.op)
+                let _ = pair.a.receive_frame(.Reply { n: request.n, answer }, 10_000)
+            }
+        }
+        if limited.is_some() { break }
+    }
+    let .Some(first) = limited else { assert false; return }
+    assert pair.a.needs_refresh()
+    let _ = pair.a.tick(10_999)
+    assert pair.a.take_outbox().is_empty()
+    let _ = pair.a.tick(11_000)
+    let resumed = pair.a.take_outbox()
+    assert resumed.len() == 1
+    let request = wire.decode_request(resumed[0])?
+    assert request.n != first.n && request.op == first.op
+    let answer = hub_handle(mut pair.hub, ALICE, ADEV, request.op)
+    let _ = pair.a.receive_frame(.Reply { n: request.n, answer }, 11_000)
+    let changes = hub_pump(mut pair.hub, mut pair.a, ALICE, ADEV, 11_001)
+    assert changes.filter({ change => change is .SendConfirmed { .. } }).len() == 2
+    assert pair.hub.letters.len() == 1
+}
+
+test "rate limited lists claims and posts keep the private head queued" {
+    provide { Store.Memory, std.sys.Random.Live } { limit_preparation(.List)? }
+    provide { Store.Memory, std.sys.Random.Live } { limit_preparation(.Claim)? }
+    provide { Store.Memory, std.sys.Random.Live } { limit_preparation(.Post)? }
+}
+
+test "a rate limited edit wakes without pending text and a final denial fails the edit" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let pair = ready_pair()
+        let message = talk(mut pair, "edit this")
+        pair.a.edit(DMKEY, message.id, "after", [])
+        let edits = pair.a.take_outbox()
+        assert edits.len() == 1
+        let request = wire.decode_request(edits[0])?
+        assert request.op is .Edit { .. }
+        let _ = pair.a.receive_frame(.Fault { n: request.n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        assert pair.a.state.pending_sends.is_empty() && pair.a.needs_refresh()
+        let _ = pair.a.tick(10_999)
+        assert pair.a.take_outbox().is_empty()
+        let _ = pair.a.tick(11_000)
+        let edits = pair.a.take_outbox()
+        assert edits.len() == 1
+        let retry = wire.decode_request(edits[0])?
+        assert retry.n != request.n && retry.op is .Edit { message: target, .. } && target == message.id
+        let changes = pair.a.receive_frame(.Fault { n: retry.n, code: .Forbidden, message: "cannot edit", retry_ms: 0 }, 11_001)
+        assert changes.any({ change => change is .SendFailed { channel, fault, .. } && channel == DM && fault.code == .Forbidden })
+        assert !changes.any({ change => change is .ActionDone { .. } }) && !pair.a.is_sealing()
+    }
+}
