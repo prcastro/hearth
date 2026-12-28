@@ -19,3 +19,12 @@
 - `store_sql/accounts.blood`: presence is live state and should not be stored. Loops index with `rows[index]` where `for row in rows` would do, and values are cloned before binding without need.
 - `store.Log`: the position must never be reused after the log is trimmed to empty. Check in package 18.
 - `pkg/video`: starts ffmpeg with `-version` and then ffprobe before every use; one missing-program error from the real call is enough. A Player offers each operation twice (free function and method). ffmpeg itself may follow a URL to a private address.
+
+## Encryption review (open, being fixed on branch r2)
+Until these are closed, direct chats and groups are not protected against the server.
+- The window sends edits and reactions in sealed chats as plain text; the server stores plain reactions there.
+- One channel update from the server can switch a chat to plain text.
+- The server can show forged text, authors, quotes and reactions in a sealed chat.
+- The safety number is built from the server's device list, not from the keys in use.
+- An unexpected session answer erases the key file.
+- Messages or keys can get lost: unconfirmed key publishing, two programs on one state directory, stuck retries, letters from removed devices, unrepeated acknowledgements.
