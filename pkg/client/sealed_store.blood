@@ -2,7 +2,7 @@ namespace client
 
 @derive(Eq, std.Json)
 priv struct SealedAccount {
-    user: wire.Id
+    user: wire.Id = wire.NONE
     channels: Vec<u64>
 }
 
@@ -30,33 +30,47 @@ priv struct SealedBook {
     legacy: bool = false
 }
 
-priv fn read_sealed_book(server: str, legacy_user: wire.Id) -> SealedBook needs { Store } fails { StoreError, LoginProblem } {
+priv fn resolve_sealed_owner(server: str, known: Vec<wire.Id>, file: SealedFile) -> wire.Id needs { Store } fails { StoreError, LoginProblem } {
+    let candidates = known.clone()
+    for user in Store.account_ids(server)? { keyring.push_unique_id(mut candidates, user) }
+    if file.version == 1 && file.user.is_some() {
+        if candidates.contains(file.user) { return file.user }
+        fail LoginProblem.SealedOwner
+    }
+    for entry in file.accounts {
+        if entry.user.is_some() && !entry.channels.is_empty() { keyring.push_unique_id(mut candidates, entry.user) }
+    }
+    if candidates.len() != 1 { fail LoginProblem.SealedOwner }
+    candidates[0]
+}
+
+priv fn read_sealed_book(server: str, known: Vec<wire.Id>) -> SealedBook needs { Store } fails { StoreError, LoginProblem } {
     let .Some(raw) = Store.load_sealed(server)? else { return SealedBook {} }
     if raw.len() > SEALED_MAX_BYTES { fail LoginProblem.Storage }
     let file = std.json.decode<SealedFile>(raw) catch { std.json.Bad { .. } => fail LoginProblem.Storage }
     if file.version == 1 {
         if file.channels.len() == 0 { return SealedBook { legacy: true } }
-        if legacy_user.is_none() || (file.user.is_some() && file.user != legacy_user) { fail LoginProblem.Storage }
-        return SealedBook { accounts: [SealedAccount { user: legacy_user, channels: file.channels.clone() }], legacy: true }
+        let owner = resolve_sealed_owner(server, known, file)?
+        return SealedBook { accounts: [SealedAccount { user: owner, channels: file.channels.clone() }], legacy: true }
     }
     if file.version != 2 { fail LoginProblem.Storage }
+    let needs_owner = file.accounts.any({ entry => entry.user.is_none() && !entry.channels.is_empty() })
+    let owner = if needs_owner { resolve_sealed_owner(server, known, file)? } else { wire.NONE }
     let accounts: Vec<SealedAccount> = []
     let channels: Map<wire.Id, Set<u64>> = Map.new()
     for entry in file.accounts {
-        if entry.user.is_none() {
-            if entry.channels.len() > 0 { fail LoginProblem.Storage }
-            continue
-        }
-        let ids = channels.get_cloned(entry.user) ?? Set.new<u64>()
+        let user = if entry.user.is_some() { entry.user } else { owner }
+        if user.is_none() { continue }
+        let ids = channels.get_cloned(user) ?? Set.new<u64>()
         for id in entry.channels { let _ = ids.insert(id) }
-        channels.insert(entry.user, ids)
+        channels.insert(user, ids)
     }
     for user in channels.keys() {
         if channels.get_view(user) is .Some(ids) {
             accounts.push(SealedAccount { user, channels: std.slice.to_vec(ids.items_view()) })
         }
     }
-    SealedBook { accounts }
+    SealedBook { accounts, legacy: needs_owner }
 }
 
 priv fn write_migrated_sealed(server: str, sealed: SealedBook) needs { Store } fails { StoreError } {
@@ -66,37 +80,25 @@ priv fn write_migrated_sealed(server: str, sealed: SealedBook) needs { Store } f
 priv fn load_sealed(mut client: Client) needs { Store } {
     if client.sealed_loaded { return }
     client.sealed_loaded = true
-    let key: str = effective_server(client)
-    let text: Option<str> = Store.load_sealed(key) catch {
-        StoreError.Storage => {
-            client.state.sealed_broken = true
-            report_keyring_problem(mut client, "Could not read the sealed-channel record. Sending is blocked until it can be read.")
-            return
-        }
+    let user = model.connected_id(client.state)
+    let known: Vec<wire.Id> = if user.is_some() { [user] } else { [] }
+    let loaded: Result<SealedBook, LoginProblem> = try {
+        .Ok(read_sealed_book(effective_server(client), known)?)
+    } catch {
+        LoginProblem.SealedOwner => .Err(LoginProblem.SealedOwner),
+        _ => .Err(LoginProblem.Storage),
     }
-    let .Some(raw) = text else { return }
-    let decoded: Option<SealedFile> = try { .Some(std.json.decode<SealedFile>(raw)?) } catch { std.json.Bad { .. } => .None }
-    match decoded {
-        .Some(file) => {
-            if file.version == 1u32 {
-                let user: wire.Id = match client.state.session {
-                    .Some(session) => session.user.id,
-                    .None => wire.NONE,
-                }
-                client.sealed_accounts.push(SealedAccount { user, channels: file.channels })
-            } else if file.version == 2u32 {
-                client.sealed_accounts = file.accounts
-            } else {
-                client.state.sealed_broken = true
-                report_keyring_problem(mut client, "Could not read the sealed-channel record. Sending is blocked until it can be read.")
-                return
-            }
-            apply_sealed_for(mut client, model.connected_id(client.state))
-        },
-        .None => {
-            client.state.sealed_broken = true
-            report_keyring_problem(mut client, "Could not read the sealed-channel record. Sending is blocked until it can be read.")
-        },
+    if loaded is .Ok(book) {
+        client.sealed_accounts = book.accounts.clone()
+        apply_sealed_for(mut client, user)
+    } else {
+        client.state.sealed_broken = true
+        let message = if loaded is .Err(LoginProblem.SealedOwner) {
+            "Hearth couldn’t tell which account owns the saved private chats. Sending is blocked."
+        } else {
+            "Could not read the sealed-channel record. Sending is blocked until it can be read."
+        }
+        report_keyring_problem(mut client, message)
     }
 }
 

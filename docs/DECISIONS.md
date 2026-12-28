@@ -84,6 +84,7 @@ Applies to every DM and group. Community channels stay readable by the server. B
 
 ### Second-round encryption fixes on r2
 - Sealed channel IDs are remembered per server address and account; a channel ever seen as direct, group or explicitly sealed does not reopen as plain text after a reset, restart, removal/recreation or kind change. Unreadable sealed state prevents sending.
+- An old record without an owner is assigned only if the folder identifies exactly one account. If ownership is unclear, Hearth keeps the file and stops sign-in.
 - Remembered members are checked for every key hand-out. Group additions are durable and dismissible by channel and member, separately from device and mailbox notices. Device codes have at least 80 bits over the user ID, device ID and both public keys, shown in groups of five digits.
 - The first full-mailbox refusal records delayed delivery. The sender can keep using the same start for the same entitled devices. It probes that mailbox independently with a real page, starting after 30 seconds and backing off to one hour after repeated full replies. A page carries up to 101 starts; matching acceptance settles only that page. Acknowledgements are sent after durable processing and retried by the recipient when limited.
 - The key file is only re-read when another writer changed it (tracked by a store revision), keeping per-message work independent of key file history size; size and name bounds keep hostile records from breaking the file.
