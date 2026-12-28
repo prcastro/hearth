@@ -98,7 +98,8 @@ priv fn notices_at(
     mut keyring: Keyring,
 ) -> Vec<Notice> needs { std.sys.Fs } fails { Error } {
     provide { Shelf.File(path) } {
-        let result: Vec<Notice> = notices(mut keyring)?
+        let result: Vec<Notice> = notices(keyring)?
+        clear_notices(mut keyring)?
         result
     }
 }
@@ -257,6 +258,7 @@ pub fn Group.new(base: str, count: u64) -> Group needs { std.sys.Fs, std.sys.Ran
         let keyring: Keyring = open_at(path, user, device)?
         let op: wire.Op = publish_at(path, mut keyring)?
         let _ = group.server.handle(op, user, device)
+        learn_at(path, mut keyring, op, .Done)?
         group.paths.push(path)
         group.users.push(user)
         group.devices.push(device)
@@ -795,3 +797,155 @@ priv fn complete_seal(
 }
 
 
+
+test "hand over refuses a known unapproved device a removed device and another person" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-handover-guards-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let group = Group.new(base, 2u64)?
+        let alice: Keyring = group.open_keyring(0u64)?
+        let new_path: str = std.path.join(base, "alice-new.log")
+        let new_device_id = wire.Id { raw: 2996u64 }
+        let new_keyring: Keyring = open_at(new_path, group.users[0], new_device_id)?
+        let published: wire.Op = publish_at(new_path, mut new_keyring)?
+        let _ = group.server.handle(published, group.users[0], new_device_id)
+        let target = match group.server.device_of(new_device_id) {
+            .Some(value) => value,
+            .None => fail Error.Corrupt,
+        }
+        let claim = group.server.handle(wire.Op.ClaimKeys { devices: [new_device_id] }, group.users[0], group.devices[0])
+        let .Bundles { bundles } = claim else { fail Error.Corrupt }
+        let bundle = match bundles.get_cloned(0) {
+            .Some(value) => value,
+            .None => fail Error.Corrupt,
+        }
+        learn_at(group.paths[0].clone(), mut alice, .ListDevices { users: [group.users[0]] }, .Devices { devices: [target.clone()] })?
+        assert !is_approved(alice, new_device_id)
+        let unapproved: Result<Vec<wire.Op>, Error> = try hand_over_at(mut alice, bundle.clone())
+        assert unapproved == Result.Err(Error.UntrustedDevice)
+        assert accept_at(group.paths[0].clone(), mut alice, target.clone())?
+        assert is_approved(alice, new_device_id)
+        let first: Vec<wire.Op> = hand_over_at(mut alice, bundle.clone())?
+        let _ = first
+        let wrong_key = wire.KeyBundle { device: target.clone(), one_time: .None }
+        let missing: Result<Vec<wire.Op>, Error> = try hand_over_at(mut alice, wrong_key)
+        assert missing == Result.Err(Error.Malformed)
+        let repeatable: Vec<wire.Op> = hand_over_at(mut alice, bundle.clone())?
+        assert repeatable.len() >= 0u64
+        let list_op = wire.Op.ListDevices { users: [group.users[0]] }
+        learn_at(group.paths[0].clone(), mut alice, list_op, .Devices { devices: [] })?
+        let removed: Result<Vec<wire.Op>, Error> = try hand_over_at(mut alice, bundle.clone())
+        assert removed == Result.Err(Error.UntrustedDevice)
+
+        let fresh: Keyring = open_at(std.path.join(base, "alice-fresh.log"), group.users[0], wire.Id { raw: 2995u64 })?
+        let own = own_device_record(fresh)
+        let crossed = fresh.keys.public(own.id, wire.Id { raw: 7788u64 }, "other")
+        assert seal.letter.verify_device(crossed)
+        let crossed_bundle = wire.KeyBundle { device: crossed, one_time: bundle.one_time.clone() }
+        let another: Result<Vec<wire.Op>, Error> = try hand_over_at(mut fresh, crossed_bundle)
+        assert another == Result.Err(Error.WrongDevice)
+    }
+}
+
+test "a letter key owned by someone else is ignored and one time keys and seen letters survive reload" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-letter-guards-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let bob_user = wire.Id { raw: 4801u64 }
+        let bob_device_id = wire.Id { raw: 5801u64 }
+        let bob_path: str = std.path.join(base, "bob.log")
+        let bob: Keyring = open_at(bob_path, bob_user, bob_device_id)?
+        let bob_device = own_device_record(bob)
+        let sender_keys = seal.letter.DeviceKeys.new()?
+        let sender_user = wire.Id { raw: 4802u64 }
+        let sender_device_id = wire.Id { raw: 5802u64 }
+        let sender = sender_keys.public(sender_device_id, sender_user, "sender")
+        let channel = wire.Id { raw: 4100u64 }
+        let now: u64 = 1_700_000_000_000u64
+        let sender_key = seal.SenderKey.new(1u64, now)?
+        let wrong_owner = wire.Id { raw: 9999u64 }
+
+        let plain_wrong = single_record_plain(channel, wrong_owner, sender_key.key_id, sender_key.epoch, sender_key.chain_key, sender_key.index)
+        let bundle_plain = wire.KeyBundle { device: bob_device.clone(), one_time: .None }
+        let data_wrong = sender_keys.write_letter(bundle_plain.clone(), plain_wrong.view_of())?
+        let wrong = wire.Letter { id: wire.Id { raw: 8100u64 }, from_user: sender_user, from_device: sender_device_id, to_device: bob_device_id, data: data_wrong }
+        let got_wrong: Received = receive_at(bob_path, mut bob, wrong, sender)?
+        assert got_wrong.ack.raw == 8100u64
+        assert got_wrong.channels.len() == 0u64
+        assert find_receiver(bob, wrong_owner, sender_key.key_id) is .None
+
+        let otks: Vec<wire.OneTimeKey> = bob.keys.one_time_keys()
+        assert otks.len() > 0u64
+        let bundle_otk = wire.KeyBundle { device: bob_device.clone(), one_time: .Some(otks[0].clone()) }
+        let plain_ok = single_record_plain(channel, sender_device_id, sender_key.key_id, sender_key.epoch, sender_key.chain_key, sender_key.index)
+        let data_otk = sender_keys.write_letter(bundle_otk, plain_ok.view_of())?
+        let letter_otk = wire.Letter { id: wire.Id { raw: 8101u64 }, from_user: sender_user, from_device: sender_device_id, to_device: bob_device_id, data: data_otk }
+        let before_otk: u64 = bob.keys.one_time.len()
+        let got_otk: Received = receive_at(bob_path, mut bob, letter_otk, sender)?
+        assert got_otk.ack.raw == 8101u64
+        let reopened_otk: Keyring = open_at(bob_path, bob_user, bob_device_id)?
+        assert reopened_otk.keys.one_time.len() == before_otk - 1u64
+
+        let data_seen = sender_keys.write_letter(bundle_plain, plain_ok.view_of())?
+        let seen_letter = wire.Letter { id: wire.Id { raw: 8102u64 }, from_user: sender_user, from_device: sender_device_id, to_device: bob_device_id, data: data_seen }
+        let first_seen: Received = receive_at(bob_path, mut bob, seen_letter.clone(), sender)?
+        assert first_seen.ack.raw == 8102u64 && first_seen.channels == [channel]
+        let reopened_seen: Keyring = open_at(bob_path, bob_user, bob_device_id)?
+        let second_seen: Received = receive_at(bob_path, mut reopened_seen, seen_letter.clone(), sender)?
+        assert second_seen.ack.raw == 8102u64 && second_seen.channels.len() == 0u64
+    }
+}
+
+test "compaction keeps replay claims and pending shares" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-compaction-state-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let group = Group.new(base, 2u64)?
+        let channel = direct_channel(4200u64, 1u64, [group.users[0], group.users[1]])
+        let m1 = group.sender_message(0u64, channel, wire.NONE, "claimed", 1_700_000_000_000u64)?
+        group.deliver(1u64)?
+        assert group.open_message(1u64, m1.clone())? is Opening.Text { .. }
+        let bob: Keyring = group.open_keyring(1u64)?
+        let bob_snapshot: Vec<Record> = snapshot_records(bob)?
+        let bob_copy_path: str = std.path.join(base, "bob-snapshot.log")
+        provide { Shelf.File(bob_copy_path.clone()) } { Shelf.replace(bob_snapshot)? }
+        let bob_reopened: Keyring = open_at(bob_copy_path, group.users[1], group.devices[1])?
+        let duplicate = wire.Message { id: wire.Id { raw: m1.id.raw + 50u64 }, ..m1.clone() }
+        let replay: Opening = open_at_message(bob_copy_path, mut bob_reopened, duplicate)?
+        assert replay == Opening.Invalid { reason: "replay" }
+
+        let alice_path: str = group.paths[0].clone()
+        let alice: Keyring = group.open_keyring(0u64)?
+        let pending_channel = direct_channel(4300u64, 2u64, [group.users[0], group.users[1]])
+        let pending_found: bool = false
+        for _ in 0..12u64 {
+            if pending_found { break }
+            let outcome: Sealing = seal_at(alice_path, mut alice, pending_channel, wire.NONE, wire.NONE, .Message, Note { body: "pending" }, 1_700_000_000_001u64)?
+            match outcome {
+                .Ready { .. } => break,
+                .Blocked { .. } => break,
+                .Needs { ops } => {
+                    let stop: bool = false
+                    for op in ops {
+                        if op is .PostLetters { .. } {
+                            stop = true
+                        } else {
+                            let answer: wire.Answer = group.server.handle(op, group.users[0], group.devices[0])
+                            learn_at(alice_path, mut alice, op, answer)?
+                        }
+                    }
+                    if stop { pending_found = true }
+                },
+            }
+        }
+        assert alice.pending_shares.len() > 0u64
+        let alice_snapshot: Vec<Record> = snapshot_records(alice)?
+        let alice_copy_path: str = std.path.join(base, "alice-snapshot.log")
+        provide { Shelf.File(alice_copy_path.clone()) } { Shelf.replace(alice_snapshot)? }
+        let alice_reopened: Keyring = open_at(alice_copy_path, group.users[0], group.devices[0])?
+        assert alice_reopened.pending_shares.len() > 0u64
+    }
+}
