@@ -59,6 +59,14 @@ bin/hearth ws://127.0.0.1:8080/gateway
 
 The server prints an admin invite the first time it starts. Choose **New here? Create an account** in the app and paste it there.
 
+## Desktop updates
+
+Standalone Windows and Linux releases check GitHub at startup and every six hours until they find a newer stable version. Only then does a **down arrow** appear at the bottom of the community bar. Click it when you're ready to leave any active call. A spinner replaces the arrow while Hearth downloads the executable. Hearth verifies the file's size and SHA-256 digest, replaces the executable and restarts. If the update fails, hover over the arrow for details and click it to retry.
+
+Keep the executable in a folder you own. Updates use [public GitHub releases](https://github.com/prcastro/hearth/releases) and need no account or token. Hearth trusts GitHub's release metadata over HTTPS; there is no separate publisher signature.
+
+**Package maintainers:** use `HEARTH_AUTO_UPDATE=0 tools/build.sh --release` to disable both checks and installation. See [build options and offline testing](docs/BUILD.md#desktop-updates).
+
 ## Host it
 
 [`tools/`](tools) has a systemd unit, a Dockerfile and an example Caddy configuration.
@@ -96,6 +104,7 @@ tools/check.sh           # type check, lint and all tests
 blood test pkg/wire      # the tests of one package
 tools/build.sh --dev     # faster builds, into bin/<app>-dev
 tools/prove-window.sh    # drives the real app against a real server
+tools/test-update.sh     # exercises download, retry, replacement and restart offline
 ```
 
 ## Licences

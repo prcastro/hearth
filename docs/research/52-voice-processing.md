@@ -1,4 +1,4 @@
-# 51: Louder speech, microphone noise and the next media transport
+# 52: Louder speech, microphone noise and the next media transport
 
 ## Decision
 
@@ -36,6 +36,10 @@ An arm64 Linux comparison of the suppressors alone, using the small model where 
 
 The last model took about 1% of one core in the local standalone run. It improved the typing result and built without the missing `os_support.h` from the v0.2 ARM path. Pin the source and model separately in [the build](../../tools/audio-libs.sh). Leave suppression off initially: the delay matters, and the model can remove sustained tones. It does not cancel acoustic echo.
 
+Use **Hear yourself** to try suppression before saving. Both switches and the device controls fit in the 720×480 window.
+
+![Voice settings at 720×480 with noise suppression enabled](../images/voice-settings.png)
+
 Other open-source options:
 
 - [SpeexDSP](https://github.com/xiph/speexdsp/blob/SpeexDSP-1.2.1/libspeexdsp/preprocess.c) is small and has a C API. Its statistical noise estimator is attractive for steady noise. For [#12](https://github.com/prcastro/hearth/issues/12) the main risk was transient typing over speech; the learned filter gave a measurable improvement on that case. See the [RNNoise paper](https://arxiv.org/abs/1709.08243) for the comparison with Speex.
@@ -72,6 +76,8 @@ Fast frame-by-frame gain adjustment exaggerated dips and reduced the loud record
 Processing and encoding 12 seconds of speech mixed with fan noise and typing took about 0.10 seconds with suppression off and 0.21 seconds with it on. These are elapsed times for one microphone on this machine.
 
 On unmute or when raising the microphone volume from zero, the app reopens hardware capture and resets the processing state to discard queued audio. The jitter buffer protects the first three packets of a new utterance from depth correction. It tolerates one extra buffered frame so a start delayed by a single playback tick does not cut out the next syllable. To check for sustained audio under packet loss, [the two-client test](../../tools/prove-voice.sh) measures the remote tone in 50 ms windows. Measuring a full second as one waveform let phase changes after a dropped packet cancel audible parts of the tone.
+
+In a separate local call without injected loss, two Linux desktops fed the same recording with fan noise and typing through the file audio backend. One used defaults and the other loaded `noise_suppression: true` from its settings. Comparing the listener output to the matching offline run, every 20 ms frame above 250 RMS in the decoded reference appeared in order and sample-for-sample: 528 frames with defaults and 313 with suppression. The latter includes fewer frames of background noise. The playout offset shifted by one frame between utterances, so a single alignment across the entire recording would understate the match.
 
 ## When to move to WebRTC
 

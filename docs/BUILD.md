@@ -21,3 +21,32 @@ Load the `blood` skill with its `references/language.md` and `references/traps.m
 - Keep one statement per line and blank lines between functions. Never pack code to lower a line count.
 - Test crypto and codecs against published vectors, and name the source in the test title.
 - Keep `workspace.blood`, `package.lock` and the contracts in `pkg/wire` and `pkg/store` unchanged unless your task calls for it. Report a contract that blocks you.
+
+## Desktop updates
+
+`tools/build.sh --release`, `tools/package-linux.sh` and `tools/windows/package.sh` use `tools/build-gui.sh` for the desktop app. On a stable `vMAJOR.MINOR.PATCH` tag it embeds the version in an isolated build directory. `HEARTH_VERSION` supplies the tag for source archives and CI. Development builds, unversioned builds, prerelease builds and direct `blood build hearth.main` builds have updates disabled.
+
+```sh
+HEARTH_AUTO_UPDATE=0 tools/package-linux.sh
+HEARTH_AUTO_UPDATE=1 HEARTH_VERSION=v1.2.3 tools/build.sh --release
+```
+
+`0` disables the updater even on a release tag. `1` requires a stable version. These are build settings; the server and CLI never self-update.
+
+### Test offline
+
+Once the toolchain and dependencies are installed (`blood pkg fetch` and `tools/audio-libs.sh linux`), no release, credentials, chat server or internet connection is needed:
+
+```sh
+blood test apps/hearth/update*_tests.blood
+tools/test-update.sh
+tools/test-update.sh --manual
+```
+
+The automated test uses Python 3, Xvfb, xauth and xdotool on Linux. It runs a temporary copy of Hearth with isolated settings, serves GitHub-shaped responses on loopback, clicks the down arrow, sends a damaged file, retries with a good file and verifies that the new executable starts with the same arguments. The replacement is the fixture executable with a marker appended so the test can check its exact bytes.
+
+![Community bar during the automated test: update available, downloading, and retry after a failed verification](images/update.png)
+
+`--manual` opens the window on your desktop. Click the down arrow once. The server pauses for two seconds so you can see the spinner. After the restart, check that the arrow is gone. Press Enter in the terminal to close the test copy. Both modes clean up the temporary files.
+
+Only `--test-update` builds read `HEARTH_FIXTURE_PORT` and allow HTTP to the local fixture. Keep those executables out of release packages. [Windows instructions](WINDOWS.md#test-updates-offline) use the same fixture.
