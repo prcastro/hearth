@@ -1,15 +1,21 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-HEARTHD="$ROOT/bin/hearthd"
-CLI="$ROOT/bin/hearth-cli"
-RUN=$(mktemp -d "${TMPDIR:-/tmp}/hearth-fleet.XXXXXX")
+SOURCE_HEARTHD="$ROOT/bin/hearthd"
+SOURCE_CLI="$ROOT/bin/hearth-cli"
 PIDS=""
 
-if [ ! -x "$HEARTHD" ] || [ ! -x "$CLI" ]; then
+if [ ! -x "$SOURCE_HEARTHD" ] || [ ! -x "$SOURCE_CLI" ]; then
     printf '%s\n' "build release binaries first: tools/build.sh --release" >&2
     exit 1
 fi
+
+RUN=$(mktemp -d "${TMPDIR:-/tmp}/hearth-fleet.XXXXXX")
+mkdir -p "$RUN/bin"
+cp "$SOURCE_HEARTHD" "$RUN/bin/hearthd"
+cp "$SOURCE_CLI" "$RUN/bin/hearth-cli"
+HEARTHD="$RUN/bin/hearthd"
+CLI="$RUN/bin/hearth-cli"
 
 cleanup() {
     for pid in $PIDS; do
@@ -195,6 +201,36 @@ localuser_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["
 "$CLI" "$NODE_A_URL" --state "$RUN/bob-a2.state" whoami > /dev/null
 "$CLI" "$NODE_B_URL" --state "$RUN/bob-b.state" whoami > /dev/null
 printf '%s\n' "ok: enter from two devices on node A and one on node B"
+
+"$CLI" "$HUB_URL" --state "$RUN/admin-a.state" enter "$RUN/hub.state" node-a > "$RUN/admin-a-enter.json"
+"$CLI" "$NODE_A_URL" --state "$RUN/admin-a.state" whoami > /dev/null
+"$CLI" "$NODE_A_URL" --state "$RUN/admin-a.state" watch > "$RUN/admin-a-watch.log" 2>&1 &
+admin_node_watch=$!
+PIDS="$PIDS $admin_node_watch"
+"$CLI" "$NODE_A_URL" --state "$RUN/bob-a1.state" watch > "$RUN/bob-a-watch.log" 2>&1 &
+bob_node_watch=$!
+PIDS="$PIDS $bob_node_watch"
+sleep 1
+kill -0 "$admin_node_watch" 2>/dev/null || fail "hub admin node connection did not stay open"
+kill -0 "$bob_node_watch" 2>/dev/null || fail "bob node connection did not stay open"
+"$CLI" "$HUB_URL" --state "$RUN/hub.state" dm "$bob_id" "sealed over hub while both on node-a" > "$RUN/hub-dm.json"
+hub_dm_channel=$(json_field channel < "$RUN/hub-dm.json")
+"$CLI" "$HUB_URL" --state "$bob_hub_state" read "$hub_dm_channel" --limit 10 > "$RUN/hub-dm-read.jsonl"
+grep -F -q '"body":"sealed over hub while both on node-a"' "$RUN/hub-dm-read.jsonl" || fail "bob could not decrypt the hub DM"
+python3 - "$RUN/hub-data/hearth.db" "$hub_dm_channel" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+row = con.execute("select body, sealed from messages where channel_id=? order by seq desc limit 1", (int(sys.argv[2]),)).fetchone()
+assert row is not None, "hub DM message missing"
+assert row[0] == "", "hub stored the DM body in plaintext"
+assert len(row[1]) > 0, "hub DM message is not sealed"
+con.close()
+PY
+kill -0 "$admin_node_watch" 2>/dev/null || fail "hub admin node connection dropped during DM"
+kill -0 "$bob_node_watch" 2>/dev/null || fail "bob node connection dropped during DM"
+stop_pid "$admin_node_watch"
+stop_pid "$bob_node_watch"
+printf '%s\n' "ok: encrypted hub DM between two people both connected to node A"
 
 stop_pid "$node_b"
 "$CLI" "$HUB_URL" --state "$RUN/hub.state" raw "{\"n\":1,\"op\":{\"t\":\"BlockPerson\",\"user\":\"$bob_id\",\"blocked\":true}}" > "$RUN/block-bob.json"
