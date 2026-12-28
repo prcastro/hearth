@@ -2,6 +2,8 @@
 
 Several agents build and test here at the same time. The [README](../README.md#try-it) has the toolchain setup and [CODING_STANDARDS.md](../CODING_STANDARDS.md) the code and test rules.
 
+Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. `tools/build.sh` and `tools/check.sh` do this for you.
+
 ## Share the machine
 
 - Work in your own git worktree, and keep scratch files in your own folder under `/tmp/opencode`.
@@ -35,7 +37,7 @@ HEARTH_AUTO_UPDATE=1 HEARTH_VERSION=v1.2.3 tools/build.sh --release
 
 ### Test offline
 
-Once the toolchain and dependencies are installed (`blood pkg fetch`), no release, credentials, chat server or internet connection is needed:
+Once the toolchain and dependencies are installed (`blood pkg fetch` and `tools/audio-libs.sh linux`), no release, credentials, chat server or internet connection is needed:
 
 ```sh
 blood test apps/hearth/update*_tests.blood

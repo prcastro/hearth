@@ -45,4 +45,5 @@ for exe in "$out"/hearth.exe "$out"/hearth-cli.exe; do
 done
 
 cp LICENSE assets/fonts/NotoEmoji-OFL.txt "$out/"
+cp licenses/Opus-COPYING.txt licenses/RNNoise-COPYING.txt "$out/"
 ls -l "$out"

@@ -14,7 +14,7 @@ Playing video links inside the app needs ffmpeg and has not been tried on Window
 
 ## Build it
 
-The build runs on Linux with Blood 0.0.25 and an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) release that uses UCRT:
+The build runs on Linux with Blood 0.0.25, CMake, Make, curl and an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) release that uses UCRT. The packaging script builds and links Opus and RNNoise for Windows:
 
 ```sh
 export LLVM_MINGW=/path/to/llvm-mingw

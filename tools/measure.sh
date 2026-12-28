@@ -18,6 +18,8 @@ if [ -z "${BLOOD_CC:-}" ] && [ -f "$ROOT/tools/cc" ]; then
     export BLOOD_CC
 fi
 
+"$ROOT/tools/audio-libs.sh" linux
+
 time_ns=0
 probe=$(date +%s%N 2>/dev/null || true)
 case "$probe" in

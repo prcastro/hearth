@@ -71,6 +71,7 @@ fi
 if [ -f "$ROOT/assets/fonts/NotoEmoji-OFL.txt" ]; then
     cp "$ROOT/assets/fonts/NotoEmoji-OFL.txt" "$stage/NotoEmoji-OFL.txt"
 fi
+cp "$ROOT/licenses/Opus-COPYING.txt" "$ROOT/licenses/RNNoise-COPYING.txt" "$stage/"
 if [ -f "$ROOT/tools/hearth.service" ]; then
     cp "$ROOT/tools/hearth.service" "$stage/hearth.service"
 fi

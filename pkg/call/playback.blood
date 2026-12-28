@@ -21,6 +21,7 @@ priv struct TickResult {
     played: u64 = 0,
     concealed: u64 = 0,
     audible: u64 = 0,
+    errors: u64 = 0,
 }
 
 priv struct PlaybackJob {
@@ -37,37 +38,31 @@ priv struct RemoteSlot {
     source: u32,
     last_packet_ms: u64,
     jitter: voice.Jitter,
-    decoder: voice.Decoder,
-    concealer: voice.Concealer,
-    up: voice.Up48,
+    decoder: OpusDecoder,
     out48: [i16; 960],
 }
 
-priv fn RemoteSlot.new() -> RemoteSlot {
+priv fn new_remote_slot() -> RemoteSlot needs { NativeAudio } {
     RemoteSlot {
         used: false,
         source: 0,
         last_packet_ms: 0,
         jitter: voice.Jitter.new(),
-        decoder: voice.Decoder.new(),
-        concealer: voice.Concealer.new(),
-        up: voice.Up48.new(),
+        decoder: OpusDecoder.new(),
         out48: [0; 960],
     }
 }
 
-priv fn slot_reset(mut slot: RemoteSlot) {
+priv fn slot_reset(mut slot: RemoteSlot) needs { NativeAudio } {
     slot.used = false
     slot.source = 0
     slot.last_packet_ms = 0
     slot.jitter = voice.Jitter.new()
-    voice.Decoder.reset(mut slot.decoder)
-    voice.Concealer.reset(mut slot.concealer)
-    slot.up = voice.Up48.new()
+    slot.decoder.reset()
     slot.out48.fill(0)
 }
 
-priv fn expire_slots(mut slots: Vec<RemoteSlot>, mut sources: [u32; 25], now_ms: u64) {
+priv fn expire_slots(mut slots: Vec<RemoteSlot>, mut sources: [u32; 25], now_ms: u64) needs { NativeAudio } {
     for i in 0..MAX_SOURCES {
         if slots[i].used && now_ms >= slots[i].last_packet_ms && now_ms - slots[i].last_packet_ms >= SLOT_TIMEOUT_MS {
             slot_reset(mut slots[i])
@@ -81,7 +76,7 @@ priv fn place_source(
     mut sources: [u32; 25],
     source: u32,
     now_ms: u64,
-) -> Option<u64> {
+) -> Option<u64> needs { NativeAudio } {
     let free: u64 = MAX_SOURCES
     for i in 0..MAX_SOURCES {
         if slots[i].used && slots[i].source == source {
@@ -107,7 +102,7 @@ priv fn slot_for_source(
     mut sources: [u32; 25],
     source: u32,
     now_ms: u64,
-) -> Option<u64> {
+) -> Option<u64> needs { NativeAudio } {
     expire_slots(mut slots, mut sources, now_ms)
     place_source(mut slots, mut sources, source, now_ms)
 }
@@ -130,6 +125,7 @@ priv fn playback_entry(move job: PlaybackJob) -> bool needs {
     std.sys.Fs,
     sound.AlsaDyn,
     sound.WasapiNative,
+    NativeAudio,
 } {
     let control = job.control
     let backend = std.sync.Shared.with_mutex(job.control, |c| c.audio_backend)
@@ -278,7 +274,7 @@ priv fn setup_initial_socket(
     }
 }
 
-priv fn render_tick(mut slots: Vec<RemoteSlot>, now_ms: u64, mut mixed: [i16]) -> TickResult {
+priv fn render_tick(mut slots: Vec<RemoteSlot>, now_ms: u64, mut mixed: [i16]) -> TickResult needs { NativeAudio } {
     let levels: [u16; 25] = [VOLUME_DEFAULT; 25]
     render_tick_levels(mut slots, now_ms, mut mixed, VOLUME_DEFAULT, levels)
 }
@@ -289,13 +285,12 @@ priv fn render_tick_levels(
     mut mixed: [i16],
     master_volume: u16,
     slot_volumes: [u16; 25],
-) -> TickResult {
+) -> TickResult needs { NativeAudio } {
     let played: u64 = 0
     let concealed: u64 = 0
     let audible: u64 = 0
-    let payload: [u8; 160] = [0; 160]
-    let pcm: [i16; 320] = [0; 320]
-    let out48: [i16; 960] = [0; 960]
+    let errors: u64 = 0
+    let payload: [u8; 256] = [0; 256]
     for i in 0..MAX_SOURCES {
         if !slots[i].used {
             continue
@@ -305,36 +300,32 @@ priv fn render_tick_levels(
         match event {
             .Play { sequence: _, timestamp: _, len } => {
                 let decoded = false
-                if len == 160 {
+                if len >= 1 && len <= voice.MAX_PAYLOAD_BYTES {
                     let copied = slots[i].jitter.payload_into(mut payload)
-                    if copied == 160 {
-                        let result: Result<(), voice.Error> = try slots[i].decoder.decode(payload, mut pcm)
-                        if result is .Ok {
-                            decoded = true
-                        }
+                    if copied == len {
+                        decoded = slots[i].decoder.decode(payload[0..len], mut slots[i].out48)
                     }
                 }
                 if decoded {
                     played += 1
-                    slots[i].concealer.observe(pcm)
-                    speaking = voice.level(pcm) > SPEAK_LEVEL_DB
+                    speaking = voice.level(slots[i].out48) > SPEAK_LEVEL_DB
                 } else {
-                    pcm.fill(0)
+                    errors += 1
+                    slots[i].out48.fill(0)
                 }
             },
             .Conceal => {
                 concealed += 1
-                let got = slots[i].concealer.conceal(mut pcm)
-                speaking = got && voice.level(pcm) > SPEAK_LEVEL_DB
+                let got = slots[i].decoder.conceal(mut slots[i].out48)
+                if got {
+                    speaking = voice.level(slots[i].out48) > SPEAK_LEVEL_DB
+                } else {
+                    slots[i].out48.fill(0)
+                }
             },
             .Silence => {
-                pcm.fill(0)
+                slots[i].out48.fill(0)
             },
-        }
-        out48.fill(0)
-        let up_count = slots[i].up.process(pcm, mut out48)
-        for j in 0..960 {
-            slots[i].out48[j] = if j < up_count.written { out48[j] } else { 0 }
         }
         if speaking {
             audible |= 1 << i
@@ -357,7 +348,7 @@ priv fn render_tick_levels(
         gains[i] = volume_gain(slot_volumes[i])
     }
     voice.mix_levels(mut mixed, inputs, gains, volume_gain(master_volume))
-    TickResult { played, concealed, audible }
+    TickResult { played, concealed, audible, errors }
 }
 
 priv fn playback_session(mut job: PlaybackJob) -> bool needs {
@@ -367,6 +358,7 @@ priv fn playback_session(mut job: PlaybackJob) -> bool needs {
     std.sys.Net,
     std.sys.Dns,
     std.sys.Clock,
+    NativeAudio,
 } {
     let control = job.control
     let taken = std.mem.replace<Option<voice.MediaKey>>(mut job.key, .None)
@@ -387,11 +379,11 @@ priv fn playback_session(mut job: PlaybackJob) -> bool needs {
     let port = new_port(choice.backend, choice.playback, false, job.api)
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(voice.MAX_PACKET)
     let replay = voice.ReplayWindow.new()
-    let plain: [u8; 160] = [0; 160]
+    let plain: [u8; 256] = [0; 256]
     let mixed: [i16; 960] = [0; 960]
     let slots: Vec<RemoteSlot> = Vec.with_capacity(MAX_SOURCES)
     for _ in 0..MAX_SOURCES {
-        slots.push(RemoteSlot.new())
+        slots.push(new_remote_slot())
     }
     let sources: [u32; 25] = [0; 25]
     let start_at = wait_start(control)
@@ -440,8 +432,7 @@ priv fn playback_session(mut job: PlaybackJob) -> bool needs {
                 next_resolve_ns = now_ns + RETRY_NS
             }
         }
-        let epoch_now = audio_epoch(control)
-        if epoch_now != current_epoch {
+        if flags.audio_epoch != current_epoch {
             let next = read_audio(control)
             port_close(mut port)
             port = new_port(next.backend, next.playback, false, job.api)
@@ -481,8 +472,10 @@ priv fn playback_session(mut job: PlaybackJob) -> bool needs {
                             } else if opened_packet.header.is_keepalive() {
                                 delta.received_keepalives += 1
                             } else if opened_packet.header.stream is .Audio
-                                && opened_packet.header.codec is .G722
-                                && opened_packet.len == 160 {
+                                && opened_packet.header.codec is .Opus
+                                && opened_packet.len >= 1
+                                && opened_packet.len <= voice.MAX_PAYLOAD_BYTES
+                                && valid_opus_packet(plain[0..opened_packet.len]) {
                                 delta.received_audio += 1
                                 let header = opened_packet.header
                                 let now_ms = std.sys.Clock.now() / 1_000_000
@@ -490,11 +483,9 @@ priv fn playback_session(mut job: PlaybackJob) -> bool needs {
                                 match slot {
                                     .Some(idx) => {
                                         slots[idx].last_packet_ms = now_ms
-                                        let pushed = slots[idx].jitter.push(header.sequence, header.timestamp, plain, now_ms)
+                                        let pushed = slots[idx].jitter.push(header.sequence, header.timestamp, plain[0..opened_packet.len], now_ms)
                                         if pushed is .Reset {
-                                            voice.Decoder.reset(mut slots[idx].decoder)
-                                            voice.Concealer.reset(mut slots[idx].concealer)
-                                            slots[idx].up = voice.Up48.new()
+                                            slots[idx].decoder.reset()
                                             slots[idx].out48.fill(0)
                                         } else if pushed is .Late || pushed is .Duplicate || pushed is .Full {
                                             delta.jitter_drops += 1
@@ -520,6 +511,7 @@ priv fn playback_session(mut job: PlaybackJob) -> bool needs {
         delta.played_frames = result.played
         delta.concealed_frames = result.concealed
         delta.audible = result.audible
+        delta.bad_packets += result.errors
         if port.opened {
             if port_write(mut port, mixed, now_ns) {
                 delta.output_frames = 1

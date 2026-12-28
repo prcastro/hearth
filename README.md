@@ -1,6 +1,6 @@
 # Hearth
 
-A group chat you host yourself, in the spirit of Discord and Slack. The server is one small program with one database file. The desktop app is native, not a web page in a window. Everything is written in [Blood](https://github.com/anomalyco/blood).
+A group chat you host yourself, in the spirit of Discord and Slack. The server is one small program with one database file. The native desktop app and the server are written in [Blood](https://github.com/anomalyco/blood).
 
 ![A channel with a table, code, and a thread open beside it](docs/images/chat.png)
 
@@ -11,7 +11,7 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 - **Channels, direct messages and group chats,** with threads, mentions, reactions, quotes, edits and unread marks
 - **Rich text:** tables, lists, highlighted code, linked images and video that load only when you click
 - **Image messages:** click the paperclip, choose a PNG or JPEG (up to 8 MiB and 16 megapixels), preview the resized copy and select **Send image**. Community members need **Attach files** permission. Use the paper airplane or Enter to send text.
-- **Voice channels**
+- **Voice channels** with automatic speech levels. In voice settings, turn on **Noise suppression** to reduce fans and typing. Use **Hear yourself** to check the result. Suppression adds about 20 ms and starts off.
 - **Roles and permissions,** per community and per channel
 - **Several servers in one window,** standing alone or linked through a central server
 - **A command line client** for scripts, bots and tests
@@ -31,16 +31,16 @@ Not built yet: general file sharing, search, game streaming, and apps for macOS 
 | | |
 |---|---|
 | Server program | 7.7 MB |
-| Desktop app, with its emoji font | 7.4 MB |
+| Desktop app, with its emoji font, Opus and RNNoise | 9.8 MB |
 | Server memory, 1,000 people connected | 23 MB |
 | Server memory, 10,000 people connected | 111 MB |
 | Delivery to 10,000 people at 20 messages a second | half within about 9 ms, 99% within about 15 to 27 ms |
 
-Measured on one 16-core ARM Linux machine with release builds; the test clients ran on the same machine, so there is no network delay in these numbers. See [PERFORMANCE.md](docs/PERFORMANCE.md) for the method.
+Measured on one 16-core ARM Linux machine with release builds; the test clients ran on the same machine, so there is no network delay in these numbers. See [MEASUREMENTS.md](docs/MEASUREMENTS.md) for stripped sizes and [PERFORMANCE.md](docs/PERFORMANCE.md) for the load test.
 
 ## Try it
 
-You need Linux, Blood 0.0.25 and Clang 19 or newer. `lld` is used when installed and makes builds faster.
+You need Linux, Blood 0.0.25, Clang 19 or newer, CMake, Make and curl. `lld` is used when installed and makes builds faster. The first desktop build downloads and checks pinned sources for Opus and RNNoise, including the suppression model, and links both into the app.
 
 ```sh
 export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
@@ -72,7 +72,7 @@ Keep the executable in a folder you own. Updates use [public GitHub releases](ht
 [`tools/`](tools) has a systemd unit, a Dockerfile and an example Caddy configuration.
 
 - **On the internet,** put Hearth behind a proxy that handles HTTPS, and name the proxy in `trusted_proxy`. The server refuses to listen publicly without encryption unless you set `allow_plain`.
-- **Voice** needs one UDP port open to the internet. [DEPLOY.md](docs/DEPLOY.md) covers virtual machines, Docker and Fly.io.
+- **Voice** needs one UDP port open to the internet. Upgrade all callers together: older G.722 clients cannot hear Opus calls. [DEPLOY.md](docs/DEPLOY.md) covers virtual machines, Docker and Fly.io.
 - **Back up** with `hearthd backup FILE`. Do it before every upgrade: a newer database cannot be opened by an older version.
 - **Link several servers** with [FLEET.md](docs/FLEET.md).
 
@@ -109,4 +109,4 @@ tools/test-update.sh     # exercises download, retry, replacement and restart of
 
 ## Licences
 
-Hearth is licensed under the [MIT License](LICENSE). The bundled [Noto Emoji font](assets/fonts/NotoEmoji-OFL.txt) is licensed separately under the SIL Open Font License 1.1.
+Hearth is licensed under the [MIT License](LICENSE). The bundled [Noto Emoji font](assets/fonts/NotoEmoji-OFL.txt) is licensed separately under the SIL Open Font License 1.1. The desktop app includes [Opus](licenses/Opus-COPYING.txt) and [RNNoise](licenses/RNNoise-COPYING.txt) under BSD licences.

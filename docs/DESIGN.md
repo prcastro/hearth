@@ -30,7 +30,9 @@ Markdown (GFM) source is the stored form. The client renders it with `pkg/md`; t
 
 Emoji in messages, names, channels, reactions and notices are drawn with the Noto Emoji font embedded in the `hearth` binary; no font file is installed. Linux loads it from memory; Windows keeps a checked copy in `%LOCALAPPDATA%\Hearth`. Noto Emoji is licensed under the SIL Open Font License 1.1, with the licence text in `assets/fonts/NotoEmoji-OFL.txt` and included in Linux packages.
 
-Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. Every packet names its stream type and codec. The v1 codec is G.722 at 16 kHz; Opus is the first planned addition. On Linux, ALSA is loaded at run time and is optional. On Windows, calls use the system audio service (WASAPI).
+Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. Every packet names its stream type and codec. On Linux, ALSA is loaded at run time and is optional. On Windows, calls use the system audio service (WASAPI).
+
+The microphone and **Hear yourself** use the same path. Optional RNNoise suppression runs on two 10 ms blocks at a time. The app then levels speech, applies the microphone volume slider, limits peaks and encodes a 20 ms frame of mono Opus at 48 kHz. Each listener keeps a jitter buffer and Opus decoder per speaker, uses the decoder to cover short gaps, and mixes the speakers locally.
 
 Game sharing is planned as its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 

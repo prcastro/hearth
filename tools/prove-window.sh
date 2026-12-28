@@ -8,6 +8,7 @@ echo "proof files: $OUT"
 
 export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
 export BLOOD_CC="$ROOT/tools/cc"
+"$ROOT/tools/audio-libs.sh" linux
 build() { (cd "$ROOT" && timeout 300 blood build "$@" >/dev/null); }
 build hearthd.main -o "$BIN/hearthd"
 build hearth_cli.main -o "$BIN/hearth-cli"

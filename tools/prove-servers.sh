@@ -14,6 +14,7 @@ if [ ! -x "$BIN/hearthd" ] || [ ! -x "$BIN/hearth-cli" ] || [ ! -x "$BIN/hearth"
   mkdir -p "$BIN"
   export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
   export BLOOD_CC="$ROOT/tools/cc"
+  "$ROOT/tools/audio-libs.sh" linux
   (cd "$ROOT" && timeout 300 blood build apps/hearthd --release -o "$BIN/hearthd" >/dev/null)
   (cd "$ROOT" && timeout 300 blood build apps/hearth --release -o "$BIN/hearth" >/dev/null)
   (cd "$ROOT" && timeout 300 blood build apps/hearth-cli --release -o "$BIN/hearth-cli" >/dev/null)

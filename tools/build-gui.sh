@@ -35,6 +35,12 @@ case ${HEARTH_AUTO_UPDATE:-auto} in
     *) echo 'HEARTH_AUTO_UPDATE must be 0 or 1' >&2; exit 2 ;;
 esac
 
+audio_target=linux
+if [[ ${1:-} == --target && ${2:-} == *-windows-* ]]; then
+    audio_target=windows
+fi
+tools/audio-libs.sh "$audio_target"
+
 build=$(mktemp -d "${TMPDIR:-/tmp}/hearth-build.XXXXXXXX")
 trap 'rm -rf "$build"' EXIT
 mkdir "$build/apps"

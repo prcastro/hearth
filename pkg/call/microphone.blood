@@ -1,7 +1,5 @@
 namespace call
 
-priv const MIC_FRAME_SAMPLES_16: u64 = 320
-
 @derive(Copy)
 priv struct MicDelta {
     frames: u64 = 0,
@@ -20,52 +18,59 @@ priv struct MicJob {
 }
 
 priv struct MicPipeline {
-    gate: voice.Gate,
-    down: voice.Down48,
-    encoder: voice.Encoder,
+    denoiser: Denoiser,
+    leveler: voice.SpeechLevel,
+    encoder: OpusEncoder,
+    transmitting: bool = false,
+    epoch: u64 = 0,
 }
 
-priv fn new_mic_pipeline() -> MicPipeline {
+priv fn new_mic_pipeline() -> MicPipeline needs { NativeAudio } {
     MicPipeline {
-        gate: voice.Gate.new(5.0, 80.0, 200.0),
-        down: voice.Down48.new(),
-        encoder: voice.Encoder.new(),
+        denoiser: Denoiser.new(),
+        leveler: voice.SpeechLevel {},
+        encoder: OpusEncoder.new(),
     }
 }
 
-priv fn reset_mic_pipeline(mut p: MicPipeline) {
-    p.gate = voice.Gate.new(5.0, 80.0, 200.0)
-    p.down = voice.Down48.new()
-    p.encoder = voice.Encoder.new()
+priv fn reset_mic_pipeline(mut p: MicPipeline) needs { NativeAudio } {
+    p.denoiser.reset()
+    p.leveler = voice.SpeechLevel {}
+    p.encoder.reset()
+    p.transmitting = false
 }
 
-priv fn gate_mic_frame(
+priv fn sync_microphone(mut p: MicPipeline, mut port: Port, flags: Flags) needs { sound.Device, sound.AlsaDyn, NativeAudio } {
+    if flags.mic_epoch == p.epoch { return }
+    if flags.unmute_epoch > p.epoch && (port.backend is .Wasapi || port.backend is .Alsa) {
+        port_close(mut port)
+    }
+    reset_mic_pipeline(mut p)
+    p.epoch = flags.mic_epoch
+}
+
+priv fn encode_mic_pipeline(
     mut p: MicPipeline,
     input: [i16],
-    mut scaled: [i16],
-    mut gated: [i16],
-    gain: f32,
-) -> u64 {
-    voice.apply_gain(input, mut scaled, gain)
-    p.gate.process(scaled, mut gated, SAMPLE_RATE)
-}
-
-priv fn encode_mic_pipeline(mut p: MicPipeline, input: [i16], mut encoded: [u8; 160]) -> bool {
-    let scaled: [i16; 960] = [0; 960]
-    let gated: [i16; 960] = [0; 960]
-    let pcm: [i16; 320] = [0; 320]
-    let gcount = gate_mic_frame(mut p, input, mut scaled, mut gated, 1.0)
-    let down_count = p.down.process(gated[0..gcount], mut pcm)
-    if down_count.written != MIC_FRAME_SAMPLES_16 {
-        return false
+    mut encoded: [u8],
+    noise_suppression: bool = false,
+    volume: f32 = 1.0,
+) -> u64 needs { NativeAudio } {
+    let filtered: [i16; 960] = [0; 960]
+    let levelled: [i16; 960] = [0; 960]
+    let active = if noise_suppression {
+        p.denoiser.process(input, mut filtered) && p.leveler.process(filtered, mut levelled, volume)
+    } else {
+        p.leveler.process(input, mut levelled, volume)
     }
-    let result: Result<(), voice.Error> = try p.encoder.encode(pcm, mut encoded)
-    result is .Ok
-}
-
-priv fn reset_mic_codec(mut p: MicPipeline) {
-    p.down = voice.Down48.new()
-    p.encoder = voice.Encoder.new()
+    if !active {
+        p.transmitting = false
+        return 0
+    }
+    if !p.transmitting { p.encoder.reset() }
+    let written = p.encoder.encode(levelled, mut encoded)
+    p.transmitting = written > 0
+    written
 }
 
 priv fn release_mic_job(move job: MicJob) {
@@ -83,6 +88,7 @@ priv fn mic_entry(move job: MicJob) -> bool needs {
     std.sys.Fs,
     sound.AlsaDyn,
     sound.WasapiNative,
+    NativeAudio,
 } {
     let control = job.control
     let backend = std.sync.Shared.with_mutex(job.control, |c| c.audio_backend)
@@ -103,6 +109,7 @@ priv fn mic_session(mut job: MicJob) -> bool needs {
     sound.WasapiNative,
     std.sys.Net,
     std.sys.Clock,
+    NativeAudio,
 } {
     let control = job.control
     let taken = std.mem.replace<Option<voice.MediaKey>>(mut job.key, .None)
@@ -115,8 +122,8 @@ priv fn mic_session(mut job: MicJob) -> bool needs {
     let current_epoch = choice.epoch
     let port = new_port(choice.backend, choice.capture, true, job.api)
     let input: [i16; 960] = [0; 960]
-    let encoded: [u8; 160] = [0; 160]
-    let packet: [u8; 256] = [0; 256]
+    let encoded: [u8; 256] = [0; 256]
+    let packet: [u8; 512] = [0; 512]
     let pipeline = new_mic_pipeline()
     let start_at = wait_start(control)
     wait_until(start_at)
@@ -128,23 +135,19 @@ priv fn mic_session(mut job: MicJob) -> bool needs {
     let keepalive_sequence: u16 = 0
     let next_keepalive = std.sys.Clock.now()
     let last_epoch: u64 = 0
-    let transmitting = false
     loop {
         let flags = read_flags(control)
         if flags.stopped {
             break
         }
         let now_ns = std.sys.Clock.now()
-        let epoch_now = audio_epoch(control)
-        if epoch_now != current_epoch {
+        if flags.audio_epoch != current_epoch {
             let next = read_audio(control)
             port_close(mut port)
             port = new_port(next.backend, next.capture, true, job.api)
             current_epoch = next.epoch
-            reset_mic_codec(mut pipeline)
-            encoded.fill(0)
-            transmitting = false
         }
+        sync_microphone(mut pipeline, mut port, flags)
         let link = control_link(control)
         let (_, _, epoch) = link
         if epoch != last_epoch {
@@ -198,76 +201,57 @@ priv fn mic_session(mut job: MicJob) -> bool needs {
             }
         }
         port_retry(mut port, now_ns)
-        let scaled: [i16; 960] = [0; 960]
-        let gated: [i16; 960] = [0; 960]
-        let pcm: [i16; 320] = [0; 320]
         if port.opened {
             if port_read(mut port, mut input, now_ns) {
                 delta.frames = 1
             } else {
                 delta.errors += 1
+                reset_mic_pipeline(mut pipeline)
             }
         }
-        if port.opened {
-            let gcount = gate_mic_frame(
-                mut pipeline,
-                input,
-                mut scaled,
-                mut gated,
-                volume_gain(flags.microphone_volume),
-            )
-            let active = pipeline.gate.gain > 0.0 && !flags.muted
-            if active {
+        let after = read_flags(control)
+        if after.stopped {
+            break
+        }
+        let speaking = false
+        if delta.frames == 1 && !after.muted && after.microphone_volume > 0 && after.mic_epoch == pipeline.epoch {
+            let transmitting = pipeline.transmitting
+            let length = encode_mic_pipeline(mut pipeline, input, mut encoded, after.noise_suppression, volume_gain(after.microphone_volume))
+            if length > 0 {
                 if !transmitting {
-                    reset_mic_codec(mut pipeline)
                     sequence = sequence.wrapping_add(25u16)
-                    timestamp = timestamp.wrapping_add(25u32 * MIC_FRAME_SAMPLES_16.to_u32())
-                    transmitting = true
+                    timestamp = timestamp.wrapping_add(25u32 * voice.FRAME_SAMPLES.to_u32())
                 }
-                let down_count = pipeline.down.process(gated[0..gcount], mut pcm)
-                if down_count.written == MIC_FRAME_SAMPLES_16 {
-                    let encoded_result: Result<(), voice.Error> = try pipeline.encoder.encode(pcm, mut encoded)
-                    if encoded_result is .Ok {
-                        let header = voice.Header {
-                            version: voice.VERSION,
-                            stream: .Audio
-                            codec: .G722
-                            source: job.source
-                            sequence
-                            timestamp
-                            flags: 0
-                        }
-                        let sealed: Result<u64, voice.PacketError> = try {
-                            .Ok(media_key.seal_into(header, encoded, mut packet)?)
-                        } catch {
-                            e => .Err(e)
-                        }
-                        match sealed {
-                            .Ok(n) => {
-                                if send_control(control, packet[0..n]) {
-                                    delta.sent_frames = 1
-                                    delta.sent_bytes += n
-                                } else {
-                                    delta.errors += 1
-                                }
-                            },
-                            .Err(_) => { delta.errors += 1 },
-                        }
-                    } else {
-                        delta.errors += 1
-                    }
+                speaking = true
+                let header = voice.Header {
+                    version: voice.VERSION,
+                    stream: .Audio,
+                    codec: .Opus,
+                    source: job.source,
+                    sequence,
+                    timestamp,
+                    flags: 0,
                 }
-            } else if transmitting {
-                transmitting = false
-                reset_mic_codec(mut pipeline)
+                let sealed: Result<u64, voice.PacketError> = try {
+                    .Ok(media_key.seal_into(header, encoded[0..length], mut packet)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match sealed {
+                    .Ok(total) => {
+                        if send_control(control, packet[0..total], .Some(pipeline.epoch)) {
+                            delta.sent_frames = 1
+                            delta.sent_bytes += total
+                        } else {
+                            delta.errors += 1
+                        }
+                    },
+                    .Err(_) => { delta.errors += 1 },
+                }
             }
-        } else if transmitting {
-            transmitting = false
-            reset_mic_codec(mut pipeline)
         }
         sequence = sequence.wrapping_add(1)
-        timestamp = timestamp.wrapping_add(MIC_FRAME_SAMPLES_16.to_u32())
-        let speaking = port.opened && pipeline.gate.gain > 0.5 && !flags.muted
+        timestamp = timestamp.wrapping_add(voice.FRAME_SAMPLES.to_u32())
         delta.missing = port.missing
         publish_mic(control, now_ns / 1_000_000, delta, job.source, speaking)
         if !port.opened {
