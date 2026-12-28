@@ -1,19 +1,10 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-SOURCE_HEARTHD="$ROOT/bin/hearthd"
-SOURCE_CLI="$ROOT/bin/hearth-cli"
+. "$ROOT/tools/proof-lib.sh"
 PIDS=""
 
-if [ ! -x "$SOURCE_HEARTHD" ] || [ ! -x "$SOURCE_CLI" ]; then
-    printf '%s\n' "build release binaries first: tools/build.sh --release" >&2
-    exit 1
-fi
-
 RUN=$(mktemp -d "${TMPDIR:-/tmp}/hearth-fleet.XXXXXX")
-mkdir -p "$RUN/bin"
-cp "$SOURCE_HEARTHD" "$RUN/bin/hearthd"
-cp "$SOURCE_CLI" "$RUN/bin/hearth-cli"
 HEARTHD="$RUN/bin/hearthd"
 CLI="$RUN/bin/hearth-cli"
 
@@ -33,15 +24,9 @@ fail() {
     exit 1
 }
 
-free_port() {
-    python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-}
+build_programs "$RUN/bin" \
+    hearthd hearthd.main --release \
+    hearth-cli hearth_cli.main --release
 
 json_field() {
     python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
@@ -104,7 +89,7 @@ printf 'release binaries: hearthd %s bytes, hearth-cli %s bytes\n' "$(wc -c < "$
 printf 'password123\n' > "$RUN/password"
 printf 'password123\n' > "$RUN/password2"
 
-RH=$(free_port); RN=$(free_port)
+RH=$(free_ports 1); RN=$(free_ports 1)
 printf 'mode = hub\nname = RetryHub\nlisten = 127.0.0.1:%s\nmedia_port = 0\ndata_dir = %s/retry-hub-data\nallow_plain = true\n' "$RH" "$RUN" > "$RUN/retry-hub.conf"
 "$HEARTHD" --config "$RUN/retry-hub.conf" > "$RUN/retry-hub.log" 2>&1 &
 retry_hub=$!
@@ -158,7 +143,7 @@ forget_out=$("$HEARTHD" --forget-hub --data-dir "$RUN/retry-node-data")
 printf '%s\n' "$forget_out" | grep -q "forgot hub key" || fail "forget-hub output"
 printf '%s\n' "ok: --forget-hub prints one line"
 
-HUB=$(free_port); NA=$(free_port); NB=$(free_port)
+HUB=$(free_ports 1); NA=$(free_ports 1); NB=$(free_ports 1)
 HUB_URL="ws://127.0.0.1:$HUB/gateway"
 NODE_A_URL="ws://127.0.0.1:$NA/gateway"
 NODE_B_URL="ws://127.0.0.1:$NB/gateway"

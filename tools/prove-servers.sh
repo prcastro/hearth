@@ -1,24 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${HEARTH_BIN:-/tmp/opencode/u4-servers/bin}
-OUT=${HEARTH_SERVERS_DIR:-/tmp/opencode/hearth-servers-proof}
-DISPLAY_NUM=${HEARTH_SERVERS_DISPLAY:-453}
-HUB_PORT=${HEARTH_SERVERS_HUB_PORT:-18140}
-N1_PORT=${HEARTH_SERVERS_N1_PORT:-18141}
-N2_PORT=${HEARTH_SERVERS_N2_PORT:-18142}
-unset HEARTH_BIN HEARTH_SERVERS_DIR HEARTH_SERVERS_DISPLAY HEARTH_SERVERS_HUB_PORT HEARTH_SERVERS_N1_PORT HEARTH_SERVERS_N2_PORT || true
-rm -rf "$OUT"
-mkdir -p "$OUT"/{hub,node1,node2,ann,nadmin1,nadmin2,shots}
-if [ ! -x "$BIN/hearthd" ] || [ ! -x "$BIN/hearth-cli" ] || [ ! -x "$BIN/hearth" ] || [ "${HEARTH_SERVERS_REBUILD:-0}" = 1 ]; then
-  mkdir -p "$BIN"
-  export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
-  export BLOOD_CC="$ROOT/tools/cc"
-  "$ROOT/tools/audio-libs.sh" linux
-  (cd "$ROOT" && timeout 300 blood build apps/hearthd --release -o "$BIN/hearthd" >/dev/null)
-  (cd "$ROOT" && timeout 300 blood build apps/hearth --release -o "$BIN/hearth" >/dev/null)
-  (cd "$ROOT" && timeout 300 blood build apps/hearth-cli --release -o "$BIN/hearth-cli" >/dev/null)
-fi
+. "$ROOT/tools/proof-lib.sh"
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/hearth-servers-proof.XXXXXX")
+BIN="$OUT/bin"
+mkdir "$OUT"/{hub,node1,node2,ann,nadmin1,nadmin2,shots}
+echo "proof files: $OUT"
+build_programs "$BIN" \
+  hearthd hearthd.main --release \
+  hearth hearth.main --release \
+  hearth-cli hearth_cli.main --release
+read -r HUB_PORT N1_PORT N2_PORT < <(free_ports 3)
 D="$BIN/hearthd"; C="$BIN/hearth-cli"; W="$BIN/hearth"
 printf 'password-ann-1' > "$OUT/pw"
 printf 'password-admin-1' > "$OUT/apw"
@@ -42,6 +34,7 @@ cleanup() {
 }
 trap cleanup EXIT
 sleep 1.2
+require_running "$HUB" "the hub" "$OUT"
 HUB_URL="ws://127.0.0.1:${HUB_PORT}/gateway"
 HUB_INV=$(sed -n 's/^admin invite: //p' "$OUT/hub.log")
 run_hub() { XDG_DATA_HOME="$OUT/ann" "$C" "$HUB_URL" "$@"; }
@@ -79,6 +72,8 @@ EOC
 "$D" --config "$OUT/node1.conf" > "$OUT/node1.log" 2>&1 & NODE1=$!
 "$D" --config "$OUT/node2.conf" > "$OUT/node2.log" 2>&1 & NODE2=$!
 sleep 1.5
+require_running "$NODE1" "the north server" "$OUT"
+require_running "$NODE2" "the south server" "$OUT"
 N1_URL="ws://127.0.0.1:${N1_PORT}/gateway"
 N2_URL="ws://127.0.0.1:${N2_PORT}/gateway"
 N1_INV=$(sed -n 's/^admin invite: //p' "$OUT/node1.log")
@@ -89,9 +84,9 @@ N1_COMM=$(XDG_DATA_HOME="$OUT/nadmin1" "$C" "$N1_URL" create-community "North Sp
 N2_COMM=$(XDG_DATA_HOME="$OUT/nadmin2" "$C" "$N2_URL" create-community "South Space" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
 sleep 1
 run_hub raw '{"n":12,"op":{"t":"ListServers"}}' | grep -q '"online":true'
-export DISPLAY=":${DISPLAY_NUM}"
-Xvfb "$DISPLAY" -screen 0 1100x720x24 > "$OUT/xvfb.log" 2>&1 & XVFB=$!
-sleep 1
+start_display "$OUT/display"
+XVFB=$DISPLAY_PID
+export DISPLAY="$DISPLAY_NAME"
 XDG_DATA_HOME="$OUT/ann" XDG_CONFIG_HOME="$OUT/cfg" "$W" "$HUB_URL" > "$OUT/app.log" 2>&1 & APP=$!
 sleep 3
 WINDOW=$(xdotool search --name '^Hearth$' | head -1)
@@ -99,13 +94,13 @@ shot() { import -window "$WINDOW" "$OUT/shots/$1.png"; }
 wide() { xdotool windowsize "$WINDOW" 1100 720; sleep 0.8; }
 narrow() { xdotool windowsize "$WINDOW" 800 720; sleep 0.8; }
 click() { xdotool mousemove "$1" "$2" click 1; sleep "${3:-0.8}"; }
-south() { click 30 258 1.0; click 30 258 0.8; }
+south() { click 30 "$1" 1.0; click 30 "$2" 0.8; }
 shot 01-hub
 wide; shot 01-hub-wide
 narrow; shot 01-hub-narrow
 wide
-click 189 660
-click 400 654
+click 266 655
+click 400 658
 sleep 0.5
 shot 02-fleet
 click 400 245 1.2
@@ -118,8 +113,8 @@ wide; shot 04-node-north-wide
 narrow; shot 04-node-north-narrow
 wide
 click 30 30 1.2
-click 189 660
-click 400 654
+click 266 655
+click 400 658
 sleep 0.5
 click 400 293 1.2
 click 707 430 3
@@ -129,7 +124,7 @@ click 110 103 1
 wide; shot 05-multi-wide
 narrow; shot 05-multi-narrow
 wide
-south
+south 258 258
 click 110 103 1
 shot 06-south
 kill "$HUB"
@@ -137,7 +132,7 @@ sleep 2
 shot 07-hub-down-south
 click 30 28 1.2
 shot 08-hub-reconnecting
-south
+south 285 258
 click 110 103 1
 shot 09-south-while-hub-down
 kill "$APP"
@@ -145,31 +140,31 @@ sleep 0.8
 XDG_DATA_HOME="$OUT/ann" XDG_CONFIG_HOME="$OUT/cfg" "$W" "$HUB_URL" > "$OUT/app2.log" 2>&1 & APP=$!
 sleep 3
 WINDOW=$(xdotool search --name '^Hearth$' | head -1)
-south
+south 285 258
 click 110 103 1
 shot 09b-saved-node-with-hub-down
 click 30 28 1.0
-click 189 660
-click 400 654 1
+click 266 655
+click 400 658 1
 shot 09c-fleet-hub-down
 xdotool key Escape
 sleep 0.5
-south
+south 285 258
 click 110 103 1
 "$D" --config "$OUT/hub.conf" >> "$OUT/hub.log" 2>&1 & HUB=$!
-sleep 4
+sleep 12
 click 30 28 1.2
 shot 10-hub-restored
 kill "$NODE2"
 sleep 2
-south
-click 110 103 1
+south 258 285
+click 110 130 1
 shot 11-node-down
 "$D" --config "$OUT/node2.conf" >> "$OUT/node2.log" 2>&1 & NODE2=$!
-sleep 4
+sleep 12
 shot 12-node-restored
-click 189 660
-click 400 686 0.8
+click 266 655
+click 400 690 0.8
 shot 13-remove-confirm
 click 690 409 2
 sleep 1
@@ -181,4 +176,5 @@ assert not any("${N2_PORT}" in s["address"] for s in m["servers"]), m
 PY
 shot 14-after-remove
 sha256sum "$D" "$C" "$W"
+rm -rf "$BIN"
 echo "PASS servers proof screenshots in $OUT/shots"
