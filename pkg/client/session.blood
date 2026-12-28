@@ -24,7 +24,15 @@ priv fn learn_roster(mut client: Client, n: u64, users: Vec<wire.Id>, answer: wi
 
 priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer, mut progress: ReceiveProgress) needs { Store, std.sys.Random } {
     if client.pending_keyring_ops.remove(n) is .Some(pending) {
-        if pending.deadline_ms.is_some() { retire_recovery_number(mut client, n); return }
+        if pending.deadline_ms.is_some() {
+            retire_recovery_number(mut client, n)
+            if pending.purpose is .Ack {
+                if !(answer is .Done) { retry_ack(mut client, pending.op, RECOVERY_TIMEOUT_MS) }
+            } else {
+                finish_delivery_reply(mut client, pending, answer)
+            }
+            return
+        }
         if pending.op is .PublishKeys { client.publish_in_flight = false }
         match pending.op {
             .ListDevices { users } => {
@@ -34,6 +42,7 @@ priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer, mu
                     for user in current {
                         let _ = client.listed_users.insert(user)
                         let _ = client.recovery_suspended.remove(user)
+                        let _ = client.device_due_ms.remove(user)
                         model.clear_devices_changed(mut client.state, user);
                         forget_devices_of(mut client, user)
                         let roster = client.devices(user)
@@ -64,7 +73,6 @@ priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer, mu
             },
             _ => { let _ = kr_learn(mut client, pending.op, answer.clone(), pending.issued_at) },
         }
-        if pending.op is .PostLetters && answer is .Letters { client.sealed_retry_at = client.state.now_ms + 1_000u64 }
         if pending.op is .RemoveDevice { device } && answer is .Done {
             let _ = keyring_call(mut client, .DiscardHistory { sender: device })
         }
@@ -74,11 +82,23 @@ priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer, mu
     }
 }
 
-priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode) -> bool needs { Store, std.sys.Random } {
+priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode, retry_ms: u64) -> bool needs { Store, std.sys.Random } {
     if client.pending_keyring_ops.remove(n) is .Some(pending) {
-        if pending.deadline_ms.is_some() { retire_recovery_number(mut client, n); return true }
+        if pending.deadline_ms.is_some() {
+            retire_recovery_number(mut client, n)
+            if pending.purpose is .Ack {
+                retry_ack(mut client, pending.op, if code is .RateLimited { retry_ms } else { RECOVERY_TIMEOUT_MS })
+            } else {
+                finish_delivery(mut client, pending, .Retry { retry_ms })
+            }
+            return true
+        }
         let publish: bool = pending.op is .PublishKeys { .. }
         let _ = kr_failed(mut client, pending.op)
+        if code is .RateLimited && pending.purpose is .Background && defer_background_keys(mut client, pending.op, retry_ms) {
+            retire_recovery_number(mut client, n)
+            return true
+        }
         if publish {
             client.publish_in_flight = false
             if code is .Conflict {
@@ -115,10 +135,37 @@ priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode) -
     false
 }
 
-priv fn flush_acks(mut client: Client) {
-    if client.status != .Online { return }
-    let acks: Vec<wire.Id> = std.mem.take(mut client.pending_acks)
-    if acks.len() == 0 { return }
-    let _ = send_plain_op(mut client, .AckLetters { letters: acks })
+priv fn defer_background_keys(mut client: Client, op: wire.Op, retry_ms: u64) -> bool {
+    let due = retry_due(client.state.now_ms, retry_ms)
+    match op {
+        .PublishKeys { .. } => {
+            client.publish_in_flight = false
+            client.publish_due_ms = due
+        },
+        .ListDevices { users } => {
+            for user in users {
+                client.requested_users.retain({ entry => entry != user })
+                client.device_due_ms.insert(user, due)
+                keyring.push_unique_id(mut client.device_refresh, user)
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn retry_ack(mut client: Client, op: wire.Op, retry_ms: u64) {
+    let .AckLetters { letters } = op else { return }
+    for id in letters { keyring.push_unique_id(mut client.pending_acks, id) }
+    client.ack_due_ms = retry_due(client.state.now_ms, retry_ms)
+}
+
+priv fn flush_acks(mut client: Client, now_ms: u64) {
+    if !client.ready() || now_ms < client.ack_due_ms || client.pending_acks.is_empty() { return }
+    if client.pending_keyring_ops.values_view().any({ pending => pending.purpose is .Ack }) { return }
+    let count = std.num.min<u64>(client.pending_acks.len(), 2_000)
+    let letters = client.pending_acks.slice(0, count)
+    client.pending_acks.drop_front(count)
+    let _ = send_keyring_op(mut client, .AckLetters { letters }, .Ack)
 }
 

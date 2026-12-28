@@ -25,6 +25,8 @@ priv fn recovery_work_pending(client: Client) -> bool {
     !client.recovery_replies.is_empty()
         || client.recovery_requests.values_view().any({ work => work.attempts < MAX_RECOVERY_ATTEMPTS })
         || client.pending_keyring_ops.values_view().any({ pending => pending.deadline_ms.is_some() })
+        || !client.pending_acks.is_empty() || client.publish_due_ms != 0
+        || (client.keyring is .Some(ring) && (!keyring.owed_devices(ring).is_empty() || keyring.obsolete_mailboxes(ring)))
 }
 
 pub fn Client.has_recovery_for(client: Client, key: model.ThreadKey) -> bool {
@@ -94,9 +96,57 @@ priv fn recovery_in_flight(client: Client, device: wire.Id, reply: bool) -> bool
         match pending.purpose {
             .RecoveryRequest { device: peer } => !reply && peer == device,
             .RecoveryReply { device: peer, .. } => reply && peer == device,
+            .CatchUp { device: peer, .. } => reply && peer.id == device,
             _ => false,
         }
     }
+}
+
+priv fn finish_delivery(mut client: Client, pending: PendingKeyring, result: keyring.DeliveryResult) needs { Store, std.sys.Random } {
+    let .PostLetters { letters } = pending.op else { return }
+    if letters.len() != 1 { return }
+    let (device, starts): (wire.Device, Vec<keyring.StartId>) = match pending.purpose {
+        .CatchUp { device, starts } => (device.clone(), starts.clone()),
+        .RecoveryReply { device, starts } => (kr_device_by_id(client, device) ?? return, starts.clone()),
+        _ => return,
+    }
+    if letters[0].to_device != device.id { return }
+    let channels = recovery_channels(client, device.user)
+    let post = keyring.RecoveryPost { device: device.clone(), starts, letter: letters[0].clone() }
+    if keyring_call(mut client, .FinishDelivery { post, channels, result, now_ms: client.state.now_ms }) is .Ok(.Flag { value: true }) {
+        client.mailbox_announced.retain({ old => old != device.id })
+        client.pending_changes.push(.MailboxReady { device: device.id })
+    }
+}
+
+priv fn finish_delivery_reply(mut client: Client, pending: PendingKeyring, answer: wire.Answer) needs { Store, std.sys.Random } {
+    let .PostLetters { letters } = pending.op else { return }
+    if letters.len() != 1 { return }
+    let result: keyring.DeliveryResult = match answer {
+        .Done => .Accepted,
+        .Letters { skipped } if skipped.is_empty() => .Accepted,
+        .Letters { skipped } if skipped.len() == 1 && skipped[0] == letters[0].to_device => .Full,
+        _ => .Retry { retry_ms: 0 },
+    }
+    finish_delivery(mut client, pending, result)
+}
+
+priv fn drive_mailbox(mut client: Client, device: wire.Id, now_ms: u64) -> bool needs { Store, std.sys.Random } {
+    let .Some(ring) = client.keyring else { return false }
+    if !keyring.owes_mailbox(ring, device) { return false }
+    if keyring.mailbox_due(ring, device) > now_ms || recovery_in_flight(client, device, true) { return true }
+    let .Some(target) = ready_recovery_device(mut client, device) else { return true }
+    let channels = recovery_channels(client, target.user)
+    let as_reply = client.recovery_replies.contains(device) && recovery_wait_for(client, device, true, now_ms) == 0
+    let next = keyring_call(mut client, .NextCatchUp { target: target.clone(), channels, now_ms, as_reply })
+    if next is .Ok(.RecoveryPost { value: .Some(post) }) {
+        let _ = send_keyring_op(mut client, .PostLetters { letters: [post.letter.clone()] }, .CatchUp { device: target.clone(), starts: post.starts.clone() })
+        client.recovery_posts += 1
+        if as_reply {
+            let _ = client.recovery_replies.remove(device)
+        }
+    }
+    true
 }
 
 priv fn ready_recovery_device(mut client: Client, device: wire.Id) -> Option<wire.Device> {
@@ -169,19 +219,29 @@ priv fn drive_key_reply(mut client: Client, device: wire.Id, now_ms: u64) needs 
     }
 }
 
-priv fn drive_recovery(mut client: Client, now_ms: u64) needs { Store, std.sys.Random } {
+priv fn drive_recovery(mut client: Client, now_ms: u64, new_tick: bool = false) needs { Store, std.sys.Random } {
     if !client.ready() || client.state.sealed_broken { return }
-    if client.recovery_tick_ms != .Some(now_ms) {
+    if client.recovery_tick_ms.is_none() || (new_tick && client.recovery_tick_ms != .Some(now_ms)) {
         client.recovery_tick_ms = .Some(now_ms)
         client.recovery_posts = 0
     }
     for n in client.pending_keyring_ops.keys() {
-        if client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.deadline_ms is .Some(deadline) && deadline <= now_ms {
+        if client.pending_keyring_ops.get_cloned(n) is .Some(pending) && pending.deadline_ms is .Some(deadline) && deadline <= now_ms {
             let _ = client.pending_keyring_ops.remove(n)
             let _ = client.state.pending_requests.remove(n)
             retire_recovery_number(mut client, n)
+            if pending.purpose is .Ack {
+                retry_ack(mut client, pending.op, RECOVERY_TIMEOUT_MS)
+            } else {
+                finish_delivery(mut client, pending, .Retry { retry_ms: 0 })
+            }
         }
     }
+    if client.keyring is .Some(ring) && keyring.obsolete_mailboxes(ring) {
+        let _ = keyring_call(mut client, .PruneMailboxes)
+    }
+    let debt = if client.keyring is .Some(ring) { keyring.owed_devices(ring) } else { [] }
+    for device in debt { keyring.push_unique_id(mut client.recovery_turn, device) }
     let peers = client.recovery_turn.len()
     for _ in 0..peers {
         if client.recovery_posts >= 4 { break }
@@ -193,9 +253,9 @@ priv fn drive_recovery(mut client: Client, now_ms: u64) needs { Store, std.sys.R
             let _ = client.recovery_replies.remove(device)
             continue
         }
-        drive_key_reply(mut client, device, now_ms)
+        if !drive_mailbox(mut client, device, now_ms) { drive_key_reply(mut client, device, now_ms) }
         if client.recovery_posts < 4 { drive_key_request(mut client, device, now_ms) }
-        if client.recovery_requests.contains(device) || client.recovery_replies.contains(device) {
+        if client.recovery_requests.contains(device) || client.recovery_replies.contains(device) || debt.contains(device) {
             client.recovery_turn.push(device)
         }
     }

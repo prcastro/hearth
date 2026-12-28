@@ -1,0 +1,149 @@
+namespace keyring
+
+priv const MAILBOX_PROBE_MS: u64 = 30_000
+priv const MAILBOX_MAX_DELAY_MS: u64 = 3_600_000
+priv const MAILBOX_MAX_FAILURES: u64 = 8
+
+priv struct Mailbox {
+    failures: u64 = 0
+    due_ms: u64 = 0
+}
+
+@derive(Copy)
+pub enum DeliveryResult {
+    Accepted
+    Full
+    Retry { retry_ms: u64 }
+}
+
+priv fn set_mailbox(mut ring: Keyring, mut changes: Vec<Record>, device: wire.Id, value: Mailbox) {
+    ring.mailboxes.insert(device, value.clone())
+    changes.push(full_try_record(device, value.failures))
+    changes.push(full_retry_record(device, value.due_ms))
+}
+
+priv fn mailbox_full(mut ring: Keyring, mut changes: Vec<Record>, device: wire.Id, now_ms: u64) {
+    let prior = ring.mailboxes.get_view(device) ?? Mailbox {}
+    let failures = std.num.min(prior.failures + 1, MAILBOX_MAX_FAILURES)
+    let delay = std.num.min(MAILBOX_PROBE_MS << (failures - 1), MAILBOX_MAX_DELAY_MS)
+    set_mailbox(mut ring, mut changes, device, Mailbox { failures, due_ms: now_ms.saturating_add(delay) })
+}
+
+priv fn remove_mailbox(mut ring: Keyring, mut changes: Vec<Record>, device: wire.Id) -> bool {
+    if ring.mailboxes.remove(device).is_none() { return false }
+    changes.push(full_try_record(device, 0))
+    changes.push(full_retry_record(device, 0))
+    true
+}
+
+pub fn full_mailboxes(ring: Keyring) -> Vec<wire.Id> {
+    ring.mailboxes.keys()
+}
+
+pub fn owes_mailbox(ring: Keyring, device: wire.Id) -> bool {
+    let .Some(ids) = ring.recovery_by_device.get_view(device) else { return false }
+    ids.any { id =>
+        ring.recovery_starts.get_view(id) is .Some(start)
+            && start.grants.any({ grant => grant.device == device && grant.delivery == .Owed })
+    }
+}
+
+pub fn owed_devices(ring: Keyring) -> Vec<wire.Id> {
+    ring.recovery_by_device.keys().filter { device => owes_mailbox(ring, device) }
+}
+
+priv fn mailbox_obsolete(ring: Keyring, device: wire.Id) -> bool {
+    !owes_mailbox(ring, device) && !ring.pending_shares.any({ pending => pending.targets.contains(device) })
+}
+
+pub fn obsolete_mailboxes(ring: Keyring) -> bool {
+    ring.mailboxes.keys().any({ device => mailbox_obsolete(ring, device) })
+}
+
+pub fn mailbox_due(ring: Keyring, device: wire.Id) -> u64 {
+    if ring.mailboxes.get_view(device) is .Some(box) { box.due_ms } else { 0 }
+}
+
+pub fn next_catch_up(ring: Keyring, target: wire.Device, channels: Vec<wire.Channel>, now_ms: u64)
+    -> Option<RecoveryPost> needs { std.sys.Random } fails { Error } {
+    check_broken(ring)?
+    if now_ms < mailbox_due(ring, target.id) { return .None }
+    let starts = recovery_page(ring, target, channels, .None, true)
+    if starts.is_empty() { return .None }
+    let letter = write_start_page(ring, target, starts)?
+    .Some(RecoveryPost { device: target.clone(), starts, letter })
+}
+
+pub fn record_catch_up_reply(mut ring: Keyring, post: RecoveryPost, now_ms: u64) -> () needs { Shelf } fails { Error } {
+    if post.starts.is_empty() { return }
+    let clock = ring.recovery_clocks.get_cloned(post.device.id) ?? RecoveryClock { device: post.device.id }
+    clock.replied_ms = .Some(now_ms)
+    clock.after = .Some(post.starts[post.starts.len() - 1])
+    persist_recovery_clock(mut ring, clock)?
+}
+
+pub fn finish_catch_up(mut ring: Keyring, post: RecoveryPost, channels: Vec<wire.Channel>, result: DeliveryResult, now_ms: u64)
+    -> bool needs { Shelf } fails { Error } {
+    check_broken(ring)?
+    let target = post.device
+    let changes: Vec<Record> = []
+    let settled = false
+    let eligible = false
+    for id in post.starts {
+        let .Some(start) = ring.recovery_starts.get_cloned(id) else { continue }
+        let .Some(channel) = channels.find({ found => found.id == id.channel }) else { continue }
+        if !can_recover(ring, start, target, channel) { continue }
+        let .Some(index) = start.grants.find_index({ grant => grant.device == target.id }) else { continue }
+        eligible = true
+        let delivery = start.grants[index].delivery
+        match result {
+            .Accepted if delivery == .Owed => {
+                start.grants[index].delivery = .Posted
+                settled = true
+                extend_records(mut changes, remember_start(mut ring, start)?)
+            },
+            .Full if delivery == .Posted => {
+                start.grants[index].delivery = .Owed
+                extend_records(mut changes, remember_start(mut ring, start)?)
+            },
+            _ => (),
+        }
+    }
+    let caught_up = false
+    if eligible {
+        match result {
+            .Full => mailbox_full(mut ring, mut changes, target.id, now_ms),
+            .Retry { retry_ms } if owes_mailbox(ring, target.id) => {
+                let box = ring.mailboxes.get_cloned(target.id) ?? Mailbox { failures: 1 }
+                box.due_ms = now_ms.saturating_add(std.num.max(retry_ms, MAILBOX_PROBE_MS))
+                set_mailbox(mut ring, mut changes, target.id, box)
+            },
+            .Accepted if settled => {
+                if owes_mailbox(ring, target.id) {
+                    set_mailbox(mut ring, mut changes, target.id, Mailbox { failures: 1, due_ms: now_ms.saturating_add(1) })
+                } else {
+                    let _ = remove_mailbox(mut ring, mut changes, target.id)
+                    caught_up = true
+                }
+            },
+            _ => (),
+        }
+    } else if result is .Retry { retry_ms } && owes_mailbox(ring, target.id) {
+        let box = ring.mailboxes.get_cloned(target.id) ?? Mailbox { failures: 1 }
+        box.due_ms = now_ms.saturating_add(std.num.max(retry_ms, MAILBOX_PROBE_MS))
+        set_mailbox(mut ring, mut changes, target.id, box)
+    }
+    if !changes.is_empty() { commit(mut ring, changes)? }
+    caught_up
+}
+
+pub fn prune_obsolete_mailboxes(mut ring: Keyring) needs { Shelf } fails { Error } {
+    check_broken(ring)?
+    let changes: Vec<Record> = []
+    for device in ring.mailboxes.keys() {
+        if mailbox_obsolete(ring, device) {
+            let _ = remove_mailbox(mut ring, mut changes, device)
+        }
+    }
+    if !changes.is_empty() { commit(mut ring, changes)? }
+}

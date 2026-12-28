@@ -1,0 +1,121 @@
+namespace client
+
+priv fn hub_handle_full_mailbox(mut hub: TestHub, user: wire.Id, device: wire.Id, op: wire.Op, full: wire.Id) -> wire.Answer {
+    if op is .PostLetters { letters } && letters.any({ letter => letter.to_device == full }) {
+        let accepted = letters.filter { letter => letter.to_device != full }
+        if !accepted.is_empty() { let _ = hub_handle(mut hub, user, device, .PostLetters { letters: accepted }) }
+        return .Letters { skipped: [full] }
+    }
+    hub_handle(mut hub, user, device, op)
+}
+
+priv fn send_while_mailbox_full(mut pair: Pair, now: u64) -> u64 needs { Store, std.sys.Random } {
+    let refusals = 0u64
+    for _ in 0..32u64 {
+        let outgoing = pair.a.take_outbox()
+        if outgoing.is_empty() { break }
+        for text in outgoing {
+            let request = wire.decode_request(text) catch { std.json.Bad { .. } => { assert false; continue } }
+            let answer: wire.Answer = match request.op {
+                .PostLetters { letters } => {
+                    assert letters.len() == 1 && letters[0].to_device == BDEV
+                    refusals += 1
+                    .Letters { skipped: [BDEV] }
+                },
+                _ => hub_handle(mut pair.hub, ALICE, ADEV, request.op),
+            }
+            let _ = pair.a.receive_frame(.Reply { n: request.n, answer }, now)
+        }
+    }
+    refusals
+}
+
+priv fn verify_full_mailbox_delivery(rotate: bool) needs { Store, std.sys.Random } {
+    let pair = ready_pair()
+    let opened: Vec<wire.Message> = []
+    let refusals = 0u64
+    for index in 1..=6u64 {
+        let now = 10_000 + index * 100
+        if rotate {
+            let channel = dm_channel(index)
+            let _ = pair.a.receive_frame(.Event { at: 0, event: .ChannelSet { channel: channel.clone() } }, now)
+            let _ = pair.b.receive_frame(.Event { at: 0, event: .ChannelSet { channel } }, now)
+        }
+        let _ = pair.a.tick(now)
+        let text = "message ${index}"
+        pair.a.say(DMKEY, text, [], wire.NONE)
+        refusals += send_while_mailbox_full(mut pair, now)
+        let message = last_sent(pair)
+        assert message.seq == index && message.author == ALICE
+        assert !message.sealed.is_empty()
+        opened.push(message)
+    }
+    assert refusals == 1 && pair.a.state.pending_sends.is_empty()
+    assert pair.hub.letters.is_empty()
+    assert pair.a.persist()
+    assert pair.b.persist()
+    let sender = Client.new_for_server("ws://a")
+    let receiver = Client.new_for_server("ws://b")
+    assert sender.restore() && receiver.restore()
+    sender.link_up(10)
+    receiver.link_up(11)
+    let na = fixture_resume_number(mut sender)
+    let nb = fixture_resume_number(mut receiver)
+    let sa = pair_session(42, 9, "ta", 500)
+    let sb = pair_session(43, 8, "tb", 500)
+    if rotate { sa.directs[0].epoch = 6; sb.directs[0].epoch = 6 }
+    let _ = sender.receive_frame(.Reply { n: na, answer: .Session { session: sa } }, 39_000)
+    let _ = receiver.receive_frame(.Reply { n: nb, answer: .Session { session: sb } }, 39_000)
+    assert sender.ready() && receiver.ready()
+    pair.a = sender
+    pair.b = receiver
+    model.open_timeline(mut pair.b.state, DMKEY)
+    let _ = pair.a.tick(40_099)
+    let _ = hub_pump(mut pair.hub, mut pair.a, ALICE, ADEV, 40_099)
+    assert pair.hub.letters.is_empty()
+    let _ = pair.a.tick(40_100)
+    let _ = hub_pump(mut pair.hub, mut pair.a, ALICE, ADEV, 40_100)
+    let _ = pair.a.tick(40_101)
+    let _ = hub_pump(mut pair.hub, mut pair.a, ALICE, ADEV, 40_101)
+    assert pair.hub.letters.len() == 1
+    deliver(mut pair)
+    for message in opened {
+        let _ = pair.b.receive_frame(.Event { at: 0, event: .MessageSent { message: message.clone(), nonce: "" } }, 40_102)
+    }
+    for index in 1..=6u64 { assert shown(pair.b, index) == "message ${index}" }
+}
+
+test "six messages sharing one start open after a quiet mailbox catch up" {
+    provide { Store.Memory, std.sys.Random.Live } { verify_full_mailbox_delivery(false) }
+}
+
+test "six messages from six epochs open after a quiet mailbox catch up" {
+    provide { Store.Memory, std.sys.Random.Live } { verify_full_mailbox_delivery(true) }
+}
+
+priv fn find_ack(outbox: Vec<str>) -> Option<wire.Request> {
+    for text in outbox {
+        let request = wire.decode_request(text) catch { std.json.Bad { .. } => continue }
+        if request.op is .AckLetters { .. } { return .Some(request) }
+    }
+    .None
+}
+
+test "a rate limited acknowledgement retries its exact ids at the deadline" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let pair = ready_pair()
+        let _ = talk(mut pair, "save this letter")
+        assert pair.b.persist()
+        let .Some(request) = find_ack(pair.b.take_outbox()) else { assert false; return }
+        let .AckLetters { letters } = request.op else { assert false; return }
+        assert !letters.is_empty()
+        let _ = pair.b.receive_frame(.Fault { n: request.n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        let _ = pair.b.tick(10_999)
+        assert pair.b.persist()
+        assert find_ack(pair.b.take_outbox()).is_none()
+        let _ = pair.b.tick(11_000)
+        assert pair.b.persist()
+        let .Some(resent) = find_ack(pair.b.take_outbox()) else { assert false; return }
+        assert resent.n != request.n && resent.op == request.op
+    }
+}
