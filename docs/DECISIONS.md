@@ -2,6 +2,9 @@
 
 Decided before the design is written. Research behind each one is in `docs/research/NN-*.md`.
 
+## Backward compatibility (owner decision, 2026-12-28)
+Hearth has no users who depend on older releases yet. Client and server changes may break backward compatibility in either direction, including changes to the wire protocol. We can require everyone to upgrade together and remove obsolete paths. This policy stays in effect until the owner explicitly changes it. The 1.0 release is a likely time to revisit it.
+
 ## Threads (owner requirement, v1)
 Modelled on Google Chat's in-line threads.
 - Any top-level message in a channel, group or DM can start a thread. Replies do not appear in the main timeline.
