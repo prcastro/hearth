@@ -89,35 +89,33 @@ pub fn lock_path_for(db_path: str) -> str {
     "${db_path}.lock"
 }
 
-pub fn acquire_data_lock(db_path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+pub struct DataLock {
+    priv fd: std.os.Fd,
+}
+
+pub fn acquire_data_lock(db_path: str) -> Option<DataLock> needs { std.sys.Fs, std.os.Libc } {
     let path = lock_path_for(db_path)
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600) catch {
-        std.sys.IoError { .. } => return false,
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch {
+        std.sys.IoError { .. } => return .None,
     }
     std.os.flock(fd, .ExclusiveNonBlocking) catch {
         std.os.Errno { .. } => {
             std.sys.Fs.close_quiet(move fd)
-            return false
+            return .None
         },
     }
-    let raw = std.os.into_raw(move fd)
-    let _ = raw
-    true
+    .Some(DataLock { fd })
 }
 
-pub fn release_data_lock(db_path: str) -> bool needs { std.sys.Fs } {
-    let path = lock_path_for(db_path)
-    try {
-        std.sys.Fs.remove(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+pub fn release_data_lock(move lock: DataLock) needs { std.sys.Fs } {
+    let DataLock { fd } = move lock
+    std.sys.Fs.close_quiet(move fd)
 }
 
-pub fn open_engine(path: str, settings: chat.Settings, now_ms: u64) -> (chat.Engine, Option<str>)
+pub fn open_engine(path: str, settings: chat.Settings, now_ms: u64) -> (chat.Engine, Option<str>, DataLock)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { SetupError } {
-    if !acquire_data_lock(path) {
+    let acquired = acquire_data_lock(path)
+    let .Some(data_lock) = acquired else {
         let _ = try {
             std.os.Libc.write(2, std.bytes.of_str("another hearthd is already using this data directory\n"))?
         } catch {
@@ -131,9 +129,12 @@ pub fn open_engine(path: str, settings: chat.Settings, now_ms: u64) -> (chat.Eng
         err => .Err(err),
     }
     match loaded {
-        .Ok(pair) => pair,
+        .Ok(pair) => {
+            let (engine, invite) = pair
+            (engine, invite, data_lock)
+        }
         .Err(err) => {
-            let _ = release_data_lock(path)
+            release_data_lock(move data_lock)
             fail err
         }
     }
@@ -270,6 +271,31 @@ pub fn create_invite(path: str, now_ms: u64) -> str
     }
 }
 
+priv const BACKUP_ROWS: u64 = 500
+priv const BACKUP_BYTES: u64 = 1_048_576
+priv const BACKUP_PARAMS: u64 = 30_000
+
+priv service SourceDb {
+    fn rows(statement: str, params: [sql.Val]) -> sql.Rows fails { sql.Error };
+}
+
+priv layer SourceDb.Bind: SourceDb needs { sql.Db } {
+    fn rows(statement: str, params: [sql.Val]) -> sql.Rows fails { sql.Error } {
+        match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, statement, params, 0)? {
+            sql.BatchOut.Rows { rows } => rows,
+            sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+        }
+    }
+}
+
+struct BackupTable {
+    priv name: str,
+    priv create_sql: str,
+    priv columns: Vec<str>,
+    priv keys: Vec<str>,
+    priv key_indices: Vec<u64>,
+}
+
 priv fn quoted_ident(name: str) -> str {
     let out = "\""
     out.push(name.replace("\"", "\"\""))
@@ -277,28 +303,11 @@ priv fn quoted_ident(name: str) -> str {
     out
 }
 
-priv fn quoted_text(text: str) -> str {
-    let out = "'"
-    out.push(text.replace("'", "''"))
-    out.push("'")
-    out
+priv fn source_rows(statement: str, params: [sql.Val]) -> sql.Rows needs { SourceDb } fails { sql.Error } {
+    SourceDb.rows(statement, params)?
 }
 
-priv fn query_rows(statement: str) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, statement, [], 0)? {
-        sql.BatchOut.Rows { rows } => rows.items,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn query_columns(statement: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, statement, [], 0)? {
-        sql.BatchOut.Rows { rows } => rows.columns,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn cell_text(record: view sql.Record, at: u64) -> Option<str> {
+priv fn record_text(record: view sql.Record, at: u64) -> Option<str> {
     let .Some(value) = record.vals.get_view(at) else { return .None }
     match value {
         .Text(text) => .Some(text.clone()),
@@ -306,66 +315,332 @@ priv fn cell_text(record: view sql.Record, at: u64) -> Option<str> {
     }
 }
 
-priv fn append_table_source(mut script: str, table: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let columns = query_columns("SELECT * FROM ${quoted_ident(table)} LIMIT 0")?
-    if columns.is_empty() { return false }
-    let prefix = "INSERT INTO ${quoted_ident(table)} VALUES("
-    let parts: Vec<str> = []
-    for column in columns {
-        parts.push("quote(${quoted_ident(column)})")
+priv fn record_int(record: view sql.Record, at: u64) -> Option<i64> {
+    let .Some(value) = record.vals.get_view(at) else { return .None }
+    match value {
+        .Int(number) => .Some(number),
+        _ => .None,
     }
-    let select = "SELECT ${quoted_text(prefix)} || ${std.text.join(parts, " || ',' || ")} || ')' FROM ${quoted_ident(table)}"
-    let rows = query_rows(select)?
-    for row in rows {
-        let .Some(statement) = cell_text(row, 0) else { continue }
-        script.push(statement)
-        script.push(";\n")
+}
+
+priv fn record_clone(record: view sql.Record, at: u64) -> Option<sql.Val> {
+    record.vals.get_cloned(at)
+}
+
+priv fn table_plan(name: str, create_sql: str) -> BackupTable needs { SourceDb } fails { sql.Error } {
+    let info = source_rows("PRAGMA table_info(${quoted_ident(name)})", [])?
+    let columns: Vec<str> = Vec.with_capacity<str>(info.items.len())
+    let pk_names: Vec<str> = Vec.with_capacity<str>(info.items.len())
+    let pk_values: Vec<i64> = Vec.with_capacity<i64>(info.items.len())
+    for row in 0..info.items.len() {
+        let .Some(record) = info.items.get_view(row) else { continue }
+        let .Some(column) = record_text(record, 1) else { fail sql.Error.Decode }
+        let pk = record_int(record, 5) ?? 0i64
+        if pk > 0i64 {
+            pk_names.push(column.clone())
+            pk_values.push(pk)
+        }
+        columns.push(column)
+    }
+    let max_pk = pk_values.len().to_i64()
+    let keys: Vec<str> = Vec.with_capacity<str>(pk_names.len())
+    for wanted in 1..=max_pk {
+        for i in 0..pk_values.len() {
+            if pk_values[i] == wanted {
+                let .Some(found) = pk_names.get_cloned(i) else { continue }
+                keys.push(found)
+                break
+            }
+        }
+    }
+    if keys.is_empty() { fail sql.Error.Usage }
+    let key_indices: Vec<u64> = Vec.with_capacity<u64>(keys.len())
+    for key in keys {
+        let found = false
+        for i in 0..columns.len() {
+            let .Some(column) = columns.get_view(i) else { continue }
+            if column == key {
+                key_indices.push(i)
+                found = true
+                break
+            }
+        }
+        if !found { fail sql.Error.Decode }
+    }
+    BackupTable { name: name.clone(), create_sql: create_sql.clone(), columns, keys, key_indices }
+}
+
+priv fn placelist(count: u64) -> str {
+    let text = "?"
+    for _ in 1..count { text.push(",?") }
+    text
+}
+
+priv fn batch_query(table: BackupTable, last_keys: Option<Vec<sql.Val>>, limit: u64) -> (str, Vec<sql.Val>) {
+    let query = "SELECT * FROM ${quoted_ident(table.name)}"
+    let params: Vec<sql.Val> = []
+    match last_keys {
+        .Some(keys) => {
+            query.push(" WHERE ")
+            for i in 0..table.keys.len() {
+                if i > 0 { query.push(" OR ") }
+                query.push("(")
+                for j in 0..i {
+                    if j > 0 { query.push(" AND ") }
+                    let .Some(name) = table.keys.get_view(j) else { continue }
+                    query.push("${quoted_ident(name)} = ?")
+                    let .Some(value) = keys.get_cloned(j) else { continue }
+                    params.push(value)
+                }
+                if i > 0 { query.push(" AND ") }
+                let .Some(name) = table.keys.get_view(i) else { continue }
+                query.push("${quoted_ident(name)} > ?")
+                let .Some(value) = keys.get_cloned(i) else { continue }
+                params.push(value)
+                query.push(")")
+            }
+        }
+        .None => (),
+    }
+    query.push(" ORDER BY ")
+    for i in 0..table.keys.len() {
+        if i > 0 { query.push(", ") }
+        let .Some(name) = table.keys.get_view(i) else { continue }
+        query.push("${quoted_ident(name)} ASC")
+    }
+    query.push(" LIMIT $limit")
+    (query, params)
+}
+
+priv fn record_bytes(record: view sql.Record) -> u64 {
+    let total: u64 = 16
+    for value in record.vals {
+        match value {
+            .Null => total += 8,
+            .Bool(_) => total += 8,
+            .Int(_) => total += 8,
+            .Real(_) => total += 8,
+            .Text(text) => total += text.len(),
+            .Bytes(bytes) => total += bytes.len(),
+            .Ext { dialect: _, tag: _, binary: _, bytes } => total += bytes.len(),
+        }
+    }
+    total
+}
+
+priv fn write_batch(table: BackupTable, move batch: Vec<sql.Record>) needs { sql.Db } fails { sql.Error } {
+    if batch.len() == 0u64 { return }
+    let columns_text: str = ""
+    for i in 0..table.columns.len() {
+        if i > 0 { columns_text.push(", ") }
+        let .Some(name) = table.columns.get_view(i) else { fail sql.Error.Decode }
+        columns_text.push(quoted_ident(name))
+    }
+    let width = table.columns.len()
+    if width == 0u64 { fail sql.Error.Usage }
+    let max_rows = BACKUP_PARAMS / width
+    let per_statement = if max_rows == 0u64 { 1u64 } else { max_rows }
+    let offset: u64 = 0
+    while offset < batch.len() {
+        let count = if batch.len() - offset < per_statement { batch.len() - offset } else { per_statement }
+        let tuple = "(${placelist(width)})"
+        let values_text: str = ""
+        for i in 0..count {
+            if i > 0 { values_text.push(",") }
+            values_text.push(tuple)
+        }
+        let params: Vec<sql.Val> = Vec.with_capacity<sql.Val>(count * width)
+        for i in 0..count {
+            let .Some(record) = batch.get_view(offset + i) else { fail sql.Error.Decode }
+            for value in record.vals {
+                params.push(value.clone())
+            }
+        }
+        let statement = "INSERT INTO ${quoted_ident(table.name)} ($columns_text) VALUES $values_text"
+        let _ = sql.exec(statement, params)?
+        offset += count
+    }
+}
+
+priv fn copy_table(table: BackupTable) needs { SourceDb, sql.Db } fails { sql.Error } {
+    let (probe_query, probe_params) = batch_query(table, .None, 1)
+    let probe = source_rows(probe_query, probe_params)?
+    let row_limit: u64 = if probe.items.get_view(0) is .Some(first) {
+        let first_bytes = record_bytes(first)
+        if first_bytes == 0u64 {
+            BACKUP_ROWS
+        } else {
+            let fit = BACKUP_BYTES / first_bytes
+            if fit == 0u64 { 1u64 } else if fit > BACKUP_ROWS { BACKUP_ROWS } else { fit }
+        }
+    } else {
+        BACKUP_ROWS
+    }
+    let last_keys: Option<Vec<sql.Val>> = .None
+    let done = false
+    while !done {
+        let (query, params) = batch_query(table, last_keys, row_limit)
+        let rows = source_rows(query, params)?
+        let fetched = rows.items.len()
+        if fetched == 0 { break }
+        let batch: Vec<sql.Record> = Vec.with_capacity<sql.Record>(fetched)
+        let size: u64 = 0
+        let stopped = false
+        for record in move rows.items {
+            let bytes = record_bytes(record)
+            if !batch.is_empty() && size + bytes > BACKUP_BYTES {
+                stopped = true
+                break
+            }
+            size += bytes
+            batch.push(record)
+        }
+        if batch.is_empty() { fail sql.Error.Internal }
+        let last_row = batch.len() - 1
+        let next_keys: Vec<sql.Val> = Vec.with_capacity<sql.Val>(table.key_indices.len())
+        let .Some(last_record) = batch.get_view(last_row) else { fail sql.Error.Internal }
+        for index in table.key_indices {
+            let .Some(value) = record_clone(last_record, index) else { fail sql.Error.Decode }
+            next_keys.push(value)
+        }
+        let _ = sql.tx_write() { mut tx: sql.Tx =>
+            provide { sql.InTx(tx.id()) } {
+                write_batch(table, move batch)?
+            }
+        }?
+        last_keys = .Some(next_keys)
+        if !stopped && fetched < row_limit { done = true }
+    }
+}
+
+priv fn create_private_file(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn partial_path(destination: str) -> str {
+    "${destination}.partial"
+}
+
+priv fn cleanup_partial(destination: str) needs { std.sys.Fs } {
+    let partial = partial_path(destination)
+    let _ = remove_quiet(partial)
+    let _ = remove_quiet("${partial}-wal")
+    let _ = remove_quiet("${partial}-shm")
+}
+
+priv fn sync_file(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWrite, 0o600) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let synced = try {
+        std.sys.Fs.sync(fd, .Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    synced
+}
+
+priv fn finalize_partial(partial: str, destination: str) -> bool needs { std.sys.Fs } {
+    if !sync_file(partial) { return false }
+    try {
+        std.sys.Fs.rename(partial, destination)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let parent = std.path.parent(destination) ?? ""
+    if !parent.is_empty() {
+        let _ = try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
     }
     true
 }
 
-priv fn dump_database(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    let outcome: Result<str, sql.Error> = try {
-        let script = provide { sql.sqlite.Open(path, .{ readers: 1, busy_ms: 60_000 }) } {
+priv fn read_pragma_int(statement: str) -> i64 needs { SourceDb } fails { sql.Error } {
+    let rows = source_rows(statement, [])?
+    let .Some(record) = rows.items.get_view(0) else { fail sql.Error.NotFound }
+    let .Some(value) = record_int(record, 0) else { fail sql.Error.Decode }
+    value
+}
+
+priv fn copy_database(path: str, destination: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let outcome: Result<(), sql.Error> = try {
+        provide { sql.sqlite.Open(path, .{ busy_ms: 60_000, trusted: true }) } {
             sql.tx_with(sql.TxMode.ReadOnly) { mut tx: sql.Tx =>
                 provide { sql.InTx(tx.id()) } {
-                    let tables = query_rows("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name")?
-                    let indexes = query_rows("SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")?
-                    let others = query_rows("SELECT sql FROM sqlite_master WHERE (type = 'view' OR type = 'trigger') AND sql IS NOT NULL ORDER BY name")?
-                    let script: str = ""
-                    let names: Vec<str> = []
-                    for row in tables {
-                        let .Some(name) = cell_text(row, 0) else { continue }
-                        let .Some(sql) = cell_text(row, 1) else { continue }
-                        script.push(sql)
-                        script.push(";\n")
-                        names.push(name)
+                    provide { SourceDb.Bind } {
+                        let table_rows = source_rows("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name", [])?
+                        let tables: Vec<BackupTable> = Vec.with_capacity<BackupTable>(table_rows.items.len())
+                        for i in 0..table_rows.items.len() {
+                            let .Some(record) = table_rows.items.get_view(i) else { continue }
+                            let .Some(name) = record_text(record, 0) else { fail sql.Error.Decode }
+                            let .Some(create_sql) = record_text(record, 1) else { fail sql.Error.Decode }
+                            tables.push(table_plan(name, create_sql)?)
+                        }
+                        let index_rows = source_rows("SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name", [])?
+                        let indexes: Vec<str> = Vec.with_capacity<str>(index_rows.items.len())
+                        for i in 0..index_rows.items.len() {
+                            let .Some(record) = index_rows.items.get_view(i) else { continue }
+                            let .Some(statement) = record_text(record, 0) else { fail sql.Error.Decode }
+                            indexes.push(statement)
+                        }
+                        let other_rows = source_rows("SELECT sql FROM sqlite_master WHERE (type = 'view' OR type = 'trigger') AND sql IS NOT NULL ORDER BY name", [])?
+                        let others: Vec<str> = Vec.with_capacity<str>(other_rows.items.len())
+                        for i in 0..other_rows.items.len() {
+                            let .Some(record) = other_rows.items.get_view(i) else { continue }
+                            let .Some(statement) = record_text(record, 0) else { fail sql.Error.Decode }
+                            others.push(statement)
+                        }
+                        let user_version = read_pragma_int("PRAGMA user_version")?
+                        let application_id = read_pragma_int("PRAGMA application_id")?
+                        provide { sql.sqlite.Open(destination, .{ busy_ms: 60_000, trusted: true }) } {
+                            sql.exec_script("PRAGMA synchronous = OFF;")?
+                            for i in 0..tables.len() {
+                                let .Some(table) = tables.get_view(i) else { continue }
+                                sql.exec_script(table.create_sql)?
+                            }
+                            for i in 0..tables.len() {
+                                let .Some(table) = tables.get_cloned(i) else { continue }
+                                copy_table(table)?
+                            }
+                            for i in 0..indexes.len() {
+                                let .Some(statement) = indexes.get_view(i) else { continue }
+                                sql.exec_script("$statement;")?
+                            }
+                            for i in 0..others.len() {
+                                let .Some(statement) = others.get_view(i) else { continue }
+                                sql.exec_script("$statement;")?
+                            }
+                            sql.exec_script("PRAGMA user_version = $user_version;")?
+                            sql.exec_script("PRAGMA application_id = $application_id;")?
+                        }
                     }
-                    for name in names {
-                        let _ = append_table_source(mut script, name)?
-                    }
-                    for row in indexes {
-                        let .Some(sql) = cell_text(row, 0) else { continue }
-                        script.push(sql)
-                        script.push(";\n")
-                    }
-                    for row in others {
-                        let .Some(sql) = cell_text(row, 0) else { continue }
-                        script.push(sql)
-                        script.push(";\n")
-                    }
-                    move script
                 }
             }?
         }
-        .Ok(script)
+        .Ok(())
     } catch {
         _ => .Err(sql.Error.Internal),
     }
-    match outcome {
-        .Ok(script) => .Some(script),
-        .Err(_) => .None,
-    }
+    outcome.is_ok()
 }
 
 pub fn backup_database(path: str, destination: str)
@@ -386,18 +661,14 @@ pub fn backup_database(path: str, destination: str)
     if dest_exists {
         fail BackupError.Exists
     }
-    let dumped = dump_database(path)
-    let .Some(script) = dumped else { fail BackupError.Failed }
-    let outcome: Result<(), sql.Error> = try {
-        provide { sql.sqlite.Open(destination, .{}) } {
-            sql.exec_script(script)?
-        }
-        .Ok(())
-    } catch {
-        _ => .Err(sql.Error.Internal),
+    cleanup_partial(destination)
+    let partial = partial_path(destination)
+    if !create_private_file(partial) { fail BackupError.Failed }
+    let ok = copy_database(path, partial)
+    if !ok || !finalize_partial(partial, destination) {
+        cleanup_partial(destination)
+        fail BackupError.Failed
     }
-    match outcome {
-        .Ok(()) => (),
-        .Err(_) => fail BackupError.Failed,
-    }
+    let _ = remove_quiet("${partial}-wal")
+    let _ = remove_quiet("${partial}-shm")
 }

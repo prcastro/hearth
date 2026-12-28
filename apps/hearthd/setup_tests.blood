@@ -48,3 +48,99 @@ test "a missing database cannot be backed up" {
         assert result.err() == .Some(BackupError.Missing)
     }
 }
+
+test "a backup streams every table in key order and keeps metadata and permissions" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearthd-backup-stream")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let path = std.path.join(root, "hearth.db")
+        store_sql.secure_database(path)?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = store_sql.migrate()?
+            sql.exec_script("PRAGMA user_version = 7; PRAGMA application_id = 42;")?
+            let _ = sql.tx_write() { mut tx: sql.Tx =>
+                provide { sql.InTx(tx.id()) } {
+                    for i in 0..1_200u64 {
+                        let seq = (i + 1).to_i64()
+                        let id = (10_000 + i).to_i64()
+                        let _ = sql"INSERT INTO messages(channel_id, thread_id, seq, id, author_id, sent_at_ms, body, mentions, recent) VALUES(5, 0, $seq, $id, 1, 100, $seq, '[]', '[]')".exec()?
+                        let _ = sql"INSERT INTO reads(user_id, channel_id, thread_id, seq, mentions, following, latest) VALUES(1, 5, $id, 0, 0, 1, 0)".exec()?
+                    }
+                }
+            }?
+        }
+        let copy = std.path.join(root, "copy.db")
+        backup_database(path, copy)?
+        let mode = std.sys.Fs.stat(copy)?.mode.to_u32() & 0o777u32
+        assert mode == 0o600u32
+        assert !(std.sys.Fs.exists("${copy}.partial")?)
+        provide { sql.sqlite.Open(copy, .{}) } {
+            assert (sql"SELECT count(*) FROM messages".scalar<i64>()?) == 1_200i64
+            assert (sql"SELECT count(*) FROM reads".scalar<i64>()?) == 1_200i64
+            assert (sql"SELECT body FROM messages ORDER BY channel_id, thread_id, seq LIMIT 1".scalar<str>()?) == "1"
+            assert (sql"SELECT body FROM messages ORDER BY channel_id, thread_id, seq DESC LIMIT 1".scalar<str>()?) == "1200"
+            assert (sql"PRAGMA user_version".scalar<i64>()?) == 7i64
+            assert (sql"PRAGMA application_id".scalar<i64>()?) == 42i64
+        }
+    }
+}
+
+test "a failed backup removes its partial file and leaves no destination" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearthd-backup-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let path = std.path.join(root, "not-a-database.db")
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("this is not sqlite")
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
+        let copy = std.path.join(root, "copy.db")
+        let result: Result<(), BackupError> = try {
+            backup_database(path, copy)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        assert result.err() == .Some(BackupError.Failed)
+        assert !(std.sys.Fs.exists(copy)?)
+        assert !(std.sys.Fs.exists("${copy}.partial")?)
+        assert !(std.sys.Fs.exists("${copy}.partial-wal")?)
+    }
+}
+
+test "the data lock keeps its file and releases when its handle closes" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearthd-lock-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "hearth.db")
+        let lock_path = lock_path_for(path)
+        let first = acquire_data_lock(path)
+        let .Some(handle) = first else {
+            assert false
+            return
+        }
+        let contested = acquire_data_lock(path)
+        let other_won = false
+        match contested {
+            .Some(other) => {
+                other_won = true
+                release_data_lock(move other)
+            },
+            .None => (),
+        }
+        assert !other_won
+        let kept = try { std.sys.Fs.exists(lock_path)? } catch { std.sys.IoError { .. } => false }
+        assert kept
+        release_data_lock(move handle)
+        let still_there = try { std.sys.Fs.exists(lock_path)? } catch { std.sys.IoError { .. } => false }
+        assert still_there
+        let again = acquire_data_lock(path)
+        let .Some(second) = again else {
+            assert false
+            return
+        }
+        release_data_lock(move second)
+        assert (try { std.sys.Fs.exists(lock_path)? } catch { std.sys.IoError { .. } => false })
+    }
+}
