@@ -72,7 +72,6 @@ priv struct Source {
 }
 
 priv struct Room {
-    room_id: u64,
     members: [u32; 25]
     count: u64,
 }
@@ -82,11 +81,11 @@ pub struct Relay {
     priv config: Config
     priv commands: std.sync.Channel<Command>
     priv poller: std.sys.Poller
-    priv source_index: std.SecureMap<u32, u64>
+    priv source_index: std.SecureMap<u32, std.SlotMap.Key<Source>>
     priv key_index: std.SecureMap<u64, u32>
-    priv sources: Vec<Source>
-    priv room_index: std.SecureMap<u64, u64>
-    priv rooms: Vec<Room>
+    priv sources: std.SlotMap<Source>
+    priv room_index: std.SecureMap<u64, std.SlotMap.Key<Room>>
+    priv rooms: std.SlotMap<Room>
     priv stats: Stats
     priv challenge_state: u64
 }
@@ -107,9 +106,9 @@ pub fn Relay.open(
         std.sys.Token { raw: SOCKET_TOKEN },
         std.sys.Interest.of(.Readable),
     )?
-    let source_index: std.SecureMap<u32, u64> = std.SecureMap.new<u32, u64>()?
+    let source_index = std.SecureMap.new<u32, std.SlotMap.Key<Source>>()?
     let key_index: std.SecureMap<u64, u32> = std.SecureMap.new<u64, u32>()?
-    let room_index: std.SecureMap<u64, u64> = std.SecureMap.new<u64, u64>()?
+    let room_index = std.SecureMap.new<u64, std.SlotMap.Key<Room>>()?
     let seed: Vec<u8> = std.sys.Random.bytes(8) catch {
         std.os.Errno { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "random")
     }
@@ -123,9 +122,9 @@ pub fn Relay.open(
         poller
         source_index
         key_index
-        sources: Vec.with_capacity<Source>(MAX_SOURCES)
+        sources: std.SlotMap.with_capacity<Source>(MAX_SOURCES)
         room_index
-        rooms: Vec.with_capacity<Room>(MAX_SOURCES)
+        rooms: std.SlotMap.with_capacity<Room>(MAX_SOURCES)
         stats: Stats {}
         challenge_state
     }
@@ -222,30 +221,14 @@ priv fn bucket_take(mut bucket: RateBucket, now_ms: u64) -> bool {
     true
 }
 
-priv fn source_slot(r: Relay, source: u32) -> Option<u64> {
-    match r.source_index.get_cloned(source) {
-        .Some(slot) => if slot < r.sources.len() { .Some(slot) } else { .None },
-        .None => .None,
-    }
+priv fn source_at(r: Relay, source: u32) -> Option<u64> {
+    let .Some(key) = r.source_index.get_cloned(source) else { return .None }
+    r.sources.index_of(key)
 }
 
-priv fn source_muted(sources: Vec<Source>, slot: u64) -> bool {
-    if slot < sources.len() { sources[slot].muted } else { true }
-}
-
-priv fn source_room(sources: Vec<Source>, slot: u64) -> Option<u64> {
-    if slot < sources.len() { .Some(sources[slot].room) } else { .None }
-}
-
-priv fn source_address(sources: Vec<Source>, slot: u64) -> Option<std.sys.SocketAddr> {
-    if slot < sources.len() {
-        match sources[slot].address {
-            .Some(address) => .Some(address),
-            .None => .None,
-        }
-    } else {
-        .None
-    }
+priv fn room_at(r: Relay, room: u64) -> Option<u64> {
+    let .Some(key) = r.room_index.get_cloned(room) else { return .None }
+    r.rooms.index_of(key)
 }
 
 priv fn room_add(mut room: Room, source: u32) -> bool {
@@ -265,19 +248,6 @@ priv fn room_remove(mut room: Room, source: u32) -> bool {
         }
     }
     false
-}
-
-priv fn room_count(rooms: Vec<Room>, slot: u64) -> u64 {
-    if slot < rooms.len() { rooms[slot].count } else { 0 }
-}
-
-priv fn room_member(rooms: Vec<Room>, slot: u64, index: u64) -> u32 {
-    if slot < rooms.len() {
-        let room = rooms[slot]
-        if index < room.count { room.members[index] } else { 0 }
-    } else {
-        0
-    }
 }
 
 priv fn drain_commands(mut r: Relay) -> bool {
@@ -307,41 +277,32 @@ priv fn same_key(a: [u8; 32], b: [u8; 32]) -> bool {
     true
 }
 
-priv fn ensure_room(mut r: Relay, room: u64) -> Option<u64> {
-    if r.room_index.get_cloned(room) is .Some(slot) {
-        if slot >= r.rooms.len() {
-            let _ = r.room_index.remove(room)
-        } else {
-            return .Some(slot)
-        }
+priv fn room_full(r: Relay, room: u64) -> bool {
+    match room_at(r, room) {
+        .Some(at) => r.rooms.values_view()[at].count >= MAX_ROOM_SOURCES,
+        .None => false,
     }
-    let new_slot: u64 = r.rooms.len()
-    r.rooms.push(Room { room_id: room, members: [0u32; 25], count: 0 })
-    let _ = r.room_index.insert(room, new_slot)
-    .Some(new_slot)
 }
 
-priv fn remove_room_member(mut r: Relay, room: u64, source: u32) {
-    let room_opt: Option<u64> = r.room_index.get_cloned(room)
-    let .Some(room_slot) = room_opt else { return }
-    if room_slot >= r.rooms.len() { return }
-    let remaining: u64 = {
-        let room_view = r.rooms.slice_mut(room_slot, room_slot + 1)
-        let _ = room_remove(mut room_view[0], source)
-        room_view[0].count
+priv fn join_room(mut r: Relay, room: u64, source: u32) -> bool {
+    if room_at(r, room) is .Some(at) {
+        let rooms = r.rooms.values_mut()
+        return room_add(mut rooms[at], source)
     }
-    if remaining == 0 {
+    let created = Room { members: [0u32; 25], count: 0 }
+    let added = room_add(mut created, source)
+    let _ = r.room_index.insert(room, r.rooms.insert(move created))
+    added
+}
+
+priv fn leave_room(mut r: Relay, room: u64, source: u32) {
+    let .Some(key) = r.room_index.get_cloned(room) else { return }
+    let .Some(at) = r.rooms.index_of(key) else { return }
+    let rooms = r.rooms.values_mut()
+    let _ = room_remove(mut rooms[at], source)
+    if rooms[at].count == 0 {
         let _ = r.room_index.remove(room)
-        let removed_room: Result<Room, NotFound> = try {
-            .Ok(r.rooms.swap_remove(room_slot)?)
-        } catch {
-            e => .Err(e),
-        }
-        let _ = removed_room
-        if room_slot < r.rooms.len() {
-            let moved_room: u64 = r.rooms[room_slot].room_id
-            let _ = r.room_index.insert(moved_room, room_slot)
-        }
+        let _ = r.rooms.remove(key)
     }
 }
 
@@ -361,41 +322,24 @@ priv fn key_in_use(r: Relay, key: [u8; 32], except_source: u32) -> bool {
     }
 }
 
+priv fn move_source(mut r: Relay, at: u64, source: u32, room: u64) {
+    let old_room = r.sources.values_view()[at].room
+    if old_room == room { return }
+    if room_full(r, room) || !join_room(mut r, room, source) {
+        r.stats.rejected_room_full += 1
+        return
+    }
+    leave_room(mut r, old_room, source)
+    let sources = r.sources.values_mut()
+    sources[at].room = room
+}
+
 priv fn open_source(mut r: Relay, source: u32, room: u64, key: [u8; 32]) {
-    match source_slot(r, source) {
-        .Some(slot) => {
-            if same_key(r.sources[slot].key_bytes, key) {
-                if r.sources[slot].room == room {
-                    return
-                }
-                let existing_room: Option<u64> = r.room_index.get_cloned(room)
-                if existing_room is .Some(room_slot) {
-                    if room_slot >= r.rooms.len() {
-                        let _ = r.room_index.remove(room)
-                    } else if r.rooms[room_slot].count >= MAX_ROOM_SOURCES {
-                        r.stats.rejected_room_full += 1
-                        return
-                    }
-                }
-                let room_slot = match ensure_room(mut r, room) {
-                    .Some(value) => value,
-                    .None => return,
-                }
-                let moved = {
-                    let room_view = r.rooms.slice_mut(room_slot, room_slot + 1)
-                    room_add(mut room_view[0], source)
-                }
-                if !moved {
-                    r.stats.rejected_room_full += 1
-                    return
-                }
-                let old_room = r.sources[slot].room
-                remove_room_member(mut r, old_room, source)
-                r.sources[slot].room = room
-                return
-            }
+    if source_at(r, source) is .Some(at) {
+        if same_key(r.sources.values_view()[at].key_bytes, key) {
+            move_source(mut r, at, source, room)
+            return
         }
-        .None => (),
     }
     if key_in_use(r, key, source) {
         return
@@ -405,17 +349,9 @@ priv fn open_source(mut r: Relay, source: u32, room: u64, key: [u8; 32]) {
         r.stats.rejected_total_full += 1
         return
     }
-    let existing_room: Option<u64> = r.room_index.get_cloned(room)
-    match existing_room {
-        .Some(slot) => {
-            if slot >= r.rooms.len() {
-                let _ = r.room_index.remove(room)
-            } else if r.rooms[slot].count >= MAX_ROOM_SOURCES {
-                r.stats.rejected_room_full += 1
-                return
-            }
-        }
-        .None => (),
+    if room_full(r, room) {
+        r.stats.rejected_room_full += 1
+        return
     }
     let media_key: Option<voice.MediaKey> = try {
         .Some(voice.MediaKey.new(key, .ServerToClient)?)
@@ -423,20 +359,12 @@ priv fn open_source(mut r: Relay, source: u32, room: u64, key: [u8; 32]) {
         err => packet_failed<voice.MediaKey>(err),
     }
     let .Some(media_key) = media_key else { return }
-    let room_slot: u64 = match ensure_room(mut r, room) {
-        .Some(value) => value,
-        .None => return,
-    }
-    {
-        let room_view = r.rooms.slice_mut(room_slot, room_slot + 1)
-        if !room_add(mut room_view[0], source) {
-            r.stats.rejected_room_full += 1
-            return
-        }
+    if !join_room(mut r, room, source) {
+        r.stats.rejected_room_full += 1
+        return
     }
     let now: u64 = now_ms()
-    let slot: u64 = r.sources.len()
-    r.sources.push(Source {
+    let source_key = r.sources.insert(Source {
         source: source
         room: room
         key: media_key
@@ -448,121 +376,79 @@ priv fn open_source(mut r: Relay, source: u32, room: u64, key: [u8; 32]) {
         muted: false
         bucket: bucket_full(now)
     })
-    let _ = r.source_index.insert(source, slot)
+    let _ = r.source_index.insert(source, source_key)
     let _ = r.key_index.insert(key_fingerprint(key), source)
 }
 
 priv fn close_source(mut r: Relay, source: u32) {
-    let slot_opt: Option<u64> = r.source_index.remove(source)
-    let .Some(slot) = slot_opt else { return }
-    if slot >= r.sources.len() { return }
-    if r.key_index.get_cloned(key_fingerprint(r.sources[slot].key_bytes)) == .Some(source) {
-        let _ = r.key_index.remove(key_fingerprint(r.sources[slot].key_bytes))
+    let .Some(source_key) = r.source_index.remove(source) else { return }
+    let .Some(at) = r.sources.index_of(source_key) else { return }
+    let sources = r.sources.values_mut()
+    let fingerprint = key_fingerprint(sources[at].key_bytes)
+    let room = sources[at].room
+    sources[at].key.wipe()
+    std.mem.volatile_zero(mut sources[at].key_bytes)
+    let _ = r.sources.remove(source_key)
+    if r.key_index.get_cloned(fingerprint) == .Some(source) {
+        let _ = r.key_index.remove(fingerprint)
     }
-    let removed_result: Result<Source, NotFound> = try {
-        .Ok(r.sources.swap_remove(slot)?)
-    } catch {
-        e => .Err(e),
-    }
-    let removed = match removed_result {
-        .Ok(value) => value,
-        .Err(_) => return,
-    }
-    removed.key.wipe()
-    std.mem.volatile_zero(mut removed.key_bytes)
-    if slot < r.sources.len() {
-        let moved_source: u32 = r.sources[slot].source
-        let _ = r.source_index.insert(moved_source, slot)
-    }
-    let room: u64 = removed.room
-    let room_opt: Option<u64> = r.room_index.get_cloned(room)
-    let .Some(room_slot) = room_opt else { return }
-    if room_slot >= r.rooms.len() { return }
-    let remaining: u64 = {
-        let room_view = r.rooms.slice_mut(room_slot, room_slot + 1)
-        let _ = room_remove(mut room_view[0], source)
-        room_view[0].count
-    }
-    if remaining == 0 {
-        let _ = r.room_index.remove(room)
-        let removed_room: Result<Room, NotFound> = try {
-            .Ok(r.rooms.swap_remove(room_slot)?)
-        } catch {
-            e => .Err(e),
-        }
-        let _ = removed_room
-        if room_slot < r.rooms.len() {
-            let moved_room: u64 = r.rooms[room_slot].room_id
-            let _ = r.room_index.insert(moved_room, room_slot)
-        }
-    }
+    leave_room(mut r, room, source)
 }
 
 priv fn set_muted(mut r: Relay, source: u32, muted: bool) {
-    let slot_opt: Option<u64> = source_slot(r, source)
-    let .Some(slot) = slot_opt else { return }
-    let source_view = r.sources.slice_mut(slot, slot + 1)
-    source_view[0].muted = muted
+    let .Some(at) = source_at(r, source) else { return }
+    let sources = r.sources.values_mut()
+    sources[at].muted = muted
 }
 
 priv fn expire_silent(mut r: Relay, now: u64) {
     let timeout: u64 = r.config.silent_timeout_ms
     if timeout == 0 { return }
-    let count: u64 = r.sources.len()
-    for i in 0..count {
-        let source_view = r.sources.slice_mut(i, i + 1)
-        let has_address = source_view[0].address is .Some(_) || source_view[0].candidate is .Some(_)
-        if has_address {
-            let last: u64 = source_view[0].last_seen_ms
-            if now >= last && now - last >= timeout {
-                source_view[0].address = .None
-                source_view[0].candidate = .None
-            }
+    let sources = r.sources.values_mut()
+    for source in mut sources {
+        let has_address = source.address is .Some(_) || source.candidate is .Some(_)
+        if has_address && now >= source.last_seen_ms && now - source.last_seen_ms >= timeout {
+            source.address = .None
+            source.candidate = .None
         }
     }
 }
 
 priv fn open_packet(
-    mut sources: Vec<Source>,
-    slot: u64,
+    mut source: Source,
     input: [u8],
     from: std.sys.SocketAddr,
     now: u64,
     mut plain: [u8],
 ) -> Result<voice.Opened, voice.PacketError> {
-    let source_view = sources.slice_mut(slot, slot + 1)
-    let replay: voice.ReplayWindow = std.mem.replace(mut source_view[0].replay, voice.ReplayWindow.new())
+    let replay: voice.ReplayWindow = std.mem.replace(mut source.replay, voice.ReplayWindow.new())
     let opened: Result<voice.Opened, voice.PacketError> = try {
-        .Ok(voice.MediaKey.open_into(source_view[0].key, input, mut replay, mut plain)?)
+        .Ok(voice.MediaKey.open_into(source.key, input, mut replay, mut plain)?)
     } catch {
         e => .Err(e),
     }
-    let _ = std.mem.replace(mut source_view[0].replay, move replay)
+    let _ = std.mem.replace(mut source.replay, move replay)
     let _ = from
     match opened {
         .Ok(value) => {
-            source_view[0].last_seen_ms = now
+            source.last_seen_ms = now
             .Ok(value)
         }
         .Err(e) => .Err(e),
     }
 }
 
-priv fn take_rate(mut sources: Vec<Source>, slot: u64, now: u64) -> bool {
-    let source_view = sources.slice_mut(slot, slot + 1)
-    bucket_take(mut source_view[0].bucket, now)
+priv fn take_rate(mut source: Source, now: u64) -> bool {
+    bucket_take(mut source.bucket, now)
 }
 
 priv fn seal_keepalive(
-    mut sources: Vec<Source>,
-    slot: u64,
-    source: u32,
+    mut source: Source,
     sequence: u16,
     mut out: [u8],
 ) -> Option<u64> {
-    let source_view = sources.slice_mut(slot, slot + 1)
     let sealed: Option<u64> = try {
-        .Some(voice.MediaKey.keepalive_into(mut source_view[0].key, source, sequence, mut out)?)
+        .Some(voice.MediaKey.keepalive_into(mut source.key, source.source, sequence, mut out)?)
     } catch {
         err => packet_failed<u64>(err),
     }
@@ -570,15 +456,13 @@ priv fn seal_keepalive(
 }
 
 priv fn seal_forward(
-    mut sources: Vec<Source>,
-    slot: u64,
+    mut source: Source,
     header: voice.Header,
     payload: [u8],
     mut out: [u8],
 ) -> Option<u64> {
-    let source_view = sources.slice_mut(slot, slot + 1)
     let sealed: Option<u64> = try {
-        .Some(voice.MediaKey.seal_into(mut source_view[0].key, header, payload, mut out)?)
+        .Some(voice.MediaKey.seal_into(mut source.key, header, payload, mut out)?)
     } catch {
         err => packet_failed<u64>(err),
     }
@@ -598,16 +482,13 @@ priv fn next_challenge(mut r: Relay) -> (u16, u32) {
 }
 
 priv fn seal_challenge(
-    mut sources: Vec<Source>,
-    slot: u64,
-    source: u32,
+    mut source: Source,
     sequence: u16,
     timestamp: u32,
     mut out: [u8],
 ) -> Option<u64> {
-    let source_view = sources.slice_mut(slot, slot + 1)
     let sealed: Option<u64> = try {
-        .Some(voice.MediaKey.seal_into(mut source_view[0].key, voice.challenge(source, sequence, timestamp), [], mut out)?)
+        .Some(voice.MediaKey.seal_into(mut source.key, voice.challenge(source.source, sequence, timestamp), [], mut out)?)
     } catch {
         err => packet_failed<u64>(err),
     }
@@ -616,13 +497,12 @@ priv fn seal_challenge(
 
 priv fn note_candidate(
     mut r: Relay,
-    slot: u64,
+    at: u64,
     from: std.sys.SocketAddr,
     received: u64,
     mut out: [u8],
 ) needs { std.sys.Net } {
-    let candidate_source = r.sources[slot].source
-    let existing = r.sources[slot].candidate
+    let existing = r.sources.values_view()[at].candidate
     let candidate: Candidate = match existing {
         .Some(current) if current.address == from => Candidate {
             address: current.address
@@ -645,7 +525,8 @@ priv fn note_candidate(
     let updated = candidate
     let has_budget = updated.received_bytes >= updated.sent_bytes && updated.received_bytes - updated.sent_bytes >= voice.OVERHEAD
     if has_budget {
-        let sealed = seal_challenge(mut r.sources, slot, candidate_source, updated.sequence, updated.timestamp, mut out)
+        let sources = r.sources.values_mut()
+        let sealed = seal_challenge(mut sources[at], updated.sequence, updated.timestamp, mut out)
         match sealed {
             .Some(n) => {
                 match (try std.sys.Net.send_to(r.socket, from, out[0..n])) {
@@ -659,22 +540,23 @@ priv fn note_candidate(
             .None => r.stats.dropped_send_failed += 1,
         }
     }
-    r.sources[slot].candidate = .Some(updated)
+    let sources = r.sources.values_mut()
+    sources[at].candidate = .Some(updated)
 }
 
 priv fn answer_candidate(
     mut r: Relay,
-    slot: u64,
+    at: u64,
     from: std.sys.SocketAddr,
     header: voice.Header,
 ) -> bool {
-    let existing = r.sources[slot].candidate
-    let .Some(candidate) = existing else { return false }
+    let sources = r.sources.values_mut()
+    let .Some(candidate) = sources[at].candidate else { return false }
     if candidate.address != from || candidate.sequence != header.sequence || candidate.timestamp != header.timestamp {
         return false
     }
-    r.sources[slot].address = .Some(from)
-    r.sources[slot].candidate = .None
+    sources[at].address = .Some(from)
+    sources[at].candidate = .None
     r.stats.challenges_answered += 1
     let _ = header
     true
@@ -682,24 +564,22 @@ priv fn answer_candidate(
 
 priv fn forward_audio(
     mut r: Relay,
-    speaker_slot: u64,
+    speaker_at: u64,
     room_id: u64,
     header: voice.Header,
     payload: [u8],
     mut out: [u8],
 ) needs { std.sys.Net } {
-    let room_opt: Option<u64> = r.room_index.get_cloned(room_id)
-    let .Some(room_slot) = room_opt else { return }
-    let count: u64 = room_count(r.rooms, room_slot)
+    let .Some(room_position) = room_at(r, room_id) else { return }
+    let count: u64 = r.rooms.values_view()[room_position].count
     for i in 0..count {
-        let receiver_source: u32 = room_member(r.rooms, room_slot, i)
+        let receiver_source: u32 = r.rooms.values_view()[room_position].members[i]
         if receiver_source == header.source { continue }
-        let receiver_opt: Option<u64> = source_slot(r, receiver_source)
-        let .Some(receiver_slot) = receiver_opt else { continue }
-        if receiver_slot == speaker_slot { continue }
-        let address_opt: Option<std.sys.SocketAddr> = source_address(r.sources, receiver_slot)
-        let .Some(address) = address_opt else { continue }
-        let sealed: Option<u64> = seal_forward(mut r.sources, receiver_slot, header, payload, mut out)
+        let .Some(receiver_at) = source_at(r, receiver_source) else { continue }
+        if receiver_at == speaker_at { continue }
+        let sources = r.sources.values_mut()
+        let .Some(address) = sources[receiver_at].address else { continue }
+        let sealed: Option<u64> = seal_forward(mut sources[receiver_at], header, payload, mut out)
         let n: u64 = match sealed {
             .Some(n) => n,
             .None => {
@@ -733,15 +613,14 @@ priv fn handle_datagram(
             return
         }
     }
-    let slot_opt: Option<u64> = source_slot(r, header.source)
-    let .Some(slot) = slot_opt else {
+    let .Some(at) = source_at(r, header.source) else {
         r.stats.dropped_unknown_source += 1
         return
     }
     let now: u64 = now_ms()
+    let sources = r.sources.values_mut()
     let opened_result: Result<voice.Opened, voice.PacketError> = open_packet(
-        mut r.sources,
-        slot,
+        mut sources[at],
         input,
         from,
         now,
@@ -758,13 +637,15 @@ priv fn handle_datagram(
             return
         }
     }
-    if !take_rate(mut r.sources, slot, now) {
+    if !take_rate(mut sources[at], now) {
         r.stats.dropped_rate_limited += 1
         return
     }
-    let confirmed = source_address(r.sources, slot)
+    let confirmed = sources[at].address
+    let muted = sources[at].muted
+    let room_id = sources[at].room
     if opened.header.is_challenge_answer() {
-        if !answer_candidate(mut r, slot, from, opened.header) {
+        if !answer_candidate(mut r, at, from, opened.header) {
             return
         }
         if !opened.header.is_keepalive() {
@@ -773,7 +654,7 @@ priv fn handle_datagram(
     } else {
         let at_confirmed = confirmed == .Some(from)
         if !at_confirmed {
-            note_candidate(mut r, slot, from, input.len, mut out)
+            note_candidate(mut r, at, from, input.len, mut out)
             if opened.header.is_keepalive() {
                 return
             }
@@ -781,21 +662,18 @@ priv fn handle_datagram(
                 r.stats.dropped_stream += 1
                 return
             }
-            if source_muted(r.sources, slot) {
+            if muted {
                 r.stats.dropped_muted += 1
                 return
             }
-            let room_opt: Option<u64> = source_room(r.sources, slot)
-            let .Some(room_id) = room_opt else { return }
-            forward_audio(mut r, slot, room_id, opened.header, plain[0..opened.len], mut out)
+            forward_audio(mut r, at, room_id, opened.header, plain[0..opened.len], mut out)
             return
         }
     }
     if opened.header.is_keepalive() {
+        let sources = r.sources.values_mut()
         let sealed: Option<u64> = seal_keepalive(
-            mut r.sources,
-            slot,
-            opened.header.source,
+            mut sources[at],
             opened.header.sequence,
             mut out,
         )
@@ -813,13 +691,11 @@ priv fn handle_datagram(
         return
     }
     if opened.header.stream is .Audio {
-        if source_muted(r.sources, slot) {
+        if muted {
             r.stats.dropped_muted += 1
             return
         }
-        let room_opt: Option<u64> = source_room(r.sources, slot)
-        let .Some(room_id) = room_opt else { return }
-        forward_audio(mut r, slot, room_id, opened.header, plain[0..opened.len], mut out)
+        forward_audio(mut r, at, room_id, opened.header, plain[0..opened.len], mut out)
         return
     }
     r.stats.dropped_stream += 1
