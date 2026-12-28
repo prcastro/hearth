@@ -63,6 +63,7 @@ The server prints an admin invite the first time it starts. Choose **New here? C
 [`tools/`](tools) has a systemd unit, a Dockerfile and an example Caddy configuration.
 
 - **On the internet,** put Hearth behind a proxy that handles HTTPS, and name the proxy in `trusted_proxy`. The server refuses to listen publicly without encryption unless you set `allow_plain`.
+- **Voice** needs one UDP port open to the internet. [DEPLOY.md](docs/DEPLOY.md) covers virtual machines, Docker and Fly.io.
 - **Back up** with `hearthd backup FILE`. Do it before every upgrade: a newer database cannot be opened by an older version.
 - **Link several servers** with [FLEET.md](docs/FLEET.md).
 
