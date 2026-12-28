@@ -67,6 +67,9 @@ fi
 if [ -f "$ROOT/README.md" ]; then
     cp "$ROOT/README.md" "$stage/README.md"
 fi
+if [ -f "$ROOT/assets/fonts/NotoEmoji-OFL.txt" ]; then
+    cp "$ROOT/assets/fonts/NotoEmoji-OFL.txt" "$stage/NotoEmoji-OFL.txt"
+fi
 if [ -f "$ROOT/tools/hearth.service" ]; then
     cp "$ROOT/tools/hearth.service" "$stage/hearth.service"
 fi

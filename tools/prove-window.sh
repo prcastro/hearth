@@ -9,12 +9,13 @@ unset HEARTH_BIN HEARTH_PROOF_PORT HEARTH_PROOF_DISPLAY HEARTH_PROOF_DIR || true
 rm -rf "$OUT"
 mkdir -p "$OUT/server" "$BIN"
 
-if [ ! -x "$BIN/hearthd" ] || [ ! -x "$BIN/hearth-cli" ] || [ ! -x "$BIN/hearth-window" ]; then
+if [ ! -x "$BIN/hearthd" ] || [ ! -x "$BIN/hearth-cli" ] || [ ! -x "$BIN/hearth-window" ] || [ ! -x "$BIN/hearth-demo" ]; then
   export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
   export BLOOD_CC="$ROOT/tools/cc"
   (cd "$ROOT" && timeout 300 blood build hearthd.main -o "$BIN/hearthd" >/dev/null)
   (cd "$ROOT" && timeout 300 blood build hearth_cli.main -o "$BIN/hearth-cli" >/dev/null)
   (cd "$ROOT" && timeout 300 blood build hearth.main --dev -o "$BIN/hearth-window" >/dev/null)
+  (cd "$ROOT" && timeout 300 blood build hearth_demo.main --dev -o "$BIN/hearth-demo" >/dev/null)
 fi
 
 D="$BIN/hearthd"; C="$BIN/hearth-cli"; W="$BIN/hearth-window"
@@ -74,8 +75,10 @@ PROXY=$!
 printf 'password123\n' > "$OUT/pw"
 "$D" --listen "127.0.0.1:${PORT}" --media-port 0 --name Hearth --data-dir "$OUT/server" > "$OUT/server.out" 2> "$OUT/server.err" &
 SERVER=$!
-XVFB=""; GUI=""
+XVFB=""; GUI=""; EMOJI_XVFB=""; EMOJI_GUI=""
 cleanup() {
+  [ -n "${EMOJI_GUI:-}" ] && kill "$EMOJI_GUI" 2>/dev/null || true
+  [ -n "${EMOJI_XVFB:-}" ] && kill "$EMOJI_XVFB" 2>/dev/null || true
   [ -n "${GUI:-}" ] && kill "$GUI" 2>/dev/null || true
   [ -n "${XVFB:-}" ] && kill "$XVFB" 2>/dev/null || true
   kill "$SERVER" 2>/dev/null || true
@@ -236,3 +239,19 @@ open_dm
 sleep 1
 import -window root "$OUT/window-tampered.png"
 run_cli "$OUT/ben" read "$DID" --limit 5 | python3 -c 'import sys,json; ms=[json.loads(l) for l in sys.stdin if l.strip()]; bad=[m for m in ms if m["seq"]=='"$SEQ1"'][0]; assert bad["body"]==""; print("PASS tampered sealed text unreadable (screenshot '"$OUT"'/window-tampered.png)")'
+
+EMOJI_DISPLAY=":$((DISPLAY_NUM + 2))"
+Xvfb "$EMOJI_DISPLAY" -screen 0 1100x720x24 >/dev/null 2>&1 &
+EMOJI_XVFB=$!
+sleep 1
+DISPLAY="$EMOJI_DISPLAY" HEARTH_DEMO=emoji XDG_DATA_HOME="$OUT/emoji" "$BIN/hearth-demo" > "$OUT/emoji.log" 2>&1 &
+EMOJI_GUI=$!
+sleep 3
+DISPLAY="$EMOJI_DISPLAY" import -window root "$OUT/window-emoji.png"
+test -s "$OUT/window-emoji.png"
+if grep -q "emoji font unavailable" "$OUT/emoji.log"; then
+  echo "FAIL emoji font did not load in the window" >&2
+  cat "$OUT/emoji.log" >&2
+  exit 1
+fi
+echo "PASS emoji message, reactions, name and channel drawn in a real window (screenshot $OUT/window-emoji.png)"

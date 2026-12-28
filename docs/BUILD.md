@@ -17,6 +17,7 @@ Read `docs/DECISIONS.md`, then `pkg/wire/*.blood` and, for server work, `pkg/sto
 - No allocation per frame or per packet in media and render paths.
 - Use `std.SecureMap` for keys an attacker controls.
 - No dead code, no speculative options, no TODOs.
+- Never pack statements or remove blank lines to lower a line count.
 
 ## Tests
 - In `*_tests.blood` beside the code. Titles are sentences. Test behaviour through the public API: normal cases, limits, malformed input, and `verify.property` where a law exists. Use published vectors for crypto and codecs, and name the source in the test title.
