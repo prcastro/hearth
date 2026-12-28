@@ -2056,3 +2056,212 @@ test "a fleet flood yields the batch to ordinary inputs" {
     assert fleet_drain_allowed(15)
     assert !fleet_drain_allowed(16)
 }
+
+test "one member's burst of long messages does not disconnect a member who reads" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-burst")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let server = start(test_config(std.r#test.TempDir.path(dir)))?
+        defer { let _ = server.stop() }
+        let port = server.port
+        let .Some(admin_code) = server.invite.clone() else { assert false; return }
+        let (ann, _ann_session) = register_user(port, admin_code, "ann")?
+        defer ann.close()
+        let (community, channel) = create_community(mut ann)?
+        let invite = community_invite(mut ann, community)?
+        let (ben, _ben_session) = register_user(port, invite, "ben")?
+        defer ben.close()
+        let sender_invite = community_invite(mut ann, community)?
+        let (sender, _sender_session) = register_user(port, sender_invite, "carl")?
+        defer sender.close()
+        let body: str = std.text.repeat("x", 16_000)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let mask: [u8; 4] = [1, 2, 3, 4]
+        for i in 0..28u64 {
+            let nonce = "burst-"
+            std.text.push_u64(mut nonce, i)
+            let text = wire.encode_request(wire.Request { n: 1000 + i, op: .Send { channel, nonce, body: body.clone() } })
+            let bytes: Vec<u8> = std.bytes.of_str(text)
+            let one: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bytes.view_of(), Option.Some(mask))
+            out.push_bytes(one.view_of())
+        }
+        std.sys.Net.send(sender.fd, out.view_of())?
+        let got: u64 = 0
+        let reading = true
+        while reading && got < 28 {
+            let frame: Option<wire.Frame> = try { ben.read_frame()? } catch {
+                std.sys.IoError { .. } => .None,
+                TestError.Socket | TestError.Protocol | TestError.Refused | TestError.Closed => .None,
+            }
+            match frame {
+                .Some(.Event { event: .MessageSent { .. }, .. }) => got += 1,
+                .Some(_) => (),
+                .None => reading = false,
+            }
+        }
+        assert got == 28
+    }
+}
+
+priv fn Client.wait_letters(mut c: Client, quiet_ms: u64) -> Vec<wire.Id> needs { std.sys.Clock, std.sys.Net } {
+    let ids: Vec<wire.Id> = []
+    let active_at = wall_now_ms()
+    let reading = true
+    while reading {
+        let ready: u64 = std.sys.Net.readable(c.fd) catch { std.sys.IoError { .. } => 0 }
+        if ready > 0 {
+            let frame: Option<wire.Frame> = c.read_frame() catch {
+                std.sys.IoError { .. } => .None,
+                TestError.Socket | TestError.Protocol | TestError.Refused | TestError.Closed => .None,
+            }
+            match frame {
+                .Some(.Event { event: .LetterCame { letter }, .. }) => ids.push(letter.id),
+                .Some(.Reply { .. }) | .Some(.Fault { .. }) | .Some(.Welcome { .. }) | .Some(.Event { .. }) => (),
+                .None => break,
+                .Some(.Reset) => break,
+            }
+            continue
+        }
+        if wall_now_ms() >= active_at + quiet_ms { break }
+        std.time.sleep(std.time.millis(5))
+    }
+    ids
+}
+
+test "a device with 600 KiB of waiting letters resumes in acknowledged batches" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-letters")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let server = start(test_config(std.r#test.TempDir.path(dir)))?
+        defer { let _ = server.stop() }
+        let port = server.port
+        let .Some(admin_code) = server.invite.clone() else { assert false; return }
+        let (ann, session) = register_user(port, admin_code, "ann")?
+        defer ann.close()
+        publish_test_device(mut ann, session.user.id, session.device, 11)?
+        let data: str = std.text.repeat("a", 11_000)
+        for _ in 0..55 {
+            assert ann.answer(.PostLetters { letters: [wire.Letter { to_device: session.device, data: data.clone() }] })? == .Done
+            let _ = ann.take_events()
+        }
+        let (ben, ben_session) = login_user(port, "ann", "password123", "laptop")?
+        ben.close()
+        let cursor = ben_session.cursor
+        let again = client_open(port)?
+        defer again.close()
+        let _ = again.send_op(.Resume { token: session.token.clone(), cursor }) catch { std.sys.IoError { .. } => 0 }
+        let seen: Set<u64> = Set.new()
+        let batches: u64 = 0
+        while seen.len() < 55 && batches < 100 {
+            batches += 1
+            let ids = again.wait_letters(100)
+            if ids.len() == 0 { continue }
+            let fresh: Vec<wire.Id> = []
+            for id in ids {
+                if seen.insert(id.raw) { fresh.push(id) }
+            }
+            if fresh.len() == 0 { break }
+            let _ = again.send_op(.AckLetters { letters: fresh }) catch { std.sys.IoError { .. } => 0 }
+        }
+        assert seen.len() == 55
+    }
+}
+
+priv fn one_bad_login(port: u16, name: str) needs { std.sys.Net } fails { std.sys.IoError, TestError } {
+    let c = client_open(port)?
+    defer c.close()
+    let frame = c.request(.Login { name: name.clone(), password: "password123", device: "d" })?
+    let (code, _) = refusal_of(frame)?
+    assert code == .Unauthenticated
+}
+
+test "password queue limit refuses excess work and clears after results" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-password-queue")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = test_config(std.r#test.TempDir.path(dir))
+        cfg.limits.logins_per_minute = 100_000
+        let server = start(cfg)?
+        defer { let _ = server.stop() }
+        let port = server.port
+        for i in 0..33u64 {
+            one_bad_login(port, "missing-${i}")?
+        }
+        let burst = client_open(port)?
+        defer burst.close()
+        for i in 0..40u64 {
+            let _ = burst.send_op(.Login { name: "burst-${i}", password: "password123", device: "d" }) catch { std.sys.IoError { .. } => 0 }
+        }
+        let slow: u64 = 0
+        let answered: u64 = 0
+        while answered < 40 {
+            let frame: Option<wire.Frame> = burst.read_frame() catch {
+                std.sys.IoError { .. } => .None,
+                TestError.Socket | TestError.Protocol | TestError.Refused | TestError.Closed => .None,
+            }
+            match frame {
+                .Some(.Fault { code: .RateLimited, message, .. }) => {
+                    if message == "slow down" { slow += 1 }
+                    answered += 1
+                }
+                .Some(.Fault { .. }) => answered += 1,
+                .Some(_) => (),
+                .None => break,
+            }
+        }
+        assert answered == 40
+        assert slow > 0
+    }
+}
+
+test "shutdown does not wait for queued password jobs" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-password-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = test_config(std.r#test.TempDir.path(dir))
+        cfg.limits.logins_per_minute = 100_000
+        let server = start(cfg)?
+        let port = server.port
+        let client = client_open(port) catch {
+            err => {
+                let _ = server.stop()
+                fail err
+            },
+        }
+        defer client.close()
+        for i in 0..32u64 {
+            let _ = client.send_op(.Login { name: "queued-${i}", password: "password123", device: "d" }) catch { std.sys.IoError { .. } => 0 }
+        }
+        let ping = client.request(.Ping) catch {
+            err => {
+                let _ = server.stop()
+                fail err
+            }
+        }
+        assert ping is .Reply { .. }
+        let begun: u64 = std.perf.now_ns()
+        let code = server.stop()
+        let elapsed_ms: u64 = (std.perf.now_ns() - begun) / 1_000_000
+        assert code == 0
+        assert elapsed_ms < 1000
+    }
+}
+
+test "stop closes an open connection with 1001" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("hearthd-stop-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let server = start(test_config(std.r#test.TempDir.path(dir)))?
+        let port = server.port
+        let client = client_open(port) catch {
+            err => {
+                let _ = server.stop()
+                fail err
+            },
+        }
+        defer client.close()
+        let code = server.stop()
+        assert code == 0
+        assert read_to_close(mut client)? == 1001
+    }
+}
