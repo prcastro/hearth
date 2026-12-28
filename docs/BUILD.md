@@ -4,6 +4,7 @@ Read `docs/DECISIONS.md`, then `pkg/wire/*.blood` and, for server work, `pkg/sto
 
 ## Setup
 - `export PATH=$HOME/.blood/toolchains/v0.0.25:$PATH`. UI builds also need `export BLOOD_CC=$PWD/tools/cc`.
+- Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. `tools/build.sh` and `tools/check.sh` do this for you.
 - Work only in your worktree and only in the files your task names. Other agents own the rest. Never edit `workspace.blood`, `package.lock` or another package. Need a dependency? Report it.
 - Load the Blood skill files first: /home/ubuntu/.config/opencode/skills/blood/SKILL.md, references/language.md, references/traps.md. Matching source with examples: /tmp/opencode/blood-src-0.0.25 (read only). Working experiments: /tmp/opencode/hearth-r/NN, reports in docs/research. Never guess syntax.
 - 16 cores are shared by about 25 agents. One build or test at a time, always `timeout 300`, always targeted: `blood test pkg/NAME`.

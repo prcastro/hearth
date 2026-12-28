@@ -12,6 +12,7 @@ mkdir -p "$OUT/server" "$BIN"
 if [ ! -x "$BIN/hearthd" ] || [ ! -x "$BIN/hearth-cli" ] || [ ! -x "$BIN/hearth-window" ] || [ ! -x "$BIN/hearth-demo" ]; then
   export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
   export BLOOD_CC="$ROOT/tools/cc"
+  "$ROOT/tools/audio-libs.sh" linux
   (cd "$ROOT" && timeout 300 blood build hearthd.main -o "$BIN/hearthd" >/dev/null)
   (cd "$ROOT" && timeout 300 blood build hearth_cli.main -o "$BIN/hearth-cli" >/dev/null)
   (cd "$ROOT" && timeout 300 blood build hearth.main --dev -o "$BIN/hearth-window" >/dev/null)

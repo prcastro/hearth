@@ -43,8 +43,8 @@ So tests run the real logic with memory storage and a fixed clock, and a new dat
 | Encryption | `vault` | The only package that calls Blood's crypto |
 | | `seal` | Message and letter formats |
 | | `keyring` | Keys on this device, which devices are trusted, who is in each chat |
-| Voice | `voice` | Packets, G.722 codec, jitter buffer. Pure |
-| | `call`, `sound` | A running call; microphone and speaker |
+| Voice | `voice` | Packets, speech levels, jitter buffer and mixing. Pure |
+| | `call`, `sound` | A running call, Opus and RNNoise; microphone and speaker |
 
 ## A message, from key press to screen
 

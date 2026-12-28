@@ -1,0 +1,194 @@
+namespace call
+
+priv fn resonance(distance: f64) -> f64 {
+    1.0 / (1.0 + distance * distance)
+}
+
+priv fn vowel(t: f64) -> f64 {
+    let phase = std.f64.TAU * (125.0 * t + 0.75 * std.f64.sin(std.f64.TAU * 3.0 * t) + 15.0 * t * t)
+    let change = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * 3.0 * t)
+    let sum: f64 = 0.0
+    for harmonic in 1..22 {
+        let frequency = harmonic.to_f64() * 135.0
+        let weight = 0.8 / harmonic.to_f64()
+            + resonance((frequency - 500.0 - 330.0 * change) / 80.0)
+            + 0.5 * resonance((frequency - 1600.0 + 430.0 * change) / 100.0)
+            + 0.2 * resonance((frequency - 2550.0) / 160.0)
+        sum += weight * std.f64.sin(phase * harmonic.to_f64())
+    }
+    1300.0 * sum * (0.65 - 0.35 * std.f64.cos(std.f64.TAU * 4.0 * t))
+}
+
+priv fn noisy_speech() -> Vec<i16> {
+    let input: Vec<i16> = Vec.with_capacity(96_000)
+    for i in 0..96_000 {
+        let t = i.to_f64() / 48_000.0
+        let sample = 350.0 * std.f64.sin(std.f64.TAU * 95.0 * t)
+        let click = i % 6000
+        if click < 400 {
+            sample += 2600.0 * std.f64.sin(std.f64.TAU * 4200.0 * t) * (1.0 - click.to_f64() / 400.0)
+        }
+        if i >= 19_200 && i < 76_800 { sample += vowel(t - 0.4) }
+        input.push(std.f64.round(sample).to_i16())
+    }
+    input
+}
+
+priv fn received_speech(input: [i16], suppress: bool) -> Vec<i16> needs { NativeAudio } {
+    let mic = new_mic_pipeline()
+    let decoder = OpusDecoder.new()
+    let packet: [u8; 256] = [0; 256]
+    let pcm: [i16; 960] = [0; 960]
+    let mixed: [i16; 960] = [0; 960]
+    let output: Vec<i16> = Vec.with_capacity(input.len())
+    let playing = false
+    for frame in 0..(input.len() / 960) {
+        let start = frame * 960
+        let len = encode_mic_pipeline(mut mic, input[start..start + 960], mut packet, suppress)
+        if len == 0 {
+            pcm.fill(0)
+            playing = false
+        } else {
+            if !playing { decoder.reset() }
+            assert decoder.decode(packet[0..len], mut pcm)
+            playing = true
+        }
+        let inputs: [[i16]] = [pcm[0..960]]
+        voice.mix(mut mixed, inputs)
+        for sample in mixed { output.push(sample) }
+    }
+    output
+}
+
+test "default levels lift quiet voices and leave headroom for a loud voice after Opus" {
+    provide { std.Unsafe } {
+        provide { NativeAudio } {
+            let quiet = t_tone(48_000, 440.0, 900.0)
+            let loud = t_tone(48_000, 440.0, 32_000.0)
+            let lifted = received_speech(quiet.view_of(), false)
+            let limited = received_speech(loud.view_of(), false)
+            let level = voice.level(lifted.view_of()[24_000..48_000])
+            assert level > -25.0 && level < -16.0
+            assert t_peak_abs(limited.view_of()).1 < 32_767
+            let window = limited.view_of()[24_000..48_000]
+            let fundamental = t_spectral_amplitude(window, 440.0)
+            assert fundamental > 3000.0
+            assert t_spectral_amplitude(window, 1320.0) < fundamental * 0.03
+        }
+    }
+}
+
+test "suppression reduces fan hum and click bursts during voiced sounds and keeps both ends" {
+    provide { std.Unsafe } {
+        provide { NativeAudio } {
+            let input = noisy_speech()
+            let off = received_speech(input.view_of(), false)
+            let on = received_speech(input.view_of(), true)
+            let start = 19_200 + 312
+            let end = 76_800 + 312
+            let raw = off.view_of()[start..end]
+            let clean = on.view_of()[start + 960..end + 960]
+            assert voice.level(clean) > voice.level(raw) - 3.0
+            assert voice.level(clean[0..2880]) > voice.level(raw[0..2880]) - 5.0
+            assert voice.level(clean[54_720..57_600]) > voice.level(raw[54_720..57_600]) - 5.0
+            assert t_spectral_amplitude(clean, 95.0) < t_spectral_amplitude(raw, 95.0) * 0.75
+            assert t_spectral_amplitude(clean, 4200.0) < t_spectral_amplitude(raw, 4200.0) * 0.25
+        }
+    }
+}
+
+test "a call started muted never sends the first microphone frame" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let dir = std.r#test.TempDir.new_in("/tmp", "muted-start")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = std.path.join(dir.path(), "speech.raw")
+            t_write_pcm(path, t_tone(48_000, 440.0, 8_000.0).view_of())?
+            let call = Loopback.start(Config { capture: path, backend: .File, initial_voice: Voice { muted: true } })
+            assert t_wait_live(call)
+            t_sleep_ms(180)
+            let muted = call.stats()
+            call.set(Voice {})
+            t_sleep_ms(200)
+            let unmuted = call.stats()
+            t_stop(call)
+            assert muted.mic_frames > 0 && muted.sent_frames == 0
+            assert unmuted.sent_frames > 0
+        }
+    }
+}
+
+test "changing suppression resets capture without reopening devices and a quick mute invalidates a pending frame" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let call = Loopback.start(Config {})
+            let before = read_flags(call.control)
+            call.reconfigure(Config { noise_suppression: true })
+            let after = read_flags(call.control)
+            assert after.noise_suppression && after.audio_epoch == before.audio_epoch
+            assert after.mic_epoch != before.mic_epoch
+            call.set(Voice { muted: true })
+            call.set(Voice {})
+            let unmuted = read_flags(call.control)
+            assert !unmuted.muted && unmuted.mic_epoch != after.mic_epoch
+            assert !send_control(call.control, [0u8], .Some(after.mic_epoch))
+            t_stop(call)
+        }
+    }
+}
+
+pub layer BackloggedMic: sound.Device {
+    let queued: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
+
+    fn open(_config: sound.Config) fails { sound.Error } {}
+
+    fn read(mut samples: [i16]) -> u64 fails { sound.Error } {
+        let pending = std.sync.Shared.with_mutex(queued, |state| state)
+        samples.fill(if pending { 900 } else { 0 })
+        samples.len()
+    }
+
+    fn write(_samples: [i16]) fails { sound.Error } {}
+
+    fn close() {
+        std.sync.Shared.with_mutex(queued, |mut state| { state = false })
+    }
+}
+
+test "unmuting discards queued device samples even if both changes happened during a read" {
+    provide { std.Unsafe } {
+        provide { TestEnv, BackloggedMic } {
+            let call = Loopback.start(Config {})
+            let mic = new_mic_pipeline()
+            let port = new_port(.Wasapi, "default", true, .None)
+            port_retry(mut port, 0)
+            let input: [i16; 960] = [0; 960]
+            call.set(Voice { muted: true })
+            assert port_read(mut port, mut input, 0) && input[0] == 900
+            call.set(Voice {})
+            call.reconfigure(Config { noise_suppression: true })
+            sync_microphone(mut mic, mut port, read_flags(call.control))
+            port_retry(mut port, 1)
+            assert port_read(mut port, mut input, 1) && input[0] == 0
+            port_close(mut port)
+            t_stop(call)
+        }
+    }
+}
+
+test "a reset clears speech waiting in the denoiser before unmute" {
+    provide { NativeAudio } {
+        let mic = new_mic_pipeline()
+        let input = noisy_speech()
+        let packet: [u8; 256] = [0; 256]
+        let sent: u64 = 0
+        for frame in 0..50 {
+            let start = frame * 960
+            if encode_mic_pipeline(mut mic, input.view_of()[start..start + 960], mut packet, true) > 0 { sent += 1 }
+        }
+        assert sent > 20
+        reset_mic_pipeline(mut mic)
+        let silence: [i16; 960] = [0; 960]
+        for _ in 0..3 { assert encode_mic_pipeline(mut mic, silence, mut packet, true) == 0 }
+    }
+}

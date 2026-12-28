@@ -17,6 +17,8 @@ export BLOOD_CC="$root/tools/windows/clang"
 export BLOOD_CPU="${BLOOD_CPU:-x86-64-v2}"
 export INCLUDE="$root/tools/windows/include;$sdk/generic-w64-mingw32/include;$(echo "$sdk"/lib/clang/*/include)"
 
+"$root/tools/audio-libs.sh" windows
+
 cd "$root"
 for app in hearth:hearth hearth_cli:hearth-cli; do
     blood build "${app%%:*}.main" --release --target x86_64-pc-windows-msvc -o "$out/${app##*:}.exe"
@@ -32,4 +34,6 @@ for exe in "$out"/hearth.exe "$out"/hearth-cli.exe; do
 done
 
 cp assets/fonts/NotoEmoji-OFL.txt "$out/"
+cp licenses/Opus-COPYING.txt "$out/"
+cp licenses/RNNoise-COPYING.txt "$out/"
 ls -l "$out"

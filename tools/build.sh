@@ -35,6 +35,8 @@ if [ -z "${BLOOD_CC:-}" ] && [ -f "$ROOT/tools/cc" ]; then
     export BLOOD_CC
 fi
 
+"$ROOT/tools/audio-libs.sh" linux
+
 build_one() {
     dir=$1
     name=${dir##*/}
