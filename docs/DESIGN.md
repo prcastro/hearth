@@ -32,7 +32,7 @@ Emoji in messages, names, channels, reactions and notices are drawn with the Not
 
 Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. Every packet names its stream type and codec. On Linux, ALSA is loaded at run time and is optional. On Windows, calls use the system audio service (WASAPI).
 
-The microphone and **Hear yourself** use the same path. Optional RNNoise suppression runs on two 10 ms blocks at a time. The app then raises quiet speech, limits peaks and encodes a 20 ms frame of mono Opus at 48 kHz. Each listener keeps a jitter buffer and Opus decoder per speaker, uses the decoder to cover short gaps, and mixes the speakers locally.
+The microphone and **Hear yourself** use the same path. Optional RNNoise suppression runs on two 10 ms blocks at a time. The app then levels speech, applies the microphone volume slider, limits peaks and encodes a 20 ms frame of mono Opus at 48 kHz. Each listener keeps a jitter buffer and Opus decoder per speaker, uses the decoder to cover short gaps, and mixes the speakers locally.
 
 Game sharing is planned as its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 

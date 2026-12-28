@@ -10,7 +10,7 @@ This updates the recommendations in [15](15-audio-codecs.md) and [41](41-pkg-aud
 
 At [the original microphone](https://github.com/prcastro/hearth/blob/1a25183/pkg/call/microphone.blood), the gate could only attenuate. Once open it let the keyboard through with the voice. Mixing a single quiet source at unity left it quiet. On the recorded speech below, the original gate, resampling, G.722 round trip and mix changed active level by 0.00 dB. Opus alone (libopus 1.4, VOIP, 32 kbit/s) changed it by −0.27 dB. Neither supplies the gain needed for [#11](https://github.com/prcastro/hearth/issues/11).
 
-Use the peak and energy in the 960 samples already available to adjust gain without buffering another frame. Limit before encoding; keep the existing soft limit on the sum of simultaneous speakers. Use activity to decide **when to send a whole frame** and allow time for word endings. Multiplying samples by a new attack envelope on each onset risks losing consonants. See [the leveler](../../pkg/voice/leveler.blood) and [WebRTC's gain controller settings](https://webrtc.googlesource.com/src/+/refs/heads/main/api/audio/audio_processing.h).
+Use the peak and energy in the 960 samples already available to adjust gain without buffering another frame. Apply the [microphone volume](https://github.com/prcastro/hearth/pull/30) after automatic leveling so the leveler cannot undo a manual adjustment. Limit peaks before encoding and keep the existing soft limit on the sum of simultaneous speakers. Use activity to decide **when to send a whole frame** and allow time for word endings. Multiplying samples by a new attack envelope on each onset risks losing consonants. See [the leveler](../../pkg/voice/leveler.blood) and [WebRTC's gain controller settings](https://webrtc.googlesource.com/src/+/refs/heads/main/api/audio/audio_processing.h).
 
 ## Codec and cost
 
@@ -69,7 +69,9 @@ For the Opus comparison, align each output by cross-correlation. Fit the process
 
 Fast frame-by-frame gain adjustment exaggerated dips and reduced the loud recording's STOI to 0.80. Smoothing speech power, holding gain through short dips and limiting gain increases to about 5 dB/s brought it back to 0.98. After 300 ms of sustained quiet speech, gain can recover even without a silent gap. The leveler aims for 3,000 RMS, caps boost at 5.3× and reserves peak headroom before encoding. With suppression off, sufficiently loud room noise can still be amplified.
 
-Processing and encoding 12 seconds of speech mixed with fan noise and typing took about 0.10 seconds with suppression off and 0.21 seconds with it on. These are elapsed times for one microphone on this machine. On unmute the app reopens hardware capture and resets the processing state to discard queued audio. The jitter buffer protects the first three packets of a new utterance from depth correction.
+Processing and encoding 12 seconds of speech mixed with fan noise and typing took about 0.10 seconds with suppression off and 0.21 seconds with it on. These are elapsed times for one microphone on this machine.
+
+On unmute or when raising the microphone volume from zero, the app reopens hardware capture and resets the processing state to discard queued audio. The jitter buffer protects the first three packets of a new utterance from depth correction. To check for sustained audio under packet loss, [the two-client test](../../tools/prove-voice.sh) measures the remote tone in 50 ms windows. Measuring a full second as one waveform let phase changes after a dropped packet cancel audible parts of the tone.
 
 ## When to move to WebRTC
 

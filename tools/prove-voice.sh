@@ -241,8 +241,8 @@ PY
 Xvfb ":$DISPLAY_A" -screen 0 1100x720x24 >/dev/null 2>&1 & XVFB1=$!
 Xvfb ":$DISPLAY_B" -screen 0 1100x720x24 >/dev/null 2>&1 & XVFB2=$!
 sleep 1
-DISPLAY=":$DISPLAY_A" XDG_DATA_HOME="$OUT/ann" HEARTH_VOICE_BACKEND=File HEARTH_VOICE_CAPTURE="$OUT/ann_in.raw" HEARTH_VOICE_PLAYBACK="$OUT/ann_out.raw" HEARTH_VOICE_STATS=1 "$BIN/hearth" "$URL" >"$OUT/window-ann.log" 2>&1 & GA=$!
-DISPLAY=":$DISPLAY_B" XDG_DATA_HOME="$OUT/ben" HEARTH_VOICE_BACKEND=File HEARTH_VOICE_CAPTURE="$OUT/ben_in.raw" HEARTH_VOICE_PLAYBACK="$OUT/ben_out.raw" HEARTH_VOICE_STATS=1 "$BIN/hearth" "$URL" >"$OUT/window-ben.log" 2>&1 & GB=$!
+DISPLAY=":$DISPLAY_A" XDG_DATA_HOME="$OUT/ann" XDG_CONFIG_HOME="$OUT/ann/config" HEARTH_VOICE_BACKEND=File HEARTH_VOICE_CAPTURE="$OUT/ann_in.raw" HEARTH_VOICE_PLAYBACK="$OUT/ann_out.raw" HEARTH_VOICE_STATS=1 "$BIN/hearth" "$URL" >"$OUT/window-ann.log" 2>&1 & GA=$!
+DISPLAY=":$DISPLAY_B" XDG_DATA_HOME="$OUT/ben" XDG_CONFIG_HOME="$OUT/ben/config" HEARTH_VOICE_BACKEND=File HEARTH_VOICE_CAPTURE="$OUT/ben_in.raw" HEARTH_VOICE_PLAYBACK="$OUT/ben_out.raw" HEARTH_VOICE_STATS=1 "$BIN/hearth" "$URL" >"$OUT/window-ben.log" 2>&1 & GB=$!
 sleep 3
 python3 "$OUT/udp_proxy.py" 127.0.0.2 "$PROXY_PORT" "$MEDIA" 30 "$OUT/proxy.log" >"$OUT/proxy.out" 2>"$OUT/proxy.err" &
 PROXY_PID=$!
