@@ -52,7 +52,7 @@ Modelled on Google Chat's in-line threads.
 - After each Opus review, look for ways to shrink the binaries. Keep a reduction only if benchmarks show no performance loss.
 
 ## Database layout
-- One SQLite database per deployed server. The hub has its own small one. Every record carries its community ID, so splitting into one file per community stays possible.
+- One SQLite database per deployed server. The hub has its own small one. Channels, roles and members carry their community ID; messages and reads carry only their channel ID, so splitting into one file per community needs a lookup through `channels`.
 - `sql` with the `sql.sqlite` adapter. Messages are clustered: `WITHOUT ROWID`, primary key `(channel_id, thread_id, seq)`. A secondary index with `ORDER BY ... LIMIT` reads the whole range in bsqlite, so hot paging must use the primary key. A test guards this.
 
 ## End-to-end encryption (owner requirement, v1)
