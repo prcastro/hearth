@@ -6,6 +6,7 @@ priv const MAX_COMMUNITY_NAME: u64 = 100
 priv const MAX_CHANNEL_TOPIC: u64 = 256
 priv const MAX_INVITE_USES: u32 = 100
 priv const MAX_INVITE_TTL_S: u64 = 2_592_000
+const MAX_OUTSTANDING_INVITES: u64 = 100
 priv const INVITE_CODE_BYTES: u64 = 16
 priv const INVITE_CODE_CHARS: u64 = 22
 
@@ -219,6 +220,9 @@ fn Engine.create_invite(mut engine: Engine, peer: Peer, community_id: wire.Id, u
     }
     if uses == 0 || uses > MAX_INVITE_USES { fail refuse(.BadRequest, "invalid invite uses") }
     if ttl_s == 0 || ttl_s > MAX_INVITE_TTL_S { fail refuse(.BadRequest, "invalid invite time") }
+    let previous = engine.outstanding_invites.get_cloned(community_id) ?? []
+    let active: Vec<OutstandingInvite> = previous.filter { invite => invite.expires_at_ms > engine.now_ms }
+    if active.len() >= MAX_OUTSTANDING_INVITES { fail refuse(.Conflict, "too many outstanding invites") }
     let expires_at_ms = engine.now_ms.saturating_add(ttl_s.saturating_mul(1000))
     let raw = vault.random(INVITE_CODE_BYTES) catch { _ => fail .Broken { reason: "random" } }
     let code = vault.base64url_encode(raw.view_of())
@@ -230,7 +234,9 @@ fn Engine.create_invite(mut engine: Engine, peer: Peer, community_id: wire.Id, u
         expires_at_ms,
         admin: false,
     }
-    store.Accounts.add_invite(invite) catch { e => fail broken(e) }
+    store.Accounts.add_invite(invite.clone()) catch { e => fail broken(e) }
+    active.push(OutstandingInvite { code_hash: invite.code_hash.clone(), expires_at_ms })
+    engine.outstanding_invites.insert(community_id, active)
     .Invite { code }
 }
 
@@ -248,10 +254,43 @@ fn Engine.join_community(mut engine: Engine, peer: Peer, invite: str) -> wire.An
     }
     if found.admin || found.community.is_none() { fail refuse(.BadRequest, "not a community invite") }
     engine.check_new_member(found.community, peer.user)?
-    let used = store.Accounts.use_invite(code_hash, engine.now_ms) catch { e => fail broken(e) }
+    let used = store.Accounts.use_invite(code_hash.clone(), engine.now_ms) catch { e => fail broken(e) }
     let .Some(consumed) = used else { fail refuse(.NotFound, "no such invite") }
     engine.add_member(consumed.community, peer.user)?
+    if consumed.uses_left == 0 {
+        let list = engine.outstanding_invites.get_cloned(consumed.community) ?? []
+        let kept: Vec<OutstandingInvite> = list.filter { invite => invite.code_hash != code_hash }
+        engine.outstanding_invites.insert(consumed.community, kept)
+    }
     .Done
+}
+
+fn Engine.publish_channel_updates(mut engine: Engine, before: wire.Community, after: wire.Community)
+    needs { Ports }
+    fails { Problem } {
+    for channel in after.channels {
+        let changed = match before.channels.find({ old => old.id == channel.id }) {
+            .Some(old) => old != channel,
+            .None => false,
+        }
+        if changed {
+            engine.publish(.Channel(channel.id), .ChannelSet { channel: channel.clone() })?
+        }
+    }
+}
+
+fn Engine.prune_outstanding_invites(mut engine: Engine) {
+    if engine.outstanding_invites.is_empty() { return }
+    let communities: Vec<wire.Id> = engine.outstanding_invites.keys()
+    for community in communities {
+        let list = engine.outstanding_invites.get_cloned(community) ?? []
+        let kept: Vec<OutstandingInvite> = list.filter { invite => invite.expires_at_ms > engine.now_ms }
+        if kept.is_empty() {
+            let _ = engine.outstanding_invites.remove(community)
+        } else {
+            engine.outstanding_invites.insert(community, kept)
+        }
+    }
 }
 
 fn Engine.leave_community(mut engine: Engine, peer: Peer, community_id: wire.Id) -> wire.Answer
@@ -264,12 +303,15 @@ fn Engine.leave_community(mut engine: Engine, peer: Peer, community_id: wire.Id)
     if engine.member_in(community_id, peer.user) is .None {
         fail refuse(.NotFound, NOT_FOUND)
     }
+    let before_presence = engine.presence_audience(peer.user)
     store.Spaces.drop_member(community.id, peer.user) catch { e => fail broken(e) }
     engine.drop_member_index(community.id, peer.user)
     let changed = community_without_member(community, peer.user)
-    engine.reshape(changed)?
+    engine.reshape(changed.clone())?
+    engine.publish_channel_updates(community, changed)?
     engine.publish(.User(peer.user), .CommunityRemoved { community: community.id })?
     engine.show_member_count(community.id, peer.user)
+    engine.announce_lost_presence(peer.user, before_presence)
     .Done
 }
 
