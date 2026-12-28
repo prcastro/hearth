@@ -1,0 +1,282 @@
+namespace chat
+
+priv fn large_person(mut world: World, name: str, display: str) -> wire.Id needs { Ports } fails { Problem } {
+    let id = world.engine.new_id()
+    let account = store.Account { user: wire.User { id, name: name.clone(), display: display.clone() } }
+    store.Accounts.add(account) catch { e => fail broken(e) }
+    world.engine.names.insert(name.clone(), id)
+    world.engine.people.insert(id, account)
+    id
+}
+
+priv fn large_add_members(mut world: World, community_id: wire.Id, ids: Vec<wire.Id>) needs { Ports } fails { Problem } {
+    let .Some(found) = world.engine.communities.get_cloned(community_id) else { fail Problem.Broken { reason: "community missing" } }
+    let updated = found.clone()
+    for id in ids {
+        let member = wire.Member { community: community_id, user: id }
+        store.Spaces.put_member(member) catch { e => fail broken(e) }
+        updated.members.push(member)
+    }
+    world.engine.index_community(updated)
+}
+
+test "members page in name order with prefix search, cursor and privacy" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone()])?
+        let ids: Vec<wire.Id> = []
+        for i in 0..130u64 {
+            let name = "member"
+            std.text.push_u64(mut name, 1000 + i)
+            let display = "Person "
+            std.text.push_u64(mut display, 1000 + i)
+            ids.push(large_person(mut world, name, display)?)
+        }
+        large_add_members(mut world, community.id, ids)?
+        let first = world.answer(ann, .Members { community: community.id, search: "", after: wire.NONE })?
+        let .Members { members: page, users, more } = first else { fail Problem.Broken { reason: "not a member page" } }
+        assert page.len() == 100u64
+        assert users.len() == 100u64
+        assert more
+        assert page[0].user == ann.user
+        assert page[1].user == ids[0]
+        assert page[99].user == ids[98]
+        let second = world.answer(ann, .Members { community: community.id, search: "", after: page[99].user })?
+        let .Members { members: tail, more: tail_more, .. } = second else { fail Problem.Broken { reason: "not a member page" } }
+        assert tail.len() == 31u64
+        assert !tail_more
+        assert tail[0].user == ids[99]
+        assert tail[30].user == ids[129]
+        let searched = world.answer(ann, .Members { community: community.id, search: "member11", after: wire.NONE })?
+        let .Members { members: hits, more: hits_more, .. } = searched else { fail Problem.Broken { reason: "not a member page" } }
+        assert hits.len() == 30u64 && !hits_more
+        assert hits[0].user == ids[100]
+        let display_search = world.answer(ann, .Members { community: community.id, search: "PERSON 11", after: wire.NONE })?
+        let .Members { members: display_hits, .. } = display_search else { fail Problem.Broken { reason: "not a member page" } }
+        assert display_hits.len() == 30u64 && display_hits[0].user == ids[100]
+        let paged_search = world.answer(ann, .Members { community: community.id, search: "member11", after: ids[112] })?
+        let .Members { members: after_hits, .. } = paged_search else { fail Problem.Broken { reason: "not a member page" } }
+        assert after_hits.len() == 17u64 && after_hits[0].user == ids[113]
+        assert world.refusal(eve, .Members { community: community.id }) ? == .NotFound
+        assert world.refusal(ann, .Members { community: wire.Id { raw: 9_999_999 } }) ? == .NotFound
+        let long_search = "x".repeat(MEMBER_SEARCH_MAX + 1)
+        assert world.refusal(ann, .Members { community: community.id, search: long_search }) ? == .BadRequest
+        assert world.refusal(ann, .Members { community: community.id, after: wire.Id { raw: 8_888_888 } }) ? == .NotFound
+        world.engine.buckets.clear()
+        let limited = false
+        for _ in 0..61u64 {
+            let frame = world.ask(ann, .Members { community: community.id })?
+            if frame is .Fault { code: .RateLimited, .. } { limited = true }
+        }
+        assert limited
+    }
+}
+
+test "get users returns only people who share a community or direct chat" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let carol = world.person("carol")?
+        let dave = world.person("dave")?
+        let first = world.community([ann.clone(), ben.clone()])?
+        let second = world.community([ann.clone(), carol.clone()])?
+        let _ = second
+        let direct = world.made(ann, .OpenDirect { users: [carol.user] })?
+        let unknown = wire.Id { raw: 7_777_777 }
+        let answer = world.answer(ann, .GetUsers { users: [ann.user, ben.user, carol.user, dave.user, unknown, ben.user] })?
+        let .GetUsers { users } = answer else { fail Problem.Broken { reason: "not a user answer" } }
+        assert users.len() == 3u64
+        assert users[0].id == ann.user
+        assert users[1].id == ben.user
+        assert users[1].presence == .Online
+        assert users[2].id == carol.user
+        assert !users.any({ user => user.id == dave.user })
+        assert direct.is_some()
+        let huge: Vec<wire.Id> = []
+        for _ in 0..101u64 { huge.push(ben.user) }
+        assert world.refusal(ann, .GetUsers { users: huge }) ? == .TooLarge
+        let raw_conn = world.open()?
+        let raw_peer = Peer { conn: raw_conn, address: "", opened_at_ms: world.clock_ms }
+        assert world.refusal(raw_peer, .GetUsers { users: [ben.user] }) ? == .Unauthenticated
+    }
+}
+
+test "a large session carries only me, a count and the people in directs and voice" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let carol = world.person("carol")?
+        let community = world.community([ann.clone(), ben.clone(), carol.clone()])?
+        let many: Vec<wire.Id> = []
+        for i in 0..250u64 {
+            let name = "person"
+            std.text.push_u64(mut name, i)
+            many.push(large_person(mut world, name, name.clone())?)
+        }
+        large_add_members(mut world, community.id, many)?
+        let direct = wire.Channel {
+            id: world.engine.new_id()
+            community: wire.NONE
+            kind: .Direct
+            name: ""
+            privacy: .Sealed
+            members: [ann.user, carol.user]
+            epoch: 1
+        }
+        store.Spaces.put_channel(direct.clone()) catch { e => fail broken(e) }
+        world.engine.directs.insert(direct.id, direct.clone())
+        world.engine.speakers.insert(1, Speaker {
+            conn: ben.conn
+            member: wire.VoiceMember { channel: community.channels[0].id, user: ben.user, source: 1 }
+        })
+        let session = world.engine.session(ann)?
+        assert session.users.any({ user => user.id == ann.user })
+        assert session.users.any({ user => user.id == ben.user })
+        assert session.users.any({ user => user.id == carol.user })
+        assert session.users.len() == 3u64
+        let home = session.communities[0]
+        assert home.members.is_empty()
+        assert home.member_count == 253u64
+        assert home.me is .Some(me) && me.user == ann.user
+        let home_text = std.json.encode<wire.Community>(home)
+        assert !home_text.contains("\"members\"")
+        let text = std.json.encode<wire.Session>(session)
+        assert text.len() < 65_536u64
+    }
+}
+
+test "joining and leaving send light updates and throttled counts" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let carol = world.person("carol")?
+        let dave = world.person("dave")?
+        drain(mut world, [ann.conn, ben.conn, carol.conn, dave.conn])
+        let id = world.made(ann, .CreateCommunity { name: "Club" })?
+        drain(mut world, [ann.conn, ben.conn, carol.conn, dave.conn])
+        let code = world.answer(ann, .CreateInvite { community: id, uses: 5, ttl_s: 3600 })?
+        let .Invite { code } = code else { fail Problem.Broken { reason: "no invite" } }
+        assert world.answer(ben, .JoinCommunity { invite: code.clone() })? == .Done
+        let ann_events = world.events(ann.conn)
+        assert ann_events == [.MemberCount { community: id, count: 2 }]
+        let ben_events = world.events(ben.conn)
+        assert ben_events.len() == 2
+        let .CommunityAdded { community } = ben_events[0] else { fail Problem.Broken { reason: "no community event" } }
+        assert community.members.is_empty()
+        assert community.member_count == 2u64
+        assert community.me is .Some(me) && me.user == ben.user
+        assert !ben_events.any({ event => event is .MemberSet { .. } })
+        assert world.answer(carol, .JoinCommunity { invite: code.clone() })? == .Done
+        assert world.events(ann.conn).is_empty()
+        world.wait(5_001)?
+        assert world.answer(dave, .JoinCommunity { invite: code })? == .Done
+        assert world.events(ann.conn) == [.MemberCount { community: id, count: 4 }]
+        drain(mut world, [ann.conn, ben.conn, carol.conn, dave.conn])
+        world.wait(5_001)?
+        assert world.answer(carol, .LeaveCommunity { community: id })? == .Done
+        assert world.events(carol.conn) == [.CommunityRemoved { community: id }]
+        assert world.events(ann.conn) == [.MemberCount { community: id, count: 3 }]
+    }
+}
+
+test "presence stops and resumes when a community crosses two hundred members" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        drain(mut world, [ann.conn, ben.conn])
+        let padded = community.clone()
+        for i in 0..198u64 {
+            padded.members.push(wire.Member { community: community.id, user: wire.Id { raw: 70_000 + i } })
+        }
+        world.engine.reshape(padded.clone())?
+        world.collect()?
+        drain(mut world, [ann.conn, ben.conn])
+        let grown = padded.clone()
+        grown.members.push(wire.Member { community: community.id, user: wire.Id { raw: 80_000 } })
+        world.engine.reshape(grown)?
+        world.collect()?
+        let stopped = world.events(ann.conn)
+        assert stopped.any({ event => event == .PresenceChanged { user: ben.user, presence: .Offline } })
+        drain(mut world, [ann.conn, ben.conn])
+        world.engine.reshape(padded)?
+        world.collect()?
+        let resumed = world.events(ann.conn)
+        assert resumed.any({ event => event == .PresenceChanged { user: ben.user, presence: .Online } })
+    }
+}
+
+test "community added is logged by reference and replay fills or skips it" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let carol = world.person("carol")?
+        drain(mut world, [ann.conn, ben.conn, carol.conn])
+        let id = world.made(ann, .CreateCommunity { name: "Secret Club" })?
+        let code = world.answer(ann, .CreateInvite { community: id, uses: 1, ttl_s: 3600 })?
+        let .Invite { code } = code else { fail Problem.Broken { reason: "no invite" } }
+        assert world.answer(ben, .JoinCommunity { invite: code })? == .Done
+        let entries = store.Log.since(0, 1000) catch { e => fail broken(e) }
+        let stored = false
+        for entry in entries {
+            if entry.audience == .User(ben.user) {
+                let event = std.json.decode<wire.Event>(entry.event) catch { _ => fail Problem.Broken { reason: "bad event" } }
+                if event is .CommunityAdded { community } {
+                    assert community.id == id
+                    assert community.owner.is_none()
+                    assert community.members.is_empty()
+                    assert !entry.event.contains("Secret Club")
+                    assert !entry.event.contains("members")
+                    stored = true
+                    let fresh = world.engine.hydrate_replayed(ben.user, event)
+                    assert fresh is .Some
+                    if fresh is .Some(.CommunityAdded { community: light }) {
+                        assert light.name == "Secret Club"
+                        assert light.member_count == 2u64
+                        assert light.me is .Some(me) && me.user == ben.user
+                    }
+                    assert world.engine.hydrate_replayed(carol.user, event) is .None
+                }
+            }
+        }
+        assert stored
+        let missing = wire.Community { id: wire.Id { raw: 6_666_666 }, name: "", owner: wire.NONE }
+        let reference = wire.Event.CommunityAdded { community: missing }
+        assert world.engine.hydrate_replayed(ben.user, reference) is .None
+    }
+}
+
+test "role access changes reach the person affected and member updates stay private" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let cat = world.person("cat")?
+        let community = world.community([ann.clone(), ben.clone(), cat.clone()])?
+        let channel = community.channels[0].id
+        let blocked = world.made(ann, .CreateRole { community: community.id, name: "blocked", allow: wire.NONE })?
+        let _ = world.answer(ann, .SetOverwrite {
+            channel
+            overwrite: wire.Overwrite { kind: .Role, subject: blocked, allow: wire.NONE, deny: wire.Id { raw: access.VIEW } }
+        })?
+        drain(mut world, [ann.conn, ben.conn, cat.conn])
+        let _ = world.answer(ann, .GrantRole { user: ben.user, role: blocked })?
+        let ben_events = world.events(ben.conn)
+        assert ben_events.any({ event => event is .MemberSet { .. } })
+        assert ben_events.any({ event => event == .ChannelRemoved { community: community.id, channel } })
+        assert world.events(cat.conn).is_empty()
+        assert world.events(ann.conn).is_empty()
+        let _ = world.answer(ann, .RevokeRole { user: ben.user, role: blocked })?
+        let back = world.events(ben.conn)
+        assert back.any({ event => event is .MemberSet { .. } })
+        assert back.any({ event => event is .ChannelSet { .. } })
+        assert world.events(cat.conn).is_empty()
+    }
+}
