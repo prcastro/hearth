@@ -60,15 +60,163 @@ priv fn device_identity(device: wire.Device) -> Option<[u8; 32]> {
     .Some(out)
 }
 
-priv fn decode_note(plain: Vec<u8>) -> Option<Note> {
-    let plain_text: str = std.bytes.to_str(plain.view_of()) catch {
+priv fn decode_note_plain(plain: Vec<u8>) -> Option<(Note, u64)> {
+    if plain.len() == 0 { return .None }
+    let bytes: [u8] = plain.view_of()
+    let order: u64 = 0u64
+    let start: u64 = 0u64
+    if bytes[0] != 123u8 {
+        if plain.len() < 8u64 { return .None }
+        order = std.bytes.load_u64_be(bytes, 0)
+        start = 8u64
+    }
+    let plain_text: str = std.bytes.to_str(bytes[start..plain.len()]) catch {
         std.Malformed { .. } => return .None
     }
     let note: Note = std.json.decode<Note>(plain_text) catch {
         std.json.Bad { .. } => return .None
     }
     if note.body.len() > wire.MAX_BODY || note.mentions.len() > 50 { return .None }
-    .Some(note)
+    .Some((note, order))
+}
+
+priv fn mark_obs_conflict(mut keyring: Keyring, mut changes: Vec<Record>, index: u64) {
+    let entry = keyring.order_obs[index].clone()
+    if entry.conflicted { return }
+    entry.conflicted = true
+    keyring.order_obs[index] = entry.clone()
+    changes.push(order_obs_record(entry))
+}
+
+priv fn observe_order(
+    mut keyring: Keyring,
+    mut changes: Vec<Record>,
+    message: wire.Message,
+    order: u64,
+    is_edit: bool,
+) -> bool {
+    if order == 0u64 || message.id.is_none() || message.device.is_none() { return false }
+    let device: wire.Id = message.device
+    let channel: wire.Id = message.channel
+    let thread: wire.Id = message.thread
+    let seq: u64 = message.seq
+    let id: wire.Id = message.id
+    let existing_index: Option<u64> = .None
+    for i in 0..keyring.order_obs.len() {
+        let entry = keyring.order_obs[i]
+        if entry.device == device && entry.channel == channel && entry.thread == thread && entry.message == id {
+            existing_index = .Some(i)
+            break
+        }
+    }
+    if existing_index is .Some(index) {
+        let entry = keyring.order_obs[index].clone()
+        let was_conflict: bool = entry.conflicted
+        let conflict: bool = entry.conflicted
+        if entry.order != order || (is_edit && entry.seq != seq) {
+            conflict = true
+            mark_obs_conflict(mut keyring, mut changes, index)
+        }
+        if !is_edit && entry.seq != seq {
+            let updated = entry.clone()
+            updated.seq = seq
+            keyring.order_obs[index] = updated.clone()
+            changes.push(order_obs_record(updated))
+        }
+        let placed: u64 = if is_edit { entry.seq } else { seq }
+        for i in 0..keyring.order_obs.len() {
+            if i == index { continue }
+            let other = keyring.order_obs[i]
+            if other.device != device || other.channel != channel || other.thread != thread { continue }
+            let repeated: bool = other.order == entry.order && other.message != entry.message
+            let before: bool = other.order < entry.order && other.seq > placed
+            let after: bool = other.order > entry.order && other.seq < placed
+            if repeated || before || after {
+                conflict = true
+                mark_obs_conflict(mut keyring, mut changes, i)
+                mark_obs_conflict(mut keyring, mut changes, index)
+            }
+        }
+        if !was_conflict && conflict { return true }
+        return conflict
+    }
+    let max_order: u64 = 0u64
+    for entry in keyring.order_obs {
+        if entry.device == device && entry.channel == channel && entry.thread == thread && entry.order > max_order {
+            max_order = entry.order
+        }
+    }
+    let conflict = false
+    if order <= max_order {
+        for i in 0..keyring.order_obs.len() {
+            let entry = keyring.order_obs[i]
+            if entry.device != device || entry.channel != channel || entry.thread != thread || entry.message == id { continue }
+            let repeated: bool = entry.order == order
+            let before: bool = entry.order < order && entry.seq > seq
+            let after: bool = entry.order > order && entry.seq < seq
+            if repeated || before || after {
+                conflict = true
+                mark_obs_conflict(mut keyring, mut changes, i)
+            }
+        }
+    }
+    let entry = StoredOrderObs {
+        device
+        channel
+        thread
+        order
+        seq
+        message: id
+        conflicted: conflict
+    }
+    if keyring.order_obs.len() >= MAX_ORDER_OBS { keyring.order_obs.drop_front(1) }
+    keyring.order_obs.push(entry.clone())
+    changes.push(order_obs_record(entry))
+    conflict
+}
+
+pub fn current_order(keyring: Keyring, channel: wire.Id, thread: wire.Id) -> u64 {
+    keyring.orders.get_cloned((channel.raw, thread.raw)) ?? 0u64
+}
+
+pub fn remember_sent_order(mut keyring: Keyring, message: wire.Id, order: u64) -> bool needs { Shelf } fails { Error } {
+    check_broken(keyring)?
+    if message.is_none() || order == 0u64 { return false }
+    if keyring.sent_orders.get_cloned(message.raw) is .Some(existing) && existing == order { return true }
+    keyring.sent_orders.insert(message.raw, order)
+    commit(mut keyring, [sent_order_record(message, order)])?
+    true
+}
+
+pub fn order_warning_text() -> str {
+    "The order of these messages can't be confirmed"
+}
+
+pub fn with_order_warning(body: str) -> str {
+    let warning: str = order_warning_text()
+    if body.contains(warning) { return body.clone() }
+    if body.is_empty() { return warning.clone() }
+    "${body}\n\n${warning}"
+}
+
+pub fn order_conflicted(keyring: Keyring, device: wire.Id, channel: wire.Id, thread: wire.Id, message: wire.Id) -> bool {
+    for entry in keyring.order_obs {
+        if entry.device == device && entry.channel == channel && entry.thread == thread && entry.message == message {
+            return entry.conflicted
+        }
+    }
+    false
+}
+
+pub fn conflicted_messages(keyring: Keyring, channel: wire.Id, thread: wire.Id) -> Vec<wire.Id> {
+    let out: Vec<wire.Id> = Vec.new()
+    for entry in keyring.order_obs {
+        if entry.conflicted && entry.channel == channel && entry.thread == thread {
+            let duplicate: bool = out.any({ id => id == entry.message })
+            if !duplicate && entry.message.is_some() { out.push(entry.message) }
+        }
+    }
+    out
 }
 
 priv fn decrypt_receiver(
@@ -131,29 +279,28 @@ priv fn open_one(
         .Ok(value) => value,
         .Err(error) => return .Invalid { reason: opening_reason(error) },
     }
-    let note: Note = match decode_note(opened.plain) {
+    let decoded_note: (Note, u64) = match decode_note_plain(opened.plain) {
         .Some(value) => value,
         .None => return .Invalid { reason: "bad note" },
     }
+    let (note, order) = decoded_note
     if find_claim(keyring, message.device, head.key_id, opened.index) is .Some(existing) {
         if existing != message.id {
             return .Invalid { reason: "replay" }
         }
     } else {
-        let place = ClaimPlace { thread: message.thread, seq: if message.edited_at_ms > 0 { 0 } else { message.seq } }
-        if claim_out_of_order(keyring, message.device, head.key_id, opened.index, place) {
-            return .Invalid { reason: "out of order" }
-        }
-        insert_claim(mut keyring, message.device, head.key_id, opened.index, message.id, place)
-        changes.push(claim_record(message.device, head.key_id, opened.index, message.id, place))
+        insert_claim(mut keyring, message.device, head.key_id, opened.index, message.id)
+        changes.push(claim_record(message.device, head.key_id, opened.index, message.id))
     }
+    let _ = observe_order(mut keyring, mut changes, message.clone(), order, purpose is .Edit)
     let device_known: bool = trusted.confirmed
-    if !trusted.confirmed {
+    if trusted.trusted && !trusted.confirmed {
         keyring.devices.insert(message.device.raw, StoredDevice {
             device: trusted.device.clone(),
             confirmed: true,
             approved: trusted.approved,
             removed: trusted.removed,
+            trusted: trusted.trusted,
         })
         changes.push(device_upsert_record(trusted.device, true, trusted.approved, trusted.removed)?)
     }
@@ -170,6 +317,22 @@ pub fn open_all(
     for message in messages {
         let opening: Opening = open_one(mut keyring, message, mut changes)?
         results.push(opening)
+    }
+    for i in 0..messages.len() {
+        if i >= results.len() { break }
+        let message: wire.Message = messages[i].clone()
+        if !order_conflicted(keyring, message.device, message.channel, message.thread, message.id) { continue }
+        match results[i] {
+            .Text { note, sent_at_ms, device_known } => {
+                let marked = Note {
+                    body: with_order_warning(note.body.clone())
+                    mentions: note.mentions.clone()
+                    quote: note.quote
+                }
+                results[i] = Opening.Text { note: marked, sent_at_ms, device_known }
+            },
+            _ => (),
+        }
     }
     if changes.len() > 0 {
         commit(mut keyring, changes)?

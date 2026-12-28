@@ -181,18 +181,49 @@ run_cli "$OUT/ben" read "$DID" --limit 5 | grep -Fq '"body":"from cli secret"'
 echo "PASS window reopen restored channels, history and dm without login"
 
 kill "$GUI"; sleep 0.6; GUI=""
-run_cli "$OUT/ann2" --password-file "$OUT/pw" login ann --device Phone >/dev/null
+run_cli "$OUT/ann2" --password-file "$OUT/pw" login ann --device Phone > "$OUT/phone-login.json"
 PHONE_ID=$(run_cli "$OUT/ann" devices ann | python3 -c 'import sys,json; ds=[json.loads(l) for l in sys.stdin if l.strip()]; print([d["id"] for d in ds if d["name"]=="Phone"][0])')
-run_cli "$OUT/ann" trust "$PHONE_ID" >/dev/null
+PHONE_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/phone-login.json")
+run_cli "$OUT/ann" trust "$PHONE_ID" "$PHONE_CODE" > "$OUT/trust-phone.json"
+grep -Fq '"trusted":true' "$OUT/trust-phone.json"
 run_cli "$OUT/ann2" read "$DID" --limit 5 | grep -Fq '"body":"edited from window secret"'
 run_cli "$OUT/ann2" dm ann "from phone secret" >/dev/null
 start_window
 open_dm
 sleep 1
 import -window root "$OUT/window-second-device.png"
-echo "PASS second device approved, read history and sent"
+echo "PASS second device approved with code, read history and sent"
 
 kill "$GUI"; sleep 0.6; GUI=""
+
+run_cli "$OUT/ben2" --password-file "$OUT/pw" login ben --device Tablet > "$OUT/tablet-login.json"
+TABLET_ID=$(run_cli "$OUT/ann" devices ben | python3 -c 'import sys,json; ds=[json.loads(l) for l in sys.stdin if l.strip()]; print([d["id"] for d in ds if d["name"]=="Tablet"][0])')
+TABLET_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/tablet-login.json")
+run_cli "$OUT/ann" send "$DID" "before tablet vouch" >/dev/null 2> "$OUT/ann-waiting.err"
+sleep 1
+if run_cli "$OUT/ben2" read "$DID" --limit 10 | grep -Fq '"body":"before tablet vouch"'; then
+  echo "FAIL an unvouched device read a message before vouch" >&2
+  exit 1
+fi
+echo "PASS unvouched device receives nothing before vouch"
+run_cli "$OUT/ben" trust "$TABLET_ID" "$TABLET_CODE" > "$OUT/trust-tablet.json"
+grep -Fq '"trusted":true' "$OUT/trust-tablet.json"
+sleep 1
+run_cli "$OUT/ann" send "$DID" "after tablet vouch" >/dev/null 2> "$OUT/ann-after.err"
+sleep 1
+if grep -Eq '"notice":"(waiting_device|changed_keys)"' "$OUT/ann-after.err"; then
+  echo "FAIL contact saw a warning after a proper vouch" >&2
+  cat "$OUT/ann-after.err" >&2
+  exit 1
+fi
+CONTACT_READ=$(run_cli "$OUT/ann" read "$DID" --limit 10)
+printf '%s' "$CONTACT_READ" | grep -Fq '"body":"after tablet vouch"'
+if printf '%s' "$CONTACT_READ" | grep -Fq "can't be confirmed"; then
+  echo "FAIL contact saw an order warning on an honest run" >&2
+  exit 1
+fi
+run_cli "$OUT/ben2" read "$DID" --limit 10 | grep -Fq '"body":"after tablet vouch"'
+echo "PASS a contact sees an honest vouch with no warning and the new device catches up"
 sleep 2
 kill "$SERVER"; wait "$SERVER" 2>/dev/null || true
 SEQ1=$(sqlite3 "$OUT/server/hearth.db" "SELECT seq FROM messages WHERE channel_id=$DID AND author_id=$BEN_ID ORDER BY seq LIMIT 1;")
