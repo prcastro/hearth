@@ -1,0 +1,221 @@
+namespace keyring
+
+@derive(Copy)
+priv struct EnvelopeHead {
+    key_id: [u8; 16]
+    epoch: u64
+    index: u64
+}
+
+priv fn parse_envelope_head(sealed: str) -> Option<EnvelopeHead> {
+    if sealed.len() == 0 || sealed.len() > MAX_SEALED_CHARS { return .None }
+    let raw: Vec<u8> = vault.base64url_decode(sealed) catch {
+        vault.Error.Malformed
+            | vault.Error.TooLarge
+            | vault.Error.Authentication
+            | vault.Error.Entropy
+            | vault.Error.Crypto => return .None
+    }
+    if raw.len() < 33 + 8 + 16 + 64 || raw.len() > 17_529 { return .None }
+    if raw[0] != 1u8 { return .None }
+    let key_id: [u8; 16] = [0; 16]
+    copy_out(raw.view_of(), 1, mut key_id)
+    .Some(EnvelopeHead {
+        key_id,
+        epoch: std.bytes.load_u64_be(raw.view_of(), 17),
+        index: std.bytes.load_u64_be(raw.view_of(), 25),
+    })
+}
+
+priv fn opening_reason(error: seal.Error) -> str {
+    match error {
+        .WrongKey => "wrong key"
+        .WrongEpoch => "wrong epoch"
+        .WrongDevice => "wrong device"
+        .BeforeStart => "index before start"
+        .TooFar => "index too far"
+        .BadSignature => "bad signature"
+        .Decrypt => "cannot decrypt"
+        .Version => "unsupported version"
+        .Malformed => "malformed"
+        .TooLarge => "too large"
+        .Random => "random"
+        .Crypto => "crypto"
+        .NeedsRotation => "needs rotation"
+    }
+}
+
+priv fn device_identity(device: wire.Device) -> Option<[u8; 32]> {
+    if device.identity.len() != 64 || !std.enc.is_lower_hex(device.identity) { return .None }
+    let raw: Vec<u8> = vault.hex_decode(device.identity) catch {
+        vault.Error.Malformed
+            | vault.Error.TooLarge
+            | vault.Error.Authentication
+            | vault.Error.Entropy
+            | vault.Error.Crypto => return .None
+    }
+    if raw.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    copy_out(raw.view_of(), 0, mut out)
+    .Some(out)
+}
+
+priv fn decode_note(plain: Vec<u8>) -> Option<Note> {
+    let plain_text: str = std.bytes.to_str(plain.view_of()) catch {
+        std.Malformed { .. } => return .None
+    }
+    let note: Note = std.json.decode<Note>(plain_text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if note.body.len() > wire.MAX_BODY || note.mentions.len() > 50 { return .None }
+    .Some(note)
+}
+
+priv fn decrypt_receiver(
+    receiver: StoredReceiver,
+    device: wire.Device,
+    context: seal.Context,
+    sealed: str,
+) -> Result<seal.Opened, seal.Error> {
+    let .Some(identity) = device_identity(device) else { return Result.Err(seal.Error.WrongDevice) }
+    let key: seal.ReceiverKey = seal.ReceiverKey.new(
+        receiver.device,
+        receiver.key_id,
+        receiver.epoch,
+        receiver.chain,
+        receiver.index,
+    )
+    try key.decrypt(identity, context, sealed)
+}
+
+priv fn open_one(
+    mut keyring: Keyring,
+    message: wire.Message,
+    mut changes: Vec<Record>,
+) -> Opening fails { Error } {
+    if message.deleted { return .Invalid { reason: "deleted" } }
+    if message.sealed.len() == 0 { return .Invalid { reason: "not sealed" } }
+    if message.id.is_none() || message.channel.is_none() || message.author.is_none() || message.device.is_none() {
+        return .Invalid { reason: "missing id" }
+    }
+    let head: EnvelopeHead = match parse_envelope_head(message.sealed) {
+        .Some(value) => value,
+        .None => return .Invalid { reason: "malformed" },
+    }
+    let trusted: StoredDevice = match keyring.devices.get_cloned(message.device.raw) {
+        .Some(value) => value,
+        .None => return .Waiting,
+    }
+    if trusted.device.user != message.author {
+        return .Invalid { reason: "wrong author" }
+    }
+    let receiver: StoredReceiver = match find_receiver(keyring, message.device, head.key_id) {
+        .Some(value) => value,
+        .None => return .Waiting,
+    }
+    if receiver.channel != message.channel {
+        return .Invalid { reason: "wrong channel" }
+    }
+    let purpose: seal.Purpose = if message.edited_at_ms > 0 { .Edit } else { .Message }
+    let target: wire.Id = if message.edited_at_ms > 0 { message.id } else { wire.NONE }
+    let context = seal.Context {
+        channel: message.channel,
+        thread: message.thread,
+        author: message.author,
+        device: message.device,
+        purpose,
+        target,
+    }
+    let decrypted: Result<seal.Opened, seal.Error> = decrypt_receiver(receiver, trusted.device, context, message.sealed)
+    let opened: seal.Opened = match decrypted {
+        .Ok(value) => value,
+        .Err(error) => return .Invalid { reason: opening_reason(error) },
+    }
+    let note: Note = match decode_note(opened.plain) {
+        .Some(value) => value,
+        .None => return .Invalid { reason: "bad note" },
+    }
+    if find_claim(keyring, message.device, head.key_id, opened.index) is .Some(existing) {
+        if existing != message.id {
+            return .Invalid { reason: "replay" }
+        }
+    } else {
+        insert_claim(mut keyring, message.device, head.key_id, opened.index, message.id)
+        changes.push(claim_record(message.device, head.key_id, opened.index, message.id))
+    }
+    let device_known: bool = trusted.confirmed
+    if !trusted.confirmed {
+        keyring.devices.insert(message.device.raw, StoredDevice {
+            device: trusted.device.clone(),
+            confirmed: true,
+            approved: trusted.approved,
+            removed: trusted.removed,
+        })
+        changes.push(device_upsert_record(trusted.device, true, trusted.approved, trusted.removed)?)
+    }
+    .Text { note, sent_at_ms: opened.sent_at_ms, device_known }
+}
+
+pub fn open_all(
+    mut keyring: Keyring,
+    messages: Vec<wire.Message>,
+) -> Vec<Opening> needs { Shelf } fails { Error } {
+    check_broken(keyring)?
+    let results: Vec<Opening> = Vec.with_capacity<Opening>(messages.len())
+    let changes: Vec<Record> = Vec.new()
+    for message in messages {
+        let opening: Opening = open_one(mut keyring, message, mut changes)?
+        results.push(opening)
+    }
+    if changes.len() > 0 {
+        commit(mut keyring, changes)?
+    }
+    results
+}
+
+pub fn open(mut keyring: Keyring, message: wire.Message) -> Opening needs { Shelf } fails { Error } {
+    let messages: Vec<wire.Message> = [message.clone()]
+    let results: Vec<Opening> = open_all(mut keyring, messages)?
+    match results.try_remove(0) {
+        .Some(value) => value,
+        .None => .Invalid { reason: "missing message" },
+    }
+}
+
+pub fn open_reaction(
+    mut keyring: Keyring,
+    message: wire.Message,
+    user: wire.Id,
+    sealed: str,
+) -> Option<str> {
+    if keyring.broken { return .None }
+    if message.id.is_none() || message.channel.is_none() || user.is_none() { return .None }
+    let head: EnvelopeHead = match parse_envelope_head(sealed) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    for entry in keyring.devices.values_view() {
+        if entry.device.user != user { continue }
+        let .Some(receiver) = find_receiver(keyring, entry.device.id, head.key_id) else { continue }
+        if receiver.channel != message.channel { continue }
+        let context = seal.Context {
+            channel: message.channel,
+            thread: message.thread,
+            author: user,
+            device: receiver.device,
+            purpose: .Reaction,
+            target: message.id,
+        }
+        let decrypted: Result<seal.Opened, seal.Error> = decrypt_receiver(receiver, entry.device, context, sealed)
+        let opened: seal.Opened = match decrypted {
+            .Ok(value) => value,
+            .Err(error) => continue,
+        }
+        if opened.plain.len() > MAX_REACTION_EMOJI { continue }
+        let text: str = std.bytes.to_str(opened.plain.view_of()) catch {
+            std.Malformed { .. } => continue
+        }
+        if text.len() > 0 { return .Some(text) }
+    }
+    .None
+}

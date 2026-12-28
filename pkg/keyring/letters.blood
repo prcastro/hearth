@@ -1,0 +1,171 @@
+namespace keyring
+
+priv struct KeyEntry {
+    channel: wire.Id
+    owner: wire.Id
+    key_id: [u8; 16]
+    epoch: u64
+    chain: [u8; 32]
+    index: u64
+}
+
+priv fn decode_key_records(plain: [u8]) -> Option<Vec<KeyEntry>> {
+    if plain.len() < 1 || plain[0] != LETTER_VERSION { return .None }
+    let body: u64 = plain.len() - 1
+    if body % KEY_RECORD_LEN != 0 { return .None }
+    let count: u64 = body / KEY_RECORD_LEN
+    if count > MAX_KEY_RECORDS { return .None }
+    let out: Vec<KeyEntry> = Vec.with_capacity<KeyEntry>(count)
+    for i in 0..count {
+        let at: u64 = 1 + i * KEY_RECORD_LEN
+        if plain[at] != KEY_RECORD_KIND { return .None }
+        let key_id: [u8; 16] = [0; 16]
+        copy_out(plain, at + 17, mut key_id)
+        let chain: [u8; 32] = [0; 32]
+        copy_out(plain, at + 41, mut chain)
+        out.push(KeyEntry {
+            channel: wire.Id { raw: std.bytes.load_u64_be(plain, at + 1) },
+            owner: wire.Id { raw: std.bytes.load_u64_be(plain, at + 9) },
+            key_id,
+            epoch: std.bytes.load_u64_be(plain, at + 33),
+            chain,
+            index: std.bytes.load_u64_be(plain, at + 73),
+        })
+    }
+    .Some(out)
+}
+
+priv fn remember_seen(mut keyring: Keyring, digest_text: str) {
+    if keyring.seen_letters.contains(digest_text) { return }
+    if keyring.seen_letters.len() >= MAX_SEEN_LETTERS { keyring.seen_letters.drop_front(1) }
+    keyring.seen_letters.push(digest_text.clone())
+}
+
+pub fn receive(
+    mut keyring: Keyring,
+    letter: wire.Letter,
+    sender: wire.Device,
+) -> Received needs { Shelf } fails { Error } {
+    check_broken(keyring)?
+    let rejected: Received = Received { ack: letter.id, channels: [] }
+    let blocked: Received = Received { ack: wire.NONE, channels: [] }
+    if keyring.device.is_none() || letter.to_device != keyring.device { return rejected }
+    if sender.id != letter.from_device || sender.user != letter.from_user { return rejected }
+    if sender.id.is_none() || sender.user.is_none() || !seal.letter.verify_device(sender) { return rejected }
+    if sender.id == keyring.device { return rejected }
+    if blocked_identity(keyring, sender) {
+        let outcome: DeviceOutcome = register_device(mut keyring, sender)?
+        if outcome.records.len() > 0 { commit(mut keyring, outcome.records)? }
+        return blocked
+    }
+    let otk_before: u64 = keyring.keys.one_time.len()
+    let read_result: Result<seal.letter.Letter, seal.letter.Error> = try keyring.keys.read_letter(sender, letter.data)
+    let content: seal.letter.Letter = match read_result {
+        .Ok(value) => value,
+        .Err(error) => return rejected,
+    }
+    let changes: Vec<Record> = Vec.new()
+    if keyring.keys.one_time.len() != otk_before {
+        changes.push(device_keys_record(keyring))
+    }
+    let digest_text: str = vault.hex_encode(content.digest)
+    if keyring.seen_letters.contains(digest_text) {
+        if changes.len() > 0 { commit(mut keyring, changes)? }
+        return rejected
+    }
+    let outcome: DeviceOutcome = register_device(mut keyring, sender)?
+    extend_records(mut changes, outcome.records)
+    if !outcome.usable {
+        if changes.len() > 0 { commit(mut keyring, changes)? }
+        return rejected
+    }
+    remember_seen(mut keyring, digest_text)
+    changes.push(seen_record(content.digest))
+    let accepted_channels: Vec<wire.Id> = Vec.new()
+    if decode_key_records(content.plain.view_of()) is .Some(entries) {
+        let same_user: bool = sender.user == keyring.user
+        for entry in entries {
+            if entry.channel.is_none() || entry.owner.is_none() || entry.index > seal.ROTATE_MESSAGES { continue }
+            if !same_user && entry.owner != sender.id { continue }
+            if find_receiver(keyring, entry.owner, entry.key_id) is .Some(existing) {
+                if existing.channel == entry.channel && existing.epoch == entry.epoch
+                    && existing.chain == entry.chain && existing.index == entry.index
+                {
+                    push_unique_id(mut accepted_channels, entry.channel)
+                }
+                continue
+            }
+            if keyring.receivers.len() >= MAX_RECEIVERS { continue }
+            let record = StoredReceiver {
+                channel: entry.channel,
+                device: entry.owner,
+                key_id: entry.key_id,
+                epoch: entry.epoch,
+                chain: entry.chain,
+                index: entry.index,
+            }
+            put_receiver(mut keyring, record.clone())
+            changes.push(receiver_record(record))
+            push_unique_id(mut accepted_channels, entry.channel)
+        }
+    }
+    if changes.len() > 0 { commit(mut keyring, changes)? }
+    Received { ack: letter.id, channels: accepted_channels }
+}
+
+/// Hand over history only after the user approved this device and the server supplied its bundle.
+pub fn hand_over(
+    mut keyring: Keyring,
+    bundle: wire.KeyBundle,
+) -> Vec<wire.Op> needs { std.sys.Random } fails { Error } {
+    check_broken(keyring)?
+    if keyring.user.is_none() { fail Error.WrongUser }
+    if keyring.device.is_none() { fail Error.WrongDevice }
+    if bundle.device.id.is_none() || bundle.device.user.is_none() || !seal.letter.verify_device(bundle.device) {
+        fail Error.UntrustedDevice
+    }
+    if bundle.device.user != keyring.user || bundle.device.id == keyring.device { fail Error.WrongDevice }
+    let .Some(trusted) = keyring.devices.get_view(bundle.device.id.raw) else { fail Error.UntrustedDevice }
+    if !trusted.approved || trusted.removed || trusted.device.identity != bundle.device.identity || trusted.device.agreement != bundle.device.agreement {
+        fail Error.UntrustedDevice
+    }
+    if bundle.one_time is .None { fail Error.Malformed }
+    let operations: Vec<wire.Op> = Vec.new()
+    if keyring.receivers.len() == 0 { return operations }
+    let records: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(keyring.receivers.len())
+    for entry in keyring.receivers.values_view() {
+        let raw: Vec<u8> = Vec.with_capacity(KEY_RECORD_LEN)
+        append_key_record(mut raw, entry.channel, entry.device, entry.key_id, entry.epoch, entry.chain, entry.index)
+        records.push(raw)
+    }
+    let letters: Vec<wire.Letter> = Vec.new()
+    let first_bundle: wire.KeyBundle = bundle.clone()
+    let rest_bundle = wire.KeyBundle { device: bundle.device.clone(), one_time: .None }
+    let at: u64 = 0
+    let first: bool = true
+    while at < records.len() {
+        let end: u64 = if records.len() - at > 101 { at + 101 } else { records.len() }
+        let plain: Vec<u8> = Vec.with_capacity(1 + (end - at) * KEY_RECORD_LEN)
+        plain.push(LETTER_VERSION)
+        for i in at..end { plain.push_bytes(records[i].view_of()) }
+        let data: str = if first {
+            keyring.keys.write_letter(first_bundle, plain.view_of()) catch {
+                error => fail map_letter_error(error)
+            }
+        } else {
+            keyring.keys.write_letter(rest_bundle, plain.view_of()) catch {
+                error => fail map_letter_error(error)
+            }
+        }
+        letters.push(wire.Letter {
+            id: wire.NONE,
+            from_user: keyring.user,
+            from_device: keyring.device,
+            to_device: bundle.device.id,
+            data,
+        })
+        first = false
+        at = end
+    }
+    post_ops(letters)
+}

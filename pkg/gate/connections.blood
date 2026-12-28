@@ -65,6 +65,43 @@ priv fn Gate.find_slot(g: Gate, conn: u64) -> Option<u64> {
     .Some(slot)
 }
 
+priv fn connection_interest(phase: Phase, want_write: bool) -> std.sys.Interest {
+    if phase is .Closing {
+        return std.sys.Interest.of(.Writable)
+    }
+    if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+priv fn pause_listener(mut g: Gate) needs { std.sys.Poll } {
+    if g.listener_paused || g.polling_paused {
+        return
+    }
+    g.listener_paused = true
+    let _ = std.sys.Poll.deregister_fd(mut g.poller, g.listener.borrow()) ?? ()
+}
+
+priv fn resume_listener(mut g: Gate) needs { std.sys.Poll } {
+    if !g.listener_paused || g.polling_paused {
+        return
+    }
+    let ok: bool = try {
+        std.sys.Poll.register_fd(
+            mut g.poller,
+            g.listener.borrow(),
+            std.sys.Token { raw: LISTENER_TOKEN },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    g.listener_paused = !ok
+}
+
 priv fn Gate.pause_poll(mut g: Gate) needs { std.sys.Poll } {
     if g.polling_paused {
         return
@@ -85,29 +122,27 @@ priv fn Gate.resume_poll(mut g: Gate) needs { std.sys.Net, std.sys.Poll } {
         return
     }
     g.polling_paused = false
-    let listener_ok: bool = try {
-        std.sys.Poll.register_fd(
-            mut g.poller,
-            g.listener.borrow(),
-            std.sys.Token { raw: LISTENER_TOKEN },
-            std.sys.Interest.of(.Readable),
-        )?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !listener_ok {
-        return
+    if !g.listener_paused {
+        let listener_ok: bool = try {
+            std.sys.Poll.register_fd(
+                mut g.poller,
+                g.listener.borrow(),
+                std.sys.Token { raw: LISTENER_TOKEN },
+                std.sys.Interest.of(.Readable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !listener_ok {
+            return
+        }
     }
     for i in 0..g.slots.len() {
         if !g.slots[i].active {
             continue
         }
-        let interest: std.sys.Interest = if g.slots[i].want_write {
-            std.sys.Interest.of(.Readable).with(.Writable)
-        } else {
-            std.sys.Interest.of(.Readable)
-        }
+        let interest: std.sys.Interest = connection_interest(g.slots[i].phase, g.slots[i].want_write)
         let ok: bool = try {
             if g.fds[i] is .Some(fd) {
                 std.sys.Poll.register_fd(
@@ -188,15 +223,24 @@ priv fn Gate.process_buffered(mut g: Gate) needs { std.sys.Net, std.sys.Poll } {
 }
 
 pub fn Gate.flush_pending_blocking(mut g: Gate) {
+    let deadline: u64 = std.perf.now_ns() + 1_000_000_000
+    let flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
     loop {
         match g.pending.pop_front() {
-            .Some(event) => match g.inbound.send(move event) {
+            .Some(event) => match g.inbound.try_send(move event) {
                 .Ok(()) => (),
                 .Err(err) => match move err {
                     .Closed { item: _ } => (),
                     .Full { item } => {
                         g.pending.push_front(move item)
-                        return
+                        let now: u64 = std.perf.now_ns()
+                        if now >= deadline {
+                            return
+                        }
+                        let left: u64 = deadline - now
+                        let slice: u64 = if left < 1_000_000 { left } else { 1_000_000 }
+                        let _ = flag.wait_timeout(slice)
                     }
                 },
             },
@@ -253,11 +297,7 @@ priv fn Gate.set_writable(mut g: Gate, slot: u64, want: bool) -> bool needs { st
         g.slots[slot].want_write = want
         return true
     }
-    let interest: std.sys.Interest = if want {
-        std.sys.Interest.of(.Readable).with(.Writable)
-    } else {
-        std.sys.Interest.of(.Readable)
-    }
+    let interest: std.sys.Interest = connection_interest(g.slots[slot].phase, want)
     let ok: bool = try {
         if g.fds[slot] is .Some(fd) {
             std.sys.Poll.modify_fd(mut g.poller, fd.borrow(), std.sys.Token { raw: slot + 1 }, interest)?
@@ -291,7 +331,7 @@ pub fn Gate.flush_slot(mut g: Gate, slot: u64) -> bool needs { std.sys.Net, std.
             }
             .Err(err) => {
                 if err.kind is .WouldBlock {
-                    if g.slots[slot].want_write {
+                    if g.slots[slot].want_write && !(g.slots[slot].phase is .Closing) {
                         return true
                     }
                     return g.set_writable(slot, true)
@@ -299,6 +339,9 @@ pub fn Gate.flush_slot(mut g: Gate, slot: u64) -> bool needs { std.sys.Net, std.
                 return false
             }
         }
+    }
+    if g.slots[slot].phase is .Closing {
+        return true
     }
     if g.slots[slot].want_write {
         return g.set_writable(slot, false)
@@ -389,7 +432,7 @@ priv fn Gate.allocate_conn(mut g: Gate, move fd: std.os.Fd, peer: str, addressed
                 mut g.poller,
                 bound_fd.borrow(),
                 std.sys.Token { raw: slot + 1 },
-                std.sys.Interest.of(.Readable),
+                connection_interest(g.slots[slot].phase, false),
             )?
         }
         true
@@ -405,7 +448,12 @@ pub fn Gate.accept_all(mut g: Gate) needs { std.sys.Net, std.sys.Poll, std.os.Li
     loop {
         let accepted: Option<std.os.Fd> = match (try std.sys.Net.accept_nonblocking(g.listener)) {
             .Ok(fd) => .Some(fd),
-            .Err(_) => .None,
+            .Err(err) => {
+                if err.kind is .Other { code } && (code == std.os.EMFILE || code == std.os.ENFILE) {
+                    pause_listener(mut g)
+                }
+                .None
+            }
         }
         let .Some(cfd) = move accepted else {
             return

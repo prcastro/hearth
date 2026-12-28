@@ -15,11 +15,25 @@ pub struct App {
     pub side: Room
     pub overlay: Overlay
     pub now_ms: u64
+    pub window_focused: bool
     /// Becomes readable when the connection has something to deliver.
     pub wake_fd: i32
+    pub zone_offset: i64
+    pub window_w: f32
+    pub window_h: f32
+    pub widths: Widths
+    pub heights: HeightTable
     /// Work for the main loop, which alone may touch the desktop.
     pub errands: Vec<Errand>
+    priv pending_opens: Vec<PendingOpen>,
+    priv opening_community: Option<wire.Id>
 }
+
+@derive(Copy, Eq, Show)
+priv enum OpenTarget { None, Channel, Community }
+
+@derive(Copy, Eq, Show)
+priv struct PendingOpen { n: u64, target: OpenTarget }
 
 @derive(Eq, Show)
 pub enum Errand {
@@ -55,6 +69,7 @@ pub enum Msg {
     OpenSwitcher
     Dismiss
     NetReady
+    WindowFocus { focused: bool, width: f32, height: f32 }
     Tick
     Quit
 }
@@ -71,17 +86,38 @@ pub enum Act {
     Dismiss
     Copy { text: str }
     OpenLink { url: str }
+    Load { url: str }
     ReadClipboard { side: Side }
     Quote { key: model.ThreadKey, message: wire.Id, author: str, body: str }
     Edit { key: model.ThreadKey, message: wire.Id, body: str }
+    Retry { nonce: str }
     Quit
 }
 
-pub fn App.new(theme: theme.Theme) -> App {
-    App {
-        client: client.Client.new(), theme: theme.clone(), here: wire.NONE, thread: wire.NONE
-        door: Door.new(), sidebar: Sidebar.new(), main: Room.new(), side: Room.new(), overlay: .None, now_ms: 0, wake_fd: -1, errands: []
+pub fn pane_size(app: App, side: Side) -> (u64, u64) {
+    let total = std.num.max(app.window_w.to_u64(), 320)
+    let sidebar = SIDEBAR_W.to_u64()
+    let thread = THREAD_W.to_u64()
+    let narrow = app.window_w < NARROW_W
+    let width: u64 = if side == .Thread {
+        if narrow { std.num.max(total.saturating_sub(sidebar), 160) } else { thread }
+    } else {
+        let side_pane = if app.thread.is_some() && !narrow { thread } else { 0u64 }
+        std.num.max(total.saturating_sub(sidebar + side_pane), 160)
     }
+    let height = std.num.max(app.window_h.to_u64().saturating_sub(TITLE_H.to_u64() + 48), 120)
+    (width, height)
+}
+
+pub fn App.new(theme: theme.Theme) -> App {
+    let app = App {
+        client: client.Client.new(), theme: theme.clone(), here: wire.NONE, thread: wire.NONE
+        door: Door.new(), sidebar: Sidebar.new(), main: Room.new(), side: Room.new(), overlay: .None, now_ms: 0, window_focused: true, wake_fd: -1, zone_offset: 0, window_w: 0.0, window_h: 0.0, widths: Widths.new(), heights: HeightTable.new(), errands: []
+        pending_opens: [], opening_community: .None
+    }
+    app.main.messages.set_active(false)
+    app.side.messages.set_active(false)
+    app
 }
 
 pub fn Room.new() -> Room { Room { messages: Messages.new(), composer: Composer.new() } }
@@ -90,12 +126,32 @@ pub fn App.key(app: App, side: Side) -> model.ThreadKey {
     model.ThreadKey { channel: app.here, thread: if side == .Main { wire.NONE } else { app.thread } }
 }
 
-pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random } {
+/// True while time-dependent state needs a periodic tick: reconnect countdown, typing expiry,
+/// an unconfirmed send or an active voice call.
+pub fn App.needs_tick(app: App) -> bool {
+    if app.client.status is .Waiting { .. } { return true }
+    if app.client.state.typing.len() > 0 { return true }
+    if app.client.state.pending_sends.len() > 0 { return true }
+    in_voice(app.client.state)
+}
+
+pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random, Measure } {
+    let metrics = app.widths.metrics()
+    app.main.messages.metrics = metrics.clone()
+    app.side.messages.metrics = metrics
+    app.main.messages.adopt_heights(app.heights)
+    app.side.messages.adopt_heights(app.heights)
+    if app.client.status is .Waiting { .. } {
+        app.main.messages.connection_lost()
+        app.side.messages.connection_lost()
+    }
+    app.main.messages.zone_offset = app.zone_offset
+    app.side.messages.zone_offset = app.zone_offset
     let acts: Vec<Act> = match msg {
-        .Door(msg) => app.door.on(msg.clone(), app.client)
-        .Sidebar(msg) => app.sidebar.on(msg, app.client.state)
-        .Messages { side: .Main, msg } => app.main.messages.on(msg.clone(), app.client.state, app.key(.Main))
-        .Messages { side: .Thread, msg } => app.side.messages.on(msg.clone(), app.client.state, app.key(.Thread))
+        .Door(door_msg) => app.door.on(door_msg.clone(), app.client)
+        .Sidebar(sidebar_msg) => app.sidebar.on(sidebar_msg, app.client.state)
+        .Messages { side: .Main, msg: main_msg } => app.main.messages.on(main_msg.clone(), app.client.state, app.key(.Main))
+        .Messages { side: .Thread, msg: thread_msg } => app.side.messages.on(thread_msg.clone(), app.client.state, app.key(.Thread))
         .Composer { side: .Main, msg: inner } => {
             let acts = app.main.composer.on(inner.clone(), app.client.state, app.client.status, app.key(.Main), .Main, app.now_ms)
             cmds.focus(composer_id(.Main))
@@ -106,12 +162,41 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             cmds.focus(composer_id(.Thread))
             acts
         }
-        .Switcher(msg) => app.on_switcher(msg.clone())
-        .Dialog(msg) => app.on_dialog(msg.clone())
+        .Switcher(switcher_msg) => app.on_switcher(switcher_msg.clone())
+        .Dialog(dialog_msg) => {
+            let acts = app.on_dialog(dialog_msg.clone())
+            if dialog_msg is .NewRole || dialog_msg is .PickRole { .. } {
+                if app.overlay is .Dialog(dialog) && dialog.kind is .Roles { community } {
+                    cmds.focus(Dialog.focus_id(.Roles { community }))
+                }
+            }
+            acts
+        }
         .OpenSwitcher => { app.overlay = .Switcher(Switcher.new()); cmds.focus(Switcher.focus_id()); [] }
         .Dismiss => { if app.overlay is .None { [.CloseThread] } else { [.Dismiss] } }
         .NetReady => []
-        .Tick => { app.door.tick(app.client.status); app.refresh(app.client.tick(app.now_ms)); [] }
+        .WindowFocus { focused, width, height } => {
+            app.window_focused = focused
+            app.window_w = width
+            app.window_h = height
+            app.main.messages.set_active(focused)
+            app.side.messages.set_active(focused)
+            if width > 0.0 && height > 0.0 {
+                let (mw, mh) = pane_size(app, .Main)
+                let (tw, th) = pane_size(app, .Thread)
+                let main_key = app.key(.Main)
+                let side_key = app.key(.Thread)
+                app.main.messages.apply_size(mw, mh, app.client.state, main_key)
+                app.side.messages.apply_size(tw, th, app.client.state, side_key)
+            }
+            if focused { app.read_acts() } else { [] }
+        }
+        .Tick => {
+            app.door.tick(app.client.status)
+            app.refresh(app.client.tick(app.now_ms))
+            if !(app.client.status is .Online) { app.connection_lost() }
+            app.read_acts()
+        }
         .Quit => [.Quit]
     }
     for act in acts { app.act(act, mut cmds) }
@@ -119,14 +204,146 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
 
 /// Tells the panes what the server changed.
 pub fn App.refresh(mut app: App, changes: Vec<model.Change>) {
+    let metrics = app.widths.metrics()
+    app.main.messages.metrics = metrics.clone()
+    app.side.messages.metrics = metrics
+    app.main.messages.adopt_heights(app.heights)
+    app.side.messages.adopt_heights(app.heights)
     for change in changes {
         app.door.changed(change)
         app.sidebar.changed(change, app.client.state)
         app.main.messages.changed(change, app.client.state, app.key(.Main))
         app.side.messages.changed(change, app.client.state, app.key(.Thread))
+        app.resolve_open(change)
         app.refresh_dialog(change)
+        if app.opening_community is .Some(community) { app.try_open_community(community) }
         if change is .Channel { channel, removed: true } && channel == app.here { app.here = wire.NONE; app.thread = wire.NONE }
     }
+    if app.opening_community is .Some(community) { app.try_open_community(community) }
+}
+
+pub fn App.connection_lost(mut app: App) {
+    app.pending_opens.clear()
+    app.opening_community = .None
+    app.main.messages.connection_lost()
+    app.side.messages.connection_lost()
+    let overlay = std.mem.replace(mut app.overlay, .None)
+    match move overlay {
+        .Dialog(dialog) => {
+            dialog.connection_lost()
+            app.overlay = .Dialog(move dialog)
+        }
+        other => { app.overlay = move other }
+    }
+}
+
+priv fn App.remove_pending_open(mut app: App, n: u64) {
+    let kept: Vec<PendingOpen> = []
+    for pending in app.pending_opens {
+        if pending.n != n { kept.push(pending) }
+    }
+    app.pending_opens = kept
+}
+
+priv fn App.take_pending_open(mut app: App, n: u64) -> Option<OpenTarget> {
+    let target: Option<OpenTarget> = .None
+    let kept: Vec<PendingOpen> = []
+    for pending in app.pending_opens {
+        if pending.n == n {
+            target = .Some(pending.target)
+        } else {
+            kept.push(pending)
+        }
+    }
+    app.pending_opens = kept
+    target
+}
+
+priv fn App.resolve_open(mut app: App, change: model.Change) {
+    match change {
+        .Fault { n, .. } => app.remove_pending_open(n),
+        .Made { n, id } => {
+            let target = app.take_pending_open(n)
+            if target is .Some(opened) {
+                match opened {
+                    .Channel => app.open_channel(id),
+                    .Community => {
+                        app.opening_community = .Some(id)
+                        app.try_open_community(id)
+                    }
+                    .None => ()
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn App.open_channel(mut app: App, channel: wire.Id) {
+    app.here = channel
+    app.thread = wire.NONE
+    app.overlay = .None
+    if app.client.state.channels.get_view(channel) is .Some(found) {
+        app.sidebar.menu = .None
+        if found.community.is_some() {
+            app.sidebar.place = .Community
+            app.sidebar.community = found.community
+        } else if found.kind is .Direct || found.kind is .Group {
+            app.sidebar.place = .Home
+            app.sidebar.community = wire.NONE
+        }
+    }
+    app.load(.Main)
+    app.main.composer.activate(app.key(.Main))
+}
+
+priv fn App.try_open_community(mut app: App, community_id: wire.Id) {
+    if app.client.state.communities.get_view(community_id) is .Some(found) {
+        let chosen: Option<wire.Id> = .None
+        for channel in found.channels {
+            if channel.kind == .Text {
+                chosen = .Some(channel.id)
+                break
+            }
+        }
+        if chosen is .None && found.channels.len() > 0 {
+            if found.channels.get_view(0) is .Some(channel) { chosen = .Some(channel.id) }
+        }
+        if chosen is .Some(channel) {
+            app.opening_community = .None
+            app.sidebar.place = .Community
+            app.sidebar.community = community_id
+            app.sidebar.menu = .None
+            app.open_channel(channel)
+        }
+    }
+}
+
+priv fn device_users(state: model.State, target: wire.Id) -> Vec<wire.Id> {
+    let out: Vec<wire.Id> = []
+    let me = model.connected_id(state)
+    if me.is_some() { out.push(me) }
+    if target.is_some() && target != me { out.push(target) }
+    out
+}
+
+/// Marks what is on screen as read. The main loop calls it after new messages arrived.
+pub fn App.mark_seen(mut app: App) {
+    for act in move app.read_acts() {
+        if act is .Ask(op) { let _ = app.client.ask(op) }
+    }
+}
+
+priv fn App.read_acts(mut app: App) -> Vec<Act> {
+    if app.here.is_none() { return [] }
+    let acts: Vec<Act> = []
+    let main_key = model.ThreadKey { channel: app.here, thread: wire.NONE }
+    for act in move app.main.messages.on(.ReadCheck, app.client.state, main_key) { acts.push(act) }
+    if app.thread.is_some() {
+        let side_key = model.ThreadKey { channel: app.here, thread: app.thread }
+        for act in move app.side.messages.on(.ReadCheck, app.client.state, side_key) { acts.push(act) }
+    }
+    acts
 }
 
 priv fn App.refresh_dialog(mut app: App, change: model.Change) {
@@ -137,11 +354,14 @@ priv fn App.refresh_dialog(mut app: App, change: model.Change) {
                 app.overlay = .None
                 return
             }
-            if dialog.kind is .Devices && change is .DevicesChanged { user: changed } {
-                let me = model.connected_id(app.client.state)
-                if changed == me {
-                    let n = app.client.ask(.ListDevices { users: [me] })
-                    dialog.track_load(n, me)
+            if dialog.take_reload_devices() {
+                match dialog.kind {
+                    .Devices { user: target } => {
+                        let users = device_users(app.client.state, target)
+                        let n = app.client.ask(.ListDevices { users })
+                        dialog.track_load(n)
+                    }
+                    _ => ()
                 }
             }
             app.overlay = .Dialog(move dialog)
@@ -161,36 +381,52 @@ priv fn App.track_ask(mut app: App, n: u64) {
     }
 }
 
-fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random } {
+fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random, Measure } {
     match act {
         .Ask(op) => {
+            let target: OpenTarget = match op {
+                .CreateCommunity { .. } => .Community,
+                .CreateChannel { .. } | .OpenDirect { .. } => .Channel,
+                _ => .None
+            }
             let n = app.client.ask(op)
             app.track_ask(n)
+            if !(target is .None) { app.pending_opens.push(PendingOpen { n, target }) }
         }
-        .Say { key, body, mentions, quote } => app.client.say(key, body, mentions, quote)
+        .Say { key, body, mentions, quote } => {
+            app.client.say(key, body, mentions, quote)
+            if key.thread.is_none() {
+                app.main.messages.clear_new(app.client.state)
+            } else {
+                app.side.messages.clear_new(app.client.state)
+            }
+        }
         .Open { channel } => {
             app.here = channel
             app.thread = wire.NONE
             app.overlay = .None
             app.load(.Main)
-            app.main.composer.activate(app.key(.Main))
+            app.main.composer.focus(app.key(.Main))
             cmds.focus(composer_id(.Main))
         }
         .OpenThread { channel, root } => {
             app.here = channel
             app.thread = root
             app.load(.Thread)
-            app.side.composer.activate(app.key(.Thread))
+            app.side.composer.focus(app.key(.Thread))
             cmds.focus(composer_id(.Thread))
         }
-        .CloseThread => app.thread = wire.NONE
+        .CloseThread => {
+            app.side.messages.leave()
+            app.thread = wire.NONE
+        }
         .Show(kind) => {
             let dialog = Dialog.new(kind)
             dialog.opened(app.client.state)
-            if kind is .Devices {
-                let me = model.connected_id(app.client.state)
-                let n = app.client.ask(.ListDevices { users: [me] })
-                dialog.track_load(n, me)
+            if kind is .Devices { user: target } {
+                let users = device_users(app.client.state, target)
+                let n = app.client.ask(.ListDevices { users })
+                dialog.track_load(n)
             }
             app.overlay = .Dialog(move dialog)
             cmds.focus(Dialog.focus_id(kind))
@@ -198,22 +434,33 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Rando
         .Dismiss => app.overlay = .None
         .Copy { text } => app.errands.push(.Copy { text: text.clone() })
         .OpenLink { url } => app.errands.push(.OpenLink { url: url.clone() })
+        .Load { .. } => ()
         .ReadClipboard { side } => app.errands.push(.Paste { side })
         .Quote { key, message, author, body } => {
             if key.thread.is_none() {
                 app.main.composer.quote(key, message, author, body)
+                app.main.composer.focus(key)
                 cmds.focus(composer_id(.Main))
             } else {
                 app.side.composer.quote(key, message, author, body)
+                app.side.composer.focus(key)
                 cmds.focus(composer_id(.Thread))
+            }
+        }
+        .Retry { nonce } => {
+            if app.client.retry(nonce) {
+                app.main.messages.refresh(app.client.state)
+                app.side.messages.refresh(app.client.state)
             }
         }
         .Edit { key, message, body } => {
             if key.thread.is_none() {
-                app.main.composer.edit(key, message, body)
+                app.main.composer.edit(key, message, body, app.client.state)
+                app.main.composer.focus(key)
                 cmds.focus(composer_id(.Main))
             } else {
-                app.side.composer.edit(key, message, body)
+                app.side.composer.edit(key, message, body, app.client.state)
+                app.side.composer.focus(key)
                 cmds.focus(composer_id(.Thread))
             }
         }
@@ -223,12 +470,25 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Rando
 
 fn App.load(mut app: App, side: Side) {
     let key = app.key(side)
+    let metrics = app.widths.metrics()
+    app.main.messages.metrics = metrics.clone()
+    app.side.messages.metrics = metrics
     let known = app.client.state.timelines.contains(key)
     model.open_timeline(mut app.client.state, key)
     if !known { let _ = app.client.ask(.History { channel: key.channel, thread: key.thread }) }
+    if app.window_w > 0.0 {
+        let (w, h) = pane_size(app, side)
+        if side == .Main {
+            app.main.messages.apply_size(w, h, app.client.state, key)
+        } else {
+            app.side.messages.apply_size(w, h, app.client.state, key)
+        }
+    }
     if side == .Main {
+        app.main.messages.zone_offset = app.zone_offset
         app.main.messages.open(app.client.state, key)
     } else {
+        app.side.messages.zone_offset = app.zone_offset
         app.side.messages.open(app.client.state, key)
     }
 }

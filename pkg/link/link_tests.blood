@@ -661,10 +661,9 @@ test "event queue overflow drops the connection with a reason" {
         let wake: Wake = opened.2
         scope {
             let net_task = fork { run(cfg, worker) }
-            let srv_task = fork { burst_server(listener, dl, 3) }
-            let srv_ok: bool = match std.tasks.Task.join<str, std.tasks.NoError>(move srv_task) {
-                .Ok(msg) => msg.len() == 0,
-                .Err { .. } => false,
+            let srv_task = fork {
+                let first: str = burst_server(listener, dl, 3)
+                if first.len() > 0 { first } else { plain_server(listener, dl, false, 0) }
             }
             let settled: bool = sleep_quiet(50)
             let first: u64 = expect_up(client, 1_000)
@@ -674,16 +673,23 @@ test "event queue overflow drops the connection with a reason" {
                 .Some(reason) => reason.contains("queue"),
                 .None => false,
             }
-            let quiet: bool = match client.next_timeout(100) {
-                .Some(_) => false,
-                .None => true,
+            let retry_ok: bool = match expect_retry(client, 2_000) {
+                .Some(in_ms) => in_ms >= 10 && in_ms <= 80,
+                .None => false,
             }
+            let second: u64 = if retry_ok { expect_up(client, 2_000) } else { 0 }
+            let sent: bool = second != 0 && client.send_text(second, "after")
+            let echoed: bool = sent && expect_text(client, "after", 2_000)
             let _ = client.close_connection()
             Client.deinit(move client)
             let _ = std.tasks.Task.join_ok(move net_task)
             release_worker(move worker)
+            let srv_ok: bool = match std.tasks.Task.join<str, std.tasks.NoError>(move srv_task) {
+                .Ok(msg) => msg.len() == 0,
+                .Err { .. } => false,
+            }
             Wake.close(move wake)
-            assert settled && srv_ok && first != 0 && got_one && got_two && down_ok && quiet
+            assert settled && srv_ok && first != 0 && got_one && got_two && down_ok && retry_ok && second != 0 && echoed
         }
     }
 }
@@ -1017,5 +1023,121 @@ priv fn tls_server(listener: std.os.Fd, deadline: u64, drop_after_first: bool) -
             assert false
             "tls server error"
         },
+    }
+}
+
+
+priv layer SlowLookup(ms: u64): http.HostLookup needs { std.tasks.Tasks } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let completed: bool = try {
+            std.tasks.sleep(std.time.millis(ms.to_i64()))?
+            true
+        } catch {
+            std.tasks.Cancelled {} => false,
+        }
+        if !completed {
+            fail http.FetchError.Cancelled {}
+        }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}
+
+test "a hanging DNS lookup times out and reports Down" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        SlowLookup(400),
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let cfg: Config = Config {
+            url: "ws://slow.test:9/ws",
+            allow_insecure: true,
+            allow_private_ips: true,
+            connect_timeout_ms: 120,
+            reconnect_min_ms: 5_000,
+            reconnect_max_ms: 5_000,
+        }
+        let opened = open()?
+        let client: Client = opened.0
+        let worker: Worker = opened.1
+        let wake: Wake = opened.2
+        scope {
+            let task = fork { run(cfg, worker) }
+            let started: u64 = std.sys.Clock.now()
+            let reason_opt: Option<str> = expect_down(client, 3_000)
+            let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1_000_000
+            let reason_ok: bool = match reason_opt {
+                .Some(reason) => reason.contains("timed out"),
+                .None => false,
+            }
+            let _ = client.close_connection()
+            Client.deinit(move client)
+            let _ = std.tasks.Task.join_ok(move task)
+            release_worker(move worker)
+            Wake.close(move wake)
+            assert reason_ok && elapsed_ms < 350
+        }
+    }
+}
+
+test "incoming traffic resets the idle timeout" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), 8_000)
+        let cfg: Config = Config {
+            url: "ws://127.0.0.1:${port}/ws",
+            allow_insecure: true,
+            allow_private_ips: true,
+            reconnect_min_ms: 5_000,
+            reconnect_max_ms: 5_000,
+            idle_timeout_ms: 200,
+            connect_timeout_ms: 3_000,
+        }
+        let opened = open()?
+        let client: Client = opened.0
+        let worker: Worker = opened.1
+        let wake: Wake = opened.2
+        scope {
+            let net_task = fork { run(cfg, worker) }
+            let srv_task = fork { plain_server(listener, dl, false, 0) }
+            let first: u64 = expect_up(client, 3_000)
+            let alive: bool = first != 0
+            for i in 0..4 {
+                let slept: bool = sleep_quiet(80)
+                let text: str = "keep-${i}"
+                let sent: bool = slept && alive && client.send_text(first, text)
+                let got: bool = sent && expect_text(client, text, 1_000)
+                if !got { alive = false }
+            }
+            let down_ok: bool = match expect_down(client, 1_000) {
+                .Some(reason) => reason.contains("idle"),
+                .None => false,
+            }
+            let _ = client.close_connection()
+            Client.deinit(move client)
+            let _ = std.tasks.Task.join_ok(move net_task)
+            release_worker(move worker)
+            let srv_ok: bool = match std.tasks.Task.join<str, std.tasks.NoError>(move srv_task) {
+                .Ok(msg) => msg.len() == 0,
+                .Err { .. } => false,
+            }
+            Wake.close(move wake)
+            assert alive && down_ok && srv_ok
+        }
     }
 }

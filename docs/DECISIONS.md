@@ -82,3 +82,10 @@ ChaCha20-Poly1305 everywhere: messages, letters and voice. `std.crypto` can open
 
 ### Mentions
 The sender's client lists the mentioned IDs, because it already parses the message. For open channels the server keeps only those whose `<@ID>` token is in the text and who may see the channel. `<@everyone>` is claimed with the community's own ID and needs `MENTION_ALL`. The server does not parse Markdown.
+
+## What encryption does not protect against
+- The server decides who is a member and which devices exist. It can add or keep a member, or change a device list, and the client will follow what it is told.
+- A new device gets new messages right away, with a notice in the conversation; the first use of a device is trusted until the person checks it.
+- The server can hold back messages, or show an older version of an edited message, so two people may see a different past.
+- Replays are recognised only for the last 20,000 opened messages; a very old message played again as new can be accepted after that.
+- Hand-over letters after the first have no one-time key, so a later leak of the agreement key can expose those later letters if the server kept them.
