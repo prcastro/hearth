@@ -1,0 +1,166 @@
+namespace hearth
+
+pub const MAX_SERVERS: u64 = 32
+const SERVERS_FILE_MAX: u64 = 262_144
+
+@derive(Eq, Show, std.Json)
+pub struct SavedServer {
+    pub address: str
+    pub hub: str = ""
+    pub node: wire.Id = wire.NONE
+    pub name: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServersFile {
+    pub version: u32 = 1
+    pub active: str = ""
+    pub servers: Vec<SavedServer> = []
+}
+
+pub fn servers_path(root: str) -> str {
+    std.path.join(root, "servers.json")
+}
+
+pub fn load_servers(root: str) -> ServersFile needs { std.sys.Fs } {
+    let path = servers_path(root)
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !present { return ServersFile {} }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, SERVERS_FILE_MAX)?
+    } catch {
+        std.sys.IoError { .. } => return ServersFile {},
+    }
+    let text = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return ServersFile {},
+    }
+    let decoded: Option<ServersFile> = try {
+        .Some(std.json.decode<ServersFile>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(file) = decoded else { return ServersFile {} }
+    file.clean()
+}
+
+priv fn ServersFile.clean(file: ServersFile) -> ServersFile {
+    let kept: Vec<SavedServer> = []
+    for entry in file.servers {
+        if kept.len() >= MAX_SERVERS { break }
+        let address = entry.address.trim().clone()
+        let hub = entry.hub.trim().clone()
+        if address.is_empty() || address.len() > 512 || hub.len() > 512 { continue }
+        if !valid_text(address) || !valid_text(hub) { continue }
+        let duplicate = kept.any { item => item.address == address }
+        if duplicate { continue }
+        let name = entry.name.trim().clone()
+        let kept_name = if name.len() <= 100 { name } else { "" }
+        kept.push(SavedServer { address, hub, node: entry.node, name: kept_name })
+    }
+    let active = if (kept.any { item => item.address == file.active }) {
+        file.active.trim().clone()
+    } else if kept.len() > 0 {
+        kept[0].address.clone()
+    } else {
+        ""
+    }
+    ServersFile { version: 1, active, servers: kept }
+}
+
+priv fn valid_text(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+pub fn save_servers(root: str, servers: Vec<SavedServer>, active: str) -> bool needs { std.sys.Fs } {
+    let clean = ServersFile { version: 1, active: active.clone(), servers: servers.clone() }.clean()
+    let path = servers_path(root)
+    let parent = std.path.parent(path) catch { NotFound { .. } => return false }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return false }
+    let encoded = std.json.encode<ServersFile>(clean)
+    let created = std.sys.AtomicFile.create(path, 0o600) catch { std.sys.IoError { .. } => return false }
+    let staged = created
+    let written: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.AtomicFile.write_all(staged, std.bytes.of_str(encoded).view_of())?)
+    } catch {
+        error => .Err(error),
+    }
+    if written is .Err(_) {
+        std.sys.AtomicFile.abort(move staged)
+        return false
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn App.load_saved_servers(mut app: App, root: str, fallback: str) needs { client.Store, std.sys.Fs } {
+    app.data_root = root.clone()
+    app.servers.clear()
+    app.shown = 0
+    app.next_key = 1
+    let file = load_servers(root)
+    let entries: Vec<SavedServer> = if file.servers.len() == 0 {
+        [SavedServer { address: fallback.clone(), hub: "" }]
+    } else {
+        file.servers.clone()
+    }
+    for entry in entries {
+        let key = ServerKey.from_raw(app.next_key)
+        app.next_key += 1
+        let server = Server.new(key, entry.address)
+        server.hub_address = entry.hub.clone()
+        server.hub_node = entry.node
+        server.saved_name = entry.name.clone()
+        if server.lock_now() {
+            let _ = server.client.restore()
+            if server.client.state.session is .Some(session) {
+                server.account_name = session.user.name.clone()
+                server.door.name = session.user.name.clone()
+            }
+        }
+        app.servers.push(move server)
+    }
+    if app.servers.len() == 0 {
+        let key = ServerKey.from_raw(1)
+        app.next_key = 2
+        let server = Server.new(key, fallback)
+        let _ = server.lock_now()
+        app.servers.push(move server)
+    }
+    for i in 0..app.servers.len() {
+        if app.servers[i].address == file.active { app.shown = i; return }
+    }
+    app.shown = 0
+}
+
+pub fn App.saved_servers(app: App) -> Vec<SavedServer> {
+    let out: Vec<SavedServer> = []
+    for i in 0..app.servers.len() {
+        if app.servers[i].temporary { continue }
+        if app.servers[i].client.state.session is .None { continue }
+        let saved_name = match app.servers[i].client.state.hello {
+            .Some(hello) => hello.server.clone(),
+            .None => app.servers[i].saved_name.clone(),
+        }
+        out.push(SavedServer { address: app.servers[i].address.clone(), hub: app.servers[i].hub_address.clone(), node: app.servers[i].hub_node, name: saved_name })
+    }
+    out
+}
+
+pub fn App.save_servers(mut app: App, root: str) -> bool needs { std.sys.Fs } {
+    let active = if app.servers.len() > 0 { app.servers[app.shown].address.clone() } else { "" }
+    save_servers(root, app.saved_servers(), active)
+}
