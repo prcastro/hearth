@@ -734,7 +734,7 @@ pub fn run_load(
             _ => fail Failure.usage("load needs a ws:// or wss:// URL"),
         }
         let raw_total: f64 = rate * seconds.to_f64()
-        let total_f: f64 = if raw_total < 1.0 { 1.0 } else { raw_total }
+        let total_f: f64 = raw_total
         if total_f > LOAD_MAX_REQUESTS.to_f64() {
             fail Failure.usage("load would send too many requests; lower --rate or --seconds")
         }
@@ -772,29 +772,6 @@ pub fn run_load(
                 }
             }
         }
-        let states: Vec<LoadConn> = Vec.with_capacity<LoadConn>(users)
-        for i in 0..users {
-            let fd: std.os.Fd = dial_load(addrs, parsed.port, LOAD_CONNECT_TIMEOUT_MS)?
-            let hand: Result<std.bytes.Bytes, Failure> = try {
-                .Ok(handshake_load(fd, parsed, LOAD_CONNECT_TIMEOUT_MS)?)
-            } catch {
-                err => .Err(err),
-            }
-            let tail: std.bytes.Bytes = match hand {
-                .Ok(value) => value,
-                .Err(err) => {
-                    std.sys.Net.close_quiet(move fd)
-                    fail err
-                },
-            }
-            let slot: u64 = fds.len_linear()
-            fds.push_linear(.Some(move fd))
-            if slot >= users {
-                fail Failure.runtime("internal load connection count mismatch")
-            }
-            let seed: u64 = conn_seed(i)
-            states.push(load_conn_new(tail, seed))
-        }
         let poller: std.sys.Poller = try {
             std.sys.Poll.open()?
         } catch {
@@ -804,61 +781,97 @@ pub fn run_load(
             let closed: bool = close_poller_quiet(mut poller)
             let _ = closed
         }
-        for i in 0..users {
-            if fds[i] is .Some(ref_fd) {
-                try {
-                    std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: i + 1 }, std.sys.Interest.of(.Readable))?
-                } catch {
-                    std.sys.IoError { .. } => fail Failure.runtime("cannot watch a load connection"),
-                }
-            }
-        }
-        for i in 0..users {
-            if fds[i] is .Some(ref_fd) {
-                let token: str = accounts.tokens[i]
-                let request: wire.Request = wire.Request { n: 1, op: .Resume { token: token.clone(), cursor: 0 } }
-                let text: str = wire.encode_request(request)
-                let bytes: Vec<u8> = std.bytes.of_str(text)
-                if append_frame(mut states[i], http.WS_OPCODE_TEXT, bytes.view_of()) {
-                    flush_tx(ref_fd, mut states[i])
-                }
-            }
-        }
-        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(users.to_u32().to_u64() + 8)
+        let states: Vec<LoadConn> = Vec.with_capacity<LoadConn>(users)
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(256)
         let ready_count: u64 = 0
         let auth_failed: bool = false
-        let auth_deadline: u64 = deadline_ns(std.sys.Clock.now(), LOAD_AUTH_TIMEOUT_MS)
-        while ready_count < users && !auth_failed && std.sys.Clock.now() < auth_deadline {
-            let now: u64 = std.sys.Clock.now()
-            let remaining: u64 = if auth_deadline > now { auth_deadline - now } else { 0 }
-            let wait: u64 = if remaining > 100_000_000 { 100_000_000 } else { remaining }
-            let count: u64 = try {
-                std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
-            } catch {
-                std.sys.IoError { .. } => fail Failure.runtime("poll failed during resume"),
-            }
-            if count == 0 && std.sys.Poller.was_interrupted(poller) {
-                continue
-            }
-            for e in 0..count {
-                let token: u64 = events[e].token.raw
-                if token == 0 || token > users { continue }
-                let idx: u64 = token - 1
-                if fds[idx] is .Some(ref_fd) {
-                    read_socket(ref_fd, mut states[idx])
-                    let became_ready: bool = process_auth_frames(mut states[idx])
-                    if became_ready { ready_count += 1 }
-                    if states[idx].auth_failed { auth_failed = true }
-                    if states[idx].closed && !states[idx].ready { auth_failed = true }
-                    flush_tx(ref_fd, mut states[idx])
-                    if states[idx].closed {
-                        let dropped_registration: bool = deregister_quiet(mut poller, ref_fd.borrow())
-                        let _ = dropped_registration
-                        let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .None)
-                        if move prev is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        let batch_size: u64 = 64
+        let batch_start: u64 = 0
+        while batch_start < users && !auth_failed {
+            let batch_count: u64 = if users - batch_start > batch_size { batch_size } else { users - batch_start }
+            let batch_end: u64 = batch_start + batch_count
+            for i in batch_start..batch_end {
+                let fd: std.os.Fd = dial_load(addrs, parsed.port, LOAD_CONNECT_TIMEOUT_MS)?
+                let hand: Result<std.bytes.Bytes, Failure> = try {
+                    .Ok(handshake_load(fd, parsed, LOAD_CONNECT_TIMEOUT_MS)?)
+                } catch {
+                    err => .Err(err),
+                }
+                let tail: std.bytes.Bytes = match hand {
+                    .Ok(value) => value,
+                    .Err(err) => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail err
+                    },
+                }
+                let slot: u64 = fds.len_linear()
+                if slot != i {
+                    std.sys.Net.close_quiet(move fd)
+                    fail Failure.runtime("internal load connection count mismatch")
+                }
+                fds.push_linear(.Some(move fd))
+                let seed: u64 = conn_seed(i)
+                states.push(load_conn_new(tail, seed))
+                if fds[i] is .Some(ref_fd) {
+                    try {
+                        std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: i + 1 }, std.sys.Interest.of(.Readable))?
+                    } catch {
+                        std.sys.IoError { .. } => fail Failure.runtime("cannot watch a load connection"),
                     }
                 }
             }
+            for i in batch_start..batch_end {
+                if fds[i] is .Some(ref_fd) {
+                    let token: str = accounts.tokens[i]
+                    let request: wire.Request = wire.Request { n: 1, op: .Resume { token: token.clone(), cursor: 0 } }
+                    let text: str = wire.encode_request(request)
+                    let bytes: Vec<u8> = std.bytes.of_str(text)
+                    if append_frame(mut states[i], http.WS_OPCODE_TEXT, bytes.view_of()) {
+                        flush_tx(ref_fd, mut states[i])
+                    }
+                }
+            }
+            let batch_ready: u64 = 0
+            let batch_deadline: u64 = deadline_ns(std.sys.Clock.now(), LOAD_AUTH_TIMEOUT_MS)
+            while batch_ready < batch_count && !auth_failed && std.sys.Clock.now() < batch_deadline {
+                let now: u64 = std.sys.Clock.now()
+                let remaining: u64 = if batch_deadline > now { batch_deadline - now } else { 0 }
+                let wait: u64 = if remaining > 100_000_000 { 100_000_000 } else { remaining }
+                let count: u64 = try {
+                    std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
+                } catch {
+                    std.sys.IoError { .. } => fail Failure.runtime("poll failed during resume"),
+                }
+                if count == 0 && std.sys.Poller.was_interrupted(poller) {
+                    continue
+                }
+                for e in 0..count {
+                    let token: u64 = events[e].token.raw
+                    if token == 0 || token > users { continue }
+                    let idx: u64 = token - 1
+                    if fds[idx] is .Some(ref_fd) {
+                        read_socket(ref_fd, mut states[idx])
+                        let became_ready: bool = process_auth_frames(mut states[idx])
+                        if became_ready {
+                            ready_count += 1
+                            batch_ready += 1
+                        }
+                        if states[idx].auth_failed { auth_failed = true }
+                        if states[idx].closed && !states[idx].ready { auth_failed = true }
+                        flush_tx(ref_fd, mut states[idx])
+                        if states[idx].closed {
+                            let dropped_registration: bool = deregister_quiet(mut poller, ref_fd.borrow())
+                            let _ = dropped_registration
+                            let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .None)
+                            if move prev is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+                        }
+                    }
+                }
+            }
+            if batch_ready < batch_count || auth_failed {
+                fail Failure.runtime("could not resume all loaded accounts; delete the --accounts file or check the server")
+            }
+            batch_start = batch_end
         }
         if auth_failed || ready_count < users {
             fail Failure.runtime("could not resume all loaded accounts; delete the --accounts file or check the server")
@@ -882,7 +895,7 @@ pub fn run_load(
         let send_start: u64 = std.sys.Clock.now()
         let send_span: u64 = seconds * 1_000_000_000
         let send_end: u64 = add_span(send_start, send_span)
-        let drain_deadline: u64 = deadline_ns(send_end, LOAD_DRAIN_MS)
+        let drain_deadline: u64 = if total == 0 { send_end } else { deadline_ns(send_end, LOAD_DRAIN_MS) }
         let next_index: u64 = 0
         let next_due: u64 = send_start
         let running: bool = true
@@ -917,10 +930,11 @@ pub fn run_load(
             } else {
                 false
             }
-            if sending_done && pending_confirm.len() == 0 && stats.delivered_unique >= expected {
+            if sending_done && total == 0 {
+                if std.sys.Clock.now() >= send_end { break }
+            } else if sending_done && pending_confirm.len() == 0 && stats.delivered_unique >= expected {
                 break
-            }
-            if sending_done && std.sys.Clock.now() >= drain_deadline {
+            } else if sending_done && std.sys.Clock.now() >= drain_deadline {
                 break
             }
             let now_wait: u64 = std.sys.Clock.now()
