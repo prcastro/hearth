@@ -213,6 +213,14 @@ print(rows["edited from window secret"]["id"])
 PY
 )
 run_cli "$OUT/ann2" send "$DID" "from phone secret" > "$OUT/phone-send.json"
+run_cli "$OUT/ann2" reply "$DID" "$ORIGINAL_ID" "reply from phone secret" > "$OUT/phone-reply.json"
+python3 - "$OUT/phone-reply.json" "$DID" "$ORIGINAL_ID" "$PHONE_ID" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    reply = json.load(f)
+assert [reply["channel"], reply["thread"], reply["device"]] == sys.argv[2:]
+assert reply["sealed"]
+PY
 run_cli "$OUT/ann2" edit "$DID" "$ORIGINAL_ID" "edited from phone secret" > "$OUT/phone-edit.json"
 run_cli "$OUT/ben" read "$DID" --limit 15 > "$OUT/contact-after-phone-edit.jsonl"
 python3 - "$OUT/contact-after-phone-edit.jsonl" "$ORIGINAL_ID" "$PHONE_ID" <<'PY'
@@ -230,7 +238,7 @@ start_window
 open_dm
 sleep 1
 import -window root "$OUT/window-second-device.png"
-echo "PASS both code checks, readable old messages, and the phone’s send and edit after the contact reopened"
+echo "PASS both code checks, readable history, a reply to an old message, and the phone’s send and edit after the contact reopened"
 
 kill "$GUI"; sleep 0.6; GUI=""
 
