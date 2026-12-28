@@ -20,9 +20,13 @@
 - `store.Log`: the position must never be reused after the log is trimmed to empty. Check in package 18.
 - `pkg/video`: starts ffmpeg with `-version` and then ffprobe before every use; one missing-program error from the real call is enough. A Player offers each operation twice (free function and method). ffmpeg itself may follow a URL to a private address.
 
-## Encryption review (closed on branch r2)
-The direct-chat and group findings are closed and guarded by the tests in `pkg/client/r4_tests.blood`, `pkg/client/r4b_tests.blood`, `pkg/client/hostile_tests.blood`, `pkg/client/client_tests.blood`, `pkg/keyring/r4_tests.blood`, `pkg/chat/messages_tests.blood` and `tools/prove-window.sh`.
-What remains is the threat model itself: the server chooses members and devices, may hold back messages or serve an older edit, and very old replays can fall out of the 20,000 claim window. A changed key for an existing device is now refused with a clear warning and no accept, old keys stay for history, and missing or mismatched key files force a fresh login as a new device. Those limits are recorded in `docs/DECISIONS.md`.
+## Encryption review (second round open, being fixed on branch r2)
+Until these are closed, direct chats and groups are not protected against the server operator.
+- The server can present a direct chat as an open channel after a reset, so the client sends plain text.
+- The server can place forged plain text in a direct chat, and in the thread list.
+- A silently added third member can read a direct chat that still shows as verified.
+- Messages queued offline are lost when the server answers a reconnect with `Reset`.
+- Thirteen smaller findings: key file, letters, retries, hand-over, order, reactions, quotes, notices, lock.
 
 ## Later
 - `wire.Community.members` is engine-only and left out of JSON. Move it to an engine type so it can never be sent by accident.
