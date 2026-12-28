@@ -163,6 +163,7 @@ priv fn respond_fake(
     deadline: u64,
     request: wire.Request,
     password: str,
+    device_bundle: Option<wire.KeyBundle>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, tls.Error } {
     let n: u64 = request.n
@@ -253,11 +254,15 @@ priv fn respond_fake(
             write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?
         }
         .ListDevices { .. } => {
-            write_server_frame(mut sock, deadline, .Reply { n, answer: .Devices { devices: [] } })?
+            let devices: Vec<wire.Device> = if device_bundle is .Some(bundle) { [bundle.device.clone()] } else { [] }
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Devices { devices } })?
         }
         .ClaimKeys { .. } => {
-            write_server_frame(mut sock, deadline, .Reply { n, answer: .Bundles { bundles: [] } })?
+            let bundles: Vec<wire.KeyBundle> = if device_bundle is .Some(bundle) { [bundle.clone()] } else { [] }
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Bundles { bundles } })?
         }
+        .VouchDevice { device, .. } if device_bundle is .Some(bundle) && bundle.device.id == device =>
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?,
         .ChangePassword { current, new, stop_bots: _ } => {
             if current == password && new.len() > 0 {
                 write_server_frame(mut sock, deadline, .Reply { n, answer: .PasswordChanged { bots: 0 } })?
@@ -277,7 +282,13 @@ priv fn respond_fake(
     }
 }
 
-priv fn handle_fake_connection(mut sock: http.Socket, deadline: u64, password: str) -> str
+priv fn handle_fake_connection(
+    mut sock: http.Socket,
+    deadline: u64,
+    password: str,
+    device_bundle: Option<wire.KeyBundle>,
+    mut device_ops: Vec<wire.Op>,
+) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
     let key: str = read_ws_request(mut sock, deadline)?
@@ -304,7 +315,14 @@ priv fn handle_fake_connection(mut sock: http.Socket, deadline: u64, password: s
                         } catch {
                             std.json.Bad { .. } => return "bad request json",
                         }
-                        respond_fake(mut sock, deadline, request, password)?
+                        if device_bundle.is_some() {
+                            match request.op {
+                                .VouchDevice { .. } | .ClaimKeys { .. } | .PostLetters { .. } | .ListDevices { .. } =>
+                                    device_ops.push(request.op.clone()),
+                                _ => (),
+                            }
+                        }
+                        respond_fake(mut sock, deadline, request, password, device_bundle)?
                     } else if frame.opcode == http.WS_OPCODE_PING {
                         let pong: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
                         sock.write_all(pong.view_of(), deadline)?
@@ -331,7 +349,8 @@ priv fn fake_server(listener: std.os.Fd, connections: u64, password: str) -> str
             let .Some(fd) = move accepted else { return "accept timeout" }
             let sock: http.Socket = http.Socket.from_fd(move fd)?
             defer sock.close_before(deadline)
-            let outcome: str = handle_fake_connection(mut sock, deadline, password)?
+            let skipped: Vec<wire.Op> = []
+            let outcome: str = handle_fake_connection(mut sock, deadline, password, .None, mut skipped)?
             if outcome.len() > 0 { return outcome }
         }
         ""
@@ -340,6 +359,105 @@ priv fn fake_server(listener: std.os.Fd, connections: u64, password: str) -> str
             dbg(err)
             "server error"
         },
+    }
+}
+
+priv fn observe_device_actions(listener: std.os.Fd, bundle: wire.KeyBundle, count: u64) -> Vec<Vec<wire.Op>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let results: Vec<Vec<wire.Op>> = []
+    let deadline = http.read_deadline(std.sys.Clock.now(), 10_000)
+    let completed: bool = try {
+        for _ in 0..count {
+            let accepted = accept_until(listener, deadline)
+            let .Some(fd) = move accepted else { return results }
+            let sock: http.Socket = http.Socket.from_fd(move fd)?
+            defer sock.close_before(deadline)
+            let ops: Vec<wire.Op> = []
+            let message = handle_fake_connection(mut sock, deadline, "", .Some(bundle.clone()), mut ops)?
+            assert message.is_empty()
+            results.push(ops)
+        }
+        true
+    } catch {
+        error => {
+            dbg(error)
+            false
+        },
+    }
+    assert completed
+    results
+}
+
+priv fn fake_own_device_bundle() -> Option<wire.KeyBundle> needs { std.sys.Random } fails { std.json.Bad } {
+    provide { client.Store.Memory } {
+        let fixture = client.Client.new_for_server("ws://fake-device")
+        fixture.link_up(1)
+        let n = fixture.ask(.Login { name: "ann", password: "fixture", device: "Other computer" })
+        let session = wire.Session { device: fake_id(20), ..fake_session("ann", "fixture") }
+        let _ = fixture.receive_frame(.Reply { n, answer: .Session { session } }, 1_000)
+        let .Some(device) = fixture.own_device() else { return .None }
+        for text in fixture.take_outbox() {
+            let request = wire.decode_request(text)?
+            if request.op is .PublishKeys { one_time, .. } {
+                return .Some(wire.KeyBundle { device: device.clone(), one_time: one_time.get_cloned(0) })
+            }
+        }
+        .None
+    }
+}
+
+test "the CLI checks the whole device code before sharing and confirmation sends no history" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-trust")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "ws://127.0.0.1:${port}/gateway"
+        let bundle = fake_own_device_bundle()? ?? { assert false; return }
+        assert bundle.one_time.is_some()
+        let id = bundle.device.id
+        let code = client.device_code(bundle.device)
+        seed_saved_session(root, url, "ann", "tok-ann")?
+        scope {
+            let server = fork { observe_device_actions(listener, bundle, 4) }
+            let statuses: Vec<u8> = []
+            for supplied in [code[0..34].clone(), "${code}0"] {
+                statuses.push(run([url.clone(), "--state", root.clone(), "trust", "20", supplied.clone()]))
+                assert (std.sys.Stdio.Capture.stdout_text() ?? "invalid output").is_empty()
+                assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("These codes don’t match.")
+                std.sys.Stdio.Capture.clear_stderr()
+            }
+            statuses.push(run([url.clone(), "--state", root.clone(), "trust", "20", code.clone()]))
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"handed_over\":true")
+            std.sys.Stdio.Capture.clear_stdout()
+            statuses.push(run([url.clone(), "--state", root.clone(), "confirm-device", "20", code.clone()]))
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"handed_over\":false")
+            let steps = std.tasks.Task.join_ok(move server)
+            assert statuses == [1u8, 1u8, 0u8, 0u8]
+            assert steps.len() == 4
+            for index in [0u64, 1u64, 3u64] {
+                assert steps[index] == [wire.Op.ListDevices { users: [fake_id(42)] }]
+            }
+            assert steps[2].len() == 3
+            assert steps[2][0] is .ListDevices { users } && users == [fake_id(42)]
+            assert steps[2][1] is .VouchDevice { device: target, .. } && target == id
+            assert steps[2][2] is .ClaimKeys { devices } && devices == [id]
+        }
     }
 }
 

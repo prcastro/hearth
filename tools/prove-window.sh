@@ -185,12 +185,24 @@ echo "PASS window reopen restored channels, history and dm without login"
 
 kill "$GUI"; sleep 0.6; GUI=""
 run_cli "$OUT/ann2" --password-file "$OUT/pw" login ann --device Phone > "$OUT/phone-login.json"
-PHONE_ID=$(run_cli "$OUT/ann" devices ann | python3 -c 'import sys,json; ds=[json.loads(l) for l in sys.stdin if l.strip()]; print([d["id"] for d in ds if d["name"]=="Phone"][0])')
+PHONE_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/phone-login.json")
 PHONE_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/phone-login.json")
+run_cli "$OUT/ann" whoami > "$OUT/ann-desktop.json"
+ANN_DEVICE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/ann-desktop.json")
+ANN_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/ann-desktop.json")
 run_cli "$OUT/ann" trust "$PHONE_ID" "$PHONE_CODE" > "$OUT/trust-phone.json"
-grep -Fq '"trusted":true' "$OUT/trust-phone.json"
-run_cli "$OUT/ann2" read "$DID" --limit 5 | grep -Fq '"body":"edited from window secret"'
-run_cli "$OUT/ann2" dm ann "from phone secret" >/dev/null
+grep -Fq '"handed_over":true' "$OUT/trust-phone.json"
+run_cli "$OUT/ann2" read "$DID" --limit 5 > "$OUT/phone-before-confirmation.jsonl"
+if grep -Eq '"body":"(edited from window secret|from cli secret)"' "$OUT/phone-before-confirmation.jsonl"; then
+  echo "FAIL phone opened history before confirming the desktop" >&2
+  exit 1
+fi
+run_cli "$OUT/ann2" confirm-device "$ANN_DEVICE" "$ANN_CODE" > "$OUT/confirm-desktop.json"
+grep -Fq '"handed_over":false' "$OUT/confirm-desktop.json"
+run_cli "$OUT/ann2" read "$DID" --limit 5 > "$OUT/phone-after-confirmation.jsonl"
+grep -Fq '"body":"edited from window secret"' "$OUT/phone-after-confirmation.jsonl"
+grep -Fq '"body":"from cli secret"' "$OUT/phone-after-confirmation.jsonl"
+run_cli "$OUT/ann2" send "$DID" "from phone secret" >/dev/null
 start_window
 open_dm
 sleep 1
@@ -200,8 +212,11 @@ echo "PASS second device approved with code, read history and sent"
 kill "$GUI"; sleep 0.6; GUI=""
 
 run_cli "$OUT/ben2" --password-file "$OUT/pw" login ben --device Tablet > "$OUT/tablet-login.json"
-TABLET_ID=$(run_cli "$OUT/ann" devices ben | python3 -c 'import sys,json; ds=[json.loads(l) for l in sys.stdin if l.strip()]; print([d["id"] for d in ds if d["name"]=="Tablet"][0])')
+TABLET_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/tablet-login.json")
 TABLET_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/tablet-login.json")
+run_cli "$OUT/ben" whoami > "$OUT/ben-desktop.json"
+BEN_DEVICE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/ben-desktop.json")
+BEN_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/ben-desktop.json")
 run_cli "$OUT/ann" send "$DID" "before tablet vouch" >/dev/null 2> "$OUT/ann-waiting.err"
 sleep 1
 if run_cli "$OUT/ben2" read "$DID" --limit 10 | grep -Fq '"body":"before tablet vouch"'; then
@@ -210,7 +225,16 @@ if run_cli "$OUT/ben2" read "$DID" --limit 10 | grep -Fq '"body":"before tablet 
 fi
 echo "PASS unvouched device receives nothing before vouch"
 run_cli "$OUT/ben" trust "$TABLET_ID" "$TABLET_CODE" > "$OUT/trust-tablet.json"
-grep -Fq '"trusted":true' "$OUT/trust-tablet.json"
+grep -Fq '"handed_over":true' "$OUT/trust-tablet.json"
+run_cli "$OUT/ben2" read "$DID" --limit 10 > "$OUT/tablet-before-confirmation.jsonl"
+if grep -Fq '"body":"from cli secret"' "$OUT/tablet-before-confirmation.jsonl"; then
+  echo "FAIL tablet opened history before confirming the desktop" >&2
+  exit 1
+fi
+run_cli "$OUT/ben2" confirm-device "$BEN_DEVICE" "$BEN_CODE" > "$OUT/confirm-ben-desktop.json"
+grep -Fq '"handed_over":false' "$OUT/confirm-ben-desktop.json"
+run_cli "$OUT/ben2" read "$DID" --limit 10 > "$OUT/tablet-after-confirmation.jsonl"
+grep -Fq '"body":"from cli secret"' "$OUT/tablet-after-confirmation.jsonl"
 sleep 1
 run_cli "$OUT/ann" send "$DID" "after tablet vouch" >/dev/null 2> "$OUT/ann-after.err"
 sleep 1

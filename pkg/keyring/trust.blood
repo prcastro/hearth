@@ -5,6 +5,13 @@ priv struct DeviceOutcome {
     records: Vec<Record>
 }
 
+@derive(Copy, Eq)
+priv enum DeviceSource {
+    List
+    Bundle
+    Letter
+}
+
 priv fn push_record(mut records: Vec<Record>, record: Record) {
     records.push(record.clone())
 }
@@ -119,25 +126,13 @@ priv fn mark_trusted(mut keyring: Keyring, mut changes: Vec<Record>, id: wire.Id
 }
 
 priv fn recompute_vouches(mut keyring: Keyring, mut changes: Vec<Record>) fails { Error } {
-    if keyring.device.is_some() {
-        if keyring.devices.get_cloned(keyring.device.raw) is .Some(own) && !own.removed && !own.device.vouch.is_empty() && own.device.vouched_by.is_some() {
-            let ids: Vec<u64> = keyring.devices.keys()
-            for raw in ids {
-                if raw == keyring.device.raw { continue }
-                let .Some(voucher) = keyring.devices.get_cloned(raw) else { continue }
-                if !voucher.removed && !voucher.trusted && vouch_checks(voucher, own) {
-                    mark_trusted(mut keyring, mut changes, voucher.device.id)?
-                }
-            }
-        }
-    }
     let bound: u64 = if keyring.devices.len() > MAX_DEVICES { MAX_DEVICES } else { keyring.devices.len() }
     for _ in 0..bound {
         let raw_ids: Vec<u64> = keyring.devices.keys()
         let added = false
         for raw in raw_ids {
             let .Some(entry) = keyring.devices.get_cloned(raw) else { continue }
-            if entry.removed || entry.trusted { continue }
+            if entry.removed || entry.device.user == keyring.user || entry.trusted { continue }
             if entry.approved {
                 mark_trusted(mut keyring, mut changes, entry.device.id)?
                 added = true
@@ -156,7 +151,7 @@ priv fn recompute_vouches(mut keyring: Keyring, mut changes: Vec<Record>) fails 
     }
 }
 
-priv fn register_device(mut keyring: Keyring, device: wire.Device, first_contact: bool) -> DeviceOutcome fails { Error } {
+priv fn register_device(mut keyring: Keyring, device: wire.Device, first_contact: bool, source: DeviceSource) -> DeviceOutcome fails { Error } {
     let changes: Vec<Record> = Vec.new()
     if device.id.is_none() || device.user.is_none() || !seal.letter.verify_device(device) {
         return DeviceOutcome { usable: false, records: changes }
@@ -203,13 +198,15 @@ priv fn register_device(mut keyring: Keyring, device: wire.Device, first_contact
                 push_record(mut changes, device_trust_record(device, true)?)
             },
         }
-        recompute_vouches(mut keyring, mut changes)?
         return DeviceOutcome { usable: true, records: changes }
     }
     if keyring.devices.get_cloned(device.id.raw) is .Some(existing) {
         if !same_device_keys(existing.device, device) {
             record_refused_key(mut keyring, mut changes, device)?
             return DeviceOutcome { usable: false, records: changes }
+        }
+        if source != .List {
+            return DeviceOutcome { usable: !existing.removed || source == .Letter, records: changes }
         }
         let was_removed: bool = existing.removed
         let merged: wire.Device = merged_device(existing.device, device)
@@ -227,14 +224,13 @@ priv fn register_device(mut keyring: Keyring, device: wire.Device, first_contact
                 add_notice(mut keyring, mut changes, false, merged.clone())?
             }
         }
-        recompute_vouches(mut keyring, mut changes)?
         return DeviceOutcome { usable: true, records: changes }
     }
     if keyring.devices.len() >= MAX_DEVICES {
         return DeviceOutcome { usable: false, records: changes }
     }
     let person_known: bool = known_person(keyring, device.user)
-    let trusted: bool = first_contact
+    let trusted: bool = first_contact && device.user != keyring.user
     keyring.devices.insert(device.id.raw, StoredDevice {
         device: device.clone()
         confirmed: false
@@ -249,8 +245,40 @@ priv fn register_device(mut keyring: Keyring, device: wire.Device, first_contact
     if person_known {
         add_notice(mut keyring, mut changes, false, device.clone())?
     }
-    recompute_vouches(mut keyring, mut changes)?
     DeviceOutcome { usable: true, records: changes }
+}
+
+priv fn trusted_entry(keyring: Keyring, entry: StoredDevice) -> bool {
+    if entry.device.id == keyring.device { return true }
+    if entry.device.user == keyring.user { return entry.approved }
+    entry.trusted
+}
+
+priv fn normalize_own_trust(mut keyring: Keyring) -> Vec<Record> fails { Error } {
+    let changes: Vec<Record> = []
+    for raw in keyring.devices.keys() {
+        let .Some(entry) = keyring.devices.get_cloned(raw) else { continue }
+        if entry.device.id == keyring.device || entry.device.user != keyring.user || entry.trusted == entry.approved { continue }
+        entry.trusted = entry.approved
+        keyring.devices.insert(raw, entry.clone())
+        changes.push(device_trust_record(entry.device, entry.trusted)?)
+        if !entry.trusted && !entry.removed { add_notice(mut keyring, mut changes, false, entry.device)? }
+    }
+    let bundles: Vec<wire.KeyBundle> = []
+    for bundle in keyring.bundles {
+        if may_receive_keys(keyring, bundle.device.id) { bundles.push(bundle.clone()) }
+    }
+    keyring.bundles = bundles
+    let kept: Vec<StoredPending> = []
+    for pending in keyring.pending_shares {
+        if pending.targets.any({ id => !may_receive_keys(keyring, id) }) {
+            changes.push(pending_remove_record(pending.channel, pending.key_id))
+        } else {
+            kept.push(pending.clone())
+        }
+    }
+    keyring.pending_shares = kept
+    changes
 }
 
 priv fn blocked_identity(keyring: Keyring, device: wire.Device) -> bool {
@@ -310,7 +338,7 @@ pub fn is_approved(keyring: Keyring, id: wire.Id) -> bool {
 pub fn was_trusted(keyring: Keyring, id: wire.Id) -> bool {
     if id.is_none() { return false }
     match keyring.devices.get_view(id.raw) {
-        .Some(entry) => entry.trusted,
+        .Some(entry) => trusted_entry(keyring, entry),
         .None => false,
     }
 }
@@ -322,9 +350,18 @@ pub fn is_trusted(keyring: Keyring, id: wire.Id) -> bool {
 pub fn may_receive_keys(keyring: Keyring, id: wire.Id) -> bool {
     if id.is_none() { return false }
     match keyring.devices.get_view(id.raw) {
-        .Some(entry) => entry.trusted && !entry.removed,
+        .Some(entry) => !entry.removed && trusted_entry(keyring, entry),
         .None => false,
     }
+}
+
+pub fn current_device(keyring: Keyring, shown: wire.Device) -> bool {
+    if !keyring.listed.contains(shown.user) || !keyring.listed_devices.contains(shown.id)
+        || keyring.pending_changes.any({ entry => entry.id == shown.id }) {
+        return false
+    }
+    let .Some(entry) = keyring.devices.get_view(shown.id.raw) else { return false }
+    !entry.removed && same_device_keys(entry.device, shown) && entry.device.signature == shown.signature
 }
 
 pub fn accept(mut keyring: Keyring, device: wire.Device) -> bool needs { Shelf } fails { Error } {
@@ -333,12 +370,12 @@ pub fn accept(mut keyring: Keyring, device: wire.Device) -> bool needs { Shelf }
     if device.id == keyring.device && keyring.device.is_some() { return false }
     let changes: Vec<Record> = Vec.new()
     if keyring.devices.get_cloned(device.id.raw) is .Some(existing) {
-        if !same_device_keys(existing.device, device) {
+        if existing.removed || !same_device_keys(existing.device, device) {
             return false
         }
-        if existing.approved && existing.trusted && !existing.removed { return false }
+        if existing.approved { return false }
         let confirmed: bool = existing.confirmed
-        let merged: wire.Device = merged_device(existing.device, device)
+        let merged: wire.Device = existing.device.clone()
         keyring.devices.insert(device.id.raw, StoredDevice {
             device: merged.clone()
             confirmed
@@ -353,19 +390,7 @@ pub fn accept(mut keyring: Keyring, device: wire.Device) -> bool needs { Shelf }
         clear_needs(mut keyring)
         return true
     }
-    if device.user != keyring.user || keyring.devices.len() >= MAX_DEVICES { return false }
-    keyring.devices.insert(device.id.raw, StoredDevice {
-        device: device.clone()
-        confirmed: false
-        approved: true
-        removed: false
-        trusted: true
-    })
-    changes.push(device_upsert_record(device.clone(), false, true, false)?)
-    changes.push(device_trust_record(device, true)?)
-    commit(mut keyring, changes)?
-    clear_needs(mut keyring)
-    true
+    false
 }
 
 pub fn vouch_device(mut keyring: Keyring, device: wire.Device) -> Result<str, Error> needs { Shelf } {
@@ -377,7 +402,7 @@ pub fn vouch_device(mut keyring: Keyring, device: wire.Device) -> Result<str, Er
     }
     if !seal.letter.verify_device(device) { return Result.Err(Error.UntrustedDevice) }
     let .Some(existing) = keyring.devices.get_cloned(device.id.raw) else { return Result.Err(Error.UntrustedDevice) }
-    if existing.removed || !same_device_keys(existing.device, device) { return Result.Err(Error.UntrustedDevice) }
+    if !existing.approved || existing.removed || !same_device_keys(existing.device, device) { return Result.Err(Error.UntrustedDevice) }
     let signed: Result<str, seal.letter.Error> = seal.letter.vouch_for(keyring.keys, device.clone())
     let vouch: str = match signed {
         .Ok(value) => value,
@@ -391,13 +416,10 @@ pub fn vouch_device(mut keyring: Keyring, device: wire.Device) -> Result<str, Er
         confirmed: existing.confirmed
         approved: existing.approved
         removed: false
-        trusted: true
+        trusted: existing.trusted
     })
     let changes: Result<Vec<Record>, Error> = try {
-        Result.Ok([
-            device_upsert_record(updated.clone(), existing.confirmed, existing.approved, false)?,
-            device_trust_record(updated, true)?,
-        ])
+        Result.Ok([device_upsert_record(updated, existing.confirmed, existing.approved, false)?])
     } catch {
         error => Result.Err(error)
     }
@@ -409,7 +431,17 @@ pub fn vouch_device(mut keyring: Keyring, device: wire.Device) -> Result<str, Er
 pub fn devices_changed(mut keyring: Keyring, user: wire.Id) -> () fails { Error } {
     check_broken(keyring)?
     keyring.listed.retain({ entry => entry != user })
+    replace_listed_devices(mut keyring, [user], [])
     clear_needs(mut keyring)
+}
+
+priv fn replace_listed_devices(mut keyring: Keyring, users: Vec<wire.Id>, devices: Vec<wire.Id>) {
+    let kept = devices.clone()
+    for id in keyring.listed_devices {
+        let .Some(pin) = keyring.devices.get_view(id.raw) else { continue }
+        if !users.contains(pin.device.user) { kept.push(id) }
+    }
+    keyring.listed_devices = kept
 }
 
 pub fn devices_for(keyring: Keyring, user: wire.Id) -> Vec<wire.Device> {

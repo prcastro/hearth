@@ -22,7 +22,6 @@ priv struct PendingKeyring {
     op: wire.Op
     channel: Option<wire.Id>
     handover: Option<wire.Id> = .None
-    handover_last: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -47,6 +46,7 @@ pub struct Client {
     keyring_revision: u64
     devices: Map<wire.Id, wire.Device>
     requested_users: Vec<wire.Id>
+    retired_device_lookups: Vec<u64>
     requested_people: Set<wire.Id>
     pending_keyring_ops: Map<u64, PendingKeyring>
     sending: Vec<ChannelSending>
@@ -61,9 +61,11 @@ pub struct Client {
     pending_acks: Vec<wire.Id>
     processed_letters: Vec<wire.Id>
     deferred_letters: Vec<DeferredLetter>
+    history_full: bool
     pending_changes: Vec<model.Change>
     device_added_ms: u64
-    pending_handovers: Map<u64, wire.Id>
+    handovers: Map<wire.Id, Handover>
+    retired_handovers: Vec<u64>
     device_refresh: Vec<wire.Id>
     sealed_loaded: bool
     sealed_scan_dirty: bool
@@ -71,7 +73,6 @@ pub struct Client {
     login_records: Vec<keyring.Record>
     awaiting_session: bool
     sealed_retry_at: u64
-    handover_failed: Set<u64>
     keyring_lost: bool
     saved_token: str
     server_address: str
@@ -91,6 +92,7 @@ pub fn Client.new() -> Client {
         keyring_revision: 0u64
         devices: Map.new()
         requested_users: []
+        retired_device_lookups: []
         requested_people: Set.new()
         pending_keyring_ops: Map.new()
         sending: []
@@ -105,9 +107,11 @@ pub fn Client.new() -> Client {
         pending_acks: []
         processed_letters: []
         deferred_letters: []
+        history_full: false
         pending_changes: []
         device_added_ms: 0
-        pending_handovers: Map.new()
+        handovers: Map.new()
+        retired_handovers: []
         device_refresh: []
         sealed_loaded: false
         sealed_scan_dirty: true
@@ -115,7 +119,6 @@ pub fn Client.new() -> Client {
         login_records: []
         awaiting_session: false
         sealed_retry_at: 0
-        handover_failed: Set.new()
         keyring_lost: false
         saved_token: ""
         server_address: ""
@@ -165,6 +168,7 @@ priv fn reset_session_state(mut client: Client) {
     client.keyring_revision = 0u64
     client.devices.clear()
     client.requested_users.clear()
+    client.retired_device_lookups.clear()
     client.requested_people.clear()
     client.pending_keyring_ops.clear()
     client.sending.clear()
@@ -178,10 +182,11 @@ priv fn reset_session_state(mut client: Client) {
     client.pending_acks.clear()
     client.processed_letters.clear()
     client.deferred_letters.clear()
-    client.pending_handovers.clear()
+    client.history_full = false
+    client.handovers.clear()
+    client.retired_handovers.clear()
     client.device_refresh.clear()
     client.publish_in_flight = false
-    client.handover_failed.clear()
     client.keyring_lost = false
 }
 
@@ -326,20 +331,12 @@ priv fn take_keyring(mut client: Client) -> Option<keyring.Keyring> {
     std.mem.replace(mut client.keyring, .None)
 }
 
-priv fn mark_handover_failed(mut client: Client, device: wire.Id) {
-    if client.handover_failed.insert(device.raw) {
-        client.pending_changes.push(.HandoverFailed { device })
-    }
-}
-
 priv fn fail_pending_keyring_ops(mut client: Client) needs { Store, std.sys.Random } {
+    for device in client.handovers.keys() { fail_handover(mut client, device) }
     let ns: Vec<u64> = client.pending_keyring_ops.keys()
     for n in ns {
         if client.pending_keyring_ops.remove(n) is .Some(pending) {
             let _ = kr_failed(mut client, pending.op)
-            if pending.handover is .Some(device) {
-                mark_handover_failed(mut client, device)
-            }
             if pending.channel is .Some(channel) { release_channel_op(mut client, channel, n) }
         }
     }
@@ -382,10 +379,7 @@ pub fn Client.link_down(mut client: Client, retry_at_ms: u64) needs { Store, std
     reset_sending_after_loss(mut client)
     client.publish_in_flight = false
     client.requested_users.clear()
-    for device in client.pending_handovers.values_view() {
-        mark_handover_failed(mut client, device)
-    }
-    client.pending_handovers.clear()
+    invalidate_own_confirmation(mut client)
     client.device_refresh.clear()
     client.requested_people.clear()
     model.disconnected(mut client.state)
@@ -478,7 +472,7 @@ pub fn Client.ask(mut client: Client, op: wire.Op) -> u64 {
         },
         _ => (),
     }
-    let tracked: bool = op is .ListDevices { .. } || op is .ClaimKeys { .. }
+    let tracked: bool = op is .ListDevices { .. } || op is .ClaimKeys { .. } || op is .RemoveDevice { .. }
     let sign_in: bool = is_sign_in(op)
     if sign_in && client.pending_sign_in is .Some(_) { return 0u64 }
     let request = model.begin(mut client.state, op, "", "")
@@ -516,6 +510,7 @@ priv fn send_plain_op(mut client: Client, op: wire.Op) -> u64 {
 pub fn Client.tick(mut client: Client, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
     client.state.now_ms = now_ms
     let _ = sync_sealed_channels(mut client)
+    drive_handovers(mut client, now_ms)
     flush_device_refresh(mut client)
     let changes: Vec<model.Change> = model.advance(mut client.state, now_ms)
     drive_actions(mut client, now_ms)
@@ -553,8 +548,12 @@ priv fn sync_notices(mut client: Client) needs { Store, std.sys.Random } {
                 for notice in owned {
                     match notice {
                         .NewDevice { device } => {
+                            let me: wire.Id = model.connected_id(client.state)
+                            if device.user == me && !client.device_can_be_confirmed(device) {
+                                if !client.listed_users.contains(me) { request_devices_for(mut client, me) }
+                                continue
+                            }
                             if client.notices_announced.insert(device.id.raw) {
-                                let me: wire.Id = model.connected_id(client.state)
                                 if device.user != me && !kr_is_trusted(client, device.id) {
                                     client.pending_changes.push(.WaitingDevice { device: device.clone() })
                                 } else {

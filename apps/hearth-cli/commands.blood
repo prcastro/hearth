@@ -105,14 +105,6 @@ priv fn read_line(state: model.State, key: model.ThreadKey, message: wire.Messag
     }
 }
 
-priv fn code_digits(text: str) -> str {
-    let out: str = ""
-    for c in text.chars() {
-        if c >= '0' && c <= '9' { out.push(std.text.from_scalar(c)) }
-    }
-    out
-}
-
 priv fn parse_id(text: str) -> Option<wire.Id> {
     let parsed: Option<u64> = try {
         .Some(std.num.parse_u64(text)?)
@@ -213,6 +205,64 @@ priv fn wait_pending_clear(mut conn: Conn) needs { std.sys.Clock, client.Store, 
         if now >= deadline { fail Failure.runtime("timed out waiting for the server reply") }
         let _ = pump(mut conn, clamp_pump((deadline - now) / 1_000_000))?
     }
+}
+
+priv fn wait_history_share(mut conn: Conn, target: wire.Id)
+    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    let observed_deadline: Option<u64> = .None
+    let monotonic_deadline = now_ns()
+    loop {
+        for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
+        for change in conn.changes {
+            match change {
+                .HandoverDone { device } if device == target => return,
+                .HandoverFailed { device } if device == target => fail Failure.runtime("History couldn’t be sent. Try again."),
+                _ => (),
+            }
+        }
+        let .Some(wall_deadline) = conn.client.handover_deadline(target) else {
+            fail Failure.runtime("History couldn’t be sent. Try again.")
+        }
+        if !conn.online { fail Failure.runtime("History couldn’t be sent. Try again.") }
+        let now = now_ns()
+        if observed_deadline != .Some(wall_deadline) {
+            observed_deadline = .Some(wall_deadline)
+            monotonic_deadline = sat_add_ms(now, wall_deadline.saturating_sub(wall_ms()))
+        }
+        if now >= monotonic_deadline { fail Failure.runtime("History couldn’t be sent. Try again.") }
+        let _ = pump(mut conn, clamp_pump((monotonic_deadline - now) / 1_000_000))?
+    }
+}
+
+priv fn run_device_action(mut conn: Conn, device: str, code: str, receive: bool) -> TrustLine
+    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    let id = parse_id(device) ?? fail Failure.runtime("DEVICE must be a device id")
+    let me = model.connected_id(conn.client.state)
+    let known_user = if conn.client.device(id) is .Some(record) { record.user } else { me }
+    let _ = ask_answer(mut conn, .ListDevices { users: [known_user] })?
+    if !receive && conn.client.device(id).is_none() {
+        let contacts = conn.client.state.users.keys()
+        contacts.retain({ user => user != me })
+        if contacts.len() > 200 { contacts.truncate(200) }
+        if contacts.len() > 0 { let _ = ask_answer(mut conn, .ListDevices { users: contacts })? }
+    }
+    let .Some(shown) = conn.client.device(id) else { fail Failure.runtime("no device with id ${device}") }
+    if conn.client.device_key_changed(shown) {
+        fail Failure.runtime("device ${device} changed keys unexpectedly; the server may be dishonest or damaged")
+    }
+    let action: client.DeviceAction = if receive { .ReceiveHistory } else if shown.user == me { .ShareHistory } else { .AcceptContact }
+    if !conn.client.confirm_device(shown, code, action) {
+        if !client.device_code_matches(shown, code) { fail Failure.runtime("These codes don’t match. No device was approved.") }
+        fail Failure.runtime("Could not confirm device ${device}. Check the device list and try again.")
+    }
+    flush_outbox(mut conn)?
+    if action == .ShareHistory { wait_history_share(mut conn, id)? }
+    if action == .ReceiveHistory {
+        wait_pending_clear(mut conn)?
+        for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
+        show_notices(mut conn)?
+    }
+    TrustLine { device: id, trusted: true, handed_over: action == .ShareHistory, code: client.device_code(shown) }
 }
 
 priv fn wait_sealed_done(mut conn: Conn) needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
@@ -655,76 +705,10 @@ priv fn execute_prepared(
             }
         }
         .Trust { device, code } => {
-            let .Some(device_id) = parse_id(device) else { fail Failure.runtime("DEVICE must be a device id") }
-            let mut_users: Vec<wire.Id> = conn.client.state.users.keys()
-            let me: wire.Id = model.connected_id(conn.client.state)
-            if me.is_some() && !mut_users.contains(me) { mut_users.push(me) }
-            if mut_users.len() > 200 { mut_users.truncate(200) }
-            if conn.client.device(device_id) is .None && mut_users.len() > 0 {
-                let _ = ask_answer(mut conn, .ListDevices { users: mut_users })?
-            }
-            let .Some(device_record) = conn.client.device(device_id) else {
-                fail Failure.runtime("no device with id ${device}")
-            }
-            if conn.client.device_key_changed(device_record) {
-                fail Failure.runtime("device ${device} changed keys unexpectedly; the server may be dishonest or damaged. Log in as a new device")
-            }
-            let typed: str = code_digits(code)
-            let expected: str = code_digits(client.device_code(device_record.clone()))
-            if typed != expected {
-                fail Failure.runtime("the device code does not match; compare it on both devices before trusting device ${device}")
-            }
-            let already_approved: bool = conn.client.is_approved(device_id)
-            let trusted: bool = if already_approved { true } else { conn.client.accept(device_record, device_record.identity) }
-            if !trusted { fail Failure.runtime("device ${device} is not waiting for trust") }
-            let handed_over: bool = false
-            if device_record.user == me {
-                let vouch: Option<str> = conn.client.vouch_device(device_record.clone())
-                let .Some(signature) = vouch else { fail Failure.runtime("cannot vouch for device ${device}") }
-                let vouch_n: u64 = conn.client.ask(.VouchDevice { device: device_id, vouch: signature })
-                flush_outbox(mut conn)?
-                let vouch_answer: wire.Answer = wait_answer(mut conn, vouch_n, IO_TIMEOUT_MS)?
-                if !(vouch_answer is .Done) { fail Failure.runtime("the server refused the device vouch") }
-                let answer: wire.Answer = ask_answer(mut conn, .ClaimKeys { devices: [device_id] })?
-                match answer {
-                    .Bundles { bundles } => {
-                        let chosen: Option<wire.KeyBundle> = .None
-                        for bundle in bundles {
-                            if bundle.device.id == device_id { chosen = .Some(bundle.clone()) }
-                        }
-                        let .Some(bundle) = chosen else { fail Failure.runtime("the server has no bundle for device ${device}") }
-                        if bundle.one_time is .None { fail Failure.runtime("the device has no one-time key left; log in on it again") }
-                        if !conn.client.hand_over(bundle) { fail Failure.runtime("cannot hand over keys to device ${device}") }
-                        flush_outbox(mut conn)?
-                        wait_pending_clear(mut conn)?
-                        let failed: bool = false
-                        let done: bool = false
-                        for change in conn.changes {
-                            match change {
-                                .HandoverFailed { device } => if device == device_id { failed = true },
-                                .HandoverDone { device } => if device == device_id { done = true },
-                                _ => (),
-                            }
-                        }
-                        for change in conn.client.take_changes() {
-                            match change {
-                                .HandoverFailed { device } => if device == device_id { failed = true },
-                                .HandoverDone { device } => if device == device_id { done = true },
-                                _ => (),
-                            }
-                        }
-                        if failed || !done { fail Failure.runtime("could not hand over keys to device ${device}") }
-                        handed_over = true
-                    },
-                    _ => fail Failure.runtime("unexpected answer to claim-keys"),
-                }
-            }
-            let _ = conn.client.acknowledge_notice(device_id)
-            let code: str = match conn.client.device(device_id) {
-                .Some(record) => client.device_code(record),
-                .None => "",
-            }
-            emit_json<TrustLine>(TrustLine { device: device_id, trusted: true, handed_over, code })?
+            emit_json<TrustLine>(run_device_action(mut conn, device, code, false)?)?
+        }
+        .ConfirmDevice { device, code } => {
+            emit_json<TrustLine>(run_device_action(mut conn, device, code, true)?)?
         }
         .LeaveGroup { channel } => {
             let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?

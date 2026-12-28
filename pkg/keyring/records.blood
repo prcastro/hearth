@@ -608,6 +608,30 @@ priv fn records_login_owner(records: Vec<Record>) -> Option<(wire.Id, wire.Id)> 
     .None
 }
 
+priv fn apply_held_letter_record(mut keyring: Keyring, payload: [u8]) fails { Error } {
+    let cursor = new_cursor(payload)
+    let action = cursor.u8()?
+    let sender = wire.Id { raw: cursor.u64()? }
+    let digest = cursor.bytes32()?
+    if sender.is_none() || sender == keyring.device { fail Error.Corrupt }
+    if action == HELD_REMOVE {
+        if !cursor.finished() { fail Error.Corrupt }
+        remove_held(mut keyring, sender, digest)
+        return
+    }
+    if action != HELD_ADD { fail Error.Corrupt }
+    let .Some(pin) = keyring.devices.get_view(sender.raw) else { fail Error.Corrupt }
+    if pin.device.user != keyring.user { fail Error.Corrupt }
+    let data = cursor.text_limit(MAX_HELD_DATA)?
+    if !cursor.finished() { fail Error.Corrupt }
+    if held_index(keyring, sender, digest) is .Some(index) {
+        if keyring.held_letters[index].data != data { fail Error.Corrupt }
+        return
+    }
+    if !hold_fits(keyring, data.len()) { fail Error.Corrupt }
+    add_held(mut keyring, HeldLetter { sender, digest, data })
+}
+
 priv fn load_keyring(user: wire.Id, device: wire.Id, records: Vec<Record>) -> Keyring needs { std.sys.Random } fails { Error } {
     let placeholder = seal.letter.DeviceKeys {
         identity_seed: [0; 32],
@@ -651,6 +675,8 @@ priv fn load_keyring(user: wire.Id, device: wire.Id, records: Vec<Record>) -> Ke
             apply_channel_members_record(mut keyring, payload)?
         } else if kind == RECORD_ORDER {
             apply_order_record(mut keyring, payload)?
+        } else if kind == RECORD_HELD_LETTER {
+            apply_held_letter_record(mut keyring, payload)?
         } else {
             fail Error.Corrupt
         }
@@ -694,7 +720,8 @@ priv fn live_size(keyring: Keyring) -> u64 {
     for entry in keyring.channel_members.values_view() {
         total += FRAME_OVERHEAD + RECORD_HEADER + 13 + 8 * entry.members.len()
     }
-    total += keyring.sender_starts.len() * (FRAME_OVERHEAD + RECORD_HEADER + 60)
+    total += keyring.sender_starts.len() * (FRAME_OVERHEAD + RECORD_HEADER + 64)
+    total += keyring.held_bytes
     for entry in keyring.sent_reactions {
         total += FRAME_OVERHEAD + RECORD_HEADER + 16 + entry.emoji.len() + entry.sealed.len()
     }
@@ -743,6 +770,7 @@ priv fn snapshot_records(keyring: Keyring) -> Vec<Record> fails { Error } {
         let digest: [u8; 32] = array32_from_hex(digest_text)?
         out.push(seen_record(digest))
     }
+    for entry in keyring.held_letters { out.push(held_add_record(entry)) }
     for entry in keyring.notice_queue {
         out.push(notice_add_record(entry.changed, entry.device)?)
     }
@@ -812,29 +840,24 @@ priv fn saved(mut keyring: Keyring, records: Result<Vec<Record>, Error>) -> () n
 }
 
 priv fn commit(mut keyring: Keyring, records: Vec<Record>) -> () needs { Shelf } fails { Error } {
-    if records.len() > 0 {
-        let added: u64 = records_bytes(records)
-        try {
-            Shelf.append(records)?
-        } catch {
-            error => {
-                keyring.broken = true
-                fail Error.Storage
-            },
-        }
-        keyring.log_bytes += added
-    }
-    if keyring.log_bytes > COMPACT_MIN_BYTES && keyring.log_bytes > 2 * live_size(keyring) {
-        let snapshot: Vec<Record> = snapshot_records(keyring)?
-        let new_size: u64 = records_bytes(snapshot)
-        try {
+    let new_length = keyring.log_bytes.saturating_add(records_bytes(records))
+    let written: Result<u64, Error> = try {
+        if new_length > MAX_FILE_BYTES || (new_length > COMPACT_MIN_BYTES && new_length > 2 * live_size(keyring)) {
+            let snapshot: Vec<Record> = snapshot_records(keyring)?
+            let new_size = records_bytes(snapshot)
+            if new_size > MAX_FILE_BYTES { fail Error.TooLarge }
             Shelf.replace(snapshot)?
-        } catch {
-            error => {
-                keyring.broken = true
-                fail Error.Storage
-            },
+            new_size
+        } else {
+            if records.len() > 0 { Shelf.append(records)? }
+            new_length
         }
-        keyring.log_bytes = new_size
+    }
+    match written {
+        .Ok(size) => keyring.log_bytes = size,
+        .Err(_) => {
+            keyring.broken = true
+            fail Error.Storage
+        },
     }
 }
