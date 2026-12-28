@@ -1,0 +1,215 @@
+namespace hearth_cli
+
+priv fn parse_server_id(text: str) -> Option<wire.Id> {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    match parsed {
+        .Some(raw) if raw != 0 => .Some(wire.Id { raw }),
+        _ => .None,
+    }
+}
+
+priv fn make_conn(url: str, token: str, resume: bool) -> Option<(Conn, link.Worker, link.Config)>
+    needs { std.sys.Net, std.sys.Unix } {
+    let opened: Result<(link.Client, link.Worker, link.Wake), std.sys.IoError> = try {
+        .Ok(link.open()?)
+    } catch {
+        std.sys.IoError { .. } => .Err(std.sys.io(std.sys.IoKind.Invalid, "link"))
+    }
+    let pair: (link.Client, link.Worker, link.Wake) = match opened {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let net_client: link.Client = pair.0
+    let worker: link.Worker = pair.1
+    let wake_handle: link.Wake = pair.2
+    let conn = Conn {
+        net: net_client
+        wake: wake_handle
+        client: client.Client.new()
+        token: token.clone()
+        conn: 0
+        online: false
+        down: .None
+        inbox: []
+        changes: []
+    }
+    if resume {
+        conn.client.state.session = .Some(model.Session {
+            user: wire.User { id: wire.NONE, name: "", display: "" }
+            server: ""
+            device: wire.NONE
+            token: token.clone()
+        })
+    }
+    let config = link.Config {
+        url: url.clone()
+        allow_insecure: true
+        allow_private_ips: true
+        connect_timeout_ms: 8_000
+        reconnect_min_ms: 100
+        reconnect_max_ms: 1_000
+    }
+    .Some((conn, worker, config))
+}
+
+priv fn finish_conn(move conn: Conn) needs { std.sys.Net } {
+    let _ = conn.net.close_connection()
+    let Conn { net: finished_net, wake: finished_wake, .. } = move conn
+    finished_net.deinit()
+    finished_wake.close()
+}
+
+priv fn lookup_server(mut conn: Conn, raw: str) -> wire.Id
+    needs { std.sys.Clock, std.sys.Net }
+    fails { Failure } {
+    match parse_server_id(raw) {
+        .Some(id) => return id,
+        .None => (),
+    }
+    let answer: wire.Answer = ask_answer(mut conn, .ListServers)?
+    let .Servers { servers } = answer else { fail Failure.runtime("unexpected answer to servers") }
+    let matches: Vec<wire.Id> = []
+    for server in servers {
+        if server.name == raw { matches.push(server.id) }
+    }
+    if matches.len() == 1 { return matches[0] }
+    if matches.len() > 1 { fail Failure.runtime("more than one server is named ${raw}; use its id") }
+    fail Failure.runtime("no server named ${raw}")
+}
+
+priv fn hub_ticket(url: str, hub_state: str, server_arg: str) -> Result<(str, str), Failure>
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        std.sys.Unix,
+        std.tasks.Tasks,
+        http.HostLookup,
+    } {
+    let result: Result<(str, str), Failure> = try {
+        let token: Option<str> = load_token(hub_state)?
+        let .Some(hub_token) = token else { fail Failure.runtime("no saved token in ${hub_state}; register or login at the hub first") }
+        let made = make_conn(url, hub_token, true)
+        let .Some(made_conn) = made else { fail Failure.runtime("cannot create the connection worker") }
+        let (conn, worker, config) = made_conn
+        let outcome: Result<(str, str), Failure> = .Ok(("", ""))
+        scope {
+            let network = fork { link.run(config, worker) }
+            let inner: Result<(str, str), Failure> = try {
+                wait_online(mut conn, IO_TIMEOUT_MS)?
+                wait_hello(mut conn, IO_TIMEOUT_MS)?
+                wait_resumed(mut conn, IO_TIMEOUT_MS)?
+                clear_events(mut conn)
+                let server_id: wire.Id = lookup_server(mut conn, server_arg)?
+                let answer: wire.Answer = ask_answer(mut conn, .GetTicket { server: server_id })?
+                let .Ticket { ticket, address } = answer else { fail Failure.runtime("unexpected answer to get-ticket") }
+                .Ok((ticket.clone(), address.clone()))
+            } catch {
+                err => .Err(err),
+            }
+            outcome = inner
+            let _ = conn.net.close_connection()
+            let _ = std.tasks.Task.join(move network)
+        }
+        link.release_worker(move worker)
+        finish_conn(move conn)
+        outcome
+    } catch {
+        err => .Err(err),
+    }
+    result
+}
+
+priv fn server_enter(address: str, ticket: str, state_path: str) -> Result<wire.Session, Failure>
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.TlsRoots,
+        std.sys.Unix,
+        std.tasks.Tasks,
+        http.HostLookup,
+    } {
+    let result: Result<wire.Session, Failure> = try {
+        let made = make_conn(address, "", false)
+        let .Some(made_conn) = made else { fail Failure.runtime("cannot create the connection worker") }
+        let (conn, worker, config) = made_conn
+        let outcome: Result<wire.Session, Failure> = .Err(Failure.runtime("not connected"))
+        scope {
+            let network = fork { link.run(config, worker) }
+            let inner: Result<wire.Session, Failure> = try {
+                wait_online(mut conn, IO_TIMEOUT_MS)?
+                wait_hello(mut conn, IO_TIMEOUT_MS)?
+                let n: u64 = conn.client.ask(.Enter { ticket: ticket.clone(), device: "hearth-cli" })
+                let answer: wire.Answer = wait_answer(mut conn, n, IO_TIMEOUT_MS)?
+                let .Session { session } = answer else { fail Failure.runtime("unexpected answer to enter") }
+                if session.token.len() == 0 { fail Failure.runtime("the server returned no token") }
+                save_token(state_path, session.token)?
+                emit_json<wire.User>(session.user)?
+                .Ok(session.clone())
+            } catch {
+                err => .Err(err),
+            }
+            outcome = inner
+            let _ = conn.net.close_connection()
+            let _ = std.tasks.Task.join(move network)
+        }
+        link.release_worker(move worker)
+        finish_conn(move conn)
+        outcome
+    } catch {
+        err => .Err(err),
+    }
+    result
+}
+
+pub fn enter_main(command: Command) -> Result<(), Failure>
+    needs {
+        std.sys.Clock,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.TlsRoots,
+        std.sys.Unix,
+        std.tasks.Tasks,
+        http.HostLookup,
+    } {
+    match command.kind {
+        .Enter { hub_state, server } => {
+            let state_path: str = match command.state {
+                .Some(path) => path.clone(),
+                .None => default_state_path(),
+            }
+            let ticket_result: Result<(str, str), Failure> = hub_ticket(command.url, hub_state, server)
+            let ticket_pair: (str, str) = match ticket_result {
+                .Ok(value) => value,
+                .Err(err) => return .Err(err),
+            }
+            let ticket: str = ticket_pair.0
+            let address: str = ticket_pair.1
+            let session_result: Result<wire.Session, Failure> = server_enter(address, ticket, state_path)
+            match session_result {
+                .Ok(session) => {
+                    let _ = session
+                    .Ok(())
+                }
+                .Err(err) => .Err(err),
+            }
+        }
+        _ => .Err(Failure.runtime("not enter")),
+    }
+}
