@@ -1,0 +1,256 @@
+namespace hearth
+
+pub struct VoiceHost {
+    wake: i32
+    call: Option<call.Call>
+    loopback: Option<call.Call>
+    stopping: Vec<call.Call>
+    meter: Option<call.Meter>
+    meter_stopping: Vec<call.Meter>
+    failure: str
+    loop_failure: str
+}
+
+pub fn VoiceHost.new(wake: i32) -> VoiceHost {
+    VoiceHost { wake, call: .None, loopback: .None, stopping: [], meter: .None, meter_stopping: [], failure: "", loop_failure: "" }
+}
+
+priv fn env_backend() -> call.Backend needs { std.sys.Env } {
+    match std.sys.Env.var("HEARTH_VOICE_BACKEND") {
+        .Some(text) => if text == "file" || text == "File" { .File } else if text == "null" || text == "Null" { .Null } else { .Alsa },
+        .None => .Alsa,
+    }
+}
+
+priv fn audio_config(settings: VoiceSettings) -> call.Config needs { std.sys.Env } {
+    let backend = env_backend()
+    if backend is .File {
+        call.Config { backend: .File, capture: std.sys.Env.var("HEARTH_VOICE_CAPTURE") ?? "", playback: std.sys.Env.var("HEARTH_VOICE_PLAYBACK") ?? "" }
+    } else if backend is .Null {
+        call.Config { backend: .Null }
+    } else {
+        let mic = if settings.microphone.trim().is_empty() { "default" } else { settings.microphone.trim() }
+        let spk = if settings.speaker.trim().is_empty() { "default" } else { settings.speaker.trim() }
+        call.Config { backend: .Alsa, capture: mic.clone(), playback: spk.clone() }
+    }
+}
+
+priv fn reap_calls(mut host: VoiceHost) needs { std.sys.Net } {
+    let pending = move host.stopping
+    let kept: Vec<call.Call> = []
+    for item in move pending {
+        if item.finished() { item.reap() } else { kept.push(move item) }
+    }
+    host.stopping = kept
+}
+
+priv fn reap_meters(mut host: VoiceHost) {
+    let pending = move host.meter_stopping
+    let kept: Vec<call.Meter> = []
+    for item in move pending {
+        if item.finished() { item.reap() } else { kept.push(move item) }
+    }
+    host.meter_stopping = kept
+}
+
+priv fn stop_call(mut host: VoiceHost, move slot: Option<call.Call>) {
+    match move slot {
+        .Some(active) => { active.stop(); host.stopping.push(move active) },
+        .None => (),
+    }
+}
+
+priv fn stop_meter_slot(mut host: VoiceHost, move slot: Option<call.Meter>) {
+    match move slot {
+        .Some(active) => { active.stop(); host.meter_stopping.push(move active) },
+        .None => (),
+    }
+}
+
+priv fn stop_meter(mut host: VoiceHost) {
+    let taken = move host.meter
+    host.meter = .None
+    stop_meter_slot(mut host, move taken)
+}
+
+priv struct CallInfo {
+    phase: VoicePhase
+    failure: str
+    mic_missing: bool
+    speaker_missing: bool
+    speaking: Vec<u32>
+}
+
+priv fn call_info(active: call.Call) -> CallInfo {
+    let phase = VoicePhase.Idle
+    let failure = ""
+    match active.state() {
+        .Connecting => { phase = .Connecting },
+        .Live => { phase = .Live },
+        .Failed { reason } => { phase = .Failed; failure = reason.clone() },
+    }
+    let stats = active.stats()
+    let speaking: Vec<u32> = if phase is .Failed { [] } else { active.speaking() }
+    CallInfo { phase, failure, mic_missing: stats.mic_missing, speaker_missing: stats.playback_missing, speaking }
+}
+
+pub fn VoiceHost.poll(mut host: VoiceHost) -> VoiceSnapshot needs { std.sys.Net } {
+    reap_calls(mut host)
+    reap_meters(mut host)
+    let snap = VoiceSnapshot {}
+    snap.reaping = host.stopping.len() > 0 || host.meter_stopping.len() > 0
+    if host.call is .Some(active) {
+        let info = call_info(active)
+        snap.phase = info.phase
+        snap.mic_missing = info.mic_missing
+        snap.speaker_missing = info.speaker_missing
+        snap.speaking = info.speaking
+        if info.phase is .Failed {
+            snap.failure = info.failure.clone()
+            host.failure = info.failure
+            let old = move host.call
+            host.call = .None
+            stop_call(mut host, move old)
+        }
+    } else if !host.failure.is_empty() {
+        snap.phase = .Failed
+        snap.failure = host.failure.clone()
+    }
+    if host.loopback is .Some(active) {
+        let info = call_info(active)
+        snap.loopback_phase = info.phase
+        snap.loopback_mic_missing = info.mic_missing
+        snap.loopback_speaker_missing = info.speaker_missing
+        if info.phase is .Failed {
+            snap.loopback_failure = info.failure.clone()
+            host.loop_failure = info.failure
+            let old = move host.loopback
+            host.loopback = .None
+            stop_call(mut host, move old)
+        }
+    } else if !host.loop_failure.is_empty() {
+        snap.loopback_phase = .Failed
+        snap.loopback_failure = host.loop_failure.clone()
+    }
+    if host.meter is .Some(meter) {
+        let reading = meter.reading()
+        snap.mic_level = reading.level
+        snap.meter_missing = reading.missing
+    }
+    snap
+}
+
+pub fn VoiceHost.devices() -> VoiceDevices needs { std.sys.Fs } {
+    let present: bool = try { std.sys.Fs.exists("/proc/asound/pcm")? } catch { std.sys.IoError { .. } => false }
+    if !present { return default_voice_devices() }
+    let text: str = try { std.sys.Fs.read_text("/proc/asound/pcm")? } catch { std.sys.IoError { .. } => return default_voice_devices(), std.Malformed { .. } => return default_voice_devices() }
+    parse_alsa_devices(text)
+}
+
+priv fn persist(settings: VoiceSettings) -> bool needs { std.sys.Env, std.sys.Fs } {
+    save_voice_settings(voice_config_path(), settings)
+}
+
+pub fn apply_voice_ops(mut host: VoiceHost, mut voice: Voice) needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+} {
+    for op in voice.take_ops() {
+        match op {
+            .Stop => {
+                let old = move host.call
+                host.call = .None
+                stop_call(mut host, move old)
+                host.failure = ""
+            },
+            .Set { muted, deafened } => {
+                if host.call is .Some(active) { active.set(call.Voice { muted, deafened }) }
+            },
+            .Start { grant, host: fallback, settings, muted, deafened } => {
+                let target = if grant.host.len() > 0 { grant.host.clone() } else { fallback }
+                let created = call.Call.start(grant, target, audio_config(settings), host.wake)
+                created.set(call.Voice { muted, deafened })
+                let previous = move host.call
+                host.call = .Some(move created)
+                stop_call(mut host, move previous)
+                host.failure = ""
+            },
+            .StartLoopback(settings) => {
+                let created = call.Loopback.start(audio_config(settings), host.wake)
+                let previous = move host.loopback
+                host.loopback = .Some(move created)
+                stop_call(mut host, move previous)
+                host.loop_failure = ""
+            },
+            .StopLoopback => {
+                let old = move host.loopback
+                host.loopback = .None
+                stop_call(mut host, move old)
+                host.loop_failure = ""
+            },
+            .StartMeter(settings) => {
+                let created = call.Meter.start(audio_config(settings), host.wake)
+                let previous = move host.meter
+                host.meter = .Some(move created)
+                stop_meter_slot(mut host, move previous)
+            },
+            .StopMeter => stop_meter(mut host),
+            .Persist(settings) => { let _ = persist(settings) },
+        }
+    }
+}
+
+pub fn VoiceHost.shutdown(mut host: VoiceHost) needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Stdio,
+} {
+    if std.sys.Env.var("HEARTH_VOICE_STATS") is .Some(_) {
+        if host.call is .Some(active) {
+            let stats = active.stats()
+            std.sys.Stdio.eprintln("voice stats: sent_frames=${stats.sent_frames} keepalives=${stats.sent_keepalives} received_audio=${stats.received_audio} received_packets=${stats.received_packets} jitter_drops=${stats.jitter_drops} bad_packets=${stats.bad_packets} mic_missing=${stats.mic_missing} speaker_missing=${stats.playback_missing}")
+        }
+    }
+    let old_call = move host.call
+    host.call = .None
+    stop_call(mut host, move old_call)
+    let old_loop = move host.loopback
+    host.loopback = .None
+    stop_call(mut host, move old_loop)
+    stop_meter(mut host)
+    let deadline = std.sys.Clock.now() + 200_000_000
+    loop {
+        reap_calls(mut host)
+        reap_meters(mut host)
+        let busy = host.stopping.len() > 0 || host.meter_stopping.len() > 0 || host.meter is .Some(_)
+        if !busy { break }
+        if std.sys.Clock.now() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn retire(move value: Option<call.Call>) needs { std.sys.Net } {
+    match move value {
+        .Some(active) => { active.stop(); active.reap() },
+        .None => (),
+    }
+}
+
+pub fn VoiceHost.close(move host: VoiceHost) needs { std.sys.Net } {
+    let VoiceHost { wake: _, call, loopback, stopping, meter, meter_stopping, failure: _, loop_failure: _ } = move host
+    retire(move call)
+    retire(move loopback)
+    for item in move stopping { item.stop(); item.reap() }
+    match move meter {
+        .Some(active) => { active.stop(); active.reap() },
+        .None => (),
+    }
+    for item in move meter_stopping { item.stop(); item.reap() }
+}

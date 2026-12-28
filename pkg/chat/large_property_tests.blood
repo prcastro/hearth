@@ -1,0 +1,225 @@
+namespace chat
+
+priv fn lp_deliver(mut state: model.State, frames: Vec<wire.Frame>) {
+    for frame in frames {
+        let _ = model.apply(mut state, frame.clone())
+    }
+}
+
+priv fn lp_close_quiet(mut world: World, conn: u64) needs { Ports } fails { Problem } {
+    world.give(.Closed { conn })?
+}
+
+priv fn lp_connect(mut world: World, token: str, cursor: u64, mut state: model.State) -> (Peer, Vec<wire.Frame>)
+    needs { Ports }
+    fails { Problem } {
+    let conn = world.open()?
+    let peer = Peer { conn, address: "192.0.2.1", opened_at_ms: world.clock_ms }
+    let request = model.begin(mut state, .Resume { token: token.clone(), cursor }, "", "")
+    world.give(.Text { conn, text: wire.encode_request(request) })?
+    let frames = world.take(conn)
+    lp_deliver(mut state, frames.clone())
+    let reset = frames.any({ frame => frame is .Reset })
+    if reset {
+        let again = model.begin(mut state, .Resume { token: token.clone(), cursor: 0 }, "", "")
+        world.give(.Text { conn, text: wire.encode_request(again) })?
+        let more = world.take(conn)
+        lp_deliver(mut state, more)
+    }
+    let online = world.engine.peers.get_cloned(conn) ?? peer
+    (online, frames)
+}
+
+priv fn lp_member(state: model.State, community: wire.Id) -> Option<wire.Member> {
+    if state.communities.get_cloned(community) is .Some(found) { return found.me }
+    .None
+}
+
+priv fn lp_snapshot(state: model.State) -> Vec<str> {
+    let lines: Vec<str> = []
+    for community in state.communities.values() {
+        let head = "community ${community.id.raw} ${community.name} ${community.owner.raw} ${community.member_count}"
+        lines.push(head)
+        if community.me is .Some(me) {
+            let roles = me.roles.clone()
+            roles.sort()
+            let mut_roles = roles
+            let text = "me ${me.user.raw} ${me.timeout_until_ms} ${me.roles.len()}"
+            lines.push(text)
+            for role in mut_roles { lines.push("me-role ${role.raw}") }
+        } else {
+            lines.push("me-none")
+        }
+        for role in community.roles {
+            lines.push("role ${role.id.raw} ${role.name} ${role.rank} ${role.allow.raw} ${role.color}")
+        }
+        for channel in community.channels {
+            lines.push("channel ${std.json.encode<wire.Channel>(channel)}")
+        }
+    }
+    for key in state.read_marks.keys_view() {
+        if state.read_marks.get_cloned(key) is .Some(mark) {
+            lines.push("mark ${mark.channel.raw} ${mark.thread.raw} ${mark.seq} ${mark.mentions} ${mark.following} ${mark.latest}")
+        }
+    }
+    lines.sort()
+    lines
+}
+
+priv fn lp_invite(mut world: World, owner: Peer) -> str needs { Ports } fails { Problem } {
+    let n = world.next_n
+    world.next_n += 1
+    world.give(.Text { conn: owner.conn, text: wire.encode_request(wire.Request { n, op: .CreateInvite { community: lp_owner_community(world), uses: 100, ttl_s: 86_400 } }) })?
+    let frames = world.take(owner.conn)
+    for frame in frames {
+        if frame is .Reply { answer: .Invite { code }, .. } { return code.clone() }
+    }
+    ""
+}
+
+priv fn lp_owner_community(world: World) -> wire.Id {
+    for id in world.engine.communities.keys_view() { return id }
+    wire.NONE
+}
+
+priv fn lp_trial(mut t: std.Tape) -> bool needs { Ports, sql.Db } fails { Problem } {
+    let world = World.new()? 
+    let owner = world.person("owner")?
+    let a = world.person("alpha")?
+    let b = world.person("bravo")?
+    let c = world.person("charlie")?
+    let invite = e1_code(7)
+    e1_add_invite(world, invite.clone(), wire.NONE)?
+    let target_conn = world.open()?
+    let target_open = e1_peer(target_conn)
+    let registered = e1_session(e1_register(mut world, target_open, invite, "target", "password123")?)?
+    let token = registered.token.clone()
+    let target = world.engine.peers.get_cloned(target_conn) ?? target_open
+    let initial_people: Vec<Peer> = [owner.clone(), a.clone(), b.clone(), c.clone(), target.clone()]
+    let community = world.community(initial_people)?
+    let community_id = community.id
+    let channel = community.channels[0].id
+    let hidden = world.made(owner, .CreateRole { community: community_id, name: "hidden", allow: wire.NONE })?
+    let _ = world.answer(owner, .SetOverwrite {
+        channel
+        overwrite: wire.Overwrite { kind: .Role, subject: hidden, allow: wire.NONE, deny: wire.Id { raw: access.VIEW } }
+    })?
+    drain(mut world, [owner.conn, a.conn, b.conn, c.conn, target_conn])
+    let state: model.State = model.State.new()
+    let (active, _) = lp_connect(mut world, token.clone(), 0, mut state)?
+    drain(mut world, [owner.conn, a.conn, b.conn, c.conn, active.conn])
+    let actors: Vec<Peer> = [a.clone(), b.clone(), c.clone()]
+    let steps = 12 + t.uint_span(0, 10)
+    for step in 0..steps {
+        let choice = t.uint_span(0, 7)
+        if choice == 0 {
+            let actor = actors[t.uint_span(0, 2)]
+            if !(world.engine.is_member_community(community_id, actor.user)) {
+                let code = lp_invite(mut world, owner)?
+                lp_send_target_ignored(mut world, actor, .JoinCommunity { invite: code }, mut state, active.conn)?;
+            }
+        } else if choice == 1 {
+            let actor = actors[t.uint_span(0, 2)]
+            if world.engine.is_member_community(community_id, actor.user) && actor.user != owner.user {
+                lp_send_target_ignored(mut world, actor, .LeaveCommunity { community: community_id }, mut state, active.conn)?;
+            }
+        } else if choice == 2 {
+            let actor = actors[t.uint_span(0, 2)]
+            if world.engine.is_member_community(community_id, actor.user) && actor.user != owner.user {
+                lp_send_target_ignored(mut world, owner, .Kick { community: community_id, user: actor.user }, mut state, active.conn)?;
+            }
+        } else if choice == 3 {
+            let actor = actors[t.uint_span(0, 2)]
+            let member = world.engine.member_in(community_id, actor.user)
+            if member is .Some(found) && !found.roles.contains(hidden) {
+                lp_send_target_ignored(mut world, owner, .GrantRole { user: actor.user, role: hidden }, mut state, active.conn)?;
+            } else if member is .Some(found) && found.roles.contains(hidden) {
+                lp_send_target_ignored(mut world, owner, .RevokeRole { user: actor.user, role: hidden }, mut state, active.conn)?;
+            }
+        } else if choice == 4 {
+            let me_target = lp_member(state, community_id)
+            if me_target is .Some(found) && !found.roles.contains(hidden) {
+                lp_send_target_ignored(mut world, owner, .GrantRole { user: found.user, role: hidden }, mut state, active.conn)?;
+            } else if me_target is .Some(found) {
+                lp_send_target_ignored(mut world, owner, .RevokeRole { user: found.user, role: hidden }, mut state, active.conn)?;
+            }
+        } else if choice == 5 || choice == 6 {
+            world.give(.Closed { conn: active.conn })?
+            let n = world.next_n
+            world.next_n += 1
+            world.give(.Text { conn: owner.conn, text: wire.encode_request(wire.Request { n, op: .SetProfile { display: "Owner ${step}" } }) })?
+            let _ = world.take(owner.conn)
+            world.wait(17)?
+            let (fresh_conn, _) = lp_connect(mut world, token, state.cursor, mut state)?
+            active = fresh_conn
+            drain(mut world, [owner.conn, a.conn, b.conn, c.conn, active.conn])
+        } else {
+            let member = world.engine.member_in(community_id, target.user)
+            if member is .Some(found) {
+                let code = lp_invite(mut world, owner)?
+                if code.len() == 22 {
+                    let (left_peer, _) = lp_target_op(mut world, active.clone(), .LeaveCommunity { community: community_id }, mut state)?
+                    let _ = left_peer
+                    world.give(.Closed { conn: active.conn })?
+                    let (fresh_conn, _) = lp_connect(mut world, token, state.cursor, mut state)?
+                    active = fresh_conn
+                    let (back_peer, _) = lp_target_op(mut world, active.clone(), .JoinCommunity { invite: code }, mut state)?
+                    active = back_peer
+                }
+            }
+        }
+    }
+    world.give(.Closed { conn: active.conn })?
+    let (final_peer, _) = lp_connect(mut world, token, state.cursor, mut state)?
+    let _ = final_peer
+    let fresh_state = model.State.new()
+    let (fresh_peer, _) = lp_connect(mut world, token, 0, mut fresh_state)?
+    let _ = fresh_peer
+    let left = lp_snapshot(state)
+    let right = lp_snapshot(fresh_state)
+    if left != right {
+        for line in left { if !right.contains(line) { dbg("client only: $line") } }
+        for line in right { if !left.contains(line) { dbg("fresh only: $line") } }
+        return false
+    }
+    true
+}
+
+priv fn lp_target_op(mut world: World, actor: Peer, op: wire.Op, mut state: model.State) -> (Peer, Vec<wire.Frame>)
+    needs { Ports }
+    fails { Problem } {
+    let request = model.begin(mut state, op, "", "")
+    world.give(.Text { conn: actor.conn, text: wire.encode_request(request) })?
+    let frames = world.take(actor.conn)
+    lp_deliver(mut state, frames.clone())
+    let peer = world.engine.peers.get_cloned(actor.conn) ?? actor
+    (peer, frames)
+}
+
+priv fn lp_send_target_ignored(mut world: World, actor: Peer, op: wire.Op, mut state: model.State, target_conn: u64)
+    needs { Ports }
+    fails { Problem } {
+    let n = world.next_n
+    world.next_n += 1
+    world.give(.Text { conn: actor.conn, text: wire.encode_request(wire.Request { n, op: op.clone() }) })?
+    let _ = world.take(actor.conn)
+    if target_conn != 0 && target_conn != actor.conn {
+        let frames = world.take(target_conn)
+        lp_deliver(mut state, frames)
+    }
+}
+
+test "random joins leaves kicks roles reconnects and replays match a fresh session" {
+    verify.property(name: "large_community_state", seed: 2024, trials: 12, shrink_replays: 16) { mut t =>
+        provide { Memory } {
+            try {
+                let ok = lp_trial(mut t)?
+                ok
+            } catch {
+                Problem.Refused { .. } => false
+                Problem.Broken { .. } => false
+            }
+        }
+    }
+}
+

@@ -15,11 +15,14 @@ pub struct SavedSession {
     pub user: wire.User
     pub device: wire.Id
     pub token: str
+    pub device_added_ms: u64 = 0
 }
 
 priv struct PendingKeyring {
     op: wire.Op
     channel: Option<wire.Id>
+    handover: Option<wire.Id> = .None
+    handover_last: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -36,18 +39,22 @@ pub struct Client {
     keyring: Option<keyring.Keyring>
     devices: Map<wire.Id, wire.Device>
     requested_users: Vec<wire.Id>
+    requested_people: Set<wire.Id>
     pending_keyring_ops: Map<u64, PendingKeyring>
     sending: Vec<ChannelSending>
     reaction_cache: Map<str, str>
     sent_reactions: Map<str, str>
     sent_threads: Map<u64, wire.Id>
     listed_users: Set<wire.Id>
-    notices_pending: bool
+    notices_announced: Set<u64>
     lock_held: bool
     pending_acks: Vec<wire.Id>
     processed_letters: Vec<wire.Id>
     deferred_letters: Vec<DeferredLetter>
     pending_changes: Vec<model.Change>
+    device_added_ms: u64
+    pending_handovers: Map<u64, wire.Id>
+    device_refresh: Vec<wire.Id>
     saved_token: str
     server_address: str
     session_dirty: bool
@@ -64,18 +71,22 @@ pub fn Client.new() -> Client {
         keyring: .None
         devices: Map.new()
         requested_users: []
+        requested_people: Set.new()
         pending_keyring_ops: Map.new()
         sending: []
         reaction_cache: Map.new()
         sent_reactions: Map.new()
         sent_threads: Map.new()
         listed_users: Set.new()
-        notices_pending: false
+        notices_announced: Set.new()
         lock_held: false
         pending_acks: []
         processed_letters: []
         deferred_letters: []
         pending_changes: []
+        device_added_ms: 0
+        pending_handovers: Map.new()
+        device_refresh: []
         saved_token: ""
         server_address: ""
         session_dirty: false
@@ -100,18 +111,22 @@ pub fn Client.switch_server(mut client: Client, address: str) -> bool needs { St
     client.keyring = .None
     client.devices.clear()
     client.requested_users.clear()
+    client.requested_people.clear()
     client.pending_keyring_ops.clear()
     client.sending.clear()
     client.reaction_cache.clear()
     client.sent_reactions.clear()
     client.sent_threads.clear()
     client.listed_users.clear()
-    client.notices_pending = false
+    client.notices_announced.clear()
     client.lock_held = false
     client.pending_acks.clear()
     client.processed_letters.clear()
     client.deferred_letters.clear()
     client.pending_changes.clear()
+    client.device_added_ms = 0
+    client.pending_handovers.clear()
+    client.device_refresh.clear()
     client.publish_in_flight = false
     client.saved_token = ""
     client.session_dirty = false
@@ -147,6 +162,7 @@ pub fn Client.restore(mut client: Client) -> bool needs { Store } {
     let .Some(item) = saved else { return false }
     if client.server_address.is_empty() || item.server != client.server_address { return false }
     client.saved_token = item.token.clone()
+    client.device_added_ms = item.device_added_ms
     client.state.session = .Some(model.Session {
         user: item.user
         server: item.server
@@ -174,6 +190,7 @@ pub fn Client.persist(mut client: Client) -> bool needs { Store } {
             user: session.user.clone()
             device: session.device
             token
+            device_added_ms: client.device_added_ms
         }
         let text: str = std.json.encode<SavedSession>(saved)
         Store.save_session(key, text) catch { StoreError.Storage => {
@@ -217,6 +234,9 @@ priv fn fail_pending_keyring_ops(mut client: Client) needs { Store, std.sys.Rand
     for n in ns {
         if client.pending_keyring_ops.remove(n) is .Some(pending) {
             let _ = kr_failed(mut client, pending.op)
+            if pending.handover is .Some(device) {
+                client.pending_changes.push(.HandoverFailed { device })
+            }
             if pending.channel is .Some(channel) { release_channel_op(mut client, channel, n) }
         }
     }
@@ -236,6 +256,12 @@ pub fn Client.link_down(mut client: Client, retry_at_ms: u64) needs { Store, std
     reset_sending_after_loss(mut client)
     client.publish_in_flight = false
     client.requested_users.clear()
+    for device in client.pending_handovers.values_view() {
+        client.pending_changes.push(.HandoverFailed { device })
+    }
+    client.pending_handovers.clear()
+    client.device_refresh.clear()
+    client.requested_people.clear()
     model.disconnected(mut client.state)
 }
 
@@ -257,6 +283,12 @@ fn Client.queue(mut client: Client, request: wire.Request) {
         return
     }
     client.outbox.push(wire.encode_request(request))
+}
+
+pub fn Client.leave_group(mut client: Client, channel: wire.Id) -> bool {
+    let .Some(request) = model.leave_group(mut client.state, channel) else { return false }
+    client.queue(request)
+    true
 }
 
 pub fn Client.ask(mut client: Client, op: wire.Op) -> u64 {
@@ -364,6 +396,7 @@ priv fn pre_apply_frame(mut client: Client, frame: wire.Frame) -> ReceiveProgres
                 progress.retry_actions = true
             }
             handle_keyring_reply(mut client, n, answer.clone())
+            handle_handover_reply(mut client, n, answer.clone())
             remember_answer_devices(mut client, answer, mut progress.refreshed_users)
         },
         .Fault { n, code, .. } => {
@@ -406,6 +439,7 @@ priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut p
                 forget_devices_of(mut client, user)
                 let _ = client.listed_users.remove(user)
                 client.requested_users.retain({ entry => entry != user })
+                keyring.push_unique_id(mut client.device_refresh, user)
                 keyring.push_unique_id(mut progress.refreshed_users, user)
                 let unblocked: Vec<model.Change> = unblock_channels(mut client, .User(user))
                 for entry in unblocked { client.pending_changes.push(entry.clone()) }
@@ -447,7 +481,8 @@ priv fn finish_frame(mut client: Client, mut progress: ReceiveProgress, now_ms: 
         reset_sending_after_loss(mut client)
         client.publish_in_flight = false
         client.listed_users.clear()
-        client.notices_pending = false
+        client.notices_announced.clear()
+        client.requested_people.clear()
         if model.resume(mut client.state) is .Some(request) { client.queue(request) }
     }
     if progress.session_seen {
@@ -472,6 +507,7 @@ priv fn finish_frame(mut client: Client, mut progress: ReceiveProgress, now_ms: 
     }
     sync_notices(mut client)
     maybe_publish(mut client)
+    request_unknown_people(mut client)
     if progress.retry_actions || progress.devices_refreshed || client.is_sealing() {
         drive_actions(mut client, now_ms)
     }
@@ -493,6 +529,7 @@ pub fn Client.receive(mut client: Client, text: str, now_ms: u64) -> Vec<model.C
 
 pub fn Client.tick(mut client: Client, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
     client.state.now_ms = now_ms
+    flush_device_refresh(mut client)
     let changes: Vec<model.Change> = model.advance(mut client.state, now_ms)
     drive_actions(mut client, now_ms)
     sync_state_devices(mut client)
@@ -518,28 +555,43 @@ priv fn maybe_publish(mut client: Client) needs { Store, std.sys.Random } {
 }
 
 priv fn sync_notices(mut client: Client) needs { Store, std.sys.Random } {
-    if client.notices_pending { return }
     match kr_notices(mut client) {
         .Ok(notices) => {
-            if notices.len() == 0 { return }
             let owned: Vec<keyring.Notice> = notices.clone()
             for notice in owned {
                 match notice {
-                    .NewDevice { device } => client.pending_changes.push(.DeviceNotice { device: device.clone(), changed: false }),
-                    .ChangedIdentity { device } => client.pending_changes.push(.DeviceNotice { device: device.clone(), changed: true }),
+                    .NewDevice { device } => {
+                        if client.notices_announced.insert(device.id.raw) {
+                            client.pending_changes.push(.DeviceNotice { device: device.clone(), changed: false })
+                        }
+                    },
+                    .ChangedIdentity { device } => {
+                        if client.notices_announced.insert(device.id.raw) {
+                            client.pending_changes.push(.DeviceNotice { device: device.clone(), changed: true })
+                        }
+                    },
                 }
             }
-            client.notices_pending = true
         },
         .Err(_) => (),
     }
 }
 
+pub fn Client.acknowledge_notice(mut client: Client, device: wire.Id) -> bool needs { Store, std.sys.Random } {
+    if device.is_none() { return false }
+    match kr_clear_notice(mut client, device) {
+        .Ok(_) => {
+            let _ = client.notices_announced.remove(device.raw)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
 pub fn Client.acknowledge_notices(mut client: Client) -> bool needs { Store, std.sys.Random } {
-    if !client.notices_pending { return true }
     match kr_clear_notices(mut client) {
         .Ok(_) => {
-            client.notices_pending = false
+            client.notices_announced.clear()
             true
         },
         .Err(_) => false,
@@ -613,6 +665,7 @@ priv fn setup_session(mut client: Client, old_token: str, fresh_login: bool) nee
         client.keyring = .None
         client.devices.clear()
         client.requested_users.clear()
+        client.requested_people.clear()
         client.sending.clear()
         client.pending_acks.clear()
         client.processed_letters.clear()
@@ -621,8 +674,11 @@ priv fn setup_session(mut client: Client, old_token: str, fresh_login: bool) nee
         client.sent_reactions.clear()
         client.sent_threads.clear()
         client.listed_users.clear()
-        client.notices_pending = false
+        client.notices_announced.clear()
         client.publish_in_flight = false
+        client.pending_handovers.clear()
+        client.device_refresh.clear()
+        client.device_added_ms = client.state.now_ms
     }
     let opened: Result<bool, keyring.Error> = kr_open(mut client, session.user.id, session.device)
     if opened is .Err(_) {
@@ -641,6 +697,23 @@ priv fn setup_session(mut client: Client, old_token: str, fresh_login: bool) nee
     drive_actions(mut client, client.state.now_ms)
 }
 
+priv fn handle_handover_reply(mut client: Client, n: u64, answer: wire.Answer) needs { Store, std.sys.Random } {
+    let device_opt: Option<wire.Id> = client.pending_handovers.remove(n)
+    let .Some(device_id) = device_opt else { return }
+    if answer is .Bundles { bundles } {
+        let list: Vec<wire.KeyBundle> = bundles.clone()
+        for bundle in list {
+            if bundle.device.id == device_id {
+                if !client.hand_over(bundle) {
+                    client.pending_changes.push(.HandoverFailed { device: device_id })
+                }
+                return
+            }
+        }
+    }
+    client.pending_changes.push(.HandoverFailed { device: device_id })
+}
+
 priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer) needs { Store, std.sys.Random } {
     if client.pending_keyring_ops.remove(n) is .Some(pending) {
         if pending.op is .PublishKeys { client.publish_in_flight = false }
@@ -653,7 +726,15 @@ priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer) ne
             },
             _ => (),
         }
-        let _ = kr_learn(mut client, pending.op, answer);
+        let learned = kr_learn(mut client, pending.op, answer.clone());
+        if pending.handover is .Some(device) && pending.op is .PostLetters { .. } {
+            match learned {
+                .Ok(_) => if answer is .Done && pending.handover_last {
+                    client.pending_changes.push(.HandoverDone { device })
+                },
+                .Err(_) => client.pending_changes.push(.HandoverFailed { device }),
+            }
+        }
         if pending.channel is .Some(channel) {
             release_channel_op(mut client, channel, n)
         }
@@ -661,9 +742,15 @@ priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer) ne
 }
 
 priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode) needs { Store, std.sys.Random } {
+    if client.pending_handovers.remove(n) is .Some(device_id) {
+        client.pending_changes.push(.HandoverFailed { device: device_id })
+    }
     if client.pending_keyring_ops.remove(n) is .Some(pending) {
         let publish: bool = pending.op is .PublishKeys { .. }
         let _ = kr_failed(mut client, pending.op)
+        if pending.handover is .Some(device) {
+            client.pending_changes.push(.HandoverFailed { device })
+        }
         if publish {
             client.publish_in_flight = false
             if code is .Conflict {
@@ -700,10 +787,10 @@ pub fn Client.devices(client: Client, user: wire.Id) -> Vec<wire.Device> {
 }
 
 pub fn Client.device(client: Client, id: wire.Id) -> Option<wire.Device> {
+    if client.devices.get_cloned(id) is .Some(device) { return .Some(device) }
     if client.keyring is .Some(kr) {
         if keyring.device_by_id(kr, id) is .Some(device) { return .Some(device) }
     }
-    if client.devices.get_cloned(id) is .Some(device) { return .Some(device) }
     .None
 }
 
@@ -743,6 +830,19 @@ priv fn record_sent_thread(mut client: Client, nonce: str, message: wire.Id) {
             client.sent_threads.insert(message.raw, thread)
             return
         }
+    }
+}
+
+pub fn Client.needs_refresh(client: Client) -> bool {
+    client.device_refresh.len() > 0
+}
+
+priv fn flush_device_refresh(mut client: Client) {
+    if client.device_refresh.len() == 0 { return }
+    let users: Vec<wire.Id> = std.mem.take(mut client.device_refresh)
+    for user in users {
+        client.requested_users.retain({ entry => entry != user })
+        request_devices_for(mut client, user)
     }
 }
 
