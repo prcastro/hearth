@@ -748,3 +748,142 @@ test "an unreadable letter is acknowledged and dropped once" {
         assert !hub.letters.any({ letter => letter.id == hostile.id })
     }
 }
+
+priv fn test_signed_device(id: u64, user: wire.Id, name: str, seed: u8, salt: u8) -> wire.Device {
+    let keys = seal.letter.DeviceKeys {
+        identity_seed: [seed; 32]
+        agreement_secret: [salt; 32]
+        one_time: []
+        next_one_time: 1u32
+    }
+    keys.public(wire.Id { raw: id }, user, name)
+}
+
+test "a fresh login marks older waiting messages as sent before this device was added" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://before")
+        client.link_up(1)
+        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(42u64, 9u64, "ta", 500u64) } }), 5_000)
+        let _ = client.take_outbox()
+        assert client.device_added_ms == 5_000u64
+        let key = model.ThreadKey { channel: wire.Id { raw: 500u64 }, thread: wire.NONE }
+        model.open_timeline(mut client.state, key)
+        let raw: Vec<u8> = Vec.new()
+        for _ in 0..200u64 { raw.push(0u8) }
+        raw[0] = 1u8
+        let sealed = vault.base64url_encode(raw.view_of())
+        let old = wire.Message {
+            id: wire.Id { raw: 700u64 }
+            channel: wire.Id { raw: 500u64 }
+            seq: 1u64
+            author: wire.Id { raw: 43u64 }
+            sent_at_ms: 1_000u64
+            sealed: sealed.clone()
+            device: wire.Id { raw: 8u64 }
+            info: .None
+        }
+        let fresh = wire.Message {
+            id: wire.Id { raw: 701u64 }
+            channel: wire.Id { raw: 500u64 }
+            seq: 2u64
+            author: wire.Id { raw: 43u64 }
+            sent_at_ms: 6_000u64
+            sealed: sealed.clone()
+            device: wire.Id { raw: 8u64 }
+            info: .None
+        }
+        client.state.timelines.insert(key, model.Timeline { messages: [old.clone(), fresh.clone()], has_older: false })
+        let keys: Vec<model.ThreadKey> = Vec.new()
+        keys.push(key)
+        open_timelines(mut client, keys, false)
+        assert model.message_state(client.state, key, old.id) is .Some(.BeforeDevice)
+        assert model.message_state(client.state, key, fresh.id) is .Some(.Waiting)
+        assert model.messages_needing_open(client.state, key, true).len() == 2u64
+    }
+}
+
+test "approving a device asks for keys and reports failed and completed hand-overs" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://approve")
+        client.link_up(1)
+        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = client.take_outbox()
+        let phone = test_signed_device(10u64, wire.Id { raw: 42u64 }, "Phone", 41u8, 42u8)
+        assert client.approve_device(phone)
+        let out = client.take_outbox()
+        let first: Option<wire.Request> = .None
+        for text in out {
+            let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+            if decoded is .Some(request) { match request.op {
+                .ClaimKeys { devices } => if devices == [phone.id] { first = .Some(request.clone()) },
+                _ => ()
+            } }
+        }
+        let .Some(failed_request) = first else { assert false; return }
+        let failed_changes = client.receive(wire.encode_frame(.Reply { n: failed_request.n, answer: .Bundles { bundles: [] } }), 1_100)
+        assert failed_changes.any({ change => change is .HandoverFailed { device } && device == phone.id })
+        assert client.approve_device(phone)
+        let out2 = client.take_outbox()
+        let second: Option<wire.Request> = .None
+        for text in out2 {
+            let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+            if decoded is .Some(request) { match request.op {
+                .ClaimKeys { devices } => if devices == [phone.id] { second = .Some(request.clone()) },
+                _ => ()
+            } }
+        }
+        let .Some(retry_request) = second else { assert false; return }
+        let otk: str = ""
+        for _ in 0..64u64 { otk.push("a") }
+        let bundle = wire.KeyBundle { device: phone.clone(), one_time: .Some(wire.OneTimeKey { id: 1u32, key: otk }) }
+        let done_changes = client.receive(wire.encode_frame(.Reply { n: retry_request.n, answer: .Bundles { bundles: [bundle] } }), 1_200)
+        assert done_changes.any({ change => change is .HandoverDone { device } && device == phone.id })
+    }
+}
+
+test "leave_group queues LeaveGroup only for a group the user belongs to" {
+    let client = Client.new_for_server("ws://leave")
+    client.link_up(1)
+    client.state.session = .Some(model.Session {
+        user: wire.User { id: wire.Id { raw: 42u64 }, name: "ann", display: "Ann" }
+        server: "Test"
+        device: wire.Id { raw: 9u64 }
+        token: "token-1"
+    })
+    let group_id = wire.Id { raw: 600u64 }
+    let direct_id = wire.Id { raw: 601u64 }
+    client.state.channels.insert(group_id, wire.Channel {
+        id: group_id
+        community: wire.NONE
+        kind: .Group
+        name: "Crew"
+        privacy: .Sealed
+        members: [wire.Id { raw: 42u64 }, wire.Id { raw: 43u64 }]
+        epoch: 1u64
+    })
+    client.state.channels.insert(direct_id, wire.Channel {
+        id: direct_id
+        community: wire.NONE
+        kind: .Direct
+        name: ""
+        privacy: .Sealed
+        members: [wire.Id { raw: 42u64 }, wire.Id { raw: 43u64 }]
+        epoch: 1u64
+    })
+    assert !client.leave_group(direct_id)
+    assert !client.leave_group(wire.Id { raw: 999u64 })
+    assert client.take_outbox().is_empty()
+    assert client.leave_group(group_id)
+    let out = client.take_outbox()
+    assert out.len() == 1u64
+    let request: wire.Request = try { wire.decode_request(out[0])? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert request.op == .LeaveGroup { channel: group_id }
+    let changes = model.apply(mut client.state, .Reply { n: request.n, answer: .Done })
+    assert changes.any({ change => change is .Done { .. } })
+    let removed = model.apply(mut client.state, .Event { at: 1u64, event: .ChannelRemoved { community: wire.NONE, channel: group_id } })
+    assert removed.any({ change => match change {
+        .Channel { channel, removed } => channel == group_id && removed,
+        _ => false,
+    } })
+    assert client.state.channels.get_view(group_id) is .None
+}
