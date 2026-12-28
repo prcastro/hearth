@@ -45,3 +45,7 @@ existing host layers. Only Linux adapters exist today.
   event loop watches raw descriptors (`shell.fd`). Windows needs event handles or IOCP and socket
   wakeups instead; macOS can keep the pipe descriptors. The secure store relies on POSIX file
   modes and directory permissions, so Windows needs an ACL-based store adapter.
+- Desktop notifications use the Linux freedesktop.org D-Bus service in `notify_linux.c`, loaded at
+  run time; Windows and macOS use `Notify.None` until their native adapters exist. Wayland window
+  activation is best-effort only because Blood 0.0.25 exposes no activation token hook: see
+  `docs/DESIGN.md`. `tools/test-notify-linux.sh` runs the native adapter against a fake service.
