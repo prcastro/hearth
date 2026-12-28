@@ -1,0 +1,160 @@
+namespace call
+
+@derive(Copy, Eq, Show)
+pub struct MeterReading {
+    pub level: u16 = 0,
+    pub missing: bool = false
+}
+
+@derive(Copy)
+priv struct MeterControl {
+    stopped: bool = false,
+    done: bool = false,
+    level: u16 = 0,
+    missing: bool = false,
+    wake: i32 = -1,
+}
+
+priv struct MeterJob {
+    control: std.sync.Shared<std.sync.Mutex<MeterControl>>,
+    wake: i32,
+    backend: Backend,
+    capture: str,
+    api: Option<sound.AlsaApi>,
+}
+
+pub struct Meter {
+    priv control: std.sync.Shared<std.sync.Mutex<MeterControl>>,
+    priv thread: Option<std.sys.Thread<bool>>,
+}
+
+pub fn Meter.start(config: Config, wake: i32 = -1) -> Meter needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+} {
+    let api = load_alsa(config.backend)
+    let control = std.sync.Shared.new_mutex<MeterControl>(MeterControl { wake })
+    let job = MeterJob { control: std.sync.Shared.share(control), wake, backend: config.backend, capture: config.capture.clone(), api }
+    let spawned = std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("hearth-meter") }, meter_entry)
+    let thread: Option<std.sys.Thread<bool>> = match spawned {
+        .Ok(handle) => .Some(handle),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            let MeterJob { control: shared, wake: _, backend: _, capture: _, api: _ } = move arg
+            std.sync.Shared.release_mutex<MeterControl>(move shared)
+            std.sync.Shared.with_mutex<MeterControl, ()>(control, |mut c: MeterControl| {
+                c.missing = true
+                c.done = true
+                signal_wake(c.wake)
+            })
+            .None
+        },
+    }
+    Meter { control, thread }
+}
+
+pub fn Meter.reading(meter: Meter) -> MeterReading {
+    std.sync.Shared.with_mutex<MeterControl, MeterReading>(meter.control, |mut c: MeterControl| {
+        MeterReading { level: c.level, missing: c.missing }
+    })
+}
+
+pub fn Meter.stop(meter: Meter) {
+    std.sync.Shared.with_mutex<MeterControl, ()>(meter.control, |mut c: MeterControl| {
+        c.stopped = true
+    })
+}
+
+pub fn Meter.finished(meter: Meter) -> bool {
+    std.sync.Shared.with_mutex<MeterControl, bool>(meter.control, |mut c: MeterControl| c.done)
+}
+
+pub fn Meter.reap(move meter: Meter) {
+    let Meter { control, thread } = move meter
+    match move thread {
+        .Some(handle) => { let _ = std.sys.Thread.join(move handle) },
+        .None => (),
+    }
+    std.sync.Shared.release_mutex<MeterControl>(move control)
+}
+
+priv fn meter_entry(move job: MeterJob) -> bool needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Clock,
+    sound.AlsaDyn,
+} {
+    let ok = match job.backend {
+        .Null => provide { sound.Null } { meter_session(job) },
+        .File => provide { sound.File } { meter_session(job) },
+        .Alsa => provide { sound.Null } { meter_session(job) },
+    }
+    let control = job.control
+    std.sync.Shared.with_mutex<MeterControl, ()>(control, |mut c: MeterControl| {
+        c.done = true
+        signal_wake(c.wake)
+    })
+    let MeterJob { control: shared, wake: _, backend: _, capture: _, api: _ } = move job
+    std.sync.Shared.release_mutex<MeterControl>(move shared)
+    ok
+}
+
+priv fn meter_level(samples: [i16]) -> u16 {
+    let peak: i64 = 0
+    for i in 0..samples.len() {
+        let s = samples[i].to_i64()
+        let v = if s < 0 { -s } else { s }
+        if v > peak { peak = v }
+    }
+    if peak > 32767 { return 1000 }
+    (peak * 1000 / 32768).to_u16()
+}
+
+priv fn meter_session(job: MeterJob) -> bool needs {
+    sound.Device,
+    std.sys.Net,
+    std.sys.Clock,
+    sound.AlsaDyn,
+} {
+    let control = job.control
+    let port = new_port(job.backend, job.capture, true, job.api)
+    let samples: [i16; 960] = [0; 960]
+    let last_level: u16 = 0
+    let last_missing = false
+    let next_allowed = 0u64
+    loop {
+        let stopped = std.sync.Shared.with_mutex<MeterControl, bool>(control, |mut c: MeterControl| c.stopped)
+        if stopped { break }
+        let now_ns = std.sys.Clock.now()
+        port_retry(mut port, now_ns)
+        let level: u16 = 0
+        let missing = port.missing
+        if port.opened {
+            if port_read(mut port, mut samples, now_ns) {
+                missing = false
+                level = meter_level(samples)
+            } else {
+                missing = port.missing
+            }
+        }
+        if (level != last_level || missing != last_missing) && now_ns >= next_allowed {
+            std.sync.Shared.with_mutex<MeterControl, ()>(control, |mut c: MeterControl| {
+                c.level = level
+                c.missing = missing
+                signal_wake(c.wake)
+            })
+            last_level = level
+            last_missing = missing
+            next_allowed = now_ns + 100_000_000
+        }
+        if !port.opened {
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    port_close(mut port)
+    true
+}

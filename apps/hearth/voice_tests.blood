@@ -1,0 +1,498 @@
+namespace hearth
+
+priv const VNOW: u64 = 1_800_000_000_000
+
+priv fn vid(raw: u64) -> wire.Id { wire.Id { raw } }
+
+priv fn voice_test_draw(app: App, mut v: ui.View<Msg>) {
+    draw(ui.app.MAIN, app, mut v)
+}
+
+priv fn voice_test_on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } { app.update(move msg, mut out) }
+    out
+}
+
+priv fn voice_test_session() -> wire.Session {
+    let home = vid(100)
+    let me = vid(1)
+    let users: Vec<wire.User> = [
+        wire.User { id: me, name: "ann", display: "Ann Lee", presence: .Online }
+        wire.User { id: vid(2), name: "ben", display: "Ben Okafor", presence: .Online }
+        wire.User { id: vid(3), name: "chiara", display: "Chiara Rossi", presence: .Offline }
+    ]
+    let members: Vec<wire.Member> = [
+        wire.Member { community: home, user: me }
+        wire.Member { community: home, user: vid(2) }
+        wire.Member { community: home, user: vid(3) }
+    ]
+    let everyone = wire.Role { id: home, community: home, name: "everyone", rank: 0, allow: vid(0xFFFF) }
+    let channels: Vec<wire.Channel> = [
+        wire.Channel { id: vid(101), community: home, kind: .Text, name: "general" }
+        wire.Channel { id: vid(103), community: home, kind: .Voice, name: "Lounge", position: 1 }
+    ]
+    wire.Session {
+        user: users[0].clone(), server: "Test", device: vid(900), token: "t", cursor: 0, users
+        communities: [wire.Community { id: home, name: "Hearth makers", owner: me, members, roles: [everyone], channels }]
+        voice: [
+            wire.VoiceMember { channel: vid(103), user: vid(2), source: 7 }
+            wire.VoiceMember { channel: vid(103), user: vid(3), source: 8, muted: true }
+        ]
+    }
+}
+
+priv fn voice_test_app() -> App {
+    let app = App.new(theme.Theme.default())
+    app.now_ms = VNOW
+    app.voice.server_host = "chat.example"
+    app.client.link_up(1)
+    let _ = app.client.take_outbox()
+    let state = model.State.new()
+    let changes = model.apply(mut state, .Reply { n: 0, answer: .Session { session: voice_test_session() } })
+    app.client.state = state
+    app.refresh(changes)
+    app
+}
+
+priv fn voice_test_grant() -> wire.MediaGrant {
+    wire.MediaGrant { channel: vid(103), host: "", port: 5000, source: 3, key: "aa" }
+}
+
+priv fn voice_test_outbox(mut app: App) -> Vec<wire.Request> {
+    let out: Vec<wire.Request> = []
+    for text in app.client.take_outbox() {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+        if decoded is .Some(request) { out.push(request) }
+    }
+    out
+}
+
+test "joining starts the call only for the current media answer and falls back to the server host" {
+    let voice = Voice.new()
+    voice.server_host = "chat.example"
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(7)
+    assert voice.phase is .Connecting && voice.want == vid(103)
+    assert !voice.accept_media(6, voice_test_grant(), "chat.example")
+    assert voice.ops.is_empty()
+    assert voice.accept_media(7, voice_test_grant(), "chat.example")
+    assert voice.ops.len() == 2
+    match voice.ops[0] { .Set { muted, deafened } => assert !muted && !deafened, _ => assert false }
+    match voice.ops[1] {
+        .Start { host, settings, muted, deafened, .. } => {
+            assert host == "chat.example"
+            assert settings.microphone == "default" && !muted && !deafened
+        }
+        _ => assert false,
+    }
+    assert !voice.accept_media(7, voice_test_grant(), "chat.example")
+    let with_host = wire.MediaGrant { host: "media.example", ..voice_test_grant() }
+    voice.leave()
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(8)
+    assert voice.accept_media(8, with_host, "chat.example")
+    match voice.ops[voice.ops.len() - 1] { .Start { host, .. } => assert host == "media.example", _ => assert false }
+}
+
+test "a cancelled join ignores its late answer and leave stops the call" {
+    let voice = Voice.new()
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(5)
+    assert voice.leave()
+    let _ = voice.take_ops()
+    assert !voice.accept_media(5, voice_test_grant(), "chat.example")
+    assert voice.ops.is_empty() && voice.phase is .Idle && voice.channel.is_none()
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(6)
+    assert voice.accept_media(6, voice_test_grant(), "chat.example")
+    let _ = voice.take_ops()
+    assert voice.leave()
+    assert voice.ops.len() == 1 && voice.ops[0] is .Stop
+    assert voice.phase is .Idle && voice.channel.is_none() && voice.want.is_none()
+}
+
+test "losing the connection keeps the wish to rejoin only while online and signed in" {
+    let voice = Voice.new()
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(9)
+    assert voice.accept_media(9, voice_test_grant(), "chat.example")
+    let _ = voice.take_ops()
+    assert voice.connection_lost()
+    assert voice.ops.len() == 1 && voice.ops[0] is .Stop
+    assert voice.want == vid(103) && voice.joining.is_none() && !voice.call_started
+    assert voice.phase is .Connecting && voice.channel == vid(103)
+    let state = voice_test_app().client.state
+    assert voice.wants_rejoin(state, true)
+    assert !voice.wants_rejoin(state, false)
+    let empty = model.State.new()
+    assert !voice.wants_rejoin(empty, true)
+}
+
+test "mute and deafen keep their order before and during a call and restore the earlier mute" {
+    let voice = Voice.new()
+    voice.muted = true
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(2)
+    assert voice.accept_media(2, voice_test_grant(), "chat.example")
+    match voice.ops[voice.ops.len() - 1] { .Start { muted, deafened, .. } => assert muted && !deafened, _ => assert false }
+    let _ = voice.take_ops()
+    assert voice.toggle_deafen()
+    assert voice.deafened && voice.muted
+    assert voice.ops.len() == 1
+    match voice.ops[0] { .Set { muted, deafened } => assert muted && deafened, _ => assert false }
+    assert !voice.toggle_mute()
+    assert voice.muted
+    let _ = voice.take_ops()
+    assert voice.toggle_deafen()
+    assert !voice.deafened && voice.muted
+    assert voice.toggle_mute()
+    assert !voice.muted
+    let _ = voice.take_ops()
+    assert voice.toggle_deafen()
+    assert voice.deafened && voice.muted
+    assert voice.toggle_deafen()
+    assert !voice.deafened && !voice.muted
+}
+
+test "source numbers map to people and removals end the call" {
+    let state = voice_test_app().client.state
+    let people = speaking_people(state, vid(103), [8u32, 7u32, 8u32, 99u32])
+    assert people.len() == 2 && people[0] == vid(2) && people[1] == vid(3)
+    let voice = Voice.new()
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(4)
+    assert voice.accept_media(4, voice_test_grant(), "chat.example")
+    let _ = voice.take_ops()
+    assert !voice.channel_removed(vid(101))
+    assert voice.channel_removed(vid(103))
+    assert voice.phase is .Idle && voice.want.is_none()
+    assert voice.ops[0] is .Stop
+    let voice2 = Voice.new()
+    voice2.request_join(vid(103), vid(100))
+    voice2.track_join(5)
+    assert voice2.accept_media(5, voice_test_grant(), "chat.example")
+    let _ = voice2.take_ops()
+    assert !voice2.community_removed(vid(999))
+    assert voice2.community_removed(vid(100))
+    assert voice2.phase is .Idle && voice2.want.is_none()
+}
+
+test "snapshots drive phase, failure, speaking people and missing devices" {
+    let app = voice_test_app()
+    let state = app.client.state
+    let voice = Voice.new()
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(1)
+    assert voice.accept_media(1, voice_test_grant(), "chat.example")
+    let _ = voice.take_ops()
+    let live = VoiceSnapshot { phase: .Live, speaking: [7u32], mic_missing: true, speaker_missing: false }
+    assert voice.apply_snapshot(state, live)
+    assert voice.phase is .Live && voice.mic_missing && !voice.speaker_missing
+    assert voice.speaking.len() == 1 && voice.speaking[0] == vid(2)
+    let failed = VoiceSnapshot { phase: .Failed, failure: "no answer from the relay", reaping: true }
+    assert voice.apply_snapshot(state, failed)
+    assert voice.phase is .Failed && voice.failure == "no answer from the relay"
+    assert !voice.call_started && voice.want.is_none() && voice.reaping
+    assert voice.panel_visible() && voice.status_text() == "no answer from the relay"
+    let _ = voice.leave()
+    assert !voice.panel_visible() && voice.phase is .Idle && voice.failure.is_empty()
+}
+
+test "app join tracks the request number and reconnect sends the join again" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_app()
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.act(.Ask(.JoinVoice { channel: vid(103) }), mut cmds)
+        let sent = voice_test_outbox(mut app)
+        assert sent.len() == 1
+        let request = sent[0]
+        match request.op { .JoinVoice { channel } => assert channel == vid(103), _ => assert false }
+        assert app.voice.joining == .Some(request.n)
+        let media = app.client.receive(wire.encode_frame(.Reply { n: request.n, answer: .Media { grant: voice_test_grant() } }), VNOW)
+        app.refresh(media)
+        assert app.voice.call_started && app.voice.phase is .Connecting
+        let ops = app.voice.take_ops()
+        assert ops.len() == 2
+        let cur = app.take_voice_snapshot(VoiceSnapshot { phase: .Live, speaking: [7u32] })
+        assert cur && app.voice.phase is .Live && app.voice.speaking == [vid(2)]
+        assert app.sidebar.speaking == [vid(2)]
+        assert app.tick_ms() == 0
+        app.connection_lost()
+        assert app.voice.want == vid(103) && !app.voice.call_started
+        let _ = app.voice.take_ops()
+        app.client.link_up(2)
+        let _ = app.client.take_outbox()
+        let done = app.client.receive(wire.encode_frame(.Reply { n: 0, answer: .Done }), VNOW)
+        app.refresh(done)
+        let retried = voice_test_outbox(mut app)
+        assert retried.len() == 1
+        match retried[0].op { .JoinVoice { channel } => assert channel == vid(103), _ => assert false }
+        assert app.voice.joining == .Some(retried[0].n)
+    }
+}
+
+test "sidebar toggles reach the call and the server even while connecting" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_app()
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.act(.Ask(.JoinVoice { channel: vid(103) }), mut cmds)
+        let _ = voice_test_outbox(mut app)
+        let cmds2: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Sidebar(.ToggleMute), mut cmds2)
+        assert app.voice.muted && app.sidebar.muted
+        assert app.voice.ops.len() == 1 && app.voice.ops[0] == .Set { muted: true, deafened: false }
+        let sent = voice_test_outbox(mut app)
+        assert sent.len() == 1
+        match sent[0].op { .SetVoice { muted, deafened } => assert muted && !deafened, _ => assert false }
+        let cmds3: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Sidebar(.ToggleDeafen), mut cmds3)
+        assert app.voice.deafened && app.voice.muted
+        let sent2 = voice_test_outbox(mut app)
+        assert sent2.len() == 1
+        match sent2[0].op { .SetVoice { muted, deafened } => assert muted && deafened, _ => assert false }
+    }
+}
+
+priv fn voice_test_in_call() -> App needs { client.Store, std.sys.Random, Measure } {
+    let app = voice_test_app()
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    app.act(.Ask(.JoinVoice { channel: vid(103) }), mut cmds)
+    let sent = voice_test_outbox(mut app)
+    let media = app.client.receive(wire.encode_frame(.Reply { n: sent[0].n, answer: .Media { grant: voice_test_grant() } }), VNOW)
+    app.refresh(media)
+    let _ = app.voice.take_ops()
+    let cur = app.take_voice_snapshot(VoiceSnapshot { phase: .Live })
+    assert cur || app.voice.phase is .Live
+    app
+}
+
+priv fn voice_test_left_voice(mut app: App) -> bool {
+    let left = false
+    for request in voice_test_outbox(mut app) {
+        if request.op is .LeaveVoice { left = true }
+    }
+    left
+}
+
+test "a failed call leaves the channel on the server and keeps showing the reason" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_in_call()
+        let _ = voice_test_outbox(mut app)
+        assert app.take_voice_snapshot(VoiceSnapshot { phase: .Failed, failure: "no answer from the relay" })
+        assert voice_test_left_voice(mut app)
+        app.refresh([.Voice { channel: vid(103), user: vid(1), removed: true }])
+        assert app.voice.status_text() == "no answer from the relay"
+        let _ = app.take_voice_snapshot(VoiceSnapshot { phase: .Failed, failure: "no answer from the relay" })
+        assert !voice_test_left_voice(mut app)
+    }
+}
+
+test "opening another text channel or thread keeps the call and asks nothing of the server" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_in_call()
+        assert app.voice.call_started && app.voice.phase is .Live
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Sidebar(.Channel { id: vid(101) }), mut cmds)
+        assert app.here == vid(101) && app.thread.is_none()
+        assert app.voice.call_started && app.voice.phase is .Live
+        assert app.voice.ops.is_empty()
+        assert !voice_test_left_voice(mut app)
+        assert app.voice.panel_visible()
+        let cmds2: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Sidebar(.OpenThread { channel: vid(101), root: vid(555) }), mut cmds2)
+        assert app.here == vid(101) && app.thread == vid(555)
+        assert app.voice.call_started && app.voice.phase is .Live
+        assert app.voice.ops.is_empty()
+        assert !voice_test_left_voice(mut app)
+        let cmds3: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Sidebar(.Voice { channel: vid(103), join: false }), mut cmds3)
+        assert !app.voice.call_started && app.voice.phase is .Idle && app.voice.ops[0] is .Stop
+        assert voice_test_left_voice(mut app)
+    }
+}
+
+test "clicking the voice panel opens its channel without ending the call" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_in_call()
+        app.here = vid(101)
+        let w = ui.Scene.open<Msg>(256, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+        let panel = ui.key("root").child("app").child("body").child("sidebar").child("sidebar_pane").child("list").child("voice_panel")
+        assert w.rect_of(panel) is .Some(_)
+        w.input_with(mut app, ui.Input.Activate { id: panel }, voice_test_draw, voice_test_on)
+        assert app.here == vid(103)
+        assert app.voice.call_started && app.voice.phase is .Live
+        assert app.voice.ops.is_empty()
+        assert !voice_test_left_voice(mut app)
+    }
+}
+
+test "joining another voice channel ends the previous call" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_in_call()
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Sidebar(.Voice { channel: vid(104), join: true }), mut cmds)
+        assert app.voice.ops.len() == 1 && app.voice.ops[0] is .Stop
+        assert app.voice.channel == vid(104) && app.voice.phase is .Connecting
+        let sent = voice_test_outbox(mut app)
+        let joined = false
+        for request in sent {
+            if request.op is .JoinVoice { .. } { joined = true }
+        }
+        assert joined
+    }
+}
+
+test "the voice panel shows status, leave and missing device hints" {
+    let app = voice_test_app()
+    app.here = vid(103)
+    app.voice.channel = vid(103)
+    app.voice.phase = .Live
+    app.voice.mic_missing = true
+    app.voice.speaker_missing = true
+    let w = ui.Scene.open<Msg>(256, 1100.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+    let panel = ui.key("root").child("app").child("body").child("sidebar").child("sidebar_pane").child("list").child("voice_panel")
+    assert w.rect_of(panel) is .Some(_)
+    assert w.rect_of(panel.child("voice_body").child("voice_head").child("voice_leave")) is .Some(_)
+    assert w.rect_of(panel.child("voice_body").child("voice_no_mic")) is .Some(_)
+    assert w.rect_of(panel.child("voice_body").child("voice_no_speaker")) is .Some(_)
+}
+
+test "voice settings dialog lists devices or falls back to default names and saves on confirm" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_app()
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.act(.Show(.VoiceSettings), mut cmds)
+        assert app.overlay is .Dialog(dialog) && dialog.kind is .VoiceSettings
+        assert app.voice.meter_on && app.voice.ops.len() == 1
+        match app.voice.ops[0] { .StartMeter(settings) => assert settings.microphone == "default", _ => assert false }
+        let w = ui.Scene.open<Msg>(256, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+        let panel = ui.key("root").child("dialog").child("center").child("panel")
+        assert w.rect_of(panel.child("body").child("mic_name")) is .Some(_)
+        assert w.rect_of(panel.child("body").child("speaker_name")) is .Some(_)
+        let cmds2: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.VoiceMicrophone("hw:1,0")), mut cmds2)
+        let cmds3: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.VoiceSpeaker("hw:0,0")), mut cmds3)
+        let cmds4: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.ToggleHearSelf), mut cmds4)
+        assert app.voice.loopback_on
+        let cmds5: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.Confirm), mut cmds5)
+        assert app.overlay is .None
+        assert app.voice.settings.microphone == "hw:1,0" && app.voice.settings.speaker == "hw:0,0"
+        assert !app.voice.loopback_on && !app.voice.meter_on
+        let ops = app.voice.take_ops()
+        let persisted = false
+        for op in ops { if op is .Persist(_) { persisted = true } }
+        assert persisted
+    }
+}
+
+test "voice settings save with mode six hundred and load back" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-voice-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "hearth/voice.json")
+        assert save_voice_settings(path, VoiceSettings { microphone: "mic-a", speaker: "spk-b" })
+        assert (std.sys.Fs.stat(path)?.mode & 0o7777u16) == 0o600u16
+        let loaded = load_voice_settings(path)
+        assert loaded.microphone == "mic-a" && loaded.speaker == "spk-b"
+        std.sys.write_text(path, "not json")?
+        let broken = load_voice_settings(path)
+        assert broken.microphone == "default" && broken.speaker == "default"
+    }
+}
+
+test "server addresses yield a host and defaults are kept for blank settings" {
+    assert host_from_address("ws://127.0.0.1:18120/gateway") == "127.0.0.1"
+    assert host_from_address("wss://chat.example.org/gateway") == "chat.example.org"
+    assert host_from_address("http://chat.example/") == "chat.example"
+    assert host_from_address("ws://[::1]:8080/gateway") == "::1"
+    assert host_from_address("wss://[2001:db8::7]/gateway") == "2001:db8::7"
+    assert host_from_address("ws://[::1]") == "::1"
+    assert host_from_address("ws://[::1/gateway") == ""
+    assert host_from_address("") == ""
+    let voice = Voice.new()
+    let grant = wire.MediaGrant { channel: vid(103), host: "h", port: 1, source: 1, key: "aa" }
+    voice.request_join(vid(103), vid(100))
+    voice.track_join(1)
+    assert voice.accept_media(1, grant, "fallback")
+    let _ = voice.take_ops()
+    assert voice.status_text() == "Connecting…"
+}
+
+test "alsa pcm parser handles multiple cards, multi digit devices, defaults and malformed lines" {
+    let text = "00-00: ALC892 Analog : ALC892 Analog : playback 1 : capture 1\n10-12: USB Audio : USB Headset : playback 1 : capture 1\n02-03: Only Capture : Built-in Mic : playback 0 : capture 1\n00-00: Broken : Missing playback : capture 1\nnot a pcm line\nxx-00: Bad : Bad Card : playback 1 : capture 1\n04-yy: Bad : Bad Device : playback 1 : capture 1\n"
+    let devices = parse_alsa_devices(text)
+    assert devices.available
+    assert devices.microphones.len() == 4
+    assert devices.microphones[0].name == "System default" && devices.microphones[0].id == "default"
+    assert devices.microphones[1].name == "ALC892 Analog" && devices.microphones[1].id == "plughw:0,0"
+    assert devices.microphones[2].name == "USB Headset" && devices.microphones[2].id == "plughw:10,12"
+    assert devices.microphones[3].name == "Built-in Mic" && devices.microphones[3].id == "plughw:2,3"
+    assert devices.speakers.len() == 3
+    assert devices.speakers[0].name == "System default" && devices.speakers[0].id == "default"
+    assert devices.speakers[1].name == "ALC892 Analog" && devices.speakers[1].id == "plughw:0,0"
+    assert devices.speakers[2].name == "USB Headset" && devices.speakers[2].id == "plughw:10,12"
+    let empty = parse_alsa_devices("bad\n00-00: only\n")
+    assert empty.microphones.len() == 1 && empty.speakers.len() == 1
+    assert empty.microphones[0].id == "default" && empty.speakers[0].id == "default"
+}
+
+test "changing microphone and speaker during a call restarts it with the new settings" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = voice_test_in_call()
+        let setup: ui.Cmds<Msg> = ui.Cmds.new()
+        app.act(.Show(.VoiceSettings), mut setup)
+        assert app.overlay is .Dialog(dialog) && dialog.kind is .VoiceSettings
+        let _ = app.voice.take_ops()
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.VoiceMicrophone("hw:1,0")), mut cmds)
+        let cmds2: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.VoiceSpeaker("hw:0,0")), mut cmds2)
+        let cmds3: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.Confirm), mut cmds3)
+        assert app.voice.settings.microphone == "hw:1,0" && app.voice.settings.speaker == "hw:0,0"
+        let ops = app.voice.take_ops()
+        let stopped = false
+        let restarted = false
+        let persisted = false
+        for op in ops {
+            match op {
+                .Persist(settings) => {
+                    persisted = settings.microphone == "hw:1,0" && settings.speaker == "hw:0,0"
+                }
+                .Stop => { stopped = true }
+                .Start { settings, .. } => {
+                    restarted = settings.microphone == "hw:1,0" && settings.speaker == "hw:0,0"
+                }
+                _ => ()
+            }
+        }
+        assert persisted && stopped && restarted
+        assert app.voice.call_started && app.voice.phase is .Connecting
+    }
+}
+
+test "keyboard shortcuts toggle mute and deafen through the window" {
+    let app = voice_test_app()
+    let w = ui.Scene.open<Msg>(256, 1100.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+    w.input_with(mut app, ui.Input.Key { key: .Char { ch: 'm' }, mods: ui.Mods { cmd: true, shift: true } }, voice_test_draw, voice_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+    assert app.voice.muted && app.sidebar.muted
+    w.input_with(mut app, ui.Input.Key { key: .Char { ch: 'D' }, mods: ui.Mods { cmd: true, shift: true } }, voice_test_draw, voice_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+    assert app.voice.deafened && app.voice.muted && app.sidebar.deafened
+    w.input_with(mut app, ui.Input.Key { key: .Char { ch: 'd' }, mods: ui.Mods { cmd: true, shift: true } }, voice_test_draw, voice_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, voice_test_draw)
+    assert !app.voice.deafened && app.voice.muted && !app.sidebar.deafened
+}
