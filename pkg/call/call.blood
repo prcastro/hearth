@@ -1,7 +1,7 @@
 namespace call
 
 pub const SAMPLE_RATE: u32 = 48000
-pub const KEEPALIVE_MS: u64 = 5_000
+pub const KEEPALIVE_MS: u64 = 1_000
 pub const MAX_SOURCES: u64 = 25
 pub const SPEAK_HOLD_MS: u64 = 500
 pub const SLOT_TIMEOUT_MS: u64 = 10_000
@@ -9,7 +9,7 @@ pub const ANSWER_TIMEOUT_MS: u64 = 10_000
 pub const ALSA_LIBRARY: str = "libasound.so.2"
 pub const ALSA_DEFAULT_DEVICE: str = "default"
 
-priv const KEEPALIVE_NS: u64 = 5_000_000_000
+priv const KEEPALIVE_NS: u64 = 1_000_000_000
 priv const ANSWER_TIMEOUT_NS: u64 = 10_000_000_000
 priv const RETRY_NS: u64 = 1_000_000_000
 priv const SPEAK_LEVEL_DB: f32 = -55.0
@@ -87,6 +87,14 @@ priv struct Control {
     socket_raw: i32 = -1,
     socket_ready: bool = false,
     destination_epoch: u64 = 0,
+    socket_v6: bool = false,
+    audio_backend: Backend = .Null,
+    audio_capture: str = "",
+    audio_playback: str = "",
+    audio_epoch: u64 = 0,
+    challenge_pending: bool = false,
+    challenge_sequence: u16 = 0,
+    challenge_timestamp: u32 = 0,
     mic_done: bool = true,
     playback_done: bool = true,
     stats: Stats = Stats {},
@@ -129,7 +137,7 @@ priv fn signal_wake(raw_fd: i32) needs { std.sys.Net } {
 }
 
 pub fn Call.start(
-    grant: wire.MediaGrant,
+    move grant: wire.MediaGrant,
     host: str,
     config: Config,
     wake: i32 = -1,
@@ -161,12 +169,25 @@ pub fn Loopback.start(
     std.sys.Dns,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
     std.sys.Threads,
     sound.Dl,
     sound.AlsaDyn,
 } {
+    let raw_result: Result<Vec<u8>, vault.Error> = try {
+        Result.Ok(vault.random(32)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let .Ok(raw) = raw_result else {
+        return failed_call("bad key", 1, wake)
+    }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = raw[i] }
     let api = load_alsa(config.backend)
-    start_engine(1, LOOPBACK_KEY, "", 0, true, .ServerToClient, config, api, wake)
+    let call = start_engine(1, key, "", 0, true, .ServerToClient, config, api, wake)
+    wipe_key(mut key)
+    call
 }
 
 priv fn load_alsa(backend: Backend) -> Option<sound.AlsaApi> needs { sound.Dl } {
@@ -191,6 +212,19 @@ pub fn Call.set(call: Call, voice: Voice) needs { std.sys.Net } {
             let changed = clear_speaking(mut c, c.own_source)
             if changed { signal_wake(c.wake) }
         }
+    })
+}
+
+pub fn Call.reconfigure(call: Call, config: Config) {
+    std.sync.Shared.with_mutex(call.control, |mut c| {
+        if c.stopped { return }
+        if c.audio_backend == config.backend && c.audio_capture == config.capture && c.audio_playback == config.playback {
+            return
+        }
+        c.audio_backend = config.backend
+        c.audio_capture = config.capture.clone()
+        c.audio_playback = config.playback.clone()
+        c.audio_epoch += 1
     })
 }
 
@@ -353,6 +387,48 @@ priv fn read_flags(control: std.sync.Shared<std.sync.Mutex<Control>>) -> Flags {
     })
 }
 
+priv struct AudioChoice {
+    backend: Backend,
+    capture: str,
+    playback: str,
+    epoch: u64,
+}
+
+priv fn audio_epoch(control: std.sync.Shared<std.sync.Mutex<Control>>) -> u64 {
+    std.sync.Shared.with_mutex(control, |c| c.audio_epoch)
+}
+
+priv fn read_audio(control: std.sync.Shared<std.sync.Mutex<Control>>) -> AudioChoice {
+    std.sync.Shared.with_mutex(control, |c| AudioChoice {
+        backend: c.audio_backend,
+        capture: c.audio_capture.clone(),
+        playback: c.audio_playback.clone(),
+        epoch: c.audio_epoch,
+    })
+}
+
+priv fn mark_challenge(control: std.sync.Shared<std.sync.Mutex<Control>>, sequence: u16, timestamp: u32) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        c.challenge_pending = true
+        c.challenge_sequence = sequence
+        c.challenge_timestamp = timestamp
+    })
+}
+
+priv fn pending_challenge(control: std.sync.Shared<std.sync.Mutex<Control>>) -> Option<(u16, u32)> {
+    std.sync.Shared.with_mutex(control, |c| -> Option<(u16, u32)> {
+        if c.challenge_pending { .Some((c.challenge_sequence, c.challenge_timestamp)) } else { .None }
+    })
+}
+
+priv fn clear_challenge(control: std.sync.Shared<std.sync.Mutex<Control>>, sequence: u16, timestamp: u32) {
+    std.sync.Shared.with_mutex(control, |mut c| {
+        if c.challenge_pending && c.challenge_sequence == sequence && c.challenge_timestamp == timestamp {
+            c.challenge_pending = false
+        }
+    })
+}
+
 priv fn mark_failed(control: std.sync.Shared<std.sync.Mutex<Control>>, reason: str) needs { std.sys.Net } {
     std.sync.Shared.with_mutex(control, |mut c| {
         let changed = !(c.state is .Failed { .. })
@@ -405,7 +481,46 @@ priv fn set_socket(
         c.socket_raw = socket_raw
         c.destination = .Some(destination)
         c.socket_ready = true
+        c.socket_v6 = destination.family() is .V6
         c.destination_epoch += 1
+    })
+}
+
+priv fn swap_socket(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    socket_raw: i32,
+    destination: std.sys.SocketAddr,
+) -> i32 {
+    std.sync.Shared.with_mutex(control, |mut c| -> i32 {
+        let old = c.socket_raw
+        c.socket_raw = socket_raw
+        c.destination = .Some(destination)
+        c.socket_ready = true
+        c.socket_v6 = destination.family() is .V6
+        c.destination_epoch += 1
+        c.challenge_pending = false
+        old
+    })
+}
+
+priv fn socket_matches_family(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    destination: std.sys.SocketAddr,
+) -> bool {
+    let want_v6 = destination.family() is .V6
+    std.sync.Shared.with_mutex(control, |c| c.socket_v6 == want_v6)
+}
+
+priv fn send_control(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    bytes: [u8],
+) -> bool needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(control, |c| -> bool {
+        if c.socket_raw < 0 { return false }
+        match c.destination {
+            .Some(addr) => send_datagram(c.socket_raw, addr, bytes),
+            .None => false,
+        }
     })
 }
 
@@ -560,26 +675,34 @@ priv fn start_engine(
     std.sys.Threads,
     sound.AlsaDyn,
 } {
+    let mic_result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.new(key, .ClientToServer)
+    let .Ok(mic_key) = mic_result else {
+        return failed_call("bad key", source, wake)
+    }
+    let playback_result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.receiver(key, incoming)
+    let .Ok(playback_key) = playback_result else {
+        mic_key.wipe()
+        return failed_call("bad key", source, wake)
+    }
     let control = control_new(source, wake)
     control.stats.running = true
+    control.audio_backend = config.backend
+    control.audio_capture = config.capture.clone()
+    control.audio_playback = config.playback.clone()
+    control.audio_epoch = 1
     let control_ref = std.sync.Shared.new_mutex<Control>(control)
     let mic_job = MicJob {
         control: std.sync.Shared.share(control_ref),
         source,
-        key,
-        capture: config.capture.clone(),
-        backend: config.backend,
+        key: Option.Some(mic_key),
         api,
     }
     let playback_job = PlaybackJob {
         control: std.sync.Shared.share(control_ref),
-        key,
-        incoming,
+        key: Option.Some(playback_key),
         host: host.clone(),
         port,
         loopback,
-        playback: config.playback.clone(),
-        backend: config.backend,
         api,
     }
     std.sync.Shared.with_mutex(control_ref, |mut c| {
