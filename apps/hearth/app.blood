@@ -25,6 +25,8 @@ pub struct App {
     pub window_h: f32
     pub widths: Widths
     pub heights: HeightTable
+    pub media: MediaStore
+    pub allow_private_media: bool
     /// Work for the main loop, which alone may touch the desktop.
     pub errands: Vec<Errand>
     /// The login or registration to send once a new address is up.
@@ -32,6 +34,7 @@ pub struct App {
     pub failure_reason: str
     priv pending_opens: Vec<PendingOpen>,
     priv opening_community: Option<wire.Id>
+    priv link_pids: Vec<u32>
 }
 
 @derive(Copy, Eq, Show)
@@ -44,6 +47,7 @@ priv struct PendingOpen { n: u64, target: OpenTarget }
 pub enum Errand {
     Copy { text: str }
     OpenLink { url: str }
+    LoadMedia { url: str, video: bool }
     Paste { side: Side }
     Connect { address: str }
 }
@@ -75,6 +79,7 @@ pub enum Msg {
     OpenSwitcher
     Dismiss
     NetReady
+    MediaPoll
     WindowFocus { focused: bool, width: f32, height: f32 }
     Tick
     VoiceWake
@@ -104,26 +109,11 @@ pub enum Act {
     Connect { address: str, op: wire.Op }
 }
 
-pub fn pane_size(app: App, side: Side) -> (u64, u64) {
-    let total = std.num.max(app.window_w.to_u64(), 320)
-    let sidebar = SIDEBAR_W.to_u64()
-    let thread = THREAD_W.to_u64()
-    let narrow = app.window_w < NARROW_W
-    let width: u64 = if side == .Thread {
-        if narrow { std.num.max(total.saturating_sub(sidebar), 160) } else { thread }
-    } else {
-        let side_pane = if app.thread.is_some() && !narrow { thread } else { 0u64 }
-        std.num.max(total.saturating_sub(sidebar + side_pane), 160)
-    }
-    let height = std.num.max(app.window_h.to_u64().saturating_sub(TITLE_H.to_u64() + 48), 120)
-    (width, height)
-}
-
 pub fn App.new(theme: theme.Theme) -> App {
     let app = App {
         client: client.Client.new(), theme: theme.clone(), here: wire.NONE, thread: wire.NONE
-        door: Door.new(), sidebar: Sidebar.new(), voice: Voice.new(), main: Room.new(), side: Room.new(), overlay: .None, now_ms: 0, window_focused: true, wake_fd: -1, voice_wake_fd: -1, zone_offset: 0, window_w: 0.0, window_h: 0.0, widths: Widths.new(), heights: HeightTable.new(), errands: []
-        pending_login: .None, failure_reason: "", pending_opens: [], opening_community: .None
+        door: Door.new(), sidebar: Sidebar.new(), voice: Voice.new(), main: Room.new(), side: Room.new(), overlay: .None, now_ms: 0, window_focused: true, wake_fd: -1, voice_wake_fd: -1, zone_offset: 0, window_w: 0.0, window_h: 0.0, widths: Widths.new(), heights: HeightTable.new(), media: MediaStore.new(), allow_private_media: false, errands: []
+        pending_login: .None, failure_reason: "", pending_opens: [], opening_community: .None, link_pids: []
     }
     app.main.messages.set_active(false)
     app.side.messages.set_active(false)
@@ -161,6 +151,11 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
     }
     app.main.messages.zone_offset = app.zone_offset
     app.side.messages.zone_offset = app.zone_offset
+    let user_input = !(msg is .WindowFocus { .. } || msg is .Tick || msg is .NetReady || msg is .MediaPoll || msg is .Quit)
+    if user_input {
+        app.main.messages.set_active(true)
+        app.side.messages.set_active(true)
+    }
     let acts: Vec<Act> = match msg {
         .Door(door_msg) => app.door.on(door_msg.clone(), app.client)
         .Sidebar(sidebar_msg) => {
@@ -201,20 +196,13 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .OpenSwitcher => { app.overlay = .Switcher(Switcher.new()); cmds.focus(Switcher.focus_id()); [] }
         .Dismiss => { if app.overlay is .None { [.CloseThread] } else { [.Dismiss] } }
         .NetReady => []
+        .MediaPoll => []
         .WindowFocus { focused, width, height } => {
             app.window_focused = focused
             app.window_w = width
             app.window_h = height
             app.main.messages.set_active(focused)
             app.side.messages.set_active(focused)
-            if width > 0.0 && height > 0.0 {
-                let (mw, mh) = pane_size(app, .Main)
-                let (tw, th) = pane_size(app, .Thread)
-                let main_key = app.key(.Main)
-                let side_key = app.key(.Thread)
-                app.main.messages.apply_size(mw, mh, app.client.state, main_key)
-                app.side.messages.apply_size(tw, th, app.client.state, side_key)
-            }
             if focused { app.read_acts() } else { [] }
         }
         .VoiceWake => []
@@ -228,6 +216,9 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .Quit => [.Quit]
     }
     for act in acts { app.act(act, mut cmds) }
+    if user_input {
+        for act in app.read_acts() { app.act(act, mut cmds) }
+    }
 }
 
 /// Tells the panes what the server changed.
@@ -624,7 +615,12 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Rando
         }
         .Copy { text } => app.errands.push(.Copy { text: text.clone() })
         .OpenLink { url } => app.errands.push(.OpenLink { url: url.clone() })
-        .Load { .. } => ()
+        .Load { url } => {
+            let video = is_video_url(url)
+            if app.media.begin(url) {
+                app.errands.push(.LoadMedia { url: url.clone(), video })
+            }
+        }
         .ReadClipboard { side } => app.errands.push(.Paste { side })
         .Quote { key, message, author, body } => {
             if key.thread.is_none() {
@@ -705,14 +701,6 @@ fn App.load(mut app: App, side: Side) {
     let known = app.client.state.timelines.contains(key)
     model.open_timeline(mut app.client.state, key)
     if !known { let _ = app.client.ask(.History { channel: key.channel, thread: key.thread }) }
-    if app.window_w > 0.0 {
-        let (w, h) = pane_size(app, side)
-        if side == .Main {
-            app.main.messages.apply_size(w, h, app.client.state, key)
-        } else {
-            app.side.messages.apply_size(w, h, app.client.state, key)
-        }
-    }
     if side == .Main {
         app.main.messages.zone_offset = app.zone_offset
         app.main.messages.open(app.client.state, key)

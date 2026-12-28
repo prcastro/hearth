@@ -4,7 +4,7 @@ namespace hearth
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ui.WindowHost, sound.Dl, sound.AlsaDyn, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, std.sys.Threads.Live, http.DnsLookup, ui.WindowHost, sound.Dl, sound.AlsaDyn } {
         let args = std.os.args()
         let resolved: Result<str, AddressProblem> = try { .Ok(address_from_args(args.view_of())?) } catch { err => .Err(err) }
         let url: str = match resolved {
@@ -37,6 +37,10 @@ priv fn show(net: link.Client, wake: link.Wake, address: str) needs {
     std.sys.Clock,
     std.sys.Random,
     std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    http.HostLookup,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Stdio,
@@ -53,8 +57,10 @@ priv fn show(net: link.Client, wake: link.Wake, address: str) needs {
     app.voice.settings = load_voice_settings(voice_config_path())
     app.voice.devices = VoiceHost.devices()
     app.zone_offset = local_offset(std.sys.Clock.wall())
+    app.allow_private_media = allow_private_media()
     app.wake_fd = wake.raw()
     app.voice_wake_fd = VoiceHost.wake_fd(host)
+    let media_hub = Hub.new()
     let window = ui.app.Runner.open<ui.app.Main, Msg>()
     defer window.close()
     let slot = std.sync.Shared.new_mutex<u64>(0)
@@ -77,15 +83,21 @@ priv fn show(net: link.Client, wake: link.Wake, address: str) needs {
             let _ = wake.drain()
             if app.take_events(net) { app.mark_seen(); window.invalidate_all() }
             for text in app.client.take_outbox() { let _ = net.send_text(app.client.conn, text) }
-            if app.run_errands(net, handle) { window.invalidate_all() }
+            let changed = app.run_errands(net, handle, mut media_hub)
+            let outcomes: Vec<MediaOutcome> = []
+            let _ = Hub.poll(mut media_hub, mut outcomes)
+            let had_media = outcomes.len() > 0
+            for outcome in move outcomes { app.apply_media_outcome(handle, move outcome) }
             apply_voice_ops(mut host, mut app.voice)
-            if app.take_voice_snapshot(VoiceHost.poll(mut host)) { window.invalidate_all() }
+            let voice_changed = app.take_voice_snapshot(VoiceHost.poll(mut host))
             VoiceHost.drain_wake(mut host)
+            if changed || had_media || voice_changed { window.invalidate_all() }
         }
         apply_voice_ops(mut host, mut app.voice)
         VoiceHost.shutdown(mut host)
     }
     VoiceHost.close(move host)
+    Hub.close(move media_hub)
 }
 
 fn shell(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
@@ -95,18 +107,56 @@ fn shell(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
     if app.voice_wake_fd >= 0 { shell.fd(app.voice_wake_fd, .VoiceWake) }
     let interval = app.tick_ms()
     if interval > 0 { shell.every("tick", std.time.millis(interval.to_i64()), .Tick) }
+    if app.media.busy() { shell.every("media", std.time.millis(25), .MediaPoll) }
 }
 
 fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random, Measure } { app.update(move msg, mut cmds) }
 
 pub fn open_link_command(url: str) -> Option<std.sys.Command> {
     if !(url.starts_with("http://") || url.starts_with("https://")) { return .None }
-    let cmd = std.sys.argv_command(["xdg-open", url.clone()])
-    cmd.timeout_ns = 5_000_000_000u64
-    .Some(cmd)
+    .Some(std.sys.argv_command(["xdg-open", url.clone()]))
 }
 
-priv fn App.run_errands(mut app: App, net: link.Client, handle: u64) -> bool needs { ui.WindowHost, std.sys.Random, std.sys.Net, std.sys.Process, Measure } {
+pub fn launch_detached(cmd: std.sys.Command) -> Option<u32> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: false
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return .None }
+    match std.sys.IoChild.detach(move child) {
+        .Ok { value } => if value == 0u32 { .None } else { .Some(value) },
+        .Err { error: std.sys.IoDetachError { child, .. } } => {
+            std.sys.IoChild.abort(move child)
+            .None
+        }
+    }
+}
+
+pub fn reap_detached(pid: u32) -> bool needs { std.sys.ProcSys } {
+    if pid == 0u32 || std.os.target() is .Windows | .Wasm { return true }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let result = try {
+        std.sys.ProcSys.wait(pid.to_i32(), mut status, std.sys.WNOHANG)?
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { pid.to_i32() }
+    }
+    result != 0i32
+}
+
+priv fn App.reap_links(mut app: App) needs { std.sys.ProcSys } {
+    let keep: Vec<u32> = []
+    for pid in app.link_pids {
+        if !reap_detached(pid) { keep.push(pid) }
+    }
+    app.link_pids = keep
+}
+
+priv fn App.run_errands(mut app: App, net: link.Client, handle: u64, mut media_hub: Hub) -> bool needs { ui.WindowHost, std.sys.Random, std.sys.Process, std.sys.ProcSys, Measure, std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Fs } {
+    app.reap_links()
     let pasted = false
     for errand in std.mem.take(mut app.errands) {
         match errand {
@@ -120,7 +170,12 @@ priv fn App.run_errands(mut app: App, net: link.Client, handle: u64) -> bool nee
             }
             .OpenLink { url } => {
                 if open_link_command(url) is .Some(cmd) {
-                    let _ = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+                    if launch_detached(cmd) is .Some(pid) { app.link_pids.push(pid) }
+                }
+            }
+            .LoadMedia { url, video } => {
+                if !media_hub.start(url.clone(), video, app.allow_private_media) {
+                    app.media.complete(url, .Failed { reason: "Could not start the media loader." })
                 }
             }
             .Connect { address } => { let _ = net.set_url(address) }
@@ -165,4 +220,8 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_0
 
 priv fn local_offset(stamp: std.time.Timestamp) -> i64 needs { std.sys.Clock } {
     try { std.sys.Clock.zone_offset(stamp)? } catch { std.sys.IoError { .. } => 0i64 }
+}
+
+priv fn allow_private_media() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("HEARTH_TEST_ALLOW_PRIVATE_MEDIA") is .Some(value) { value == "1" } else { false }
 }
