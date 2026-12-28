@@ -25,15 +25,17 @@ typedef struct Stream {
     bool started;
 } Stream;
 
-static bool enter_com(void) {
-    return SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
-}
-
-static void leave_com(bool entered) {
-    if (entered) CoUninitialize();
+static BOOL CALLBACK keep_com(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once;
+    (void)parameter;
+    (void)context;
+    CO_MTA_USAGE_COOKIE cookie;
+    return SUCCEEDED(CoIncrementMTAUsage(&cookie));
 }
 
 static HRESULT open_enumerator(IMMDeviceEnumerator **out) {
+    static INIT_ONCE com = INIT_ONCE_STATIC_INIT;
+    if (!InitOnceExecuteOnce(&com, keep_com, NULL, NULL)) return CO_E_NOTINITIALIZED;
     return CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)out);
 }
 
@@ -100,7 +102,6 @@ static HRESULT start_stream(Stream *stream, IMMDevice *device, bool capture) {
 
 int32_t hearth_wasapi_open(const uint8_t *id, uint64_t id_len, int32_t capture, uint64_t *out) {
     *out = 0;
-    bool entered = enter_com();
     Stream *stream = calloc(1, sizeof(Stream));
     IMMDevice *device = NULL;
     HRESULT result = stream ? find_device((const char *)id, id_len, capture ? eCapture : eRender, &device) : E_OUTOFMEMORY;
@@ -108,11 +109,9 @@ int32_t hearth_wasapi_open(const uint8_t *id, uint64_t id_len, int32_t capture, 
     if (device) IMMDevice_Release(device);
     if (FAILED(result)) {
         if (stream) free_stream(stream);
-        leave_com(entered);
         return result;
     }
     *out = (uint64_t)(uintptr_t)stream;
-    leave_com(entered);
     return 0;
 }
 
@@ -187,9 +186,7 @@ int32_t hearth_wasapi_write(uint64_t handle, const int16_t *samples, uint64_t fr
 }
 
 void hearth_wasapi_close(uint64_t handle) {
-    bool entered = enter_com();
     free_stream((Stream *)(uintptr_t)handle);
-    leave_com(entered);
 }
 
 static uint64_t append_text(const WCHAR *text, char end, uint8_t *out, uint64_t cap, uint64_t at) {
@@ -221,7 +218,6 @@ static uint64_t append_device(IMMDevice *device, uint8_t *out, uint64_t cap, uin
 }
 
 uint64_t hearth_wasapi_devices(int32_t capture, uint8_t *out, uint64_t cap) {
-    bool entered = enter_com();
     IMMDeviceEnumerator *enumerator = NULL;
     IMMDeviceCollection *devices = NULL;
     UINT count = 0;
@@ -238,6 +234,5 @@ uint64_t hearth_wasapi_devices(int32_t capture, uint8_t *out, uint64_t cap) {
     }
     if (devices) IMMDeviceCollection_Release(devices);
     if (enumerator) IMMDeviceEnumerator_Release(enumerator);
-    leave_com(entered);
     return at;
 }
