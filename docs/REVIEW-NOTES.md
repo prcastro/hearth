@@ -28,3 +28,6 @@ Until these are closed, direct chats and groups are not protected against the se
 - The safety number is built from the server's device list, not from the keys in use.
 - An unexpected session answer erases the key file.
 - Messages or keys can get lost: unconfirmed key publishing, two programs on one state directory, stuck retries, letters from removed devices, unrepeated acknowledgements.
+
+## Later
+- `wire.Community.members` is engine-only and left out of JSON. Move it to an engine type so it can never be sent by accident.
