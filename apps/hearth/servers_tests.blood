@@ -204,15 +204,15 @@ test "saved manifest is atomic private and one damaged server file does not stop
             SavedServer { address: "wss://one.example/gateway", hub: "" }
             SavedServer { address: "wss://two.example/gateway", hub: "wss://one.example/gateway" }
         ]
-        assert save_servers(root, entries, "wss://two.example/gateway")
+        assert save_servers_file(root, entries.clone(), "wss://two.example/gateway", [])
         let path = servers_path(root)
         let stat = std.sys.Fs.stat(path)?
         assert (stat.mode & 0o7777u16) == 0o600u16
-        let loaded = load_servers(root)
+        let loaded = load_servers_report(root, true).file
         assert loaded.servers.len() == 2 && loaded.active == "wss://two.example/gateway"
         assert loaded.servers[1].hub == "wss://one.example/gateway"
         std.sys.write_text(path, "{not json")?
-        let damaged = load_servers(root)
+        let damaged = load_servers_report(root, true).file
         assert damaged.servers.len() == 0
     }
 }
@@ -255,7 +255,7 @@ test "one damaged server session file does not stop another server from loading"
             let bad_dir = std.path.join(root, client.server_key(bad))
             std.sys.Fs.make_dir_all(bad_dir)?
             std.sys.Fs.write(std.path.join(bad_dir, "session.json"), bad_raw)?
-            assert save_servers(root, entries, good)
+            assert save_servers_file(root, entries.clone(), good.clone(), [])
             let app = App.new(theme.Theme.default())
             app.load_saved_servers(root, good)
             assert app.servers.len() == 2
@@ -292,9 +292,10 @@ test "fleet entering node uses the ticket address and keeps it as a saved sessio
         app.accept_enter_offer(hub_key)
         assert app.servers.len() == 2 && app.shown == 1
         let node_key = app.servers[1].key
-        let pending = app.servers[1].pending_login
-        match pending {
-            .Some(.Enter { ticket, device }) => { assert ticket == "signed-ticket" && device == "Desktop" }
+        match app.servers[1].enter {
+            .Entering { ticket, problem, retryable, .. } => {
+                assert ticket == "signed-ticket" && problem.is_empty() && retryable
+            }
             _ => assert false
         }
         app.server_linked(1, 8)
@@ -411,12 +412,12 @@ test "a saved node login that ends gets one new ticket by itself and does not lo
         let hub_key = app.servers[0].key
         assert app.handle_net_event(node_key, .Down { reason: "session ended" })
         assert app.servers[node_slot].client.state.session is .Some(_)
-        assert !app.servers[node_slot].ticket_retried
+        assert app.servers[node_slot].enter is .None
         assert app.handle_net_event(node_key, .Up { conn: 3 })
         let resume = st_take_request(mut app, node_slot) ?? { assert false; return }
         assert resume.op is .Resume { .. }
         assert app.receive_server(node_key, wire.encode_frame(.Fault { n: resume.n, code: .Unauthenticated, message: "log in first", retry_ms: 0 }))
-        assert app.servers[node_slot].ticket_retried
+        assert app.servers[node_slot].enter is .WaitingForHub { .. }
         let req = st_take_request(mut app, 0)
         let ticket_n = match req {
             .Some(value) => {
@@ -427,7 +428,6 @@ test "a saved node login that ends gets one new ticket by itself and does not lo
         }
         assert app.receive_server(hub_key, wire.encode_frame(.Reply { n: ticket_n, answer: .Ticket { ticket: "retry-ticket", address: ST_ADDR_NODE.clone() } }))
         assert app.servers[0].overlay is .None
-        assert app.servers[node_slot].pending_login is .None
         let enter = st_take_request(mut app, node_slot)
         let enter_n = match enter {
             .Some(value) => {
@@ -441,9 +441,9 @@ test "a saved node login that ends gets one new ticket by itself and does not lo
         }
         let session = st_session(ST_ADDR_NODE.clone(), "node-general", "ann")
         assert app.receive_server(node_key, wire.encode_frame(.Reply { n: enter_n, answer: .Session { session } }))
-        assert !app.servers[node_slot].ticket_retried
+        assert app.servers[node_slot].enter is .None
         let _ = app.servers[0].client.take_outbox()
-        app.servers[node_slot].ticket_retried = true
+        app.servers[node_slot].enter = .WaitingForHub { hub: app.servers[0].key, started_ms: ST_NOW }
         app.login_ended(node_slot, "log in first")
         assert st_take_request(mut app, 0) is .None
         assert app.servers[node_slot].client.state.session is .None
@@ -492,11 +492,13 @@ test "a hostile server cannot change another server or install a cross server ti
         let block = wire.encode_frame(.Event { at: 0, event: .PersonBlocked { user: st_id(1), blocked: true } })
         assert app.receive_server(key_b, block)
         assert app.servers[1].blocked && !app.servers[0].blocked
-        app.servers[0].ticket_request = .Some(9)
-        app.servers[0].ticket_target = .Some(wire.FleetServer { id: st_id(60), name: "x", address: ST_ADDR_NODE, online: true })
+        app.servers[0].enter = .RequestTicket { target: wire.FleetServer { id: st_id(60), name: "x", address: ST_ADDR_NODE, online: true }, auto: false, node: app.servers[0].key, request_n: .Some(9), started_ms: ST_NOW }
         let forged = wire.encode_frame(.Reply { n: 9, answer: .Ticket { ticket: "evil", address: "ws://evil.example/gateway" } })
         let _ = app.receive_server(key_b, forged)
-        assert app.servers[0].ticket_request == .Some(9)
+        match app.servers[0].enter {
+            .RequestTicket { request_n, .. } => assert request_n == .Some(9),
+            _ => assert false
+        }
         assert app.servers[0].overlay is .None
     }
 }
@@ -578,22 +580,23 @@ test "Enter refusal states distinguish blocked, expired clock and refused ticket
         let node_slot = app.server_slot(node_key) ?? 1
         app.shown = node_slot
         app.servers[node_slot].temporary = true
-        app.servers[node_slot].entering = .Some(EnteringState { hub: hub_key, address: ST_ADDR_NODE.clone() })
-        app.servers[node_slot].pending_login = .Some(.Enter { ticket: "t", device: "Desktop" })
         app.servers[node_slot].client.link_up(2)
         let _ = app.servers[node_slot].client.take_outbox()
-        let fault = wire.encode_frame(.Fault { n: 0, code: .BadRequest, message: "ticket has expired or clocks differ too much" })
+        app.servers[node_slot].enter = .Entering { hub: hub_key, ticket: "t", address: ST_ADDR_NODE.clone(), request_n: .None, started_ms: ST_NOW, problem: "", retryable: true }
+        app.send_enter(node_slot)
+        let req = st_take_request(mut app, node_slot) ?? { assert false; return }
+        let fault = wire.encode_frame(.Fault { n: req.n, code: .BadRequest, message: "ticket has expired or clocks differ too much" })
         assert app.receive_server(node_key, fault)
-        match app.servers[node_slot].entering {
+        match Server.entering_state(app.servers[node_slot]) {
             .Some(state) => assert state.problem.contains("clock"),
             .None => assert false,
         }
-        app.servers[node_slot].pending_login = .Some(.Enter { ticket: "t", device: "Desktop" })
-        app.servers[node_slot].entering = .Some(EnteringState { hub: hub_key, address: ST_ADDR_NODE.clone() })
-        let _ = app.servers[node_slot].client.take_outbox()
-        let refused = wire.encode_frame(.Fault { n: 1, code: .Forbidden, message: "account is blocked" })
+        app.servers[node_slot].enter = .Entering { hub: hub_key, ticket: "t", address: ST_ADDR_NODE.clone(), request_n: .None, started_ms: ST_NOW, problem: "", retryable: true }
+        app.send_enter(node_slot)
+        let req2 = st_take_request(mut app, node_slot) ?? { assert false; return }
+        let refused = wire.encode_frame(.Fault { n: req2.n, code: .Forbidden, message: "account is blocked" })
         assert app.receive_server(node_key, refused)
-        match app.servers[node_slot].entering {
+        match Server.entering_state(app.servers[node_slot]) {
             .Some(state) => assert state.problem.contains("blocked"),
             .None => assert false,
         }
@@ -631,7 +634,7 @@ test "saved node while hub is offline still loads from the manifest" {
             SavedServer { address: hub.clone(), hub: "", node: wire.NONE, name: "Fleet Hub" }
             SavedServer { address: node.clone(), hub: hub.clone(), node: st_id(55), name: "North" }
         ]
-        assert save_servers(root, entries, node)
+        assert save_servers_file(root, entries.clone(), node.clone(), [])
         let app = App.new(theme.Theme.default())
         app.load_saved_servers(root, hub)
         assert app.servers.len() == 2
@@ -709,8 +712,7 @@ test "ordinary server refusals on hub and node never end a signed in login" {
                     .None => assert false
                 }
                 assert !app.servers[slot].blocked
-                assert app.servers[slot].ticket_retried == false
-                assert app.servers[slot].ticket_request is .None
+                assert app.servers[slot].enter is .None
             }
         }
     }
@@ -838,16 +840,15 @@ test "fleet entry explains signed address, clock, expiry, used ticket and bot re
         ]
         for i in 0..cases.len() {
             let (message, expect) = cases[i]
-            app.servers[1].entering = .Some(EnteringState { hub: app.servers[0].key, address: ST_ADDR_NODE.clone() })
-            app.servers[1].pending_login = .Some(.Enter { ticket: "t", device: "Desktop" })
             app.servers[1].client.link_up(10 + i)
             let _ = app.servers[1].client.take_outbox()
-            let _ = app.servers[1].client.ask(.Enter { ticket: "t", device: "Desktop" })
+            app.servers[1].enter = .Entering { hub: app.servers[0].key, ticket: "t", address: ST_ADDR_NODE.clone(), request_n: .None, started_ms: ST_NOW, problem: "", retryable: true }
+            app.send_enter(1)
             let req = st_take_request(mut app, 1) ?? { assert false; return }
             let code: wire.FaultCode = if expect == "blocked" || expect == "bots cannot enter" { .Forbidden } else { .BadRequest }
             let actual = wire.encode_frame(.Fault { n: req.n, code, message: message.clone(), retry_ms: 0 })
             assert app.receive_server(node_key, actual)
-            match app.servers[1].entering {
+            match Server.entering_state(app.servers[1]) {
                 .Some(state) => assert std.text.lower(state.problem).contains(expect),
                 .None => assert false,
             }
@@ -954,7 +955,7 @@ test "one locked saved server says so without stopping the others" {
             SavedServer { address: other.clone(), hub: "" }
         ]
         provide { client.Store.File(root.clone()) } {
-            assert save_servers(root, entries, good)
+            assert save_servers_file(root, entries.clone(), good.clone(), [])
             assert client.Store.lock(locked)?
             let app = App.new(theme.Theme.default())
             app.load_saved_servers(root, good)

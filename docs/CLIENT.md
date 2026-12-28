@@ -22,3 +22,26 @@ v1 `pkg/call`: the client's voice engine. `Call.start(wire.MediaGrant, host, Con
 
 ## Server program
 s1 `apps/hearthd`: `main.blood` and one file per concern. `hearthd [--config FILE] [flags]` starts with no setup: creates the data directory (default `$XDG_DATA_HOME/hearth` or `~/.local/share/hearth`, `/var/lib/hearth` only when it is root), migrates, prints the address and, when there is no account, one admin invite from `Engine.first_invite` (e1). Threads: gate, chat, password worker, relay. Chat thread: wait for one input, drain up to 256 more without waiting, `sql.tx_write` with `sql.InTx` and the store layers as in /tmp/opencode/hearth-lead/gc/main.blood, `Engine.step` for each, commit, then `take_outbox` to gate, worker and relay. `Tick` every second. On `Problem.Broken` or a failed commit: send nothing from that batch, log, stop with an error. SIGTERM and SIGINT: stop accepting, finish the batch, close with 1001, exit 0. One thread for passwords, at most 32 waiting, then `RateLimited`. Media address for clients from `public_host`. One log line per start, stop, error; no message text, names, tokens or addresses in logs. `hearthd invite` makes another invite, `hearthd backup FILE` copies the database safely while it runs, `hearthd check` tests the config. Fix the config findings in docs/REVIEW-NOTES.md. Tests: start the real program parts on port 0 with a database file and real WebSocket clients: register, log in, chat, thread, restart in the middle of sending (no confirmed message is lost, none appears twice), slow client, full disk or read-only database, 200 clients.
+
+## Platform dependencies
+
+The window reaches the machine through small services in `apps/hearth/platform.blood` and the
+existing host layers. Only Linux adapters exist today.
+
+- `Paths` owns the data root (`$XDG_DATA_HOME/hearth`, else `$HOME/.local/share/hearth`), the
+  voice settings file (`$XDG_CONFIG_HOME/hearth/voice.json`, else
+  `$HOME/.config/hearth/voice.json`) and the temporary root used for `hearth-*` video folders
+  (`$TMPDIR`, else `/tmp`). A macOS adapter needs `~/Library/Application Support/Hearth`,
+  `~/Library/Application Support/Hearth/voice.json` and the system temporary directory; a Windows
+  adapter needs `%LOCALAPPDATA%\Hearth`, `%LOCALAPPDATA%\Hearth\voice.json` and `%TEMP%`. The
+  command-line client still calls `client.default_root()` directly and has the same gap.
+- `OpenUrl` builds the link opener command. Linux uses `xdg-open`; macOS needs `open` and Windows
+  needs `ShellExecute` or `cmd /c start` without a shell for the URL. Launching and reaping the
+  detached process already uses `std.sys.Process` and `std.sys.ProcSys`, which abstract the host.
+- Voice devices read `/proc/asound/pcm` and load ALSA at run time, so device listing and playback
+  are Linux-only. macOS needs CoreAudio and Windows WASAPI adapters; the missing-audio fallback
+  stays usable. `VoiceHost.devices` also has no service boundary yet.
+- Network wakeups use POSIX pipes (`std.sys.Unix.pair_nonblocking`) in `pkg/link` and the window
+  event loop watches raw descriptors (`shell.fd`). Windows needs event handles or IOCP and socket
+  wakeups instead; macOS can keep the pipe descriptors. The secure store relies on POSIX file
+  modes and directory permissions, so Windows needs an ACL-based store adapter.

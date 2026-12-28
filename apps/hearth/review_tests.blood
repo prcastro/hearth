@@ -1,0 +1,440 @@
+namespace hearth
+
+priv const RV_OTHER: str = "wss://other.example/gateway"
+priv const RV_THIRD: str = "wss://third.example/gateway"
+
+test "removing server data deletes only that server folder and leaves other data" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-remove-scope")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        provide { client.Store.File(root.clone()) } {
+            let app = App.new(theme.Theme.default())
+            app.data_root = root.clone()
+            let first = "wss://first-remove.example/gateway"
+            let second = "wss://second-remove.example/gateway"
+            let first_dir = std.path.join(root, client.server_key(first))
+            let second_dir = std.path.join(root, client.server_key(second))
+            std.sys.Fs.make_dir_all(first_dir)?
+            std.sys.Fs.make_dir_all(second_dir)?
+            std.sys.write_text(std.path.join(first_dir, "session.json"), "first")?
+            std.sys.write_text(std.path.join(second_dir, "session.json"), "second")?
+            std.sys.write_text(std.path.join(root, "keep.txt"), "root")?
+            assert client.Store.lock(first)?
+            app.pending_deletes = [first.clone()]
+            app.finish_remove_server_data(first)
+            assert !std.sys.Fs.exists(first_dir)?
+            assert std.sys.Fs.exists(second_dir)?
+            assert std.sys.Fs.exists(std.path.join(root, "keep.txt"))?
+            assert app.pending_deletes.is_empty()
+        }
+    }
+}
+
+test "removing a server locked by another window does not queue its data for deletion" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed, Measure.Fixed } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-remove-locked")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let address = "wss://locked-remove.example/gateway"
+        provide { client.Store.File(root.clone()) } {
+            assert client.Store.lock(address)?
+            let app = App.new(theme.Theme.default())
+            app.data_root = root.clone()
+            let key = app.add_server_at(address, "")
+            let slot = app.server_slot(key) ?? 1
+            assert !app.servers[slot].locked
+            let folder = std.path.join(root, client.server_key(address))
+            std.sys.write_text(std.path.join(folder, "keep.txt"), "other window")?
+            app.confirm_remove_server(key)
+            let erase = app.errands.any { errand => errand is .RemoveServerData { .. } }
+            assert !erase
+            assert std.sys.Fs.exists(std.path.join(folder, "keep.txt"))?
+            client.Store.unlock(address)
+        }
+    }
+}
+
+test "a pending deletion blocked by another window is told and retried at next start" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-remove-retry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let gone = "wss://gone.example/gateway"
+        let good = "wss://good-retry.example/gateway"
+        let gone_dir = std.path.join(root, client.server_key(gone))
+        std.sys.Fs.make_dir_all(gone_dir)?
+        std.sys.write_text(std.path.join(gone_dir, "keep.txt"), "pending")?
+        provide { client.Store.File(root.clone()) } {
+            assert save_servers_file(root, [SavedServer { address: good.clone(), hub: "" }], good, [gone.clone()])
+            assert client.Store.lock(gone)?
+            let app = App.new(theme.Theme.default())
+            app.load_saved_servers(root, good)
+            assert app.pending_deletes == [gone.clone()]
+            assert app.list_problem.contains("another Hearth window")
+            assert std.sys.Fs.exists(std.path.join(gone_dir, "keep.txt"))?
+            client.Store.unlock(gone)
+            app.finish_pending_deletes()
+            assert app.pending_deletes.is_empty()
+            assert !std.sys.Fs.exists(gone_dir)?
+            client.Store.unlock(good)
+            app.release_list_lock()
+        }
+    }
+}
+
+test "a damaged server list keeps a copy and tells the person" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-damaged-told")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        provide { client.Store.File(root.clone()) } {
+            std.sys.write_text(servers_path(root), "{\"version\":1,\"servers\":[")?
+            let app = App.new(theme.Theme.default())
+            app.load_saved_servers(root, RV_OTHER)
+            assert app.list_problem.contains("damaged")
+            let found = std.sys.Fs.list(root)?.any { entry => entry.name.starts_with("servers.json.damaged") }
+            assert found
+            assert app.save_servers(root)
+            let loaded = load_servers_report(root, true).file
+            assert loaded.servers.len() == 1
+            client.Store.unlock(RV_OTHER)
+            app.release_list_lock()
+        }
+    }
+}
+
+test "saved list drops control and bidi addresses and temporary servers" {
+    provide { client.Store.Memory, std.sys.SystemFs, std.sys.Random.Fixed, Measure.Fixed } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-saved-clean")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let good = "wss://good.example/gateway"
+        let bad = "wss://bad\u{202E}.example/gateway"
+        std.sys.write_text(servers_path(root), std.json.encode<ServersFile>(ServersFile {
+            version: 1, active: good.clone()
+            servers: [SavedServer { address: good.clone(), hub: "" }, SavedServer { address: bad, hub: "" }]
+        }))?
+        let loaded = load_servers_report(root, true).file
+        assert loaded.servers.len() == 1 && loaded.servers[0].address == good
+        let app = st_two_servers()
+        app.servers[1].temporary = true
+        assert app.saved_servers().len() == 1
+    }
+}
+
+test "adding a duplicate server keeps one entry and a removed key is not reused" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        let first = app.add_server_at(RV_OTHER, "")
+        let again = app.add_server_at(RV_OTHER, "")
+        assert app.servers.len() == 2 && first == again
+        app.remove_server_key(first)
+        let replaced = app.add_server_at(RV_OTHER, "")
+        assert replaced != first && app.servers.len() == 2
+        assert app.server_slot(replaced) is .Some(_)
+    }
+}
+
+test "removing an earlier server keeps the same shown server and card focus" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        app.now_ms = ST_NOW
+        app.servers[0].address = ST_ADDR_A.clone()
+        app.servers[0].client.set_server(ST_ADDR_A.clone())
+        st_sign_in(mut app, 0, "a", "ann")
+        let second = app.add_server_at(ST_ADDR_B, "")
+        let third = app.add_server_at(ST_ADDR_HUB, "")
+        let s2 = app.server_slot(second) ?? 1
+        let s3 = app.server_slot(third) ?? 2
+        st_sign_in(mut app, s2, "b", "ann")
+        st_sign_in(mut app, s3, "c", "ann")
+        app.shown = s3
+        let shown_key = app.servers[app.shown].key
+        let first_key = app.servers[0].key
+        app.confirm_remove_server(first_key)
+        assert app.servers[app.shown].key == shown_key
+    }
+}
+
+test "connection lost on a background server leaves the shown server alone and keeps its call" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let key_a = app.servers[0].key
+        let key_b = app.servers[1].key
+        st_act(mut app, .OpenOn { server: key_a, channel: st_id(103) })
+        st_act(mut app, .Ask(.JoinVoice { channel: st_id(103) }))
+        let join_n = match st_take_request(mut app, 0) { .Some(req) => req.n, .None => { assert false; return } }
+        let changes = app.servers[0].client.receive(wire.encode_frame(.Reply { n: join_n, answer: .Media { grant: wire.MediaGrant { channel: st_id(103), host: "", port: 1, source: 1, key: "aa" } } }), ST_NOW)
+        app.refresh_server(0, changes)
+        let _ = app.take_voice_snapshot(VoiceSnapshot { phase: .Live })
+        assert app.voice.in_intent()
+        app.servers[0].pending_opens = [PendingOpen { n: 42, target: .Channel }]
+        app.servers[1].pending_opens = [PendingOpen { n: 42, target: .Channel }]
+        assert app.handle_net_event(key_b, .Down { reason: "connection closed" })
+        assert app.shown == 0
+        assert app.servers[0].pending_opens.len() == 1
+        assert app.servers[1].pending_opens.len() == 0
+        assert app.voice.in_intent() && app.voice.server == .Some(key_a)
+    }
+}
+
+test "a tick updates every server and only its own changes" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        app.now_ms = ST_NOW + 5_000
+        app.servers[0].client.state.now_ms = ST_NOW
+        app.servers[1].client.state.now_ms = ST_NOW
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Tick, mut cmds)
+        assert app.servers[0].client.state.now_ms == ST_NOW + 5_000
+        assert app.servers[1].client.state.now_ms == ST_NOW + 5_000
+        app.shown = 0
+        app.refresh_server(1, [model.Change.KeyringProblem { message: "background" }])
+        assert app.servers[1].keyring_problem == "background"
+        assert app.servers[0].keyring_problem.is_empty()
+        assert app.shown == 0
+    }
+}
+
+test "voice snapshot and speaking marks stay on the owner server" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let key_a = app.servers[0].key
+        let key_b = app.servers[1].key
+        st_act(mut app, .OpenOn { server: key_a, channel: st_id(103) })
+        st_act(mut app, .Ask(.JoinVoice { channel: st_id(103) }))
+        let join_n = match st_take_request(mut app, 0) { .Some(req) => req.n, .None => { assert false; return } }
+        let changes = app.servers[0].client.receive(wire.encode_frame(.Reply { n: join_n, answer: .Media { grant: wire.MediaGrant { channel: st_id(103), host: "", port: 1, source: 1, key: "aa" } } }), ST_NOW)
+        app.refresh_server(0, changes)
+        let _ = app.take_voice_snapshot(VoiceSnapshot { phase: .Live })
+        assert app.voice.server == .Some(key_a)
+        app.servers[0].client.state.voice.insert(st_id(103), [wire.VoiceMember { channel: st_id(103), user: st_id(2), source: 7 }])
+        st_act(mut app, .SwitchServer { server: key_b })
+        let before_shown = app.shown
+        let _ = app.take_voice_snapshot(VoiceSnapshot { phase: .Live, speaking: [7u32] })
+        assert app.shown == before_shown
+        assert app.voice.speaking == [st_id(2)]
+        assert app.servers[0].sidebar.speaking.contains(st_id(2))
+        assert app.servers[1].sidebar.speaking.is_empty()
+    }
+}
+
+test "ticket and fleet answers must match their own request number" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let hub = app.servers[0].key
+        app.servers[0].fleet_request = .Some(9)
+        let _ = app.receive_server(hub, wire.encode_frame(.Reply { n: 8, answer: .Servers { servers: [wire.FleetServer { id: st_id(5), name: "x", address: "wss://x/gateway", online: true }] } }))
+        assert app.servers[0].fleet.len() == 0 && app.servers[0].fleet_request == .Some(9)
+        assert app.receive_server(hub, wire.encode_frame(.Fault { n: 8, code: .Forbidden, message: "wrong" }))
+        assert app.servers[0].fleet_request == .Some(9) && app.servers[0].fleet_problem.is_empty()
+        assert app.receive_server(hub, wire.encode_frame(.Fault { n: 9, code: .Unavailable, message: "offline" }))
+        assert app.servers[0].fleet_request is .None
+        app.servers[0].enter = .RequestTicket { target: wire.FleetServer { id: st_id(60), name: "x", address: RV_OTHER, online: true }, auto: false, node: hub, request_n: .Some(11), started_ms: ST_NOW }
+        let _ = app.receive_server(hub, wire.encode_frame(.Reply { n: 10, answer: .Ticket { ticket: "wrong", address: RV_OTHER } }))
+        assert app.servers[0].enter is .RequestTicket { .. } && app.servers[0].overlay is .None
+        let many: Vec<wire.FleetServer> = []
+        for i in 0..1100u64 { many.push(wire.FleetServer { id: st_id(i + 1), name: "n${i}", address: "wss://n${i}/gateway", online: true }) }
+        app.servers[0].fleet_request = .Some(12)
+        assert app.receive_server(hub, wire.encode_frame(.Reply { n: 12, answer: .Servers { servers: many } }))
+        assert app.servers[0].fleet.len() == 1024
+    }
+}
+
+test "auto ticket for another address does not enter the node and says why" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        app.now_ms = ST_NOW
+        app.servers[0].address = ST_ADDR_HUB.clone()
+        app.servers[0].client.set_server(ST_ADDR_HUB.clone())
+        st_sign_in(mut app, 0, "hub", "ann")
+        let hub_key = app.servers[0].key
+        let node_key = app.add_server_at(ST_ADDR_NODE, ST_ADDR_HUB)
+        let node_slot = app.server_slot(node_key) ?? 1
+        st_sign_in(mut app, node_slot, "node", "ann")
+        let _ = app.servers[0].client.take_outbox()
+        let _ = app.servers[node_slot].client.take_outbox()
+        app.servers[0].fleet = [wire.FleetServer { id: st_id(55), name: "North", address: ST_ADDR_NODE.clone(), online: true }]
+        app.servers[node_slot].hub_node = st_id(55)
+        app.servers[node_slot].enter = .WaitingForHub { hub: hub_key, started_ms: ST_NOW }
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Tick, mut cmds)
+        let req = st_take_request(mut app, 0) ?? { assert false; return }
+        assert app.receive_server(hub_key, wire.encode_frame(.Reply { n: req.n, answer: .Ticket { ticket: "t", address: "ws://127.0.0.1:18199/gateway" } }))
+        assert app.servers[node_slot].enter is .None
+        assert app.servers[node_slot].door.problem.contains("another server address")
+        assert st_take_request(mut app, node_slot) is .None
+    }
+}
+
+test "enter flow timeouts clear every waiting step with a visible reason" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        app.now_ms = ST_NOW
+        app.servers[0].enter = .SignIn { op: .Login { name: "ann", password: "pw", device: "Desktop" }, request_n: .Some(1), started_ms: 0u64, return_to: .None }
+        app.servers[0].door.busy = true
+        app.tick_enter(0)
+        assert app.servers[0].enter is .None && !app.servers[0].door.busy && app.servers[0].door.problem.contains("too long")
+        app.servers[0].enter = .RequestTicket { target: wire.FleetServer { id: st_id(55), name: "N", address: ST_ADDR_NODE, online: true }, auto: false, node: app.servers[0].key, request_n: .Some(2), started_ms: 0u64 }
+        app.tick_enter(0)
+        assert app.servers[0].enter is .None && app.servers[0].fleet_problem.contains("did not answer")
+        app.servers[0].enter = .Offer { node: wire.FleetServer { id: st_id(55), name: "N", address: ST_ADDR_NODE, online: true }, ticket: "t", address: ST_ADDR_NODE, started_ms: 0u64 }
+        app.servers[0].overlay = .EnterOffer(EnterOffer { hub: app.servers[0].key, node: wire.FleetServer { id: st_id(55), name: "N", address: ST_ADDR_NODE, online: true }, ticket: "t", address: ST_ADDR_NODE, hub_label: "H" })
+        app.tick_enter(0)
+        assert app.servers[0].enter is .None && app.servers[0].overlay is .None && app.servers[0].fleet_problem.contains("expired")
+        app.servers[1].enter = .Entering { hub: app.servers[0].key, ticket: "t", address: ST_ADDR_NODE, request_n: .Some(3), started_ms: 0u64, problem: "", retryable: true }
+        app.tick_enter(1)
+        match Server.entering_state(app.servers[1]) {
+            .Some(state) => assert state.problem.contains("did not answer"),
+            .None => assert false
+        }
+        app.servers[1].enter = .WaitingForHub { hub: app.servers[0].key, started_ms: 0u64 }
+        app.tick_enter(1)
+        assert app.servers[1].enter is .None && app.servers[1].door.problem.contains("Could not ask")
+    }
+}
+
+test "removal queues logout on the server's own connection and a block for someone else is ignored" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let key_a = app.servers[0].key
+        let key_b = app.servers[1].key
+        app.servers[0].client.conn = 77
+        let other = wire.encode_frame(.Event { at: 0, event: .PersonBlocked { user: st_id(99), blocked: true } })
+        let _ = app.receive_server(key_a, other)
+        assert !app.servers[0].blocked
+        app.servers[1].client.conn = 88
+        let _ = app.servers[1].client.ask(.Logout)
+        app.servers[1].client.conn = 88
+        app.confirm_remove_server(key_b)
+        let found = false
+        for message in app.closing {
+            if message.key == key_b { assert message.conn == 88; found = true }
+        }
+        assert found
+    }
+}
+
+test "fleet list draws only visible rows, shows existing servers and opens them" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let hub = app.servers[0].key
+        let existing_addr = app.servers[1].address.clone()
+        let rows: Vec<wire.FleetServer> = []
+        rows.push(wire.FleetServer { id: st_id(55), name: "Existing", address: existing_addr.clone(), online: true })
+        for i in 1..200u64 {
+            rows.push(wire.FleetServer { id: st_id(55 + i), name: "Node ${i}", address: "ws://127.0.0.1:${19000 + i}/gateway", online: true })
+        }
+        app.servers[0].fleet = rows
+        app.servers[0].fleet_loaded = true
+        app.servers[0].overlay = .Fleet(FleetPanel { hub, scroll: 0 })
+        let w = ui.Scene.open<Msg>(333, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, st_draw)
+        let list = ui.key("root").child("fleet").child("center").child("panel").child("fleet_list")
+        assert w.rect_of(list.child("server").index(0)) is .Some(_)
+        assert w.rect_of(list.child("server").index(5)) is .None
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.FleetScroll { delta: 1 }, mut cmds)
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, st_draw)
+        assert w.rect_of(list.child("server").index(5)) is .Some(_)
+        assert w.rect_of(list.child("server").index(0)) is .None
+        let picked = app.find_server_by_address(existing_addr)
+        assert picked == .Some(app.servers[1].key)
+        app.fleet_pick(hub, st_id(55))
+        assert app.shown == 1 && app.servers[1].overlay is .None
+    }
+}
+
+test "connection identity drops changed addresses and locked or blocked servers" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let key = app.servers[0].key
+        let address = app.servers[0].address.clone()
+        assert Server.connectable(app.servers[0])
+        assert Server.accepts_net(app.servers[0], key, address)
+        assert !Server.accepts_net(app.servers[0], key, ST_ADDR_B)
+        app.servers[0].locked = false
+        assert !Server.connectable(app.servers[0])
+        app.servers[0].locked = true
+        app.servers[0].blocked = true
+        assert !Server.connectable(app.servers[0])
+        app.servers[0].blocked = false
+        assert Server.connectable(app.servers[0])
+    }
+}
+
+test "direct messages from a node trust only the hub directory or signed ticket identity" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_hub_and_node()
+        let hub = app.servers[0].key
+        let node = app.servers[1].key
+        assert app.direct_home(node, [st_id(2)]) == hub
+        assert app.direct_home(node, [st_id(99)]) == node
+        app.servers[1].ticket_identity = st_id(99)
+        assert app.direct_home(node, [st_id(99)]) == node
+        app.servers[1].ticket_identity = st_id(1)
+        assert app.direct_home(node, [st_id(1)]) == hub
+    }
+}
+
+test "the rail stays visible on sign in, blocked, locked and entering screens" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        let w = ui.Scene.open<Msg>(340, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, st_draw)
+        assert w.rect_of(ui.key("root").child("rail")) is .Some(_)
+        assert w.rect_of(ui.key("root").child("door")) is .Some(_)
+        app.servers[0].blocked = true
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, st_draw)
+        assert w.rect_of(ui.key("root").child("rail")) is .Some(_)
+        assert w.rect_of(ui.key("root").child("blocked_server")) is .Some(_)
+        app.servers[0].blocked = false
+        app.servers[0].locked = false
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, st_draw)
+        assert w.rect_of(ui.key("root").child("rail")) is .Some(_)
+        assert w.rect_of(ui.key("root").child("locked_server")) is .Some(_)
+        assert w.rect_of(ui.key("root").child("door")) is .None
+        app.servers[0].locked = true
+        app.servers[0].enter = .Entering { hub: app.servers[0].key, ticket: "t", address: ST_ADDR_NODE, request_n: .None, started_ms: ST_NOW, problem: "Waiting", retryable: true }
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, st_draw)
+        assert w.rect_of(ui.key("root").child("rail")) is .Some(_)
+        assert w.rect_of(ui.key("root").child("entering")) is .Some(_)
+    }
+}
+
+test "the channel header shows the server name only when several servers exist" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let one = App.new(theme.Theme.default())
+        let w = ui.Scene.open<Msg>(341, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(one, mut sh, ui.OutlineText {}, st_draw)
+        assert w.rect_of(ui.key("root").child("app").child("body").child("rooms").child("main").child("title").child("title_bar").child("server_name")) is .None
+        let app = st_two_servers()
+        st_act(mut app, .OpenOn { server: app.servers[0].key, channel: st_id(101) })
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, st_draw)
+        assert w.rect_of(ui.key("root").child("app").child("body").child("rooms").child("main").child("title").child("title_bar").child("server_name")) is .Some(_)
+    }
+}
+
+test "adding past the saved server limit is refused in the add form" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        for i in 1..MAX_SERVERS { let _ = app.add_server_at("wss://s${i}.example/gateway", "") }
+        assert app.servers.len() == MAX_SERVERS
+        app.servers[0].overlay = .AddServer(AddServerForm { address: RV_THIRD })
+        app.add_server_submit()
+        assert app.servers.len() == MAX_SERVERS
+        match app.servers[0].overlay {
+            .AddServer(form) => assert form.problem.contains("32"),
+            _ => assert false
+        }
+    }
+}
