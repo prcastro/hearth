@@ -176,17 +176,77 @@ priv fn resolve_root(raw: str) -> wire.Id fails { Failure } {
     }
 }
 
-priv fn resolve_user(state: model.State, raw: str) -> wire.Id fails { Failure } {
+const USER_SEARCH_MAX_BYTES: u64 = 100;
+const USER_SEARCH_MAX_PAGES: u64 = 1_024;
+
+priv fn resolve_user(mut conn: Conn, raw: str) -> wire.Id
+    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { Failure } {
     match parse_id(raw) {
         .Some(id) if id.is_some() => return id,
         _ => (),
     }
-    let matches: Vec<wire.Id> = []
-    for entry in state.users.entries() {
-        if entry.1.name == raw || entry.1.display == raw { matches.push(entry.0) }
+    let name_matches: Vec<wire.Id> = []
+    let display_matches: Vec<wire.Id> = []
+    for entry in conn.client.state.users.entries() {
+        if entry.1.name == raw {
+            name_matches.push(entry.0)
+        } else if entry.1.display == raw && !display_matches.contains(entry.0) {
+            display_matches.push(entry.0)
+        }
     }
-    if matches.len() == 1 { return matches[0] }
-    if matches.len() > 1 { fail Failure.runtime("more than one person is named ${raw}; use their id") }
+    if name_matches.len() == 1 { return name_matches[0] }
+    if name_matches.len() > 1 {
+        fail Failure.runtime("more than one person is named ${raw}; use their id")
+    }
+    if !raw.is_empty() && raw.len() <= USER_SEARCH_MAX_BYTES {
+        let communities: Vec<wire.Id> = conn.client.state.communities.keys()
+        for community in communities {
+            let after: wire.Id = wire.NONE
+            let pages: u64 = 0
+            let searching: bool = true
+            while searching {
+                let answer: wire.Answer = ask_answer(mut conn, .Members {
+                    community
+                    search: raw.clone()
+                    after
+                })?
+                match answer {
+                    .Members { members, more, .. } => {
+                        for member in members.clone() {
+                            if member.user.is_none() { continue }
+                            if conn.client.state.users.get_view(member.user) is .Some(user) {
+                                if user.name == raw { return member.user }
+                                if user.display == raw && !display_matches.contains(member.user) {
+                                    display_matches.push(member.user)
+                                }
+                            }
+                        }
+                        if !more {
+                            searching = false
+                        } else if members.is_empty() {
+                            fail Failure.runtime("the server returned an incomplete member page")
+                        } else {
+                            let last: wire.Member = members[members.len() - 1].clone()
+                            if last.user == after || last.user.is_none() {
+                                fail Failure.runtime("the server returned an incomplete member page")
+                            }
+                            after = last.user
+                            pages += 1
+                            if pages >= USER_SEARCH_MAX_PAGES {
+                                fail Failure.runtime("too many members to search for ${raw}; use their id")
+                            }
+                        }
+                    },
+                    _ => fail Failure.runtime("unexpected answer to members"),
+                }
+            }
+        }
+    }
+    if display_matches.len() == 1 { return display_matches[0] }
+    if display_matches.len() > 1 {
+        fail Failure.runtime("more than one person is named ${raw}; use their id")
+    }
     fail Failure.runtime("no person named ${raw}")
 }
 
@@ -217,9 +277,15 @@ priv fn wait_channel(mut conn: Conn, channel: wire.Id) -> () needs { std.sys.Clo
 priv fn wait_pending_clear(mut conn: Conn) needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
     let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
     while conn.client.state.pending_requests.len() > 0 {
+        if conn.down is .Some(reason) {
+            fail Failure.runtime("connection closed: ${reason}")
+        }
         let now: u64 = now_ns()
         if now >= deadline { fail Failure.runtime("timed out waiting for the server reply") }
         let _ = pump(mut conn, clamp_pump((deadline - now) / 1_000_000))?
+    }
+    if conn.down is .Some(reason) {
+        fail Failure.runtime("connection closed: ${reason}")
     }
 }
 
@@ -272,7 +338,7 @@ priv fn run_device_action(mut conn: Conn, device: str, code: str, receive: bool)
     if action == .ReceiveHistory {
         wait_pending_clear(mut conn)?
         for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
-        show_notices(mut conn)?
+        show_notices(mut conn)
     }
     TrustLine { device: id, trusted: true, handed_over: action == .ShareHistory, code: client.device_code(shown) }
 }
@@ -370,13 +436,13 @@ priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Messa
     message ?? fail Failure.runtime("the server did not confirm the message")
 }
 
-priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str) -> Option<wire.Message>
+priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str, action: Option<(wire.Id, bool)> = .None) -> Option<wire.Message>
     needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { Failure } {
     let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
     loop {
         for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
-        show_notices(mut conn)?
+        show_notices(mut conn)
         let changes = std.mem.take(mut conn.changes)
         for change in changes {
             match change {
@@ -384,7 +450,7 @@ priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str) -> Option<
                     let message = find_timeline_message(conn.client.state, key, id) ?? fail Failure.runtime("the confirmed message is not available")
                     return .Some(message)
                 },
-                .ActionDone { channel, .. } if nonce.is_empty() && channel == key.channel => return .None,
+                .ActionDone { channel, message, reaction, .. } if channel == key.channel && action == .Some((message, reaction)) => return .None,
                 .RetryScheduled { channel, nonce: waiting, due_ms } if channel == key.channel && waiting == nonce => {
                     let remaining = due_ms.saturating_sub(wall_ms())
                     let extended = sat_add_ms(now_ns(), remaining.saturating_add(IO_TIMEOUT_MS))
@@ -400,10 +466,10 @@ priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str) -> Option<
                 _ => (),
             }
         }
-        if nonce.is_empty() && !conn.client.is_sealing() { fail Failure.runtime("the server did not confirm the change") }
         if conn.down is .Some(reason) {
             fail Failure.runtime("connection closed: ${reason}")
         }
+        if action.is_some() && !conn.client.is_sealing() { fail Failure.runtime("the server did not confirm the change") }
         let now: u64 = now_ns()
         if now >= deadline {
             fail Failure.runtime("timed out waiting for the message to be confirmed")
@@ -496,12 +562,12 @@ priv fn execute_prepared(
     body: str,
     raw_n: u64,
     auto_resume: bool,
-) needs { std.sys.Clock, client.Store, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }
+) needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { Failure } {
     wait_online(mut conn, IO_TIMEOUT_MS)?
     if auto_resume {
         wait_resumed(mut conn, IO_TIMEOUT_MS)?
-        show_notices(mut conn)?
+        show_notices(mut conn)
         clear_events(mut conn)
     } else {
         wait_hello(mut conn, IO_TIMEOUT_MS)?
@@ -626,7 +692,7 @@ priv fn execute_prepared(
                 clear_events(mut conn)
                 conn.client.edit(key, message_id, body.clone(), [])
                 flush_outbox(mut conn)?
-                let _ = wait_action(mut conn, key, "")?
+                let _ = wait_action(mut conn, key, "", .Some((message_id, false)))?
             }
             emit_json<EditedLine>(EditedLine { message: message_id, body: body.clone() })?
         }
@@ -642,7 +708,7 @@ priv fn execute_prepared(
                 clear_events(mut conn)
                 conn.client.react(key, message_id, emoji.clone(), true)
                 flush_outbox(mut conn)?
-                let _ = wait_action(mut conn, key, "")?
+                let _ = wait_action(mut conn, key, "", .Some((message_id, true)))?
             }
             emit_json<ReactionLine>(ReactionLine { message: message_id, emoji: emoji.clone() })?
         }
@@ -685,7 +751,7 @@ priv fn execute_prepared(
         }
         .Direct { user, .. } => {
             let me: wire.Id = model.connected_id(conn.client.state)
-            let other: wire.Id = resolve_user(conn.client.state, user)?
+            let other: wire.Id = resolve_user(mut conn, user)?
             let existing: Option<wire.Id> = .None
             for entry in conn.client.state.channels.entries() {
                 if entry.1.privacy is .Sealed && entry.1.kind is .Direct && entry.1.members.len() == 2
@@ -710,7 +776,7 @@ priv fn execute_prepared(
             emit_json<wire.Message>(message)?
         }
         .Devices { user } => {
-            let person: wire.Id = resolve_user(conn.client.state, user)?
+            let person: wire.Id = resolve_user(mut conn, user)?
             let answer: wire.Answer = ask_answer(mut conn, .ListDevices { users: [person] })?
             match answer {
                 .Devices { .. } => for device in conn.client.devices(person) { emit_json<wire.Device>(device)? },
@@ -816,7 +882,6 @@ priv fn run_client(command: Command, root: str) -> Result<(), Failure>
     needs {
         std.sys.Clock,
         client.Store,
-        std.sys.Env,
         std.sys.Fs,
         std.sys.Net,
         std.sys.Random,
@@ -869,7 +934,7 @@ priv fn run_client(command: Command, root: str) -> Result<(), Failure>
             .Raw { .. } => raw_auth,
             _ => false,
         };
-        let session_client: client.Client = client.Client.new_for_server(command.url.clone())
+        let session_client: client.Client = client.Client.new_for_server(command.url)
         let saved: bool = if fresh_auth { false } else { session_client.restore() }
         if requires_session && !saved {
             fail Failure.runtime("no saved session in ${root}; run login or register first")

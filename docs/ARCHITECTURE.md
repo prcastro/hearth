@@ -3,7 +3,7 @@
 Three programs share one set of packages:
 
 - `hearthd`, the server. One program, one SQLite file, no other services.
-- `hearth`, the desktop window (Linux).
+- `hearth`, the desktop window (Linux, and an experimental Windows build).
 - `hearth-cli`, the same client without a window: scripts, bots, tests and load.
 
 ## The one idea
