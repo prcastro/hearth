@@ -1,0 +1,910 @@
+namespace chat
+
+priv fn ft_seed() -> [u8; 32] {
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = 20u8 + i.to_u8() }
+    seed
+}
+
+priv fn ft_admin(mut world: World, name: str) -> Peer needs { Ports } fails { Problem } {
+    let peer = world.person(name)?
+    let found = world.engine.people.get_cloned(peer.user)
+    let .Some(account) = found else { fail Problem.Broken { reason: "missing admin" } }
+    account.admin = true
+    world.engine.people.insert(peer.user, account)
+    peer
+}
+
+priv fn ft_open_from(mut world: World, address: str) -> Peer needs { Ports } fails { Problem } {
+    let conn = world.next_conn
+    world.next_conn += 1
+    world.give(.Opened { conn, address: address.clone() })?
+    let found = world.engine.peers.get_cloned(conn)
+    let .Some(peer) = found else { fail Problem.Broken { reason: "open failed" } }
+    peer
+}
+
+priv fn ft_send(mut world: World, peer: Peer, op: wire.Op) -> u64 needs { Ports } fails { Problem } {
+    let n = world.next_n
+    world.next_n += 1
+    let _ = world.take(peer.conn)
+    world.give(.Text { conn: peer.conn, text: wire.encode_request(wire.Request { n, op: op.clone() }) })?
+    n
+}
+
+priv fn ft_frame_for(world: World, conn: u64, n: u64) -> wire.Frame fails { Problem } {
+    for frame in world.inbox.get_cloned(conn) ?? [] {
+        match frame {
+            .Reply { n: got, .. } if got == n => return frame.clone(),
+            .Fault { n: got, .. } if got == n => return frame.clone(),
+            .Reset => return frame.clone(),
+            _ => (),
+        }
+    }
+    fail Problem.Broken { reason: "the request got no answer" }
+}
+
+priv fn ft_code(frame: wire.Frame) -> wire.FaultCode fails { Problem } {
+    let .Fault { code, .. } = frame else { fail Problem.Broken { reason: "expected fault" } }
+    code
+}
+
+priv fn ft_message(frame: wire.Frame) -> str fails { Problem } {
+    let .Fault { message, .. } = frame else { fail Problem.Broken { reason: "expected fault" } }
+    message.clone()
+}
+
+priv fn ft_add_server(mut world: World, admin: Peer, name: str) -> (wire.FleetServer, str)
+    needs { Ports } fails { Problem } {
+    let answer = world.answer(admin, .AddServer { name: name.clone() })?
+    let .ServerAdded { server, token } = answer else { fail Problem.Broken { reason: "add server failed" } }
+    (server.clone(), token.clone())
+}
+
+priv fn ft_announce(mut world: World, peer: Peer, token: str, address: str) -> (wire.Id, u16, str, Vec<wire.Id>)
+    needs { Ports } fails { Problem } {
+    let answer = world.answer(peer, .Announce { token: token.clone(), address: address.clone() })?
+    let .Fleet { server, node, key, blocked } = answer else { fail Problem.Broken { reason: "announce failed" } }
+    (server, node, key.clone(), blocked.clone())
+}
+
+priv fn ft_node(mut world: World, server_id: wire.Id, seed: [u8; 32]) -> () {
+    world.engine.fleet_state = store.FleetState {
+        server_id
+        hub_key: ticket.public_key(seed)
+    }
+}
+
+priv fn ft_enter(mut world: World, peer: Peer, token: str) -> wire.Frame needs { Ports } fails { Problem } {
+    world.ask(peer, .Enter { ticket: token.clone(), device: "laptop" })?
+}
+
+priv fn ft_session(frame: wire.Frame) -> wire.Session fails { Problem } {
+    match frame {
+        .Reply { answer: .Session { session }, .. } => session.clone(),
+        _ => fail Problem.Broken { reason: "expected session" },
+    }
+}
+
+priv fn ft_login(mut world: World, peer: Peer, name: str, password: str, matches: bool) -> (wire.Frame, str)
+    needs { Ports } fails { Problem } {
+    let n = ft_send(mut world, peer, .Login {
+        name: name.clone()
+        password: password.clone()
+        device: "test"
+    })?
+    let ticket: u64 = 0
+    let stored: str = ""
+    for output in std.mem.take(mut world.work) {
+        match output {
+            .Check { ticket: got, stored: hash, .. } => {
+                ticket = got
+                stored = hash.clone()
+            }
+            _ => (),
+        }
+    }
+    if ticket == 0 { return (ft_frame_for(world, peer.conn, n)?, stored) }
+    world.give(.Checked { ticket, matches })?
+    (ft_frame_for(world, peer.conn, n)?, stored)
+}
+
+priv fn ft_work_outputs(mut world: World) -> Vec<Output> {
+    std.mem.take(mut world.work)
+}
+
+priv fn ft_events(frames: Vec<wire.Frame>) -> Vec<wire.Event> {
+    let out: Vec<wire.Event> = []
+    for frame in frames {
+        match frame {
+            .Event { event, .. } => out.push(event.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+test "hub directory adds announces lists removes and reports online" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Hub", mode: .Hub })?
+        let admin = ft_admin(mut world, "admin")?
+        let (server, token) = ft_add_server(mut world, admin, "north")?
+        assert server.name == "north"
+        assert server.address == ""
+        assert !server.online
+        let added_events = ft_events(world.take(admin.conn))
+        assert added_events.len() == 1
+        assert added_events[0] == .ServerSet { server: server.clone() }
+        let rows = store.Fleet.servers() catch { e => fail broken(e) }
+        assert rows.len() == 1
+        assert rows[0].token_hash == vault.token_hash(token)
+        assert rows[0].token_hash != token
+        let server_peer = ft_open_from(mut world, "198.51.100.10")?
+        let (got_id, node, key, blocked) = ft_announce(mut world, server_peer, token.clone(), "wss://north.example/ws")?
+        assert got_id == server.id
+        assert node == 1
+        assert key == world.engine.fleet_state.hub_key
+        assert key.len() == 64
+        assert blocked.len() == 0
+        assert !world.engine.peers.contains(server_peer.conn)
+        assert world.engine.server_conns.contains(server_peer.conn)
+        assert world.engine.peers.get_view(server_peer.conn) is .None
+        let server_frames = world.take(server_peer.conn)
+        assert ft_events(server_frames).len() == 0
+
+        let set_events = ft_events(world.take(admin.conn))
+        assert set_events.len() == 1
+        let online_server = wire.FleetServer { id: server.id, name: "north", address: "wss://north.example/ws", online: true }
+        assert set_events[0] == .ServerSet { server: online_server.clone() }
+
+        let listed = world.answer(admin, .ListServers)?
+        let .Servers { servers } = listed else { fail Problem.Broken { reason: "expected servers" } }
+        assert servers.len() == 1
+        assert servers[0] == online_server
+
+        let removed = world.answer(admin, .RemoveServer { server: server.id })?
+        assert removed == .Done
+        assert world.closed.contains(server_peer.conn)
+        let removed_events = ft_events(world.take(admin.conn))
+        assert removed_events.len() == 1
+        assert removed_events[0] == .ServerRemoved { server: server.id }
+        let after_remove = world.answer(admin, .ListServers)?
+        let .Servers { servers: now } = after_remove else { fail Problem.Broken { reason: "expected servers" } }
+        assert now.len() == 0
+        assert (store.Fleet.server(server.id) catch { e => fail broken(e) }) == .None
+        let fresh = ft_open_from(mut world, "198.51.100.11")?
+        let reused = world.ask(fresh, .Announce { token: token.clone(), address: "wss://north.example/ws" })?
+        assert ft_code(reused)? == .NotFound
+    }
+}
+
+test "hub refuses server directory changes from non admins" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Hub", mode: .Hub })?
+        let admin = ft_admin(mut world, "admin")?
+        let person = world.person("bob")?
+        let (server, _token) = ft_add_server(mut world, admin, "north")?
+        let refused = ft_code(world.ask(person, .AddServer { name: "west" })?)?
+        assert refused == .Forbidden
+        let empty = ft_code(world.ask(admin, .AddServer { name: "" })?)?
+        assert empty == .BadRequest
+        let unknown = ft_code(world.ask(admin, .RemoveServer { server: wire.Id { raw: 99 } })?)?
+        assert unknown == .NotFound
+        let non_admin_remove = ft_code(world.ask(person, .RemoveServer { server: server.id })?)?
+        assert non_admin_remove == .Forbidden
+    }
+}
+
+test "fleet server directory requests are refused in solo mode" {
+    provide { Memory } {
+        let solo = World.new_with(Settings { server: "Solo", mode: .Solo })?
+        let solo_admin = ft_admin(mut solo, "admin")?
+        assert ft_code(solo.ask(solo_admin, .AddServer { name: "north" })?)? == .BadRequest
+        assert ft_code(solo.ask(solo_admin, .ListServers)?)? == .BadRequest
+        assert ft_code(solo.ask(solo_admin, .RemoveServer { server: wire.Id { raw: 99 } })?)? == .BadRequest
+    }
+}
+
+test "fleet server directory requests are refused in node mode" {
+    provide { Memory } {
+        let node = World.new_with(Settings { server: "Node", mode: .Node })?
+        let node_admin = ft_admin(mut node, "admin")?
+        assert ft_code(node.ask(node_admin, .AddServer { name: "north" })?)? == .BadRequest
+        assert ft_code(node.ask(node_admin, .ListServers)?)? == .BadRequest
+    }
+}
+
+test "hub announcements must use a known token matching the connection and are limited" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Hub", mode: .Hub })?
+        let admin = ft_admin(mut world, "admin")?
+        let (first, first_token) = ft_add_server(mut world, admin, "north")?
+        let (second, second_token) = ft_add_server(mut world, admin, "south")?
+        let server_peer = ft_open_from(mut world, "198.51.100.20")?
+        let _ = ft_announce(mut world, server_peer, first_token.clone(), "wss://north.example/ws")?
+        let wrong = ft_code(world.ask(server_peer, .Announce { token: second_token.clone(), address: "wss://south.example/ws" })?)?
+        assert wrong == .Forbidden
+        let bad_address = ft_code(world.ask(server_peer, .Announce { token: first_token.clone(), address: "" })?)?
+        assert bad_address == .BadRequest
+        let short = ft_open_from(mut world, "198.51.100.21")?
+        let missing = ft_code(world.ask(short, .Announce { token: "nope", address: "wss://x.example" })?)?
+        assert missing == .NotFound
+        let _ = second
+
+        let limited = ft_open_from(mut world, "198.51.100.30")?
+        for i in 0..10u64 {
+            let result = world.ask(limited, .Announce { token: "bad-token", address: "wss://x.example" })?
+            assert ft_code(result)? == .NotFound || i == 99
+        }
+        let eleventh = world.ask(limited, .Announce { token: "bad-token", address: "wss://x.example" })?
+        assert ft_code(eleventh)? == .RateLimited
+    }
+}
+
+test "hub assigns each server one node number and keeps it across reloads" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Hub", mode: .Hub })?
+        let admin = ft_admin(mut world, "admin")?
+        let (first, first_token) = ft_add_server(mut world, admin, "one")?
+        let (second, second_token) = ft_add_server(mut world, admin, "two")?
+        let (third, third_token) = ft_add_server(mut world, admin, "three")?
+        let one = ft_open_from(mut world, "198.51.100.40")?
+        let (_, node_one, _, _) = ft_announce(mut world, one, first_token.clone(), "wss://one.example/ws")?
+        assert node_one == 1
+        let two = ft_open_from(mut world, "198.51.100.41")?
+        let (_, node_two, _, _) = ft_announce(mut world, two, second_token.clone(), "wss://two.example/ws")?
+        assert node_two == 2
+
+        let one_again = ft_open_from(mut world, "198.51.100.42")?
+        let (_, node_again, _, _) = ft_announce(mut world, one_again, first_token.clone(), "wss://one.example/ws")?
+        assert node_again == 1
+        assert world.closed.contains(one.conn)
+        let stored_one = store.Fleet.server(first.id) catch { e => fail broken(e) }
+        let .Some(stored) = stored_one else { fail Problem.Broken { reason: "missing server" } }
+        assert stored.node == 1
+        assert stored.address == "wss://one.example/ws"
+
+        let removed = world.answer(admin, .RemoveServer { server: first.id })?
+        assert removed == .Done
+        let new_first = ft_open_from(mut world, "198.51.100.43")?
+        let (_, third_node, _, _) = ft_announce(mut world, new_first, third_token, "wss://three.example/ws")?
+        assert third_node == 3
+        let _ = third
+        let _ = second
+
+        let reloaded = Engine.load(world.engine.settings.clone(), wire.NONE, world.clock_ms) catch { e => fail broken(e) }
+        assert reloaded.fleet_state.next_node == 4
+        assert reloaded.fleet_state.hub_key == world.engine.fleet_state.hub_key
+        assert reloaded.servers.len() == 2
+    }
+}
+
+test "hub tickets name the server and user and refuse unknown or absent servers" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Hub", mode: .Hub })?
+        let admin = ft_admin(mut world, "admin")?
+        let person = world.person("bob")?
+        let (server, token) = ft_add_server(mut world, admin, "north")?
+        let unknown = world.ask(person, .GetTicket { server: wire.Id { raw: 987654 } })?
+        assert ft_code(unknown)? == .NotFound
+        let absent = world.ask(person, .GetTicket { server: server.id })?
+        assert ft_code(absent)? == .Unavailable
+        let server_peer = ft_open_from(mut world, "198.51.100.50")?
+        let _ = ft_announce(mut world, server_peer, token, "wss://north.example/ws")?
+        let answer = world.answer(person, .GetTicket { server: server.id })?
+        let .Ticket { ticket: first, address } = answer else { fail Problem.Broken { reason: "expected ticket" } }
+        assert address == "wss://north.example/ws"
+        let answer2 = world.answer(person, .GetTicket { server: server.id })?
+        let .Ticket { ticket: second, address: _ } = answer2 else { fail Problem.Broken { reason: "expected ticket" } }
+        assert first != second
+        let seed_raw = vault.hex_decode(world.engine.fleet_state.hub_seed) catch { _ => fail Problem.Broken { reason: "seed" } }
+        let seed: [u8; 32] = [0; 32]
+        for i in 0..32 { seed[i] = seed_raw[i] }
+        let opened = ticket.open(first, server.id, world.clock_ms, ticket.public_key(seed)) catch {
+            _ => fail Problem.Broken { reason: "ticket did not open" }
+        }
+        assert opened.server == server.id
+        assert opened.user == person.user
+        assert opened.name == "bob"
+        assert opened.display == "bob"
+        assert opened.expires_at_ms == world.clock_ms + ticket.TTL_MS
+        let opened2 = ticket.open(second, server.id, world.clock_ms, ticket.public_key(seed)) catch {
+            _ => fail Problem.Broken { reason: "ticket did not open" }
+        }
+        assert opened2.nonce != opened.nonce
+    }
+}
+
+test "enter is limited like login" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let server_id = wire.Id { raw: 905 }
+        let world = World.new_with(Settings { server: "Node", mode: .Node })?
+        ft_node(mut world, server_id, seed)
+        let peer = ft_open_from(mut world, "203.0.113.5")?
+        for _ in 0..10u64 {
+            let result = world.ask(peer, .Enter { ticket: "not-a-ticket", device: "laptop" })?
+            assert ft_code(result)? == .BadRequest
+        }
+        let eleventh = world.ask(peer, .Enter { ticket: "not-a-ticket", device: "laptop" })?
+        assert ft_code(eleventh)? == .RateLimited
+    }
+}
+
+test "get ticket has its own per user burst of sixty" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Hub", mode: .Hub })?
+        let admin = ft_admin(mut world, "admin")?
+        let other = world.person("other")?
+        for _ in 0..60u64 {
+            let result = world.ask(admin, .GetTicket { server: wire.Id { raw: 77 } })?
+            assert ft_code(result)? == .NotFound
+        }
+        let limit = world.ask(admin, .GetTicket { server: wire.Id { raw: 77 } })?
+        assert ft_code(limit)? == .RateLimited
+        let peer = ft_open_from(mut world, "192.0.2.9")?
+        let login_n = ft_send(mut world, peer, .Login { name: "admin", password: "password123", device: "test" })?
+        let found_check = std.mem.take(mut world.work).any({ output => output is .Check { .. } })
+        assert found_check
+        let other_ticket = world.ask(other, .GetTicket { server: wire.Id { raw: 77 } })?
+        assert ft_code(other_ticket)? == .NotFound
+        let _ = login_n
+    }
+}
+
+test "enter is refused outside node mode" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let server_id = wire.Id { raw: 900 }
+        let solo = World.new_with(Settings { server: "Solo", mode: .Solo })?
+        ft_node(mut solo, server_id, seed)
+        let solo_peer = ft_open_from(mut solo, "203.0.113.1")?
+        let token = ticket.make(seed, server_id, wire.Id { raw: 501 }, "alice", "Alice", 1, solo.clock_ms)
+        let solo_refused = solo.ask(solo_peer, .Enter { ticket: token.clone(), device: "laptop" })?
+        assert ft_code(solo_refused)? == .BadRequest
+    }
+}
+
+test "enter joins every community when fleet_open is set and makes an account without a password" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let server_id = wire.Id { raw: 900 }
+        let open_world = World.new_with(Settings { server: "Node", mode: .Node, fleet_open: true })?
+        ft_node(mut open_world, server_id, seed)
+        let owner = open_world.person("owner")?
+        let community = open_world.community([owner])?
+        let open_peer = ft_open_from(mut open_world, "203.0.113.2")?
+        let open_token = ticket.make(seed, server_id, wire.Id { raw: 502 }, "alice", "Alice A", 2, open_world.clock_ms)
+        let session = ft_session(ft_enter(mut open_world, open_peer, open_token)?)?
+        assert session.user.id == wire.Id { raw: 502 }
+        assert session.user.name == "alice"
+        assert session.user.display == "Alice A"
+        assert session.token.len() > 0
+        assert session.communities.len() == 1
+        assert session.communities[0].id == community.id
+        let found = open_world.engine.communities.get_cloned(community.id) ?? community.clone()
+        assert found.members.any({ member => member.user == wire.Id { raw: 502 } })
+        let login_found = store.Accounts.login(vault.token_hash(session.token)) catch { e => fail broken(e) }
+        assert login_found is .Some(_)
+        let reloaded = Engine.load(open_world.engine.settings.clone(), wire.NONE, open_world.clock_ms) catch { e => fail broken(e) }
+        let person = reloaded.people.get_cloned(wire.Id { raw: 502 })
+        let .Some(stored) = person else { fail Problem.Broken { reason: "ticket account missing" } }
+        assert stored.password == ""
+    }
+}
+
+test "enter does not join communities when fleet_open is off" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let server_id = wire.Id { raw: 900 }
+        let closed_world = World.new_with(Settings { server: "Node", mode: .Node, fleet_open: false })?
+        ft_node(mut closed_world, server_id, seed)
+        let owner2 = closed_world.person("owner")?
+        let community2 = closed_world.community([owner2])?
+        let closed_peer = ft_open_from(mut closed_world, "203.0.113.3")?
+        let closed_token = ticket.make(seed, server_id, wire.Id { raw: 503 }, "carol", "Carol", 3, closed_world.clock_ms)
+        let closed_session = ft_session(ft_enter(mut closed_world, closed_peer, closed_token)?)?
+        assert closed_session.communities.len() == 0
+        let found2 = closed_world.engine.communities.get_cloned(community2.id) ?? community2
+        assert found2.members.len() == 1
+    }
+}
+
+test "enter refuses wrong server late bad signature malformed reused blocked and duplicate accounts" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let other_seed = [9u8; 32]
+        let server_id = wire.Id { raw: 910 }
+        let world = World.new_with(Settings { server: "Node", mode: .Node })?
+        ft_node(mut world, server_id, seed)
+        let user = wire.Id { raw: 601 }
+
+        let wrong = ft_open_from(mut world, "203.0.113.10")?
+        let wrong_token = ticket.make(seed, wire.Id { raw: 911 }, user, "alice", "Alice", 10, world.clock_ms)
+        assert ft_code(world.ask(wrong, .Enter { ticket: wrong_token, device: "laptop" })?)? == .BadRequest
+
+        let late_peer = ft_open_from(mut world, "203.0.113.11")?
+        let late_token = ticket.make(seed, server_id, user, "alice", "Alice", 11, world.clock_ms - ticket.TTL_MS - 1)
+        let late_frame = world.ask(late_peer, .Enter { ticket: late_token, device: "laptop" })?
+        assert ft_code(late_frame)? == .BadRequest
+        assert ft_message(late_frame)?.contains("expired")
+
+        let forged_peer = ft_open_from(mut world, "203.0.113.12")?
+        let forged = ticket.make(other_seed, server_id, user, "alice", "Alice", 12, world.clock_ms)
+        let forged_frame = world.ask(forged_peer, .Enter { ticket: forged, device: "laptop" })?
+        assert ft_code(forged_frame)? == .BadRequest
+        assert ft_message(forged_frame)?.contains("signature")
+
+        let malformed_peer = ft_open_from(mut world, "203.0.113.13")?
+        let malformed_frame = world.ask(malformed_peer, .Enter { ticket: "not-a-ticket", device: "laptop" })?
+        assert ft_code(malformed_frame)? == .BadRequest
+        assert ft_message(malformed_frame)?.contains("not valid")
+
+        let good_peer = ft_open_from(mut world, "203.0.113.14")?
+        let good_token = ticket.make(seed, server_id, user, "alice", "Alice", 13, world.clock_ms)
+        let session = ft_session(ft_enter(mut world, good_peer, good_token.clone())?)?
+        assert session.user.id == user
+        let reused_peer = ft_open_from(mut world, "203.0.113.15")?
+        let reused_frame = world.ask(reused_peer, .Enter { ticket: good_token, device: "laptop" })?
+        assert ft_code(reused_frame)? == .BadRequest
+        assert ft_message(reused_frame)?.contains("used")
+
+        let blocked_user = wire.Id { raw: 602 }
+        store.Fleet.set_blocked(blocked_user, true) catch { e => fail broken(e) }
+        let blocked_peer = ft_open_from(mut world, "203.0.113.16")?
+        let blocked_token = ticket.make(seed, server_id, blocked_user, "bob", "Bob", 14, world.clock_ms)
+        assert ft_code(world.ask(blocked_peer, .Enter { ticket: blocked_token, device: "laptop" })?)? == .Forbidden
+
+        let password_user = wire.Id { raw: 603 }
+        let password_account = store.Account {
+            user: wire.User { id: password_user, name: "pwuser", display: "PW" }
+            password: "hashed-password"
+        }
+        store.Accounts.add(password_account.clone()) catch { e => fail broken(e) }
+        world.engine.names.insert("pwuser", password_user)
+        world.engine.people.insert(password_user, password_account)
+        let duplicate_peer = ft_open_from(mut world, "203.0.113.17")?
+        let duplicate_token = ticket.make(seed, server_id, password_user, "another", "Another", 15, world.clock_ms)
+        assert ft_code(world.ask(duplicate_peer, .Enter { ticket: duplicate_token, device: "laptop" })?)? == .Conflict
+    }
+}
+
+test "enter adds a number to a taken name and keeps the ticket display" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let server_id = wire.Id { raw: 920 }
+        let world = World.new_with(Settings { server: "Node", mode: .Node })?
+        ft_node(mut world, server_id, seed)
+        let local = world.person("alice")?
+        assert world.engine.names.get_cloned("alice") == .Some(local.user)
+        let ticket_user = wire.Id { raw: 701 }
+        let peer = ft_open_from(mut world, "203.0.113.20")?
+        let token = ticket.make(seed, server_id, ticket_user, "alice", "Alice From Hub", 21, world.clock_ms)
+        let session = ft_session(ft_enter(mut world, peer, token)?)?
+        assert session.user.id == ticket_user
+        assert session.user.name == "alice2"
+        assert session.user.display == "Alice From Hub"
+        assert world.engine.names.get_cloned("alice") == .Some(local.user)
+        assert world.engine.names.get_cloned("alice2") == .Some(ticket_user)
+    }
+}
+
+test "an account made by a ticket never logs in with a password" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let server_id = wire.Id { raw: 930 }
+        let world = World.new_with(Settings { server: "Node", mode: .Node })?
+        ft_node(mut world, server_id, seed)
+        let peer = ft_open_from(mut world, "203.0.113.30")?
+        let token = ticket.make(seed, server_id, wire.Id { raw: 801 }, "dana", "Dana", 31, world.clock_ms)
+        let session = ft_session(ft_enter(mut world, peer, token)?)?
+        assert session.token.len() > 0
+
+        let login_peer = ft_open_from(mut world, "203.0.113.31")?
+        let (frame, stored) = ft_login(mut world, login_peer, "dana", "password123", true)?
+        assert stored.starts_with(r"$argon2id$")
+        assert ft_code(frame)? == .Unauthenticated
+        assert world.engine.online.get_cloned(wire.Id { raw: 801 }) == .Some([peer.conn])
+
+        let resume_peer = ft_open_from(mut world, "203.0.113.32")?
+        let resumed = world.answer(resume_peer, .Resume { token: session.token.clone(), cursor: 0 })?
+        let .Session { session: resumed_session } = resumed else { fail Problem.Broken { reason: "resume failed" } }
+        assert resumed_session.user.id == wire.Id { raw: 801 }
+    }
+}
+
+test "node fleet replies send announce pin the hub key and apply blocked users" {
+    provide { Memory } {
+        let world = World.new_with(Settings {
+            server: "Node"
+            mode: .Node
+            hub_address: "ws://127.0.0.1:1/gateway"
+            hub_token: "node-token"
+            public_address: "wss://node.example/ws"
+        })?
+        let bob = world.person("bob")?
+        let bob_hash = "token-"
+        std.text.push_u64(mut bob_hash, bob.device.raw)
+        let seed = ft_seed()
+        let public_key = ticket.public_key(seed)
+        let server_id = wire.Id { raw: 940 }
+        let announce_count: u64 = 0
+        world.give(.Fleet { event: .Up { conn: 7 } })?
+        world.give(.Fleet { event: .Text {
+            text: wire.encode_frame(.Welcome { version: wire.VERSION, server: "Hub" })
+        } })?
+        for output in ft_work_outputs(mut world) {
+            match output {
+                .FleetSend { conn, text } => {
+                    assert conn == 7
+                    let request = wire.decode_request(text) catch { _ => fail Problem.Broken { reason: "bad announce" } }
+                    assert request.n == 1
+                    let .Announce { token, address } = request.op else { fail Problem.Broken { reason: "expected announce" } }
+                    assert token == "node-token"
+                    assert address == "wss://node.example/ws"
+                    announce_count += 1
+                }
+                _ => (),
+            }
+        }
+        assert announce_count == 1
+
+        world.give(.Fleet { event: .Text {
+            text: wire.encode_frame(.Reply { n: 1, answer: .Fleet { server: server_id, node: 0, key: public_key.clone(), blocked: [] } })
+        } })?
+        let bad_node_outputs = ft_work_outputs(mut world)
+        let closed_bad = bad_node_outputs.filter { output => output is .FleetClose { .. } }
+        assert closed_bad.len() == 1
+        assert bad_node_outputs.any({ output => output is .Log { .. } })
+        assert !world.engine.fleet_ready
+        assert world.engine.fleet_state.server_id.is_none()
+
+        world.give(.Fleet { event: .Up { conn: 8 } })?
+        world.give(.Fleet { event: .Text {
+            text: wire.encode_frame(.Welcome { version: wire.VERSION, server: "Hub" })
+        } })?
+        let second_announce = ft_work_outputs(mut world)
+        let sends = second_announce.filter { output => output is .FleetSend { .. } }
+        assert sends.len() == 1
+
+        world.give(.Fleet { event: .Text {
+            text: wire.encode_frame(.Reply { n: 2, answer: .Fleet { server: server_id, node: 4, key: public_key.clone(), blocked: [bob.user] } })
+        } })?
+        assert world.engine.fleet_ready
+        assert world.engine.fleet_state.server_id == server_id
+        assert world.engine.fleet_state.node == 4
+        assert world.engine.fleet_state.hub_key == public_key
+        assert world.engine.mint.node == 4
+        assert world.closed.contains(bob.conn)
+        let bob_account = store.Accounts.by_name("bob") catch { e => fail broken(e) }
+        let .Some(stored_bob) = bob_account else { fail Problem.Broken { reason: "bob missing" } }
+        assert !stored_bob.disabled
+        assert (store.Fleet.blocked() catch { e => fail broken(e) }).contains(bob.user)
+        assert (store.Accounts.login(bob_hash) catch { e => fail broken(e) }) == .None
+        let state = store.Fleet.state() catch { e => fail broken(e) }
+        assert state.node == 4
+        assert state.server_id == server_id
+        assert state.hub_key == public_key
+        let reloaded = Engine.load(world.engine.settings.clone(), wire.NONE, world.clock_ms) catch { e => fail broken(e) }
+        assert reloaded.mint.node == 4
+        assert reloaded.fleet_state.node == 4
+        let _ = ft_work_outputs(mut world)
+
+        world.give(.Fleet { event: .Up { conn: 9 } })?
+        world.give(.Fleet { event: .Text {
+            text: wire.encode_frame(.Welcome { version: wire.VERSION, server: "Hub" })
+        } })?
+        let _ = ft_work_outputs(mut world)
+        let other_key = ticket.public_key(ft_other_seed())
+        world.give(.Fleet { event: .Text {
+            text: wire.encode_frame(.Reply { n: 3, answer: .Fleet { server: server_id, node: 5, key: other_key, blocked: [] } })
+        } })?
+        let mismatch_outputs = ft_work_outputs(mut world)
+        assert !world.engine.fleet_ready
+        assert world.engine.fleet_state.node == 4
+        assert world.engine.fleet_state.hub_key == public_key
+        assert mismatch_outputs.any({ output => output is .FleetClose { conn: 9 } })
+        let log_text: str = ""
+        for output in mismatch_outputs {
+            match output {
+                .Log { text } => log_text = text.clone(),
+                _ => (),
+            }
+        }
+        assert log_text.contains("hub key changed")
+    }
+}
+
+priv fn ft_other_seed() -> [u8; 32] {
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = 90u8 + i.to_u8() }
+    seed
+}
+
+test "node applies person block and unblock events from the hub" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Node", mode: .Node })?
+        let bob = world.person("bob")?
+        let bob_hash = "token-"
+        std.text.push_u64(mut bob_hash, bob.device.raw)
+        let blocked_event = wire.Event.PersonBlocked { user: bob.user, blocked: true }
+        world.give(.Fleet { event: .Text { text: wire.encode_frame(.Event { at: 0, event: blocked_event }) } })?
+        assert world.closed.contains(bob.conn)
+        assert world.engine.online.get_cloned(bob.user) == .None
+        let stored = store.Accounts.by_name("bob") catch { e => fail broken(e) }
+        let .Some(account) = stored else { fail Problem.Broken { reason: "bob missing" } }
+        assert !account.disabled
+        assert (store.Accounts.login(bob_hash) catch { e => fail broken(e) }) == .None
+        assert (store.Fleet.blocked() catch { e => fail broken(e) }).contains(bob.user)
+        let updated = world.engine.people.get_cloned(bob.user)
+        let .Some(from_engine) = updated else { fail Problem.Broken { reason: "bob missing" } }
+        assert !from_engine.disabled
+        let refused_peer = ft_open_from(mut world, "203.0.113.39")?
+        let (refused_frame, _) = ft_login(mut world, refused_peer, "bob", "password123", true)?
+        assert ft_code(refused_frame)? == .Forbidden
+
+        let unblock = wire.Event.PersonBlocked { user: bob.user, blocked: false }
+        world.give(.Fleet { event: .Text { text: wire.encode_frame(.Event { at: 0, event: unblock }) } })?
+        let stored2 = store.Accounts.by_name("bob") catch { e => fail broken(e) }
+        let .Some(account2) = stored2 else { fail Problem.Broken { reason: "bob missing" } }
+        assert !account2.disabled
+        assert !(store.Fleet.blocked() catch { e => fail broken(e) }).contains(bob.user)
+        let login_peer = ft_open_from(mut world, "203.0.113.40")?
+        let (frame, _) = ft_login(mut world, login_peer, "bob", "password123", true)?
+        let session = ft_session(frame)?
+        assert session.user.id == bob.user
+    }
+}
+
+test "block person works in solo mode ends connections drops logins disables the account and can undo" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Solo", mode: .Solo })?
+        assert world.engine.settings.mode == .Solo
+        let admin = ft_admin(mut world, "admin")?
+        let target = world.person("target")?
+        let other = world.person("other")?
+        let target_hash = "token-"
+        std.text.push_u64(mut target_hash, target.device.raw)
+        let found = world.engine.people.get_cloned(target.user)
+        let .Some(account) = found else { fail Problem.Broken { reason: "target missing" } }
+        account.password = "hashed-password"
+        world.engine.people.insert(target.user, account)
+
+        let non_admin = ft_code(world.ask(target, .BlockPerson { user: other.user, blocked: true })?)?
+        assert non_admin == .Forbidden
+        let self_block = ft_code(world.ask(admin, .BlockPerson { user: admin.user, blocked: true })?)?
+        assert self_block == .BadRequest
+        let missing = ft_code(world.ask(admin, .BlockPerson { user: wire.Id { raw: 123456 }, blocked: true })?)?
+        assert missing == .NotFound
+
+        let done = world.answer(admin, .BlockPerson { user: target.user, blocked: true })?
+        assert done == .Done
+        assert world.closed.contains(target.conn)
+        assert world.engine.online.get_cloned(target.user) == .None
+        assert (store.Accounts.login(target_hash) catch { e => fail broken(e) }) == .None
+        let stored = store.Accounts.by_name("target") catch { e => fail broken(e) }
+        let .Some(stored_account) = stored else { fail Problem.Broken { reason: "target missing" } }
+        assert stored_account.disabled
+        let blocked = store.Fleet.blocked() catch { e => fail broken(e) }
+        assert !blocked.contains(target.user)
+
+        let login_peer = ft_open_from(mut world, "203.0.113.50")?
+        let (login_frame, _) = ft_login(mut world, login_peer, "target", "password123", true)?
+        assert ft_code(login_frame)? == .Forbidden
+
+        let undo = world.answer(admin, .BlockPerson { user: target.user, blocked: false })?
+        assert undo == .Done
+        let stored2 = store.Accounts.by_name("target") catch { e => fail broken(e) }
+        let .Some(account2) = stored2 else { fail Problem.Broken { reason: "target missing" } }
+        assert !account2.disabled
+        assert !(store.Fleet.blocked() catch { e => fail broken(e) }).contains(target.user)
+        assert !(store.Accounts.by_name("target") catch { e => fail broken(e) } ?? store.Account { user: wire.User { id: target.user, name: "", display: "" } }).disabled
+        let login_peer2 = ft_open_from(mut world, "203.0.113.51")?
+        let (login_frame2, _) = ft_login(mut world, login_peer2, "target", "password123", true)?
+        let login_session = ft_session(login_frame2)?
+        assert login_session.user.id == target.user
+    }
+}
+
+test "hub block person tells connected servers and announces the blocked list to new ones" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Hub", mode: .Hub })?
+        let admin = ft_admin(mut world, "admin")?
+        let target = world.person("target")?
+        let (_server, token) = ft_add_server(mut world, admin, "north")?
+        let server_peer = ft_open_from(mut world, "198.51.100.60")?
+        let _ = ft_announce(mut world, server_peer, token.clone(), "wss://north.example/ws")?
+        let _ = world.take(server_peer.conn)
+        let _ = world.take(admin.conn)
+
+        let done = world.answer(admin, .BlockPerson { user: target.user, blocked: true })?
+        assert done == .Done
+        assert world.closed.contains(target.conn)
+        let frames = world.take(server_peer.conn)
+        let events = ft_events(frames)
+        assert events.any({ event => event == .PersonBlocked { user: target.user, blocked: true } })
+        let second = ft_open_from(mut world, "198.51.100.61")?
+        let (_, _, _, blocked) = ft_announce(mut world, second, token, "wss://north.example/ws")?
+        assert blocked.contains(target.user)
+    }
+}
+
+test "node legacy state without a saved node falls back to the configured node" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Node", mode: .Node, node: 7 })?
+        assert world.engine.mint.node == 7
+        assert world.engine.fleet_state.node == 0
+        let stored = store.Fleet.state() catch { e => fail broken(e) }
+        assert stored.node == 0
+        let reloaded = Engine.load(Settings { server: "Node", mode: .Node, node: 9 }, wire.NONE, START_MS) catch {
+            e => fail broken(e)
+        }
+        assert reloaded.mint.node == 9
+    }
+}
+
+test "hub mode lets any two local accounts open a direct without a shared community" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Hub", mode: .Hub })?
+        let alice = world.person("alice")?
+        let bob = world.person("bob")?
+        let answer = world.answer(alice, .OpenDirect { users: [bob.user], name: "" })?
+        let .Made { id } = answer else { fail Problem.Broken { reason: "expected direct id" } }
+        assert id.is_some()
+        let channel = world.engine.directs.get_cloned(id)
+        let .Some(direct) = channel else { fail Problem.Broken { reason: "direct missing" } }
+        assert direct.members.contains(alice.user) && direct.members.contains(bob.user)
+    }
+}
+
+
+test "enter again adds a login to a ticket account without changing its name or communities" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let server_id = wire.Id { raw: 950 }
+        let world = World.new_with(Settings { server: "Node", mode: .Node, fleet_open: true })?
+        ft_node(mut world, server_id, seed)
+        let owner = world.person("owner")?
+        let first_community = world.community([owner.clone()])?
+        let user = wire.Id { raw: 9501 }
+        let first_peer = ft_open_from(mut world, "203.0.113.100")?
+        let first_ticket = ticket.make(seed, server_id, user, "carol", "Carol First", 100, world.clock_ms)
+        let first = ft_session(ft_enter(mut world, first_peer, first_ticket)?)?
+        assert first.user.name == "carol"
+        assert first.token.len() > 0
+        let second_community = world.community([owner])?
+        let second_peer = ft_open_from(mut world, "203.0.113.101")?
+        let second_ticket = ticket.make(seed, server_id, user, "carol", "Carol Second", 101, world.clock_ms)
+        let second = ft_session(ft_enter(mut world, second_peer, second_ticket)?)?
+        assert second.user.id == user
+        assert second.user.name == "carol"
+        assert second.user.display == "Carol First"
+        assert second.token.len() > 0
+        assert second.token != first.token
+        assert second.communities.len() == 1
+        assert second.communities[0].id == first_community.id
+        let joined = world.engine.communities.get_cloned(second_community.id) ?? second_community
+        assert !joined.members.any({ member => member.user == user })
+        assert world.engine.people.len() == 2
+        let accounts_with_id = store.Accounts.all() catch { e => fail broken(e) }
+        assert accounts_with_id.filter { account => account.user.id == user }.len() == 1
+    }
+}
+
+test "enter refuses a disabled local account even with a valid ticket" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let server_id = wire.Id { raw: 951 }
+        let world = World.new_with(Settings { server: "Node", mode: .Node })?
+        ft_node(mut world, server_id, seed)
+        let user = wire.Id { raw: 9511 }
+        let first_peer = ft_open_from(mut world, "203.0.113.110")?
+        let first_ticket = ticket.make(seed, server_id, user, "dave", "Dave", 110, world.clock_ms)
+        let _ = ft_session(ft_enter(mut world, first_peer, first_ticket)?)?
+        let found = world.engine.people.get_cloned(user)
+        let .Some(account) = found else { fail Problem.Broken { reason: "missing account" } }
+        account.disabled = true
+        world.engine.people.insert(user, account.clone())
+        store.Fleet.set_disabled(user, true) catch { e => fail broken(e) }
+        let second_peer = ft_open_from(mut world, "203.0.113.111")?
+        let second_ticket = ticket.make(seed, server_id, user, "dave", "Dave", 111, world.clock_ms)
+        let refused = world.ask(second_peer, .Enter { ticket: second_ticket, device: "laptop" })?
+        assert ft_code(refused)? == .Forbidden
+    }
+}
+
+test "one hundred bad tickets from one address do not block a good ticket from another" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let server_id = wire.Id { raw: 952 }
+        let world = World.new_with(Settings { server: "Node", mode: .Node })?
+        ft_node(mut world, server_id, seed)
+        let attacker = ft_open_from(mut world, "203.0.113.120")?
+        for i in 0..100u64 {
+            let frame = world.ask(attacker, .Enter { ticket: "not-a-ticket", device: "laptop" })?
+            let code = ft_code(frame)?
+            assert code == .BadRequest || code == .RateLimited
+            let _ = i
+        }
+        let good = ft_open_from(mut world, "203.0.113.121")?
+        let good_ticket = ticket.make(seed, server_id, wire.Id { raw: 9521 }, "erin", "Erin", 120, world.clock_ms)
+        let session = ft_session(ft_enter(mut world, good, good_ticket)?)?
+        assert session.user.name == "erin"
+    }
+}
+
+test "node local block and hub block stay separate and both shut the person out" {
+    provide { Memory } {
+        let seed = ft_seed()
+        let server_id = wire.Id { raw: 953 }
+        let world = World.new_with(Settings { server: "Node", mode: .Node })?
+        ft_node(mut world, server_id, seed)
+        let admin = ft_admin(mut world, "admin")?
+        let bob = world.person("bob")?
+        let done = world.answer(admin, .BlockPerson { user: bob.user, blocked: true })?
+        assert done == .Done
+        assert (store.Fleet.blocked() catch { e => fail broken(e) }).contains(bob.user) == false
+        let stored = store.Accounts.by_name("bob") catch { e => fail broken(e) }
+        let .Some(account) = stored else { fail Problem.Broken { reason: "bob missing" } }
+        assert account.disabled
+
+        let key = ticket.public_key(seed)
+        world.give(.Fleet { event: .Up { conn: 70 } })?
+        world.give(.Fleet { event: .Text {
+            text: wire.encode_frame(.Welcome { version: wire.VERSION, server: "Hub" })
+        } })?
+        let _ = ft_work_outputs(mut world)
+        world.give(.Fleet { event: .Text {
+            text: wire.encode_frame(.Reply { n: 1, answer: .Fleet { server: server_id, node: 3, key, blocked: [] } })
+        } })?
+        let stored_after = store.Accounts.by_name("bob") catch { e => fail broken(e) }
+        let .Some(after_account) = stored_after else { fail Problem.Broken { reason: "bob missing" } }
+        assert after_account.disabled
+        let login_peer = ft_open_from(mut world, "203.0.113.130")?
+        let (login_frame, _) = ft_login(mut world, login_peer, "bob", "password123", true)?
+        assert ft_code(login_frame)? == .Forbidden
+
+        let undo = world.answer(admin, .BlockPerson { user: bob.user, blocked: false })?
+        assert undo == .Done
+        let unblock_event = wire.Event.PersonBlocked { user: bob.user, blocked: true }
+        world.give(.Fleet { event: .Text { text: wire.encode_frame(.Event { at: 0, event: unblock_event }) } })?
+        let stored_hub = store.Accounts.by_name("bob") catch { e => fail broken(e) }
+        let .Some(hub_account) = stored_hub else { fail Problem.Broken { reason: "bob missing" } }
+        assert !hub_account.disabled
+        assert (store.Fleet.blocked() catch { e => fail broken(e) }).contains(bob.user)
+        let blocked_peer = ft_open_from(mut world, "203.0.113.131")?
+        let (blocked_frame, _) = ft_login(mut world, blocked_peer, "bob", "password123", true)?
+        assert ft_code(blocked_frame)? == .Forbidden
+        let clear = wire.Event.PersonBlocked { user: bob.user, blocked: false }
+        world.give(.Fleet { event: .Text { text: wire.encode_frame(.Event { at: 0, event: clear }) } })?
+        let ok_peer = ft_open_from(mut world, "203.0.113.132")?
+        let (ok_frame, _) = ft_login(mut world, ok_peer, "bob", "password123", true)?
+        let ok_session = ft_session(ok_frame)?
+        assert ok_session.user.id == bob.user
+    }
+}
+
+test "hub block list comes from disabled accounts and closing a server propagates a broken store" {
+    provide { Memory } {
+        let world = World.new_with(Settings { server: "Hub", mode: .Hub })?
+        let admin = ft_admin(mut world, "admin")?
+        let target = world.person("target")?
+        let (_server, token) = ft_add_server(mut world, admin, "north")?
+        let server_peer = ft_open_from(mut world, "198.51.100.70")?
+        let _ = ft_announce(mut world, server_peer, token.clone(), "wss://north.example/ws")?
+        let _ = world.take(admin.conn)
+        let _ = world.answer(admin, .BlockPerson { user: target.user, blocked: true })?
+        let another = ft_open_from(mut world, "198.51.100.71")?
+        let (_, _, _, blocked) = ft_announce(mut world, another, token, "wss://north.example/ws")?
+        assert blocked.contains(target.user)
+        assert !(store.Fleet.blocked() catch { e => fail broken(e) }).contains(target.user)
+        let _ = sql"DROP TABLE events".exec() catch { e => fail broken(store.Error.Missing) }
+        let outcome: Result<(), Problem> = try {
+            world.give(.Closed { conn: another.conn })?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        assert outcome is .Err { .. }
+    }
+}
