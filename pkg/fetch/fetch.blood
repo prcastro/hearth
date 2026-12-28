@@ -6,6 +6,11 @@ pub const MAX_TIMEOUT_MS: u64 = 60_000
 pub const MAX_BYTES: u64 = 67_108_864
 pub const DEFAULT_MAX_PIXELS: u64 = image.DEFAULT_MAX_PIXELS
 pub const MAX_CHUNKS: u64 = image.DEFAULT_MAX_CHUNKS
+pub const MAX_DATA_URL_CHARS: u64 = 16_384
+priv const IMAGE_DATA_MAX_SIDE: u32 = 480
+priv const PNG_DATA_PREFIX: str = "data:image/png;base64,"
+priv const JPEG_DATA_PREFIX: str = "data:image/jpeg;base64,"
+priv const JPEG_DATA_QUALITIES: [u32; 6] = [85u32, 72u32, 60u32, 48u32, 36u32, 25u32]
 
 @derive(Eq, Show)
 pub struct Picture {
@@ -165,6 +170,171 @@ priv fn decode_picture(bytes: [u8], box: Box, max_pixels: u64) -> Picture fails 
         err => fail map_image_error(err),
     }
     Picture { width: resized.w, height: resized.h, rgba: resized.pixels }
+}
+
+@derive(Copy, Eq)
+priv enum ImageKind {
+    Png
+    Jpeg
+}
+
+priv fn image_kind(bytes: [u8]) -> Option<ImageKind> {
+    if bytes.len >= 8u64 && std.bytes.eq(bytes[0..8], b"\x89PNG\r\n\x1a\n") {
+        .Some(ImageKind.Png)
+    } else if bytes.len >= 2u64 && bytes[0] == 0xffu8 && bytes[1] == 0xd8u8 {
+        .Some(ImageKind.Jpeg)
+    } else {
+        .None
+    }
+}
+
+priv fn data_url_prefix(kind: ImageKind) -> str {
+    match kind {
+        .Png => PNG_DATA_PREFIX,
+        .Jpeg => JPEG_DATA_PREFIX,
+    }
+}
+
+priv fn data_url_bytes(kind: ImageKind, bytes: [u8], max_chars: u64) -> Option<str> {
+    let prefix: str = data_url_prefix(kind)
+    let prefix_len: u64 = prefix.len()
+    if prefix_len > max_chars {
+        return .None
+    }
+    let encoded_len: u64 = std.enc.base64_encoded_len(bytes.len(), .Standard)
+    if encoded_len > max_chars - prefix_len {
+        return .None
+    }
+    let body: str = std.enc.base64_str(bytes, .Standard)
+    .Some("$prefix$body")
+}
+
+priv fn png_data_url(source: image.Image, max_chars: u64) -> Option<str> fails { Error } {
+    let encoded: Vec<u8> = try {
+        image.png_encode(source)?
+    } catch {
+        err => fail map_image_error(err),
+    }
+    data_url_bytes(ImageKind.Png, encoded.view_of(), max_chars)
+}
+
+priv fn jpeg_data_url(source: image.Image, max_chars: u64) -> Option<str> fails { Error } {
+    for quality in JPEG_DATA_QUALITIES {
+        let encoded: Vec<u8> = try {
+            image.jpeg_encode(source, quality)?
+        } catch {
+            err => fail map_image_error(err),
+        }
+        if data_url_bytes(ImageKind.Jpeg, encoded.view_of(), max_chars) is .Some(url) {
+            return .Some(url)
+        }
+    }
+    .None
+}
+
+priv fn jpeg_data_url_maybe_matted(source: image.Image, transparent: bool, max_chars: u64) -> Option<str> fails { Error } {
+    if !transparent {
+        return jpeg_data_url(source, max_chars)?
+    }
+    let matted: image.Image = try {
+        image.flatten_rgba(source, 0x00ff_ffffu32)?
+    } catch {
+        err => fail map_image_error(err),
+    }
+    jpeg_data_url(matted, max_chars)?
+}
+
+pub fn image_data_url(bytes: [u8], max_chars: u64, max_pixels: u64) -> str fails { Error } {
+    let budget: u64 = std.num.min<u64>(max_chars, MAX_DATA_URL_CHARS)
+    let .Some(kind) = image_kind(bytes) else {
+        fail Error.UnsupportedImage
+    }
+    if budget < PNG_DATA_PREFIX.len() + 4u64 {
+        fail Error.TooLarge { max: budget }
+    }
+    let decoded: Picture = decode_picture(
+        bytes,
+        Box { width: IMAGE_DATA_MAX_SIDE, height: IMAGE_DATA_MAX_SIDE },
+        max_pixels,
+    )?
+    let Picture { width, height, rgba } = move decoded
+    let current: image.Image = image.Image {
+        w: width,
+        h: height,
+        pixels: rgba,
+    }
+    let pixel_limit: u64 = clamp_pixels(max_pixels)
+    let opaque: bool = image.opaque_fast(current.pixels.view_of())
+    let try_png: bool = !opaque || kind is .Png
+    loop {
+        let width: u32 = current.w
+        let height: u32 = current.h
+        if try_png {
+            if png_data_url(current, budget)? is .Some(url) {
+                return url
+            }
+        }
+        if jpeg_data_url_maybe_matted(current, !opaque, budget)? is .Some(url) {
+            return url
+        }
+        if width == 1u32 && height == 1u32 {
+            break
+        }
+        let next_width: u32 = if width <= 1u32 {
+            1u32
+        } else {
+            (width.to_u64() * 3u64 / 4u64).to_u32()
+        }
+        let next_height: u32 = if height <= 1u32 {
+            1u32
+        } else {
+            (height.to_u64() * 3u64 / 4u64).to_u32()
+        }
+        let resized: image.Image = try {
+            image.resize_with_cap(current, next_width, next_height, pixel_limit)?
+        } catch {
+            err => fail map_image_error(err),
+        }
+        current = move resized
+    }
+    fail Error.TooLarge { max: budget }
+}
+
+pub fn decode_data_url(url: str, box: Box, max_pixels: u64) -> Picture fails { Error } {
+    if box.width == 0u32 || box.height == 0u32 {
+        fail Error.BadBox
+    }
+    if url.len() > MAX_DATA_URL_CHARS {
+        fail Error.TooLarge { max: MAX_DATA_URL_CHARS }
+    }
+    let declared: ImageKind = if url.starts_with(PNG_DATA_PREFIX) {
+        ImageKind.Png
+    } else if url.starts_with(JPEG_DATA_PREFIX) {
+        ImageKind.Jpeg
+    } else if url.starts_with("data:image/png") || url.starts_with("data:image/jpeg") {
+        fail Error.BadUrl
+    } else if url.starts_with("data:image/") {
+        fail Error.UnsupportedImage
+    } else {
+        fail Error.BadUrl
+    }
+    let payload: view str = if declared is .Png {
+        url[PNG_DATA_PREFIX.len()..]
+    } else {
+        url[JPEG_DATA_PREFIX.len()..]
+    }
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(payload, .Standard, .Strict)?
+    } catch {
+        _ => fail Error.MalformedImage,
+    }
+    let .Some(actual) = image_kind(bytes.view_of()) else {
+        fail Error.UnsupportedImage
+    }
+    if actual != declared {
+        fail Error.UnsupportedImage
+    }
+    decode_picture(bytes.view_of(), box, max_pixels)?
 }
 
 priv fn map_client_error(err: http.ClientError) -> Error {
