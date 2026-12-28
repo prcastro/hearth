@@ -19,6 +19,7 @@ pub struct App {
     pub window_focused: bool
     /// Becomes readable when the connection has something to deliver.
     pub wake_fd: i32
+    pub voice_wake_fd: i32
     pub zone_offset: i64
     pub window_w: f32
     pub window_h: f32
@@ -26,6 +27,9 @@ pub struct App {
     pub heights: HeightTable
     /// Work for the main loop, which alone may touch the desktop.
     pub errands: Vec<Errand>
+    /// The login or registration to send once a new address is up.
+    pub pending_login: Option<wire.Op>
+    pub failure_reason: str
     priv pending_opens: Vec<PendingOpen>,
     priv opening_community: Option<wire.Id>
 }
@@ -41,6 +45,7 @@ pub enum Errand {
     Copy { text: str }
     OpenLink { url: str }
     Paste { side: Side }
+    Connect { address: str }
 }
 
 /// One conversation on screen: the messages and the box to write in. The main pane and the thread
@@ -72,6 +77,7 @@ pub enum Msg {
     NetReady
     WindowFocus { focused: bool, width: f32, height: f32 }
     Tick
+    VoiceWake
     Quit
 }
 
@@ -95,6 +101,7 @@ pub enum Act {
     Quit
     VoiceSettings(VoiceSettings)
     VoiceLoopback { on: bool, settings: VoiceSettings }
+    Connect { address: str, op: wire.Op }
 }
 
 pub fn pane_size(app: App, side: Side) -> (u64, u64) {
@@ -115,8 +122,8 @@ pub fn pane_size(app: App, side: Side) -> (u64, u64) {
 pub fn App.new(theme: theme.Theme) -> App {
     let app = App {
         client: client.Client.new(), theme: theme.clone(), here: wire.NONE, thread: wire.NONE
-        door: Door.new(), sidebar: Sidebar.new(), voice: Voice.new(), main: Room.new(), side: Room.new(), overlay: .None, now_ms: 0, window_focused: true, wake_fd: -1, zone_offset: 0, window_w: 0.0, window_h: 0.0, widths: Widths.new(), heights: HeightTable.new(), errands: []
-        pending_opens: [], opening_community: .None
+        door: Door.new(), sidebar: Sidebar.new(), voice: Voice.new(), main: Room.new(), side: Room.new(), overlay: .None, now_ms: 0, window_focused: true, wake_fd: -1, voice_wake_fd: -1, zone_offset: 0, window_w: 0.0, window_h: 0.0, widths: Widths.new(), heights: HeightTable.new(), errands: []
+        pending_login: .None, failure_reason: "", pending_opens: [], opening_community: .None
     }
     app.main.messages.set_active(false)
     app.side.messages.set_active(false)
@@ -132,15 +139,14 @@ pub fn App.key(app: App, side: Side) -> model.ThreadKey {
 /// True while time-dependent state needs a periodic tick: reconnect countdown, typing expiry,
 /// an unconfirmed send or an active voice call.
 pub fn App.needs_tick(app: App) -> bool {
-    if app.voice.needs_fast_tick() { return true }
     if app.client.status is .Waiting { .. } { return true }
     if app.client.state.typing.len() > 0 { return true }
     if app.client.state.pending_sends.len() > 0 { return true }
-    in_voice(app.client.state)
+    false
 }
 
 pub fn App.tick_ms(app: App) -> u64 {
-    if app.voice.needs_fast_tick() { 100 } else if app.needs_tick() { 1000 } else { 0 }
+    if app.needs_tick() { 1000 } else { 0 }
 }
 
 pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Random, Measure } {
@@ -211,6 +217,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             }
             if focused { app.read_acts() } else { [] }
         }
+        .VoiceWake => []
         .Tick => {
             app.door.tick(app.client.status)
             app.refresh(app.client.tick(app.now_ms))
@@ -238,6 +245,9 @@ pub fn App.refresh(mut app: App, changes: Vec<model.Change>) {
         app.resolve_open(change)
         app.refresh_dialog(change)
         app.voice_changed(change)
+        if change is .Media { .. } && (app.sidebar.muted || app.sidebar.deafened) {
+            let _ = app.client.ask(.SetVoice { muted: app.sidebar.muted, deafened: app.sidebar.deafened })
+        }
         if app.opening_community is .Some(community) { app.try_open_community(community) }
         if change is .Channel { channel, removed: true } && channel == app.here { app.here = wire.NONE; app.thread = wire.NONE }
     }
@@ -248,6 +258,9 @@ pub fn App.refresh(mut app: App, changes: Vec<model.Change>) {
 }
 
 pub fn App.connection_lost(mut app: App) {
+    let reason = std.mem.replace(mut app.failure_reason, "")
+    let waiting_for_dial = app.door.awaiting_link && reason.len() == 0u64
+    if !waiting_for_dial { app.pending_login = .None }
     let _ = app.voice.connection_lost()
     app.sync_sidebar_voice()
     app.sync_sidebar_speaking()
@@ -263,6 +276,10 @@ pub fn App.connection_lost(mut app: App) {
         }
         other => { app.overlay = move other }
     }
+    if app.client.state.session is .None && !waiting_for_dial {
+        app.door.connection_failed(reason)
+    }
+    if app.client.state.session is .Some(_) { app.door.awaiting_link = false }
 }
 
 priv fn App.remove_pending_open(mut app: App, n: u64) {
@@ -390,15 +407,16 @@ priv fn App.voice_join(mut app: App, channel: wire.Id) {
         .Some(info) => info.community
         .None => wire.NONE,
     }
+    if !app.voice.in_intent() && app.voice.joining.is_none() {
+        app.voice.muted = app.sidebar.muted
+        app.voice.deafened = app.sidebar.deafened
+    }
     app.voice.request_join(channel, community)
     app.sync_sidebar_voice()
     app.sync_sidebar_speaking()
     if app.client.status is .Online && app.client.state.session is .Some(_) {
         let n = app.client.ask(.JoinVoice { channel })
         app.voice.track_join(n)
-        if app.voice.muted || app.voice.deafened {
-            let _ = app.client.ask(.SetVoice { muted: app.voice.muted, deafened: app.voice.deafened })
-        }
     }
 }
 
@@ -417,9 +435,6 @@ priv fn App.try_voice_rejoin(mut app: App) {
     app.voice.failure = ""
     let n = app.client.ask(.JoinVoice { channel })
     app.voice.track_join(n)
-    if app.voice.muted || app.voice.deafened {
-        let _ = app.client.ask(.SetVoice { muted: app.voice.muted, deafened: app.voice.deafened })
-    }
 }
 
 pub fn App.take_voice_snapshot(mut app: App, snap: VoiceSnapshot) -> bool {
@@ -653,12 +668,37 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Rando
                 app.voice.stop_loopback()
             }
         }
+        .Connect { address, op } => {
+            app.pending_login = .Some(op.clone())
+            app.client.link_down(app.now_ms)
+            app.errands.push(.Connect { address: address.clone() })
+        }
         .Quit => cmds.quit()
     }
 }
 
+pub fn App.linked(mut app: App, conn: u64) {
+    app.client.link_up(conn)
+    let queued = std.mem.replace(mut app.pending_login, .None)
+    match queued {
+        .Some(op) => {
+            app.door.awaiting_link = false
+            let _ = app.client.ask(op)
+        }
+        .None => app.door.awaiting_link = false
+    }
+}
+
+pub fn App.foreign_server(mut app: App) {
+    app.pending_login = .None
+    app.door.connection_failed("ws protocol: not a Hearth server")
+}
+
 fn App.load(mut app: App, side: Side) {
     let key = app.key(side)
+    if key.thread.is_none() && app.client.state.channels.get_view(key.channel) is .Some(channel) && channel.kind is .Voice {
+        return
+    }
     let metrics = app.widths.metrics()
     app.main.messages.metrics = metrics.clone()
     app.side.messages.metrics = metrics
