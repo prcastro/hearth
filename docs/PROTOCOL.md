@@ -51,3 +51,14 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 - `CreateChannel.private` makes a channel that only its maker sees until they let others in.
 - `OpenDirect` needs a shared community with every person, unless the direct channel already exists.
 - `AckLetters` ignores letters that are already gone, so it can be repeated. Letters are never in the event log; waiting ones are sent on resume.
+
+## Large communities
+Nothing the server sends on its own may grow with the number of members. One rule for every size, so small servers test what large ones use.
+
+- A `Community` carries `member_count` and `me` (the reader's own `Member`), never the member list. Permissions on the client need only `me`.
+- `Session.users` holds the reader, the people in their direct chats and groups, and those in voice channels they see. Nobody else.
+- `Members { community, search, after }` answers `Members { members, users, more }`: at most 100, ordered by name, `search` matches the start of name or display name, limited like `History`. The member list, the @ list and the access dialog use it.
+- Every answer or event that shows people the reader may not know carries them: `History`, `Threads` and `Search` have `users`; `MessageSent` has `author`. A client that still meets an unknown ID asks `GetUsers { users }` (at most 100) once. The answer leaves out people who share no community and no direct chat with the reader.
+- Joining: the newcomer gets `CommunityAdded` with the light `Community`. The others get `MemberCount { community, count }`, live only and at most once every 5 s per community. `MemberSet` goes only to the member it is about. A page of members is a picture of its moment; the client asks again when it is opened.
+- Presence is sent for people in the reader's direct chats and groups, and for communities of up to 200 members. `Members` and `GetUsers` answers carry the presence of that moment.
+- The event log stores references, not copies: `CommunityAdded` is stored as its ID and filled in when it is sent again.
