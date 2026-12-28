@@ -4,7 +4,7 @@ namespace hearth
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, std.sys.Threads.Live, http.DnsLookup, ui.WindowHost, sound.Dl, sound.AlsaDyn } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.ProcSys, std.sys.Threads.Live, http.DnsLookup, ui.WindowHost, sound.Dl, sound.AlsaDyn, Paths.Linux, OpenUrl.Linux } {
         let args = std.os.args()
         let resolved: Result<str, AddressProblem> = try { .Ok(address_from_args(args.view_of())?) } catch { err => .Err(err) }
         let url: str = match resolved {
@@ -14,7 +14,7 @@ pub fn main() -> u8 {
                 return 1
             }
         }
-        let store_root: str = client.default_root()
+        let store_root: str = Paths.data_root()
         provide { client.Store.File(store_root.clone()) } {
             show(store_root, url)
         }
@@ -51,15 +51,31 @@ priv fn link_entry(move job: LinkJob) -> bool needs {
     true
 }
 
-priv fn stop_net(move conn: NetConn) needs { std.sys.Net } {
+priv fn stop_net(move conn: NetConn) -> NetConn needs { std.sys.Net } {
+    let _ = conn.net.close_connection()
+    conn
+}
+
+priv fn close_net_now(move conn: NetConn) needs { std.sys.Net } {
     let NetConn { key: _, address: _, net, wake, thread } = move conn
-    let _ = net.close_connection()
-    let _ = std.sys.Thread.join(thread)
+    let _ = std.sys.Thread.join(move thread)
     net.deinit()
     wake.close()
 }
 
-priv fn App.sync_nets(mut app: App, move old: Vec<NetConn>) -> Vec<NetConn> needs {
+priv fn reap_closing(move closing: Vec<NetConn>) -> Vec<NetConn> needs { std.sys.Net } {
+    let kept: Vec<NetConn> = Vec.with_capacity<NetConn>(closing.len())
+    std.Vec.drain_with<NetConn>(move closing) { move conn =>
+        if std.sys.Thread.is_finished(conn.thread) {
+            close_net_now(move conn)
+        } else {
+            std.Vec.push_linear<NetConn>(mut kept, move conn)
+        }
+    }
+    kept
+}
+
+priv fn App.sync_nets(mut app: App, move old: Vec<NetConn>, mut closing: Vec<NetConn>, net_budget: link.Budget) -> Vec<NetConn> needs {
     std.sys.Net,
     std.sys.Unix,
     std.sys.Clock,
@@ -80,7 +96,7 @@ priv fn App.sync_nets(mut app: App, move old: Vec<NetConn>) -> Vec<NetConn> need
         if alive {
             kept.push(move conn)
         } else {
-            stop_net(move conn)
+            std.Vec.push_linear<NetConn>(mut closing, stop_net(move conn))
         }
     }
     for i in 0..app.servers.len() {
@@ -95,7 +111,7 @@ priv fn App.sync_nets(mut app: App, move old: Vec<NetConn>) -> Vec<NetConn> need
             }
             continue
         }
-        let opened = link.open() catch { std.sys.IoError { .. } => continue }
+        let opened = link.open_with_budget(net_budget) catch { std.sys.IoError { .. } => continue }
         let (client, worker, wake) = opened
         let config = link.Config {
             url: app.servers[i].address.clone()
@@ -181,6 +197,8 @@ priv fn show(root: str, address: str) needs {
     std.sys.Unix,
     sound.Dl,
     sound.AlsaDyn,
+    Paths,
+    OpenUrl,
 } {
     let host = VoiceHost.new(-1)
     let app = App.new(theme.Theme.default())
@@ -199,9 +217,14 @@ priv fn show(root: str, address: str) needs {
     let ready = false
     let media_hub = Hub.new()
     let media_router = Hub.router(media_hub)
+    let media_temp_root = Paths.temp_root()
     scope {
         provide { Measure.Window(slot) } {
-            let nets = app.sync_nets([])
+            let closing: Vec<NetConn> = Vec.with_capacity<NetConn>(4)
+            let net_budget = link.Budget.new(link.MAX_TOTAL_QUEUED_BYTES)
+            defer link.Budget.release(move net_budget)
+            let nets = app.sync_nets([], mut closing, net_budget)
+            let event_turn: u64 = 0
             while window.next(mut app, shell, draw, on) {
                 app.now_ms = now_ms()
                 app.zone_offset = local_offset(std.sys.Clock.wall())
@@ -222,14 +245,33 @@ priv fn show(root: str, address: str) needs {
                     ready = true
                 }
                 if app.closing.len() > 0 { app.send_closing(nets) }
-                nets = app.sync_nets(move nets)
+                nets = app.sync_nets(move nets, mut closing, net_budget)
+                closing = reap_closing(move closing)
                 for i in 0..nets.len() { let _ = nets[i].wake.drain() }
                 let any_event = false
-                for i in 0..nets.len() {
-                    let key = nets[i].key
-                    while nets[i].net.try_next() is .Some(event) {
-                        any_event = true
-                        if app.handle_net_event(key, move event) { window.invalidate_all() }
+                let more_events = false
+                let net_count: u64 = nets.len()
+                if net_count > 0u64 {
+                    let start: u64 = event_turn % net_count
+                    event_turn += 1u64
+                    for offset in 0..net_count {
+                        let index: u64 = (start + offset) % net_count
+                        let key = nets[index].key
+                        let deadline: u64 = std.perf.now_ns() + 2_000_000u64
+                        let drained = false
+                        while std.perf.now_ns() < deadline {
+                            match nets[index].net.try_next() {
+                                .Some(event) => {
+                                    any_event = true
+                                    if app.handle_net_event(key, move event) { window.invalidate_all() }
+                                },
+                                .None => {
+                                    drained = true
+                                    break
+                                },
+                            }
+                        }
+                        if !drained { more_events = true }
                     }
                 }
                 if any_event { app.mark_seen(); window.invalidate_all() }
@@ -255,7 +297,7 @@ priv fn show(root: str, address: str) needs {
                 let _ = Hub.poll(mut media_hub, mut outcomes)
                 while true {
                     let .Some(id) = Hub.next_job(mut media_hub) else { break }
-                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker(media_router, id) }
+                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker(media_router, id, media_temp_root.clone()) }
                     Hub.attach(mut media_hub, id, move task)
                 }
                 let had_media = outcomes.len() > 0
@@ -269,15 +311,29 @@ priv fn show(root: str, address: str) needs {
                     let _ = app.save_servers(root)
                     app.manifest_dirty = false
                 }
-                nets = app.sync_nets(move nets)
+                nets = app.sync_nets(move nets, mut closing, net_budget)
+                closing = reap_closing(move closing)
+                if more_events { window.wake_now() }
                 if changed || had_media || voice_changed { window.invalidate_all() }
             }
             apply_voice_ops(mut host, mut app.voice)
             VoiceHost.shutdown(mut host)
             VoiceHost.close(move host)
-            nets = app.sync_nets(move nets)
-            for conn in move nets { stop_net(move conn) }
+            nets = app.sync_nets(move nets, mut closing, net_budget)
+            for conn in move nets { std.Vec.push_linear<NetConn>(mut closing, stop_net(move conn)) }
             for i in 0..app.servers.len() { client.Store.unlock(app.servers[i].address.clone()) }
+            let deadline: u64 = std.sys.Clock.now() + 500_000_000u64
+            let waiting = true
+            while waiting {
+                closing = reap_closing(move closing)
+                if closing.is_empty() || std.sys.Clock.now() >= deadline { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            if !closing.is_empty() {
+                let _ = cleanup_video_leftovers()
+                provide { std.os.Libc } { std.os.exit(0) }
+            }
+            std.Vec.drain_with<NetConn>(move closing) { move conn => close_net_now(move conn) }
         }
         Hub.close(move media_hub)
     }
@@ -298,9 +354,8 @@ fn shell(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
 
 fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { client.Store, std.sys.Random, Measure } { app.update(move msg, mut cmds) }
 
-pub fn open_link_command(url: str) -> Option<std.sys.Command> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) { return .None }
-    .Some(std.sys.argv_command(["xdg-open", url.clone()]))
+pub fn open_link_command(url: str) -> Option<std.sys.Command> needs { OpenUrl } {
+    OpenUrl.command(url)
 }
 
 pub fn launch_detached(cmd: std.sys.Command) -> Option<u32> needs { std.sys.Process } {
@@ -341,7 +396,7 @@ priv fn App.reap_links(mut app: App) needs { std.sys.ProcSys } {
     app.link_pids = keep
 }
 
-priv fn App.run_errands(mut app: App, handle: u64, mut media_hub: Hub) -> bool needs { client.Store, ui.WindowHost, std.sys.Random, std.sys.Process, std.sys.ProcSys, Measure, std.sys.Fs, std.sys.Stdio } {
+priv fn App.run_errands(mut app: App, handle: u64, mut media_hub: Hub) -> bool needs { client.Store, ui.WindowHost, std.sys.Random, std.sys.Process, std.sys.ProcSys, Measure, std.sys.Fs, std.sys.Stdio, OpenUrl } {
     app.reap_links()
     let pasted = false
     for errand in std.mem.take(mut app.errands) {
