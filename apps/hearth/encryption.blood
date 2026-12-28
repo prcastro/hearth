@@ -59,21 +59,18 @@ pub struct PendingRemoval {
     pub device: wire.Id
 }
 
-@derive(Eq, Show, std.Json)
-pub struct VerifiedContact {
-    pub user: wire.Id
-    pub number: str
-}
-
-@derive(Eq, Show, std.Json)
-pub struct VerifiedFile {
-    pub version: u32 = 1
-    pub user: wire.Id = wire.NONE
-    pub entries: Vec<VerifiedContact>
+@derive(Copy, Eq, Show)
+pub enum VerificationReason {
+    OwnKeys
+    ContactKeys
+    Membership
+    LostKeys
 }
 
 @derive(Eq, Show)
 pub struct SafetyScreen {
+    pub server: ServerKey = ServerKey.none()
+    pub owner: wire.Id = wire.NONE
     pub user: wire.Id
     pub number: str = ""
 }
@@ -103,8 +100,8 @@ pub enum EncryptionMsg {
     ToggleContactNotices { server: ServerKey, channel: wire.Id }
     CheckSafety { user: wire.Id }
     CloseSafety
-    CopySafety { user: wire.Id }
-    VerifySafety { user: wire.Id }
+    CopySafety { shown: SafetyScreen }
+    VerifySafety { shown: SafetyScreen }
     AcceptAndSend { channel: wire.Id, thread: wire.Id, nonce: str, shown: DeviceConfirmation }
     ManageBlocked { server: ServerKey, owner: wire.Id, channel: wire.Id, nonce: str, cancel: bool }
     LeaveCancel
@@ -112,7 +109,6 @@ pub enum EncryptionMsg {
     ChangePassword
 }
 
-priv const MAX_VERIFIED: u64 = 512
 priv const MAX_OWN_LINES: u64 = 3
 priv const MAX_CONTACT_LINES: u64 = 2
 
@@ -222,7 +218,7 @@ pub fn blocked_for(app: App, channel: wire.Id, thread: wire.Id, nonce: str) -> O
     .None
 }
 
-pub fn verified_without(contacts: Vec<VerifiedContact>, user: wire.Id) -> Vec<VerifiedContact> {
+pub fn verified_without(contacts: Vec<client.VerifiedContact>, user: wire.Id) -> Vec<client.VerifiedContact> {
     contacts.filter { entry => entry.user != user }
 }
 
@@ -257,7 +253,10 @@ pub fn direct_partner(state: model.State, channel: wire.Channel) -> Option<wire.
 }
 
 pub fn contact_verified(app: App, user: wire.Id) -> bool {
-    if !app.servers[app.shown].client.all_devices_trusted(user) { return false }
+    let server = app.servers[app.shown]
+    let owner = model.connected_id(server.client.state)
+    if server.verification_unreadable || server.verification_dirty { return false }
+    if !server.client.all_devices_trusted(owner) || !server.client.all_devices_trusted(user) { return false }
     let .Some(current) = app.servers[app.shown].client.safety_number(user) else { return false }
     for entry in app.servers[app.shown].verified {
         if entry.user == user { return entry.number == current }
@@ -276,70 +275,6 @@ pub fn verified_user(app: App, channel: wire.Channel) -> Option<wire.Id> {
         }
     }
     if contact_verified(app, user) { .Some(user) } else { .None }
-}
-
-pub fn App.save_verified(mut app: App) needs { client.Store } {
-    let key = app.servers[app.shown].client.account_slot()
-    let user: wire.Id = model.connected_id(app.servers[app.shown].client.state)
-    let file = VerifiedFile { version: 1u32, user, entries: app.servers[app.shown].verified.clone() }
-    let text: str = std.json.encode<VerifiedFile>(file)
-    client.Store.save_verified(key, text) catch {
-        client.StoreError.Storage => {
-            app.servers[app.shown].keyring_problem = "Could not save verified safety numbers. Check disk space and permissions."
-        }
-    }
-}
-
-pub fn App.load_verified(mut app: App) needs { client.Store } {
-    if app.servers[app.shown].verified_loaded { return }
-    app.servers[app.shown].verified_loaded = true
-    if app.servers[app.shown].client.state.session is .None {
-        app.servers[app.shown].verified = []
-        return
-    }
-    let key = app.servers[app.shown].client.account_slot()
-    let raw: Option<str> = client.Store.load_verified(key) catch {
-        client.StoreError.Storage => {
-            app.servers[app.shown].keyring_problem = "Could not read verified safety numbers. Check the key file and disk space."
-            return
-        }
-    }
-    let .Some(text) = raw else {
-        app.servers[app.shown].verified = []
-        return
-    }
-    let decoded: Option<VerifiedFile> = try { .Some(std.json.decode<VerifiedFile>(text)?) } catch {
-        std.json.Bad { .. } => .None
-    }
-    match decoded {
-        .Some(file) => {
-            let current = model.connected_id(app.servers[app.shown].client.state)
-            if file.version != 1u32 || (file.user.is_some() && file.user != current) {
-                app.servers[app.shown].verified = []
-            } else {
-                let entries = if file.entries.len() > MAX_VERIFIED { file.entries.slice(0, MAX_VERIFIED) } else { file.entries }
-                app.servers[app.shown].verified = entries
-            }
-        }
-        .None => app.servers[app.shown].verified = []
-    }
-}
-
-priv fn verified_still_valid(app: App, entry: VerifiedContact) -> bool {
-    match app.servers[app.shown].client.safety_number(entry.user) {
-        .Some(number) => number == entry.number,
-        .None => true,
-    }
-}
-
-pub fn App.reconcile_verified(mut app: App) needs { client.Store } {
-    app.load_verified()
-    let before = app.servers[app.shown].verified.len()
-    let kept: Vec<VerifiedContact> = app.servers[app.shown].verified.filter { entry => verified_still_valid(app, entry) }
-    if kept.len() != before {
-        app.servers[app.shown].verified = kept
-        app.save_verified()
-    }
 }
 
 pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> needs { client.Store, std.sys.Random } {
@@ -364,18 +299,20 @@ pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> need
                 }
             }
             let .Some(index) = at else { return [] }
-            let _ = app.servers[app.shown].client.acknowledge_notice(target)
+            if verification_notice_saved(mut app.servers[app.shown]) {
+                let _ = app.servers[app.shown].client.acknowledge_notice(target)
+            }
             app.servers[app.shown].own_notices[index].state = .Removing
             app.servers[app.shown].own_notices[index].problem = ""
             [.Ask(.RemoveDevice { device: target })]
         }
         .DismissOwn { device: target } => {
-            let _ = app.servers[app.shown].client.acknowledge_notice(target)
+            if !verification_notice_saved(mut app.servers[app.shown]) || !app.servers[app.shown].client.acknowledge_notice(target) { return [] }
             app.servers[app.shown].own_notices.retain { entry => entry.device.id != target || entry.state is .Working || entry.state is .Removing }
             []
         }
         .DismissContact { user: target } => {
-            let _ = app.servers[app.shown].client.acknowledge_notices_for(target)
+            if !verification_notice_saved(mut app.servers[app.shown]) || !app.servers[app.shown].client.acknowledge_notices_for(target) { return [] }
             app.servers[app.shown].contact_notices.retain { entry => entry.user != target }
             []
         }
@@ -384,7 +321,7 @@ pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> need
             let addition = GroupAddition { channel, user }
             if owner.is_none() || owner != model.connected_id(app.servers[slot].client.state)
                 || !app.servers[slot].group_additions.contains(addition) { return [] }
-            if app.servers[slot].client.acknowledge_addition(channel, user) {
+            if verification_notice_saved(mut app.servers[slot]) && app.servers[slot].client.acknowledge_addition(channel, user) {
                 app.servers[slot].group_additions.retain { entry => entry != addition }
             } else {
                 app.servers[slot].keyring_problem = "Couldn’t dismiss this notice. Try again."
@@ -405,11 +342,8 @@ pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> need
         }
         .CheckSafety { user } => [.ShowSafety { user }],
         .CloseSafety => [.Dismiss],
-        .CopySafety { user } => match app.servers[app.shown].client.safety_number(user) {
-            .Some(number) => [.Copy { text: number }]
-            .None => []
-        },
-        .VerifySafety { user } => [.VerifySafety { user }],
+        .CopySafety { shown } => if same_safety_screen(app.servers[app.shown], shown) { [.Copy { text: shown.number.clone() }] } else { [] },
+        .VerifySafety { shown } => [.VerifySafety { shown }],
         .ManageBlocked { server, owner, channel, nonce, cancel } => [.ManageBlocked { server, owner, channel, nonce: nonce.clone(), cancel }],
         .AcceptAndSend { channel, thread, nonce, shown } => {
             if !confirmation_on_shown_server(app, shown) || shown.action != .AcceptContact { return [] }
@@ -452,11 +386,9 @@ pub fn App.encryption_changed(mut app: App, change: model.Change) needs { client
             if !app.servers[app.shown].group_additions.contains(addition) {
                 app.servers[app.shown].group_additions.push(addition)
             }
-            app.load_verified()
             if app.servers[app.shown].client.state.channels.get_view(channel) is .Some(found) {
-                let had = app.servers[app.shown].verified.len()
-                app.servers[app.shown].verified = app.servers[app.shown].verified.filter { entry => !found.members.contains(entry.user) }
-                if app.servers[app.shown].verified.len() != had { app.save_verified() }
+                let users = found.members.clone()
+                app.invalidate_verified_at(app.shown, users, .Membership)
             }
         },
         .Channel { channel, removed } => {
@@ -474,27 +406,18 @@ pub fn App.encryption_changed(mut app: App, change: model.Change) needs { client
                         .None => found.members.len() == 2u64,
                     }
                     if !valid {
-                        let before = app.servers[app.shown].verified.len()
-                        app.servers[app.shown].verified = app.servers[app.shown].verified.filter { entry => !found.members.contains(entry.user) && entry.user != model.connected_id(app.servers[app.shown].client.state) }
-                        if app.servers[app.shown].verified.len() != before { app.save_verified() }
+                        let users = found.members.clone()
+                        if app.servers[app.shown].client.direct_members(channel) is .Some(pair) {
+                            for user in pair { if !users.contains(user) { users.push(user) } }
+                        }
+                        app.invalidate_verified_at(app.shown, users, .Membership)
                     }
                 }
             }
         },
-        .DevicesChanged { user } => {
-            let me = model.connected_id(app.servers[app.shown].client.state)
-            let before = app.servers[app.shown].verified.len()
-            if user == me {
-                app.servers[app.shown].verified = []
-            } else {
-                app.servers[app.shown].verified = verified_without(app.servers[app.shown].verified, user)
-            }
-            if app.servers[app.shown].verified.len() != before { app.save_verified() }
-        }
         .Session { .. } => {
             app.servers[app.shown].group_additions.clear()
-            app.servers[app.shown].verified = []
-            app.servers[app.shown].verified_loaded = false
+            clear_verification_view(mut app.servers[app.shown])
         }
         .HandoverDone { device } => {
             app.servers[app.shown].own_notices.retain { entry => entry.device.id != device }
@@ -541,9 +464,7 @@ priv fn App.encryption_device_mailbox_full(mut app: App, device: wire.Id) {
 priv fn App.encryption_device_waiting(mut app: App, device: wire.Device) needs { client.Store } {
     let me = model.connected_id(app.servers[app.shown].client.state)
     if device.user == me { return }
-    let before = app.servers[app.shown].verified.len()
-    app.servers[app.shown].verified = verified_without(app.servers[app.shown].verified, device.user)
-    if app.servers[app.shown].verified.len() != before { app.save_verified() }
+    app.invalidate_verified_at(app.shown, [device.user], .ContactKeys)
     let index: u64 = match app.contact_notice_index(device.user) {
         .Some(found) => found
         .None => {
@@ -570,9 +491,9 @@ priv fn App.encryption_device_waiting(mut app: App, device: wire.Device) needs {
 priv fn App.encryption_device_notice(mut app: App, device: wire.Device, changed: bool) needs { client.Store } {
     let me = model.connected_id(app.servers[app.shown].client.state)
     if device.user == me {
-        let had = app.servers[app.shown].verified.len() > 0u64
-        app.servers[app.shown].verified = []
-        if had { app.save_verified() }
+        load_verification(mut app.servers[app.shown])
+        let users = app.servers[app.shown].verified.map { entry => entry.user }
+        app.invalidate_verified_at(app.shown, users, .OwnKeys)
         if changed {
             app.encryption_own_conflict(device)
         } else {
@@ -580,9 +501,7 @@ priv fn App.encryption_device_notice(mut app: App, device: wire.Device, changed:
         }
         return
     }
-    let before = app.servers[app.shown].verified.len()
-    app.servers[app.shown].verified = verified_without(app.servers[app.shown].verified, device.user)
-    if app.servers[app.shown].verified.len() != before { app.save_verified() }
+    app.invalidate_verified_at(app.shown, [device.user], .ContactKeys)
     if changed {
         app.encryption_contact_changed(device, false)
     } else {
@@ -1074,8 +993,7 @@ pub fn draw_safety(screen: SafetyScreen, app: App, mut v: ui.View<Msg>) {
     let secondary_text = centered_ink(colors.text, theme.TEXT_SIZE_LABEL, ui.FACE_SEMIBOLD)
     let primary_text = centered_ink(colors.panel, theme.TEXT_SIZE_LABEL, ui.FACE_SEMIBOLD)
     let who = person_name(state, screen.user)
-    let number: str = if !screen.number.is_empty() { screen.number.clone() } else { app.servers[app.shown].client.safety_number(screen.user) ?? "" }
-    let groups = safety_groups(number)
+    let groups = safety_groups(screen.number)
     v.stack("safety", ui.Box { style: v.style(scrim(0.56)), w: .Fill, h: .Fill }) { mut v =>
         v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 520.0 }, h: .Hug, gap: theme.SPACE_16 }) { mut v =>
@@ -1102,8 +1020,10 @@ pub fn draw_safety(screen: SafetyScreen, app: App, mut v: ui.View<Msg>) {
                 }
                 v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: theme.SPACE_8 }) { mut v =>
                     button(mut v, "close", "Close", .Hug, .Fixed { pt: 32.0 }, secondary_button(colors), secondary_text, .Encryption(.CloseSafety))
-                    button(mut v, "copy", "Copy", .Hug, .Fixed { pt: 32.0 }, secondary_button(colors), secondary_text, .Encryption(.CopySafety { user: screen.user }))
-                    button(mut v, "verify", "Mark as verified", .Hug, .Fixed { pt: 32.0 }, primary_button(colors), primary_text, .Encryption(.VerifySafety { user: screen.user }))
+                    if !screen.number.is_empty() {
+                        button(mut v, "copy", "Copy", .Hug, .Fixed { pt: 32.0 }, secondary_button(colors), secondary_text, .Encryption(.CopySafety { shown: screen.clone() }))
+                        button(mut v, "verify", "Mark as verified", .Hug, .Fixed { pt: 32.0 }, primary_button(colors), primary_text, .Encryption(.VerifySafety { shown: screen.clone() }))
+                    }
                 }
             }
         }

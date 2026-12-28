@@ -1,0 +1,164 @@
+namespace hearth
+
+priv fn verification_file(server: Server, session: model.Session) -> client.VerifiedFile {
+    client.VerifiedFile {
+        version: 2
+        user: session.user.id
+        device: if server.verification_device.is_some() { server.verification_device } else { session.device }
+        entries: server.verified.clone()
+        recheck: server.verification_recheck.clone()
+    }
+}
+
+priv fn save_verification(mut server: Server) -> bool needs { client.Store } {
+    if server.verification_unreadable { return false }
+    let .Some(session) = server.client.state.session else { return false }
+    let file = verification_file(server, session)
+    client.Store.save_verified(server.client.account_slot(), std.json.encode<client.VerifiedFile>(file)) catch {
+        client.StoreError.Storage => {
+            server.verification_dirty = true
+            server.keyring_problem = "Could not save verified safety numbers. Check disk space and permissions."
+            return false
+        }
+    }
+    server.verification_dirty = false
+    true
+}
+
+priv fn verification_notice_saved(mut server: Server) -> bool needs { client.Store } {
+    load_verification(mut server)
+    !server.verification_unreadable && (!server.verification_dirty || save_verification(mut server))
+}
+
+priv fn verification_read_failed(mut server: Server) {
+    server.verification_unreadable = true
+    server.keyring_problem = "Could not read verified safety numbers. Check the key file and disk space."
+}
+
+priv fn clear_verification_view(mut server: Server) {
+    server.verified.clear()
+    server.verification_recheck.clear()
+    server.verification_device = wire.NONE
+    server.verification_reason = .None
+    server.verification_unreadable = false
+    server.verification_dirty = false
+    server.verified_loaded = false
+}
+
+priv fn load_verification(mut server: Server) needs { client.Store } {
+    if server.verified_loaded { return }
+    let .Some(session) = server.client.state.session else { return }
+    server.verified_loaded = true
+    let slot = server.client.account_slot()
+    let raw = client.Store.load_verified(slot) catch { client.StoreError.Storage => {
+        verification_read_failed(mut server)
+        return
+    } }
+    let .Some(text) = raw else { return }
+    let file = client.decode_verified(text, slot.user, session.device) catch { client.StoreError.Storage => {
+        verification_read_failed(mut server)
+        return
+    } }
+    let replaced = file.device != session.device
+    let retired_active = replaced && !file.entries.is_empty()
+    if replaced {
+        let users = file.entries.map { entry => entry.user }
+        let _ = client.retire_comparisons(mut file, users)
+    }
+    server.verified = file.entries.clone()
+    server.verification_recheck = file.recheck.clone()
+    server.verification_device = file.device
+    if !server.verification_recheck.is_empty() {
+        let retired = client.Store.load_retired_verified(server.client.key_slot()) catch { client.StoreError.Storage => .None }
+        if retired.is_some() { server.verification_reason = .Some(.LostKeys) }
+        else if replaced { server.verification_reason = .Some(.OwnKeys) }
+    }
+    if retired_active { let _ = save_verification(mut server) }
+}
+
+pub fn App.invalidate_verified_at(mut app: App, slot: u64, users: Vec<wire.Id>, reason: VerificationReason) needs { client.Store } {
+    load_verification(mut app.servers[slot])
+    let .Some(session) = app.servers[slot].client.state.session else { return }
+    let file = verification_file(app.servers[slot], session)
+    if !client.retire_comparisons(mut file, users) { return }
+    app.servers[slot].verified = file.entries.clone()
+    app.servers[slot].verification_recheck = file.recheck.clone()
+    app.servers[slot].verification_reason = .Some(reason)
+    let _ = save_verification(mut app.servers[slot])
+}
+
+pub fn App.reconcile_verified_at(mut app: App, slot: u64) needs { client.Store } {
+    load_verification(mut app.servers[slot])
+    let current = app.servers[slot].client
+    let owner = model.connected_id(current.state)
+    if !current.has_current_roster(owner) { return }
+    let stale: Vec<wire.Id> = []
+    for entry in app.servers[slot].verified {
+        if current.has_current_roster(entry.user) && (!current.all_devices_trusted(owner) || !current.all_devices_trusted(entry.user)
+            || current.safety_number(entry.user) != .Some(entry.number.clone())) {
+            stale.push(entry.user)
+        }
+    }
+    app.invalidate_verified_at(slot, stale, if current.all_devices_trusted(owner) { .ContactKeys } else { .OwnKeys })
+}
+
+priv fn safety_snapshot(server: Server, user: wire.Id) -> SafetyScreen {
+    SafetyScreen { server: server.key, owner: model.connected_id(server.client.state), user, number: server.client.safety_number(user) ?? "" }
+}
+
+priv fn same_safety_screen(server: Server, shown: SafetyScreen) -> bool {
+    server.key == shown.server && model.connected_id(server.client.state) == shown.owner
+        && !shown.number.is_empty() && server.overlay is .Safety(open) && open == shown
+}
+
+pub fn App.verify_shown(mut app: App, slot: u64, shown: SafetyScreen) -> bool needs { client.Store } {
+    if !same_safety_screen(app.servers[slot], shown) { return false }
+    let local = app.servers[slot].client
+    let .Some(session) = local.state.session else { return false }
+    if !local.all_devices_trusted(shown.owner) || !local.all_devices_trusted(shown.user)
+        || local.safety_number(shown.user) != .Some(shown.number.clone()) {
+        app.servers[slot].keyring_problem = "This number changed while you were checking it. Open it again."
+        return false
+    }
+    load_verification(mut app.servers[slot])
+    if app.servers[slot].verification_unreadable { return false }
+    let updated = verified_without(app.servers[slot].verified, shown.user)
+    let recheck = verified_without(app.servers[slot].verification_recheck, shown.user)
+    if updated.len() + recheck.len() >= client.MAX_VERIFIED {
+        app.servers[slot].keyring_problem = "Could not save another safety number. The comparison list is full."
+        return false
+    }
+    updated.push(client.VerifiedContact { user: shown.user, number: shown.number.clone() })
+    app.servers[slot].verified = updated
+    let original = std.mem.replace(mut app.servers[slot].verification_recheck, move recheck)
+    let original_device = app.servers[slot].verification_device
+    app.servers[slot].verification_device = session.device
+    if !save_verification(mut app.servers[slot]) {
+        app.servers[slot].verified = verified_without(app.servers[slot].verified, shown.user)
+        app.servers[slot].verification_recheck = original
+        app.servers[slot].verification_device = original_device
+        return false
+    }
+    true
+}
+
+priv fn draw_verification_recheck(app: App, mut v: ui.View<Msg>) {
+    let server = app.servers[app.shown]
+    if server.verification_recheck.is_empty() { return }
+    let first = server.verification_recheck[0].user
+    let who = person_name(server.client.state, first)
+    let explanation = match server.verification_reason {
+        .Some(.OwnKeys) | .Some(.LostKeys) => "Your devices changed. Check your safety numbers again.",
+        .Some(.ContactKeys) if server.verification_recheck.len() == 1 => "${who}’s safety number changed. Compare it again before relying on it.",
+        .Some(.Membership) => "Group members changed. Check the members and your safety numbers again.",
+        _ => "Check your safety numbers again.",
+    }
+    let colors = app.theme
+    let text = v.style(meta(colors))
+    v.row("verification_recheck", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(theme.SPACE_16, theme.SPACE_4), align: .Center, gap: theme.SPACE_8 }) { mut v =>
+        text_box_runs(mut v, "text", explanation, .Fill, .Hug, text)
+        button(mut v, "check_again", "Check again", .Hug, .Fixed { pt: 26.0 },
+            secondary_button(colors), centered_ink(colors.text, theme.TEXT_SIZE_METADATA, ui.FACE_SEMIBOLD),
+            .Encryption(.CheckSafety { user: first }))
+    }
+}
