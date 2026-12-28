@@ -39,7 +39,7 @@ Modelled on Google Chat's in-line threads.
 - Messages can carry attachments in the protocol from v1; upload comes later.
 
 ## Voice and streams
-- The server relays encrypted UDP packets without decoding. Every packet names its stream type and codec.
+- Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. End-to-end calls come later. Every packet names its stream type and codec.
 - v1 codec is G.722 at 16 kHz. Opus is the first planned addition. ALSA is loaded at run time and optional.
 - Game sharing will be its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 
