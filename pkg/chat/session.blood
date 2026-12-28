@@ -10,13 +10,19 @@ fn Engine.is_member_community(engine: Engine, community: wire.Id, user: wire.Id)
     found.owner == user || found.members.any({ member => member.user == user })
 }
 
-fn Engine.session_users(engine: Engine, user: wire.Id) -> Vec<wire.User> {
-    let people: Vec<wire.User> = []
-    for id in engine.acquaintances(user) {
-        if id == user { continue }
-        if engine.people.get_view(id) is .Some(account) { people.push(account.user.clone()) }
+fn Engine.session_users(engine: Engine, peer: Peer) -> Vec<wire.User> {
+    let ids: Vec<wire.Id> = [peer.user]
+    for channel in engine.directs.values() {
+        if (channel.kind == .Direct || channel.kind == .Group) && channel.members.contains(peer.user) {
+            for member in channel.members { ids.push(member) }
+        }
     }
-    people
+    for speaker in engine.speakers.values() {
+        if engine.can_see_channel(peer, speaker.member.channel) {
+            ids.push(speaker.member.user)
+        }
+    }
+    engine.users_for(ids)
 }
 
 fn Engine.session_communities(engine: Engine, peer: Peer) -> Vec<wire.Community> {
@@ -25,7 +31,7 @@ fn Engine.session_communities(engine: Engine, peer: Peer) -> Vec<wire.Community>
     for community in engine.communities.values() {
         let member = community.owner == user || community.members.any({ item => item.user == user })
         if !member { continue }
-        let shown = engine.community_for(community, user)
+        let shown = engine.light_community(community, user)
         if peer.scopes & access.VIEW == 0 { shown.channels = [] }
         list.push(shown)
     }
@@ -69,7 +75,7 @@ fn Engine.session(engine: Engine, peer: Peer) -> wire.Session
         device: peer.device
         token: ""
         cursor
-        users: engine.session_users(peer.user)
+        users: engine.session_users(peer)
         communities: engine.session_communities(peer)
         directs: engine.session_directs(peer.user)
         reads: engine.marks_for(peer.user)?
@@ -101,7 +107,7 @@ fn Engine.set_account_presence(mut engine: Engine, user: wire.Id, presence: wire
 }
 
 fn Engine.broadcast_presence(mut engine: Engine, user: wire.Id, presence: wire.Presence) {
-    engine.show(engine.acquaintances(user), .PresenceChanged { user, presence })
+    engine.show(engine.presence_audience(user), .PresenceChanged { user, presence })
 }
 
 fn Engine.add_online(mut engine: Engine, conn: u64, user: wire.Id) {
@@ -182,6 +188,16 @@ fn decode_logged(entry: store.Entry) -> wire.Event fails { Problem } {
     event
 }
 
+fn Engine.hydrate_replayed(engine: Engine, user: wire.Id, event: wire.Event) -> Option<wire.Event> {
+    match event {
+        .CommunityAdded { community } => {
+            let .Some(fresh) = engine.community_light_by_id(community.id, user) else { return .None }
+            .Some(.CommunityAdded { community: fresh })
+        }
+        other => .Some(other.clone()),
+    }
+}
+
 fn Engine.replay_needs_reset(engine: Engine, peer: Peer, cursor: u64) -> bool needs { store.Log } fails { Problem } {
     let oldest = store.Log.oldest() catch { e => fail broken(e) }
     let newest = store.Log.newest() catch { e => fail broken(e) }
@@ -196,10 +212,12 @@ fn Engine.replay_needs_reset(engine: Engine, peer: Peer, cursor: u64) -> bool ne
         let count = entries.len()
         if count == 0 { break }
         for entry in move entries {
-            let decoded: Option<wire.Event> = try { .Some(decode_logged(entry)?) } catch { Problem.Broken { .. } => .None, _ => ? }
-            let .Some(event) = decoded else { return true }
+            let decoded: Option<wire.Event> = try { .Some(decode_logged(entry)?) } catch { Problem.Broken { .. } => .None, Problem.Refused { .. } => .None }
+            let .Some(raw) = decoded else { return true }
+            let hydrated: Option<wire.Event> = engine.hydrate_replayed(peer.user, raw.clone())
+            let .Some(event) = hydrated else { at = entry.at; continue }
             let size = wire.encode_frame(wire.Frame.Event { at: entry.at, event: event.clone() }).len()
-            if engine.event_changes_access(peer.user, entry.audience, event.clone()) { return true }
+            if engine.event_changes_access(peer.user, entry.audience, raw) { return true }
             if engine.event_visible(peer, entry.audience, event) {
                 bytes += size
                 if bytes > MAX_REPLAY_BYTES { return true }
@@ -236,9 +254,12 @@ fn Engine.replay_events(mut engine: Engine, peer: Peer, cursor: u64) needs { sto
         let count = entries.len()
         if count == 0 { break }
         for entry in move entries {
-            let event = decode_logged(entry)?
-            if engine.event_visible(peer, entry.audience, event) {
-                engine.send_frame([peer.conn], .Event { at: entry.at, event })
+            let raw = decode_logged(entry)?
+            let hydrated: Option<wire.Event> = engine.hydrate_replayed(peer.user, raw)
+            if hydrated is .Some(event) {
+                if engine.event_visible(peer, entry.audience, event.clone()) {
+                    engine.send_frame([peer.conn], .Event { at: entry.at, event })
+                }
             }
             at = entry.at
         }
@@ -247,7 +268,7 @@ fn Engine.replay_events(mut engine: Engine, peer: Peer, cursor: u64) needs { sto
 }
 
 fn Engine.send_live_state(mut engine: Engine, peer: Peer) needs { store.Keys } fails { Problem } {
-    for id in engine.acquaintances(peer.user) {
+    for id in engine.presence_audience(peer.user) {
         if engine.people.get_view(id) is .Some(account) {
             if account.user.presence != .Offline {
                 engine.send_frame([peer.conn], .Event {
@@ -255,6 +276,14 @@ fn Engine.send_live_state(mut engine: Engine, peer: Peer) needs { store.Keys } f
                     event: .PresenceChanged { user: id, presence: account.user.presence }
                 })
             }
+        }
+    }
+    for community in engine.communities.values() {
+        if community.members.any({ member => member.user == peer.user }) {
+            engine.send_frame([peer.conn], .Event {
+                at: 0
+                event: .MemberCount { community: community.id, count: community.members.len() }
+            })
         }
     }
     for speaker in engine.speakers.values() {
