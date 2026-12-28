@@ -1,5 +1,9 @@
 namespace link
 
+pub const MAX_QUEUED_BYTES: u64 = 16_777_216
+pub const MAX_TOTAL_QUEUED_BYTES: u64 = 33_554_432
+pub const MAX_MESSAGE_BYTES: u64 = 7_864_320
+
 pub struct Config {
     pub url: str
     pub allow_insecure: bool = false
@@ -9,9 +13,28 @@ pub struct Config {
     pub reconnect_max_ms: u64 = 10_000
     pub stable_after_ms: u64 = 30_000
     pub idle_timeout_ms: u64 = 75_000
-    pub max_message_bytes: u64 = 8_388_608
+    pub max_message_bytes: u64 = MAX_MESSAGE_BYTES
     pub max_queued_events: u64 = 1_024
+    pub max_queued_bytes: u64 = MAX_QUEUED_BYTES
     pub trust_pem: Option<str> = .None
+}
+
+pub struct Budget {
+    priv used: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv limit: u64,
+}
+
+pub fn Budget.new(limit: u64) -> Budget {
+    Budget { used: std.sync.Shared.new_atomic<u64>(0), limit }
+}
+
+pub fn Budget.share(b: Budget) -> Budget {
+    Budget { used: std.sync.Shared.share<std.sync.Atomic<u64>>(b.used), limit: b.limit }
+}
+
+pub fn Budget.release(move b: Budget) {
+    let Budget { used, limit: _ } = move b
+    std.sync.Shared.release_atomic<u64>(move used)
 }
 
 pub enum Command {
@@ -33,6 +56,8 @@ pub struct Client {
     priv events: std.sync.Channel<Event>,
     priv wake: std.os.Fd,
     priv queued: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv budget: Budget,
 }
 
 pub struct Worker {
@@ -41,6 +66,8 @@ pub struct Worker {
     priv wake: std.os.Fd,
     priv command_wake: std.os.Fd,
     priv queued: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv budget: Budget,
 }
 
 /// Readable descriptor the UI watches to know an event is queued; drain it after each readiness.
@@ -83,6 +110,12 @@ pub fn plain_allowed(url: str) -> bool {
 }
 
 pub fn open() -> (Client, Worker, Wake) needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let budget = Budget.new(MAX_TOTAL_QUEUED_BYTES)
+    defer Budget.release(move budget)
+    open_with_budget(budget)?
+}
+
+pub fn open_with_budget(budget: Budget) -> (Client, Worker, Wake) needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
     let (event_read, event_write) = std.sys.Unix.pair_nonblocking()?
     let command_pair: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try {
         Result.Ok(std.sys.Unix.pair_nonblocking()?)
@@ -103,7 +136,11 @@ pub fn open() -> (Client, Worker, Wake) needs { std.sys.Net, std.sys.Unix } fail
     let events_tx: std.sync.Sink<Event> = std.sync.Channel.sink<Event>(events)
     let queued = std.sync.Shared.new_atomic<u64>(0)
     let worker_queued = queued.share()
-    let client: Client = Client { commands, events, wake: command_write, queued }
+    let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
+    let worker_bytes = queued_bytes.share()
+    let client_budget = Budget.share(budget)
+    let worker_budget = Budget.share(budget)
+    let client: Client = Client { commands, events, wake: command_write, queued, queued_bytes, budget: client_budget }
     let event_signal = event_write.borrow().raw_fd()
     let worker: Worker = Worker {
         commands: commands_rx,
@@ -111,6 +148,8 @@ pub fn open() -> (Client, Worker, Wake) needs { std.sys.Net, std.sys.Unix } fail
         wake: event_write,
         command_wake: command_read,
         queued: worker_queued,
+        queued_bytes: worker_bytes,
+        budget: worker_budget,
     }
     let wake: Wake = Wake { fd: event_read, signal_raw: event_signal }
     (client, worker, wake)
@@ -177,10 +216,39 @@ priv fn queue_done(queued: std.sync.Shared<std.sync.Atomic<u64>>) {
     let _ = queued.with(|a: std.sync.Atomic<u64>| a.fetch_sub(1, std.sync.Ordering.AcqRel))
 }
 
+priv fn event_bytes(ev: Event) -> u64 {
+    match ev {
+        .Text(text) => text.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn budget_used(budget: Budget) -> u64 {
+    budget.used.with(|a: std.sync.Atomic<u64>| a.load(std.sync.Ordering.Acquire))
+}
+
+priv fn budget_add(budget: Budget, bytes: u64) {
+    if bytes == 0u64 { return }
+    let _ = budget.used.with(|a: std.sync.Atomic<u64>| a.fetch_add(bytes, std.sync.Ordering.AcqRel))
+}
+
+priv fn budget_sub(budget: Budget, bytes: u64) {
+    if bytes == 0u64 { return }
+    let _ = budget.used.with(|a: std.sync.Atomic<u64>| a.fetch_sub(bytes, std.sync.Ordering.AcqRel))
+}
+
+priv fn release_event(c: Client, ev: Event) {
+    let bytes = event_bytes(ev)
+    if bytes == 0u64 { return }
+    let _ = c.queued_bytes.with(|a: std.sync.Atomic<u64>| a.fetch_sub(bytes, std.sync.Ordering.AcqRel))
+    budget_sub(c.budget, bytes)
+}
+
 pub fn Client.try_next(c: Client) -> Option<Event> {
     match c.events.try_recv() {
         .Ok(ev) => {
             queue_done(c.queued)
+            release_event(c, ev)
             .Some(move ev)
         },
         .Err(_) => .None,
@@ -192,6 +260,7 @@ pub fn Client.next_timeout(c: Client, timeout_ms: u64) -> Option<Event> {
     match c.events.recv_timeout(ns) {
         .Ok(ev) => {
             queue_done(c.queued)
+            release_event(c, ev)
             .Some(move ev)
         },
         .Err(_) => .None,
@@ -201,11 +270,23 @@ pub fn Client.next_timeout(c: Client, timeout_ms: u64) -> Option<Event> {
 pub fn Client.deinit(move c: Client) needs { std.sys.Net } {
     let _ = c.commands.try_send(Command.Close)
     let _ = signal(c.wake)
+    let draining: bool = true
+    while draining {
+        match c.events.try_recv() {
+            .Ok(ev) => {
+                queue_done(c.queued)
+                release_event(c, ev)
+            },
+            .Err(_) => draining = false,
+        }
+    }
     std.sync.Channel.close(c.commands)
     std.sync.Channel.close(c.events)
-    let Client { commands, events, wake, queued } = c
+    let Client { commands, events, wake, queued, queued_bytes, budget } = c
     std.sys.Net.close_quiet(move wake)
     std.sync.Shared.release_atomic<u64>(move queued)
+    std.sync.Shared.release_atomic<u64>(move queued_bytes)
+    Budget.release(move budget)
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move events)
 }
@@ -287,6 +368,8 @@ priv fn emit(
     events: std.sync.Sink<Event>,
     wake: std.os.Fd,
     queued: std.sync.Shared<std.sync.Atomic<u64>>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    budget: Budget,
     cap: u64,
     move ev: Event,
     reserve_slot: bool,
@@ -297,6 +380,9 @@ priv fn emit(
         queue_done(queued)
         return .Full
     }
+    let size: u64 = event_bytes(ev)
+    let _ = queued_bytes.with(|a: std.sync.Atomic<u64>| a.fetch_add(size, std.sync.Ordering.AcqRel))
+    budget_add(budget, size)
     match events.try_send(move ev) {
         .Ok(_) => {
             let _ = signal(wake)
@@ -304,13 +390,31 @@ priv fn emit(
         },
         .Err(.Closed { .. }) => {
             queue_done(queued)
+            let _ = queued_bytes.with(|a: std.sync.Atomic<u64>| a.fetch_sub(size, std.sync.Ordering.AcqRel))
+            budget_sub(budget, size)
             .Closed
         },
         .Err(.Full { .. }) => {
             queue_done(queued)
+            let _ = queued_bytes.with(|a: std.sync.Atomic<u64>| a.fetch_sub(size, std.sync.Ordering.AcqRel))
+            budget_sub(budget, size)
             .Full
         },
     }
+}
+
+priv fn read_allowed(
+    config: Config,
+    cap: u64,
+    queued: std.sync.Shared<std.sync.Atomic<u64>>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    budget: Budget,
+) -> bool {
+    let count: u64 = queued.with(|a: std.sync.Atomic<u64>| a.load(std.sync.Ordering.Acquire))
+    if count >= cap - 1 { return false }
+    let bytes: u64 = queued_bytes.with(|a: std.sync.Atomic<u64>| a.load(std.sync.Ordering.Acquire))
+    if bytes >= config.max_queued_bytes { return false }
+    budget_used(budget) < budget.limit
 }
 
 priv fn show_conn_error(err: http.WsConnError) -> str {
@@ -339,6 +443,7 @@ priv fn config_for(config: Config, url: str) -> Config {
         idle_timeout_ms: config.idle_timeout_ms
         max_message_bytes: config.max_message_bytes
         max_queued_events: config.max_queued_events
+        max_queued_bytes: config.max_queued_bytes
         trust_pem: config.trust_pem.clone()
     }
 }
@@ -627,6 +732,8 @@ pub fn run(config: Config, worker: Worker) needs {
     http.HostLookup,
     std.tasks.Tasks,
 } {
+    let worker_queued_bytes = worker.queued_bytes.share()
+    let worker_budget = Budget.share(worker.budget)
     run_loop(
         config,
         worker.commands,
@@ -634,14 +741,20 @@ pub fn run(config: Config, worker: Worker) needs {
         worker.wake,
         worker.command_wake,
         worker.queued,
+        worker_queued_bytes,
+        worker_budget,
     )
+    Budget.release(move worker_budget)
+    std.sync.Shared.release_atomic<u64>(move worker_queued_bytes)
 }
 
 pub fn release_worker(move worker: Worker) needs { std.sys.Net } {
-    let Worker { commands, events, wake, command_wake, queued } = move worker
+    let Worker { commands, events, wake, command_wake, queued, queued_bytes, budget } = move worker
     std.sys.Net.close_quiet(move wake)
     std.sys.Net.close_quiet(move command_wake)
     std.sync.Shared.release_atomic<u64>(move queued)
+    std.sync.Shared.release_atomic<u64>(move queued_bytes)
+    Budget.release(move budget)
     std.sync.Receiver.release(move commands)
     std.sync.Sink.release(move events)
 }
@@ -709,13 +822,15 @@ priv fn report_down_then_wait(
     events: std.sync.Sink<Event>,
     wake: std.os.Fd,
     queued: std.sync.Shared<std.sync.Atomic<u64>>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    budget: Budget,
     cap: u64,
     mut poller: std.sys.Poller,
     command_wake: std.os.Fd,
 ) -> WaitOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let reporting: bool = true
     while reporting {
-        match emit(events, wake, queued, cap, Event.Down { reason: reason.clone() }, true) {
+        match emit(events, wake, queued, queued_bytes, budget, cap, Event.Down { reason: reason.clone() }, true) {
             .Sent => reporting = false,
             .Closed => return .Stop,
             .Full => match wait_for_queue_space(commands, mut poller, command_wake) {
@@ -729,7 +844,7 @@ priv fn report_down_then_wait(
     attempt = bump_attempt(attempt)
     let retrying: bool = true
     while retrying {
-        match emit(events, wake, queued, cap, Event.Retry { in_ms: delay }, false) {
+        match emit(events, wake, queued, queued_bytes, budget, cap, Event.Retry { in_ms: delay }, false) {
             .Sent => retrying = false,
             .Closed => return .Stop,
             .Full => match wait_for_queue_space(commands, mut poller, command_wake) {
@@ -757,6 +872,8 @@ priv fn run_loop(
     wake: std.os.Fd,
     command_wake: std.os.Fd,
     queued: std.sync.Shared<std.sync.Atomic<u64>>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    budget: Budget,
 ) needs {
     std.sys.Net,
     std.sys.Poll,
@@ -775,7 +892,7 @@ priv fn run_loop(
     let poller: std.sys.Poller = match move opened {
         .Ok(p) => p,
         .Err(_) => {
-            let _ = emit(events, wake, queued, cap, Event.Down { reason: "poll failed" }, true)
+            let _ = emit(events, wake, queued, queued_bytes, budget, cap, Event.Down { reason: "poll failed" }, true)
             return
         },
     }
@@ -783,7 +900,7 @@ priv fn run_loop(
         let _ = close_poller_quiet(mut poller)
     }
     if !register_readable(mut poller, command_wake.borrow().raw_fd(), TOKEN_COMMAND) {
-        let _ = emit(events, wake, queued, cap, Event.Down { reason: "poll failed" }, true)
+        let _ = emit(events, wake, queued, queued_bytes, budget, cap, Event.Down { reason: "poll failed" }, true)
         return
     }
     let attempt: u32 = 0
@@ -808,6 +925,8 @@ priv fn run_loop(
                     events,
                     wake,
                     queued,
+                    queued_bytes,
+                    budget,
                     cap,
                     mut poller,
                     command_wake,
@@ -820,7 +939,7 @@ priv fn run_loop(
             },
         }
         conn_id = next_conn_id(conn_id)
-        let announced = emit(events, wake, queued, cap, Event.Up { conn: conn_id }, false)
+        let announced = emit(events, wake, queued, queued_bytes, budget, cap, Event.Up { conn: conn_id }, false)
         if announced is .Closed {
             connected.conn.abort()
             break
@@ -835,6 +954,8 @@ priv fn run_loop(
                 events,
                 wake,
                 queued,
+                queued_bytes,
+                budget,
                 cap,
                 mut poller,
                 command_wake,
@@ -856,6 +977,8 @@ priv fn run_loop(
             events,
             wake,
             queued,
+            queued_bytes,
+            budget,
             cap,
             mut poller,
             command_wake,
@@ -873,6 +996,8 @@ priv fn run_loop(
                     events,
                     wake,
                     queued,
+                    queued_bytes,
+                    budget,
                     cap,
                     mut poller,
                     command_wake,
@@ -929,6 +1054,8 @@ priv fn serve(
     events: std.sync.Sink<Event>,
     wake: std.os.Fd,
     queued: std.sync.Shared<std.sync.Atomic<u64>>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    budget: Budget,
     cap: u64,
     mut poller: std.sys.Poller,
     command_wake: std.os.Fd,
@@ -949,6 +1076,7 @@ priv fn serve(
     let scratch = std.bytes.Bytes.new()
     let last_incoming: u64 = connected_at
     let socket_ready: bool = true
+    let socket_watched: bool = true
     let idle_ns: u64 = millis_to_ns(config.idle_timeout_ms)
     let running: bool = true
     while running && !commands.is_closed() {
@@ -971,10 +1099,22 @@ priv fn serve(
             }
         }
         if commands.is_closed() { return .Stop }
-        if socket_ready {
+        let allowed: bool = read_allowed(config, cap, queued, queued_bytes, budget)
+        if !allowed && socket_watched {
+            let _ = deregister_quiet(mut poller, raw)
+            socket_watched = false
+            socket_ready = false
+        } else if allowed && !socket_watched {
+            if !register_readable(mut poller, raw, TOKEN_SOCKET) {
+                return down_at(config, connected_at, "poll failed")
+            }
+            socket_watched = true
+            socket_ready = true
+        }
+        if socket_ready && allowed {
             socket_ready = false
             let draining: bool = true
-            while draining && !commands.is_closed() {
+            while draining && !commands.is_closed() && read_allowed(config, cap, queued, queued_bytes, budget) {
                 let deadline: u64 = add_sat(std.sys.Clock.now(), DRAIN_GRACE_NS)
                 let polled: PollOutcome = try {
                     match conn.next_event(deadline)? {
@@ -994,7 +1134,7 @@ priv fn serve(
                         match move ev {
                             http.WsEvent.Opened { .. } => (),
                             http.WsEvent.Message(http.WsMessage.Text(text)) => {
-                                match emit(events, wake, queued, cap, Event.Text(move text), false) {
+                                match emit(events, wake, queued, queued_bytes, budget, cap, Event.Text(move text), false) {
                                     .Sent => (),
                                     .Full => return down_at(config, connected_at, "event queue full"),
                                     .Closed => return .Stop,
@@ -1023,16 +1163,18 @@ priv fn serve(
         }
         if commands.is_closed() { return .Stop }
         let now: u64 = std.sys.Clock.now()
+        let reading_allowed: bool = read_allowed(config, cap, queued, queued_bytes, budget)
         let idle_deadline: u64 = add_sat(last_incoming, idle_ns)
-        if now >= idle_deadline { return down_at(config, connected_at, "idle timeout") }
-        let remaining: u64 = idle_deadline - now
+        if reading_allowed && now >= idle_deadline { return down_at(config, connected_at, "idle timeout") }
+        let wait_ns: u64 = if reading_allowed { idle_deadline - now } else { 2_000_000u64 }
         let count: u64 = try {
-            std.sys.Poll.wait(mut poller, mut poll_events, .Some(remaining))?
+            std.sys.Poll.wait(mut poller, mut poll_events, .Some(wait_ns))?
         } catch {
             std.sys.IoError { .. } => return down_at(config, connected_at, "poll failed"),
         }
         if count == 0 {
             if std.sys.Poller.was_interrupted(poller) { continue }
+            if !reading_allowed { continue }
             return down_at(config, connected_at, "idle timeout")
         }
         for i in 0..count {
