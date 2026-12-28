@@ -22,10 +22,10 @@ FROM debian:trixie-slim
 COPY --from=build /hearthd /hearthd
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build --chown=65532:65532 /empty /data
+COPY tools/docker-entrypoint.sh /docker-entrypoint.sh
 
-USER 65532:65532
 VOLUME /data
 ENV HEARTH_DATA_DIR=/data \
     HEARTH_LISTEN=0.0.0.0:8080
-EXPOSE 8080
-ENTRYPOINT ["/hearthd"]
+EXPOSE 8080/tcp 8443/udp
+ENTRYPOINT ["/bin/sh", "/docker-entrypoint.sh"]

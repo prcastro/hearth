@@ -8,7 +8,7 @@
   - Drop `limits.upload_bytes`: uploads are not in v1. `limits.message_bytes` must not exceed `wire.MAX_FRAME`; drop it too unless something uses it.
   - Default `data_dir` is `/var/lib/hearth`, which fails for a normal user. "Runs with no file at all" needs `./hearth-data`; the systemd unit sets the system path.
   - `hub_token` appears in `Show` output and is visible in the process list as a flag. Accept it only from the file and the environment, and wrap it in `std.Redacted` or keep it out of `Show`.
-- `tools/Dockerfile` builds and starts, but the UDP media port is not exposed, so voice was not tested in a container.
+- `tools/Dockerfile` builds and starts, and exposes the UDP media port, but a voice call was not tested in a container.
 - `tools/Dockerfile` and CI pipe an install script from a moving branch into a shell. Pin it to a release.
 - `vault` and `sender`: helper functions that only copy byte arrays may have a std equivalent.
 - `pkg/timeline`: `remove` rebuilds everything, so dropping old rows one by one at the 20,000 row cap is quadratic. The client needs one call that drops a run of rows from either end.
