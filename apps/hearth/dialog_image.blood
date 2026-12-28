@@ -1,0 +1,149 @@
+namespace hearth
+
+pub struct ImageForm {
+    job: u64 = 0
+    folder: str = ""
+    items: Vec<str> = []
+    url: str = ""
+}
+
+pub enum ImageSelection {
+    Folder { path: str, items: Vec<str> }
+    Preview { path: str, url: str, picture: fetch.Picture }
+    Problem(str)
+}
+
+priv fn can_share_image(state: model.State, channel: wire.Id) -> bool {
+    let .Some(found) = state.channels.get_view(channel) else { return false }
+    found.kind is .Direct || found.kind is .Group || channel_bits(state, channel) & access.ATTACH != 0
+}
+
+priv fn pick_image(mut dialog: Dialog, path: str) -> Vec<Act> {
+    dialog.busy = true
+    dialog.image.url = ""
+    dialog.problem = ""
+    [.PickImage { path: path.clone() }]
+}
+
+priv fn image_confirm(mut dialog: Dialog, key: model.ThreadKey, state: model.State) -> Vec<Act> {
+    if !can_share_image(state, key.channel) {
+        dialog.problem = "You need permission to attach files in this channel."
+        return []
+    }
+    if dialog.image.url.is_empty() {
+        let path = dialog.text.trim().clone()
+        if path.is_empty() {
+            dialog.problem = "Choose an image or enter a file path."
+            return []
+        }
+        return pick_image(mut dialog, path)
+    }
+    let body = "${wire.IMAGE_PREFIX}${dialog.image.url})"
+    [.Say { key, body, mentions: [], quote: wire.NONE }, .Dismiss]
+}
+
+priv fn open_image_path(path: str) -> ImageSelection needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .Problem("Could not open this path.") }
+    if stat.kind is .Dir {
+        let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return .Problem("Could not read this folder.") }
+        let items: Vec<str> = []
+        for entry in entries {
+            if entry.hidden || entry.name.starts_with(".") { continue }
+            if entry.kind is .Dir {
+                items.push("${entry.name}/")
+            } else if entry.kind is .File {
+                let name = std.text.ascii_lower_str(entry.name)
+                if name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") {
+                    items.push(entry.name.clone())
+                }
+            }
+        }
+        items.sort()
+        return .Folder { path: path.clone(), items }
+    }
+    if !(stat.kind is .File) { return .Problem("Choose a PNG or JPEG file.") }
+    if stat.len > MEDIA_MAX_BYTES { return .Problem("Choose an image up to 8 MiB.") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MEDIA_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return .Problem("Could not read this file.")
+    }
+    let url = fetch.image_data_url(bytes.view_of(), wire.MAX_BODY - wire.IMAGE_PREFIX.len() - 1, MEDIA_MAX_PIXELS) catch {
+        err => return .Problem(image_error_text(err))
+    }
+    let box = fetch.Box { width: MEDIA_PREVIEW_WIDTH.to_u32(), height: MEDIA_PREVIEW_HEIGHT.to_u32() }
+    let picture = fetch.decode_data_url(url, box, MEDIA_MAX_PIXELS) catch { err => return .Problem(image_error_text(err)) }
+    .Preview { path: path.clone(), url, picture }
+}
+
+fn App.image_selected(mut app: App, handle: u64, job: u64, move result: ImageSelection) needs { ui.WindowHost } {
+    let slot = app.shown
+    let .Dialog(current) = app.servers[slot].overlay else { return }
+    if !(current.kind is .Image) || !current.busy || current.image.job != job { return }
+    let dialog = current.clone()
+    dialog.busy = false
+    dialog.image.job = 0
+    match move result {
+        .Problem(text) => dialog.problem = text
+        .Folder { path, items } => {
+            dialog.text = path.clone()
+            dialog.image = ImageForm { folder: path, items }
+        }
+        .Preview { path, url, picture } => {
+            dialog.text = path
+            if app.media.begin(url) {
+                app.apply_media_outcome(handle, .Picture {
+                    url: url.clone()
+                    picture: MediaPicture { width: picture.width, height: picture.height, rgba: picture.rgba }
+                })
+            }
+            if app.media.view(url) is .Ready {
+                dialog.image.url = url
+            } else {
+                dialog.problem = "Could not preview this image. Try opening it again."
+            }
+        }
+    }
+    app.servers[slot].overlay = .Dialog(move dialog)
+}
+
+priv fn image_draw(dialog: Dialog, app: App, height: f32, mut v: ui.View<Msg>) {
+    let colors = app.theme
+    let label = v.style(secondary(colors))
+    let hint = v.style(meta(colors))
+    let flavor = std.path.host_flavor()
+    let folder = dialog.image.folder
+    v.col("body", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_8 }) { mut v =>
+        text_box_runs(mut v, "intro", "Choose a PNG or JPEG up to 8 MiB. Hearth sends a resized copy.", .Fill, .Hug, label)
+        text_field(mut v, "text", "File or folder path", dialog.text, colors, { move text => .Dialog(.Text(move text)) })
+        v.on_key(.Enter, ui.Mods {}, .Dialog(.Confirm))
+        if !dialog.image.url.is_empty() {
+            if app.media.view(dialog.image.url) is .Ready { image, width, height: h } {
+                app.media.mark_shown(dialog.image.url)
+                v.row("preview", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                    v.image("image", ui.Size { w: width.to_f32(), h: h.to_f32() }, image)
+                }
+            }
+            action_button(mut v, "back", "Choose another image", .Hug, .Hug, colors, .Secondary, .Dialog(.PickImage(folder.clone())))
+        } else if !folder.is_empty() {
+            let parent = std.path.parent_in(flavor, folder) ?? ""
+            if !parent.is_empty() {
+                action_button(mut v, "parent", "Up one folder", .Hug, .Hug, colors, .Secondary, .Dialog(.PickImage(parent)))
+            }
+            let list_h = std.num.clamp<f32>(height - 150.0, 40.0, 240.0)
+            v.scroll("files", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: theme.SPACE_2 }) { mut v =>
+                if dialog.image.items.is_empty() { text_runs(mut v, "empty", "No images or folders here.", hint) }
+                for i in 0..std.num.min<u64>(dialog.image.items.len(), 200) {
+                    let item = dialog.image.items[i]
+                    let name = if item.ends_with("/") { item[0..item.len() - 1].clone() } else { item.clone() }
+                    let path = std.path.join_in(flavor, folder, name)
+                    let box = ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center }
+                    selectable_row(mut v, "entry", i, box, colors, .Raised, false, item, .Dialog(.PickImage(path)), "") { mut v =>
+                        text_runs(mut v, "name", truncate_text(item, 44), label)
+                    }
+                }
+                if dialog.image.items.len() > 200 {
+                    text_runs(mut v, "more", "Showing 200 items. Enter a path to open another file.", hint)
+                }
+            }
+        }
+    }
+}

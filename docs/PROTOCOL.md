@@ -25,6 +25,7 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 - Passwords and reset codes are never logged, returned in errors, written to client state files or shown in `Show` output. Temporary secrets are wiped after use on the password worker and on the command line.
 
 ## Messages
+- An image message has a standalone body of `![Image](data:image/png;base64,...)` or `![Image](data:image/jpeg;base64,...)` with standard padded base64. The desktop client resizes the image to at most 480 pixels on its longest side and compresses it to fit the 16 KiB body limit. The server checks `ATTACH` on community sends and edits. In sealed chats the entire body follows the usual encryption path. Recipients decode the image locally on **Load**.
 - `seq` is per channel and shared by the main timeline and all threads, so gaps in `seq` are normal.
 - `History` without `after` gives the newest page before `before` (0 means the end); with `after`, the page following it. Always ascending. `more` says whether more exists in the asked direction.
 - A page of a thread holds replies. The page that reaches the start of the thread (`more` false, no `after`) begins with the root message.
