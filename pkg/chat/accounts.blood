@@ -11,6 +11,7 @@ priv const LOGIN_TRIES: u64 = 10
 priv const LOGIN_TRIES_PER_MIN: u64 = 6
 priv const FIRST_INVITE_TTL_MS: u64 = 86_400_000
 priv const DUMMY_HASH: str = r"$argon2id$v=19$m=19456,t=2,p=1$4iCoOXsdza9ueJ5qobll9A$nuZYC86SEqx9f0LUeZCE4e5KSBSAaEzSsJE7w0+CNZY"
+priv const LOGIN_TOUCH_MS: u64 = 3_600_000
 priv const BOT_PASSWORD: str = "bot accounts have no password; manage this bot's token on its server"
 priv const TICKET_PASSWORD: str = "this account has no password on this server; change your password on the server where it was created"
 
@@ -203,7 +204,7 @@ fn Engine.login(mut engine: Engine, peer: Peer, n: u64, name: str, password: str
     .None
 }
 
-fn Engine.change_password(mut engine: Engine, peer: Peer, n: u64, current: str, new: str) -> Option<wire.Answer>
+fn Engine.change_password(mut engine: Engine, peer: Peer, n: u64, current: str, new: str, stop_bots: bool) -> Option<wire.Answer>
     needs { Ports }
     fails { Problem } {
     let .Some(account) = engine.people.get_cloned(peer.user) else {
@@ -217,12 +218,12 @@ fn Engine.change_password(mut engine: Engine, peer: Peer, n: u64, current: str, 
     engine.cancel_waiting(peer.conn)
     let ticket = engine.next_ticket
     engine.next_ticket += 1
-    engine.waiting.insert(ticket, .ChangePassword { conn: peer.conn, n, user: peer.user })
+    engine.waiting.insert(ticket, .ChangePassword { conn: peer.conn, n, user: peer.user, stop_bots })
     engine.outbox.push(.Change { ticket, current: current.clone(), new: new.clone(), stored: account.password.clone() })
     .None
 }
 
-fn Engine.reset_password(mut engine: Engine, peer: Peer, n: u64, name: str, code: str, new: str) -> Option<wire.Answer>
+fn Engine.reset_password(mut engine: Engine, peer: Peer, n: u64, name: str, code: str, new: str, stop_bots: bool) -> Option<wire.Answer>
     needs { Ports }
     fails { Problem } {
     if peer.user.is_some() { fail refuse(.BadRequest, "already signed in") }
@@ -248,7 +249,7 @@ fn Engine.reset_password(mut engine: Engine, peer: Peer, n: u64, name: str, code
     let .Some(found) = stored else { fail refuse(.Unauthenticated, "wrong name or reset code") }
     let candidate_hash = vault.token_hash(code)
     if found.code_hash != candidate_hash { fail refuse(.Unauthenticated, "wrong name or reset code") }
-    if found.expires_at_ms <= engine.now_ms { fail refuse(.Unauthenticated, "reset code has expired") }
+    if found.expires_at_ms <= engine.now_ms { fail refuse(.Unauthenticated, "wrong name or reset code") }
     engine.cancel_waiting(peer.conn)
     let ticket = engine.next_ticket
     engine.next_ticket += 1
@@ -257,12 +258,36 @@ fn Engine.reset_password(mut engine: Engine, peer: Peer, n: u64, name: str, code
         n
         user: account.user.id
         code_hash: found.code_hash.clone()
+        stop_bots
     })
     engine.outbox.push(.Hash { ticket, password: new.clone() })
     .None
 }
 
-fn Engine.finish_password_change(mut engine: Engine, user: wire.Id, hash: str, keep_conn: u64, keep_token: str)
+fn Engine.owned_bots(engine: Engine, owner: wire.Id) -> Vec<wire.Id> {
+    let bots: Vec<wire.Id> = []
+    for account in engine.people.values_view() {
+        if account.user.kind == .Bot && account.owner == owner { bots.push(account.user.id) }
+    }
+    bots
+}
+
+fn Engine.stop_owned_bots(mut engine: Engine, owner: wire.Id) -> u64
+    needs { Ports }
+    fails { Problem } {
+    let bots = engine.owned_bots(owner)
+    for bot in bots {
+        store.Accounts.drop_user_logins(bot, "") catch { e => fail broken(e) }
+        let closing: Vec<u64> = []
+        for other in engine.peers.values() {
+            if other.user == bot { closing.push(other.conn) }
+        }
+        for conn in closing { engine.disconnect(conn, 4001) }
+    }
+    bots.len()
+}
+
+fn Engine.finish_password_change(mut engine: Engine, user: wire.Id, hash: str, keep_conn: u64, keep_token: str, stop_bots: bool) -> u64
     needs { Ports }
     fails { Problem } {
     let .Some(account) = engine.people.get_cloned(user) else {
@@ -278,6 +303,26 @@ fn Engine.finish_password_change(mut engine: Engine, user: wire.Id, hash: str, k
         if other.user == user && other.conn != keep_conn { closing.push(other.conn) }
     }
     for conn in closing { engine.disconnect(conn, 4001) }
+    let bots = engine.owned_bots(user).len()
+    if stop_bots { let _ = engine.stop_owned_bots(user)? }
+    bots
+}
+
+fn Engine.stop_bots(mut engine: Engine, peer: Peer, n: u64) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    let current = engine.peers.get_cloned(peer.conn) ?? peer
+    let owner = if current.user.is_some() { current.user } else { current.bots_owner }
+    if owner.is_none() { fail refuse(.Unauthenticated, "log in first") }
+    let _ = engine.stop_owned_bots(owner)?
+    if current.user.is_none() {
+        let updated = current.clone()
+        updated.bots_owner = wire.NONE
+        updated.opened_at_ms = engine.now_ms
+        engine.peers.insert(peer.conn, updated)
+    }
+    let _ = n
+    .Done
 }
 
 fn Engine.resume(mut engine: Engine, peer: Peer, n: u64, token: str, cursor: u64) -> Option<wire.Answer>
@@ -297,6 +342,9 @@ fn Engine.resume(mut engine: Engine, peer: Peer, n: u64, token: str, cursor: u64
         if idle > store.LOGIN_IDLE_MS || age > store.LOGIN_MAX_AGE_MS {
             fail refuse(.Unauthenticated, "log in first")
         }
+    }
+    if engine.now_ms >= login.seen_at_ms.saturating_add(LOGIN_TOUCH_MS) {
+        store.Accounts.touch_login(token_hash.clone(), engine.now_ms) catch { e => fail broken(e) }
     }
     engine.take("resume:${login.user.raw}", 240, 60, 1)?
     let waiting_letters = store.Keys.count_letters(login.device) catch { e => fail broken(e) }
@@ -372,6 +420,7 @@ fn Engine.set_profile(mut engine: Engine, peer: Peer, display: str) -> wire.Answ
     let .Some(account) = engine.people.get_cloned(peer.user) else {
         fail refuse(.Unauthenticated, "log in first")
     }
+    if account.user.display == label { return .Done }
     let updated = account.clone()
     updated.user.display = label
     store.Accounts.update(updated.user) catch { e => fail broken(e) }
@@ -449,7 +498,7 @@ fn Engine.hashed(mut engine: Engine, ticket: u64, hash: str)
             answered.token = token
             engine.reply(conn, n, .Session { session: answered })
         }
-        .ResetPassword { conn, n, user, code_hash } => {
+        .ResetPassword { conn, n, user, code_hash, stop_bots } => {
             let .Some(peer) = engine.peers.get_cloned(conn) else { return }
             if peer.user.is_some() { return }
             if hash.is_empty() {
@@ -458,11 +507,14 @@ fn Engine.hashed(mut engine: Engine, ticket: u64, hash: str)
             }
             let used = store.Accounts.use_reset_code(user, code_hash, engine.now_ms) catch { e => fail broken(e) }
             if !used {
-                engine.fault(conn, n, Refused { code: .Unauthenticated, message: "reset code is not valid or has expired" })
+                engine.fault(conn, n, Refused { code: .Unauthenticated, message: "wrong name or reset code" })
                 return
             }
-            engine.reply(conn, n, .Done)
-            engine.finish_password_change(user, hash, conn, "")?
+            let bots = engine.finish_password_change(user, hash, conn, "", stop_bots)?
+            let updated = peer.clone()
+            updated.bots_owner = user
+            engine.peers.insert(conn, updated)
+            engine.reply(conn, n, .PasswordChanged { bots })
         }
         _ => ()
     }
@@ -524,7 +576,7 @@ fn Engine.verified(mut engine: Engine, ticket: u64, matches: bool, hash: str)
     needs { Ports }
     fails { Problem } {
     let .Some(waiting) = engine.waiting.remove(ticket) else { return }
-    let .ChangePassword { conn, n, user } = waiting else { return }
+    let .ChangePassword { conn, n, user, stop_bots } = waiting else { return }
     let .Some(peer) = engine.peers.get_cloned(conn) else { return }
     if peer.user != user { return }
     if !matches {
@@ -535,6 +587,6 @@ fn Engine.verified(mut engine: Engine, ticket: u64, matches: bool, hash: str)
         engine.fault(conn, n, Refused { code: .Internal, message: "password hashing failed" })
         return
     }
-    engine.reply(conn, n, .Done)
-    engine.finish_password_change(user, hash, conn, peer.token_hash)?
+    let bots = engine.finish_password_change(user, hash, conn, peer.token_hash, stop_bots)?
+    engine.reply(conn, n, .PasswordChanged { bots })
 }

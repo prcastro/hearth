@@ -25,3 +25,6 @@ Read `docs/DECISIONS.md`, then `pkg/wire/*.blood` and, for server work, `pkg/sto
 1. `blood test pkg/NAME`, `blood check`, `blood lint pkg/NAME` clean.
 2. `git add` your files and `git commit -m "NAME: what it does"` on your branch. No push, no PR.
 3. Reply in at most 150 words: public signatures that differ from the task, test count and result (paste the final line), what is NOT done or not verified, contract problems. Never claim something you did not run.
+
+## Build times
+Blood shares 16 job slots between all its processes on a machine (`/tmp/blood-jobserver-<uid>`). A build that starts while tests or other builds hold them runs one C compiler at a time: a cold window build then takes 108 s instead of 25 s, with the same processor time. Measure with `BLOOD_JOBSERVER=off`, and do not set it for ordinary agent work.

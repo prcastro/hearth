@@ -264,7 +264,8 @@ if "$CLI" "$NODE_A_URL" --state "$RUN/localuser.state" whoami > /dev/null 2>&1; 
 fi
 printf '%s\n' "ok: node-local block survives a hub restart"
 
-"$CLI" "$NODE_A_URL" --state "$RUN/localadmin.state" watch > "$RUN/watch.log" 2>&1 &
+cp -a "$RUN/localadmin.state" "$RUN/localadmin-watch.state"
+"$CLI" "$NODE_A_URL" --state "$RUN/localadmin-watch.state" watch > "$RUN/watch.log" 2>&1 &
 watch_pid=$!
 PIDS="$PIDS $watch_pid"
 sleep 2
