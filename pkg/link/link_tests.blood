@@ -220,7 +220,7 @@ priv fn sized_burst_server_inner(listener: std.os.Fd, deadline: u64, count: u64,
     if key.len() == 0 { return "missing key" }
     write_upgrade(mut sock, key, deadline)?
     for i in 0..count {
-        let payload: Vec<u8> = Vec.filled(size, 120u8 + (i % 10u64).to_u8())
+        let payload: Vec<u8> = Vec.filled(size, 97u8 + (i % 10u64).to_u8())
         let out = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload.view_of(), .None)
         sock.write_all(out.view_of(), deadline)?
     }
@@ -250,6 +250,66 @@ priv fn sized_burst_server(listener: std.os.Fd, deadline: u64, count: u64, size:
         sized_burst_server_inner(listener, deadline, count, size)?
         ""
     } catch {
+        _ => {
+            assert false
+            "server error"
+        },
+    }
+}
+
+priv fn write_burst(mut sock: http.Socket, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
+    let burst = std.bytes.Bytes.new()
+    for i in 0..8u64 {
+        let payload: Vec<u8> = Vec.filled(400u64, 97u8 + i.to_u8())
+        burst.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload.view_of(), .None).view_of())
+    }
+    sock.write_all(burst.view_of(), deadline)?
+}
+
+priv fn repeated_burst_server_inner(listener: std.os.Fd, deadline: u64, rounds: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
+    let fd_opt = accept_until(listener, deadline)
+    let fd: std.os.Fd = match move fd_opt {
+        .Some(fd) => fd,
+        .None => return "accept timeout",
+    }
+    let sock: http.Socket = http.Socket.from_fd(move fd)?
+    defer sock.close_before(deadline)
+    let key: str = read_ws_request(mut sock, deadline)?
+    if key.len() == 0 { return "missing key" }
+    write_upgrade(mut sock, key, deadline)?
+    write_burst(mut sock, deadline)?
+    let sent = 1u64
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096, deadline)?
+        if n == 0 { return "" }
+        rx.push_bytes(chunk.view_of())
+        let reading: bool = true
+        while reading {
+            match http.ws_decode_frame(rx.view_of(), 65536) {
+                http.WsDecoded.Incomplete => reading = false,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad frame",
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_CLOSE { return "" }
+                    if frame.opcode == http.WS_OPCODE_TEXT && sent < rounds {
+                        write_burst(mut sock, deadline)?
+                        sent += 1
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn repeated_burst_server(listener: std.os.Fd, deadline: u64, rounds: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    try { repeated_burst_server_inner(listener, deadline, rounds)? } catch {
         _ => {
             assert false
             "server error"
@@ -1030,6 +1090,62 @@ test "queued bytes stop socket reads and resume after the client drains" {
             }
             Wake.close(move wake)
             assert settled && first != 0 && kept && got && srv_ok
+        }
+    }
+}
+
+test "the end of every burst over the queue limit arrives without waiting for more traffic" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), 60_000)
+        let cfg: Config = Config {
+            url: "ws://127.0.0.1:${port}/ws",
+            allow_insecure: true,
+            allow_private_ips: true,
+            reconnect_min_ms: 20,
+            reconnect_max_ms: 80,
+            idle_timeout_ms: 30_000,
+            max_queued_events: 64,
+            max_queued_bytes: 1_000,
+            connect_timeout_ms: 3_000,
+        }
+        let opened = open()?
+        let client: Client = opened.0
+        let worker: Worker = opened.1
+        let wake: Wake = opened.2
+        scope {
+            let net_task = fork { run(cfg, worker) }
+            let srv_task = fork { repeated_burst_server(listener, dl, 60) }
+            let first: u64 = expect_up(client, 3_000)
+            let got = 0u64
+            let flowing = first != 0
+            for _ in 0..60u64 {
+                if !flowing { break }
+                for _ in 0..8u64 {
+                    if !expect_text_len(client, 400, 5_000) { flowing = false; break }
+                    got += 1
+                }
+                if flowing { let _ = client.send_text(first, "next") }
+            }
+            let _ = client.close_connection()
+            Client.deinit(move client)
+            let _ = std.tasks.Task.join_ok(move net_task)
+            release_worker(move worker)
+            let _ = std.tasks.Task.join_ok(move srv_task)
+            Wake.close(move wake)
+            assert first != 0
+            assert got == 480
         }
     }
 }
