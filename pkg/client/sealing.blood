@@ -17,6 +17,7 @@ priv struct ChannelSending {
     request_n: Option<u64> = .None
     blocked: bool = false
     blocked_devices: Vec<wire.Device> = []
+    blocked_users: Vec<wire.Id> = []
     waiting_retry: bool = false
     stale_tries: u64 = 0
 }
@@ -56,7 +57,8 @@ priv fn action_nonce(action: SealedAction) -> str {
 
 priv fn channel_safety(client: Client, channel: wire.Id) -> Option<bool> {
     match client.state.channels.get_view(channel) {
-        .Some(_) => .Some(model.channel_is_sealed(client.state, channel)),
+        .Some(current) if direct_pair_matches(client, current) => .Some(model.channel_is_sealed(client.state, channel)),
+        .Some(_) => .None,
         .None => .None,
     }
 }
@@ -195,6 +197,7 @@ priv fn reset_channel_flags(mut client: Client, index: u64) {
     client.sending[index].request_n = .None
     client.sending[index].blocked = false
     client.sending[index].blocked_devices.clear()
+    client.sending[index].blocked_users.clear()
     client.sending[index].waiting_retry = false
     client.sending[index].stale_tries = 0
 }
@@ -205,6 +208,48 @@ priv fn pop_channel_action(mut client: Client, index: u64) {
         let _ = client.sending[index].actions.try_remove(0)
     }
     reset_channel_flags(mut client, index)
+}
+
+pub fn Client.blocked_head_matches(client: Client, channel: wire.Id, thread: wire.Id, nonce: str, shown: wire.Device) -> bool {
+    let .Some(index) = channel_index(client, channel) else { return false }
+    let head = client.sending[index]
+    let .Some(action) = head.actions.get_view(0) else { return false }
+    head.blocked && action_thread(action) == thread && action_nonce(action) == nonce
+        && head.blocked_devices.any({ device => same_key(device, shown) })
+        && !client.is_trusted(shown.id) && client.device_can_be_confirmed(shown)
+}
+
+pub fn Client.cancel_blocked(mut client: Client, channel: wire.Id, nonce: str) -> bool needs { Store, std.sys.Random } {
+    let .Some(index) = channel_index(client, channel) else { return false }
+    if !client.sending[index].blocked { return false }
+    let .Some(action) = client.sending[index].actions.get_view(0) else { return false }
+    if action_nonce(action) != nonce { return false }
+    client.state.pending_sends.retain({ pending => pending.channel != channel || pending.nonce != nonce })
+    let _ = client.pending_send_orders.remove(nonce.clone())
+    pop_channel_action(mut client, index)
+    client.pending_changes.push(.Unblocked { channel, nonce: nonce.clone() })
+    drive_actions(mut client, client.state.now_ms)
+    true
+}
+
+pub fn Client.refresh_blocked(mut client: Client, channel: wire.Id, nonce: str) -> bool needs { Store, std.sys.Random } {
+    let .Some(index) = channel_index(client, channel) else { return false }
+    let head = client.sending[index]
+    if !head.blocked { return false }
+    let .Some(action) = head.actions.get_view(0) else { return false }
+    if action_nonce(action) != nonce { return false }
+    let .Some(current) = client.state.channels.get_view(channel) else { return false }
+    let users = if head.blocked_users.is_empty() { current.members.clone() } else { head.blocked_users.clone() }
+    for user in users {
+        let _ = kr_devices_changed(mut client, user)
+        let _ = client.listed_users.remove(user)
+        invalidate_device_lookups(mut client, user)
+        keyring.push_unique_id(mut client.device_refresh, user)
+    }
+    let unblocked = unblock_channels(mut client, .Channel(channel))
+    for change in unblocked { client.pending_changes.push(change.clone()) }
+    drive_actions(mut client, client.state.now_ms)
+    true
 }
 
 pub fn Client.retry(mut client: Client, nonce: str) -> bool {
@@ -382,6 +427,11 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
         pop_channel_action(mut client, index)
         return
     }
+    if !direct_pair_matches(client, channel) {
+        report_send_failure(mut client, channel_id, action_thread(action), action_nonce(action), "This direct conversation’s members changed. Your message was not sent.", true)
+        pop_channel_action(mut client, index)
+        return
+    }
     if client.keyring is .None {
         if !client.keyring_lost {
             let nonce: str = action_nonce(action)
@@ -463,16 +513,8 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             }
             client.sending[index].op_ns = wait_ns
         },
-        .Ok(keyring.Sealing.Blocked { devices }) => {
-            client.sending[index].blocked = true
-            client.sending[index].blocked_devices = devices.clone()
-            client.pending_changes.push(.Blocked {
-                channel: channel_id
-                thread: action_thread(action)
-                nonce: action_nonce(action)
-                devices
-            })
-        },
+        .Ok(.Blocked { .. }) => block_head(mut client, index, action, [], []),
+        .Ok(.NoRecipient { users, devices }) => block_head(mut client, index, action, users, devices),
         .Err(error) => {
             if error is .Storage { client.keyring_lost = true }
             let nonce: str = action_nonce(action)
@@ -491,6 +533,19 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             }
         },
     }
+}
+
+priv fn block_head(mut client: Client, index: u64, action: SealedAction, users: Vec<wire.Id>, devices: Vec<wire.Device>) {
+    client.sending[index].blocked = true
+    client.sending[index].blocked_users = users.clone()
+    client.sending[index].blocked_devices = devices.clone()
+    client.pending_changes.push(.Blocked {
+        channel: client.sending[index].channel
+        thread: action_thread(action)
+        nonce: action_nonce(action)
+        users: users.clone()
+        devices: devices.clone()
+    })
 }
 
 priv fn release_channel_op(mut client: Client, channel: wire.Id, n: u64) {
@@ -605,7 +660,8 @@ priv fn unblock_channels(mut client: Client, target: BlockMatch) -> Vec<model.Ch
     for index in 0..client.sending.len() {
         if !client.sending[index].blocked { continue }
         let matches: bool = match target {
-            .User(user) => client.sending[index].blocked_devices.any({ device => device.user == user }),
+            .User(user) => client.sending[index].blocked_users.contains(user)
+                || client.sending[index].blocked_devices.any({ device => device.user == user }),
             .Channel(channel) => client.sending[index].channel == channel,
             .Device(device) => client.sending[index].blocked_devices.any({ item => item.id == device }),
         }
@@ -613,7 +669,8 @@ priv fn unblock_channels(mut client: Client, target: BlockMatch) -> Vec<model.Ch
         let nonce: str = if client.sending[index].actions.len() > 0 { action_nonce(client.sending[index].actions[0]) } else { "" }
         client.sending[index].blocked = false
         client.sending[index].blocked_devices.clear()
-        changes.push(.Unblocked { nonce })
+        client.sending[index].blocked_users.clear()
+        changes.push(.Unblocked { channel: client.sending[index].channel, nonce })
     }
     changes
 }

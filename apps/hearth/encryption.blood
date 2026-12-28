@@ -48,6 +48,7 @@ pub struct BlockedSend {
     pub channel: wire.Id
     pub thread: wire.Id
     pub nonce: str
+    pub users: Vec<wire.Id> = []
     pub devices: Vec<wire.Device>
     pub keys_changed_again: bool = false
 }
@@ -104,7 +105,8 @@ pub enum EncryptionMsg {
     CloseSafety
     CopySafety { user: wire.Id }
     VerifySafety { user: wire.Id }
-    AcceptAndSend { nonce: str, shown: DeviceConfirmation }
+    AcceptAndSend { channel: wire.Id, thread: wire.Id, nonce: str, shown: DeviceConfirmation }
+    ManageBlocked { server: ServerKey, owner: wire.Id, channel: wire.Id, nonce: str, cancel: bool }
     LeaveCancel
     ConfirmLeave { channel: wire.Id }
     ChangePassword
@@ -198,15 +200,16 @@ pub fn contact_notice_text(state: model.State, notice: ContactNotice) -> str {
 }
 
 pub fn blocked_reason(state: model.State, blocked: BlockedSend) -> str {
+    if blocked.keys_changed_again {
+        return "Not sent. A device key changed for an existing device. The server may be dishonest or damaged."
+    }
     if blocked.devices.len() > 0 {
         let who = person_name(state, blocked.devices[0].user)
-        if blocked.keys_changed_again {
-            "Not sent: ${who}'s device key changed for an existing device. The server may be dishonest or damaged."
-        } else {
-            "Not sent: ${who} has a new device waiting for you to accept it."
-        }
+        "Not sent: ${who} has a new device waiting for you to accept it."
     } else {
-        "Not sent: someone here has a new device waiting for you to accept it."
+        if blocked.users.is_empty() { return "Couldn’t get the device keys. Try again." }
+        let who = person_name(state, blocked.users[0])
+        "Not sent. ${who} has no confirmed device."
     }
 }
 
@@ -407,11 +410,13 @@ pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> need
             .None => []
         },
         .VerifySafety { user } => [.VerifySafety { user }],
-        .AcceptAndSend { nonce, shown } => {
+        .ManageBlocked { server, owner, channel, nonce, cancel } => [.ManageBlocked { server, owner, channel, nonce: nonce.clone(), cancel }],
+        .AcceptAndSend { channel, thread, nonce, shown } => {
             if !confirmation_on_shown_server(app, shown) || shown.action != .AcceptContact { return [] }
             let at: Option<u64> = .None
             for i in 0..app.servers[app.shown].blocked_sends.len() {
-                if app.servers[app.shown].blocked_sends[i].nonce == nonce {
+                let head = app.servers[app.shown].blocked_sends[i]
+                if head.channel == channel && head.thread == thread && head.nonce == nonce {
                     at = .Some(i)
                     break
                 }
@@ -429,7 +434,7 @@ pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> need
                 }
                 return []
             }
-            [.ConfirmDevice { shown: shown.clone(), blocked_nonce: .Some(nonce.clone()) }]
+            [.ConfirmDevice { shown: shown.clone(), blocked: .Some(blocked) }]
         }
         .LeaveCancel => [.Dismiss],
         .ConfirmLeave { channel } => [.LeaveGroup { channel }],
@@ -498,10 +503,8 @@ pub fn App.encryption_changed(mut app: App, change: model.Change) needs { client
             app.encryption_handover_failed(device, "History couldn’t be sent. Try again.")
             app.servers[app.shown].keyring_problem = "History couldn’t be sent. Try again."
         },
-        .Blocked { channel, thread, nonce, devices } => app.encryption_blocked(channel, thread, nonce, devices),
-        .Unblocked { nonce } => app.encryption_clear_blocked(nonce),
-        .SendConfirmed { nonce, .. } => app.encryption_clear_blocked(nonce),
-        .SendFailed { nonce, .. } => app.encryption_clear_blocked(nonce),
+        .Blocked { channel, thread, nonce, users, devices } => app.encryption_blocked(channel, thread, nonce, users, devices),
+        .Unblocked { channel, nonce } | .SendFailed { channel, nonce, .. } => app.encryption_clear_blocked(channel, nonce),
         .Done { n } => app.encryption_removal_done(n),
         .Fault { n, fault } => app.encryption_removal_fault(n, fault),
         _ => ()
@@ -788,19 +791,18 @@ priv fn App.encryption_removal_fault(mut app: App, n: u64, fault: model.FaultInf
     }
 }
 
-priv fn App.encryption_blocked(mut app: App, channel: wire.Id, thread: wire.Id, nonce: str, devices: Vec<wire.Device>) {
-    let kept: Vec<BlockedSend> = app.servers[app.shown].blocked_sends.filter { entry => entry.nonce != nonce }
-    let changed = devices.any { device => app.servers[app.shown].client.device_key_changed(device) }
-    kept.push(BlockedSend { channel, thread, nonce: nonce.clone(), devices: devices.clone(), keys_changed_again: changed })
-    app.servers[app.shown].blocked_sends = if kept.len() > 16u64 { kept.slice(kept.len() - 16u64, kept.len()) } else { kept }
-    let fault = model.FaultInfo { code: .Forbidden, message: "Check the safety number before sending.", retry_ms: 0 }
-    let _ = model.fail_pending_send(mut app.servers[app.shown].client.state, nonce, fault)
+priv fn App.encryption_blocked(mut app: App, channel: wire.Id, thread: wire.Id, nonce: str, users: Vec<wire.Id>, devices: Vec<wire.Device>) {
+    let kept: Vec<BlockedSend> = app.servers[app.shown].blocked_sends.filter { entry => entry.channel != channel }
+    let changed = devices.is_empty() && users.any({ user => app.servers[app.shown].client.user_has_key_conflict(user) })
+        || devices.any({ device => app.servers[app.shown].client.device_key_changed(device) })
+    kept.push(BlockedSend { channel, thread, nonce: nonce.clone(), users: users.clone(), devices: devices.clone(), keys_changed_again: changed })
+    app.servers[app.shown].blocked_sends = kept
     app.servers[app.shown].main.messages.refresh(app.servers[app.shown].client.state)
     app.servers[app.shown].side.messages.refresh(app.servers[app.shown].client.state)
 }
 
-priv fn App.encryption_clear_blocked(mut app: App, nonce: str) {
-    app.servers[app.shown].blocked_sends = app.servers[app.shown].blocked_sends.filter { entry => entry.nonce != nonce }
+priv fn App.encryption_clear_blocked(mut app: App, channel: wire.Id, nonce: str) {
+    app.servers[app.shown].blocked_sends = app.servers[app.shown].blocked_sends.filter { entry => entry.channel != channel || entry.nonce != nonce }
     app.servers[app.shown].main.messages.refresh(app.servers[app.shown].client.state)
     app.servers[app.shown].side.messages.refresh(app.servers[app.shown].client.state)
 }
@@ -1029,24 +1031,33 @@ pub fn draw_blocked_panels(app: App, side: Side, mut v: ui.View<Msg>) {
     v.col("blocked_sends", ui.Box { style: wrap_style, w: .Fill, h: .Hug, gap: theme.SPACE_8 }) { mut v =>
         for i in 0..visible.len() {
             let blocked = visible[i].clone()
-            let target = if blocked.devices.len() > 0 { blocked.devices[0].user } else { wire.NONE }
-            let candidate = blocked.devices.find_index { device =>
+            let candidates = blocked.devices.filter { device =>
                 device.user != model.connected_id(app.servers[app.shown].client.state)
                     && !app.servers[app.shown].client.is_trusted(device.id)
                     && app.servers[app.shown].client.device_can_be_confirmed(device)
             }
             v.col_at("blocked_send", i, ui.Box { style: card_style, w: .Fill, h: .Hug, gap: theme.SPACE_8 }) { mut v =>
                 text_box_runs(mut v, "reason", blocked_reason(app.servers[app.shown].client.state, blocked.clone()), .Fill, .Hug, reason_style)
-                if candidate is .Some(index) && !blocked.keys_changed_again {
-                    let shown = device_confirmation(app, blocked.devices[index], .AcceptContact)
-                    text_box_runs(mut v, "device_code", "Compare ${shown.code} with ${person_name(app.servers[app.shown].client.state, shown.device.user)}.", .Fill, .Hug, reason_style)
+                if !blocked.keys_changed_again {
+                    for index in 0..candidates.len() {
+                        let shown = device_confirmation(app, candidates[index], .AcceptContact)
+                        v.col_at("candidate", index, ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_8 }) { mut v =>
+                            let who = person_name(app.servers[app.shown].client.state, shown.device.user)
+                            text_box_runs(mut v, "device_code", "${shown.device.name}: Compare ${shown.code} with ${who}.", .Fill, .Hug, reason_style)
+                            button(mut v, "check_safety", "Check safety number", .Hug, .Fixed { pt: 26.0 }, secondary_button(colors), secondary_text, .Encryption(.CheckSafety { user: shown.device.user }))
+                            button(mut v, "accept_send", "Accept and send", .Hug, .Fixed { pt: 26.0 }, primary_button(colors), primary_text, .Encryption(.AcceptAndSend { channel: blocked.channel, thread: blocked.thread, nonce: blocked.nonce.clone(), shown }))
+                        }
+                    }
                 }
                 v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_8, justify: .End, align: .Center }) { mut v =>
-                    button(mut v, "check_safety", "Check safety number", .Hug, .Fixed { pt: 26.0 }, secondary_button(colors), secondary_text, .Encryption(.CheckSafety { user: target }))
-                    if candidate is .Some(index) && !blocked.keys_changed_again {
-                        let shown = device_confirmation(app, blocked.devices[index], .AcceptContact)
-                        button(mut v, "accept_send", "Accept and send", .Hug, .Fixed { pt: 26.0 }, primary_button(colors), primary_text, .Encryption(.AcceptAndSend { nonce: blocked.nonce.clone(), shown }))
+                    let server = app.servers[app.shown].key
+                    let owner = model.connected_id(app.servers[app.shown].client.state)
+                    let channel = blocked.channel
+                    if candidates.is_empty() || blocked.keys_changed_again {
+                        let label = if blocked.users.is_empty() { "Try again" } else { "Refresh devices" }
+                        button(mut v, "refresh_devices", label, .Hug, .Fixed { pt: 26.0 }, secondary_button(colors), secondary_text, .Encryption(.ManageBlocked { server, owner, channel, nonce: blocked.nonce.clone(), cancel: false }))
                     }
+                    button(mut v, "cancel_send", "Cancel send", .Hug, .Fixed { pt: 26.0 }, secondary_button(colors), secondary_text, .Encryption(.ManageBlocked { server, owner, channel, nonce: blocked.nonce.clone(), cancel: true }))
                 }
             }
         }
