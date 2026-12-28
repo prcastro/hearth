@@ -134,6 +134,195 @@ priv fn t_peak_abs(samples: [i16]) -> (u64, i32) {
     (best, best_value)
 }
 
+priv fn t_call_levels(control: std.sync.Shared<std.sync.Mutex<Control>>) -> (u16, u16) {
+    std.sync.Shared.with_mutex(control, |c| (c.playback_volume, c.microphone_volume))
+}
+
+priv fn t_source_levels(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    a: u32,
+    b: u32,
+    third: u32,
+) -> (u16, u16, u16) {
+    std.sync.Shared.with_mutex(control, |c| (
+        lookup_source_volume(c, a),
+        lookup_source_volume(c, b),
+        lookup_source_volume(c, third),
+    ))
+}
+
+test "volume setters clamp and keep independent participant levels" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let call = failed_call("bad key", 1, -1)
+            call.set_playback_volume(250)
+            call.set_microphone_volume(40)
+            call.set_participant_volume(7, 50)
+            call.set_participant_volume(8, 999)
+            call.set_participant_volume(9, 0)
+            let levels = t_call_levels(call.control)
+            assert levels.0 == VOLUME_MAX && levels.1 == 40
+            let first = t_source_levels(call.control, 7, 8, 9)
+            assert first.0 == 50 && first.1 == VOLUME_MAX && first.2 == 0
+            assert t_source_levels(call.control, 77, 7, 8).0 == VOLUME_DEFAULT
+            call.set_playback_volume(80)
+            call.set_participant_volume(7, 0)
+            let lowered = t_call_levels(call.control)
+            assert lowered.0 == 80
+            let second = t_source_levels(call.control, 7, 8, 7)
+            assert second.0 == 0 && second.1 == VOLUME_MAX
+            call.set_participant_volume(8, VOLUME_DEFAULT)
+            let reset = t_source_levels(call.control, 7, 8, 9)
+            assert reset.0 == 0 && reset.1 == VOLUME_DEFAULT && reset.2 == 0
+            t_stop(call)
+        }
+    }
+}
+
+test "participant volume survives a silent slot timeout and resumed speech" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let call = failed_call("bad key", 1, -1)
+            call.set_participant_volume(7, 0)
+            let control = call.control
+            let slots = t_new_slots()
+            let sources: [u32; 25] = [0; 25]
+            let encoder = voice.Encoder.new()
+            let tone = t_tone(320, 1000.0, 500.0)
+            let payload: [u8; 160] = [0; 160]
+            let encoded: Result<(), voice.Error> = try encoder.encode(tone.view_of(), mut payload)
+            assert encoded is .Ok
+            let first_slot = slot_for_source(mut slots, mut sources, 7, 0)
+            assert first_slot == .Some(0)
+            let played_before: u64 = 0
+            let peak_before: i32 = 0
+            for tick in 0..8u64 {
+                let now = tick * 20
+                let _ = slots[0].jitter.push(tick.to_u16(), (tick * 320).to_u32(), payload, now)
+                let mixed: [i16; 960] = [0; 960]
+                let (master, volumes) = read_playback_levels(control, sources)
+                let result = render_tick_levels(mut slots, now, mut mixed, master, volumes)
+                played_before += result.played
+                if tick >= 4 {
+                    let (_, peak) = t_peak_abs(mixed)
+                    if peak > peak_before { peak_before = peak }
+                }
+            }
+            assert played_before > 0 && peak_before == 0
+            let expired_at = SLOT_TIMEOUT_MS + 1
+            expire_slots(mut slots, mut sources, expired_at)
+            assert sources[0] == 0
+            assert t_source_levels(control, 7, 7, 7).0 == 0
+            let resumed = slot_for_source(mut slots, mut sources, 7, expired_at + 100)
+            assert resumed == .Some(0)
+            let played_after: u64 = 0
+            let peak_after: i32 = 0
+            for tick in 0..8u64 {
+                let now = expired_at + 100 + tick * 20
+                let _ = slots[0].jitter.push(tick.to_u16(), (tick * 320).to_u32(), payload, now)
+                let mixed: [i16; 960] = [0; 960]
+                let (master, volumes) = read_playback_levels(control, sources)
+                let result = render_tick_levels(mut slots, now, mut mixed, master, volumes)
+                played_after += result.played
+                if tick >= 4 {
+                    let (_, peak) = t_peak_abs(mixed)
+                    if peak > peak_after { peak_after = peak }
+                }
+            }
+            assert played_after > 0 && peak_after == 0
+            t_stop(call)
+        }
+    }
+}
+
+priv fn t_volume_mix_amplitude(volume: u16, master: u16) -> f32 {
+    let slots = t_new_slots()
+    let sources: [u32; 25] = [0; 25]
+    let _ = place_source(mut slots, mut sources, 1, 0)
+    let encoder = voice.Encoder.new()
+    let tone = t_tone(320, 1000.0, 500.0)
+    let payload: [u8; 160] = [0; 160]
+    let encoded: Result<(), voice.Error> = try encoder.encode(tone.view_of(), mut payload)
+    assert encoded is .Ok
+    let gains: [u16; 25] = [VOLUME_DEFAULT; 25]
+    gains[0] = volume
+    let collected: Vec<i16> = []
+    for tick in 0..16u64 {
+        let now = tick * 20
+        let _ = slots[0].jitter.push(tick.to_u16(), (tick * 320).to_u32(), payload, now)
+        let mixed: [i16; 960] = [0; 960]
+        let _ = render_tick_levels(mut slots, now, mut mixed, master, gains)
+        if tick >= 8 {
+            for sample in mixed { collected.push(sample) }
+        }
+    }
+    t_amplitude(collected.view_of(), 1000.0)
+}
+
+test "start config clamps and applies initial call volumes" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let call = Loopback.start(Config {
+                backend: .Null,
+                playback_volume: 25,
+                microphone_volume: 999,
+            })
+            let levels = t_call_levels(call.control)
+            assert levels.0 == 25 && levels.1 == VOLUME_MAX
+            t_stop(call)
+        }
+    }
+}
+
+test "playback volume scales participant and overall levels independently" {
+    let base = t_volume_mix_amplitude(100, 100)
+    assert base > 100.0
+    let one_down = t_volume_mix_amplitude(50, 100)
+    assert one_down > base * 0.42 && one_down < base * 0.58
+    let one_up = t_volume_mix_amplitude(200, 100)
+    assert one_up > base * 1.85 && one_up < base * 2.15
+    let master_down = t_volume_mix_amplitude(50, 50)
+    assert master_down > one_down * 0.42 && master_down < one_down * 0.58
+    let master_up = t_volume_mix_amplitude(100, 200)
+    assert master_up > base * 1.85 && master_up < base * 2.15
+    let muted_one = t_volume_mix_amplitude(0, 100)
+    assert muted_one < base * 0.02
+    let muted_all = t_volume_mix_amplitude(100, 0)
+    assert muted_all < 0.01
+}
+
+priv fn t_mic_gain_level(gain: f32) -> f32 {
+    let tone = t_tone(960, 440.0, 8_000.0)
+    let pipeline = new_mic_pipeline()
+    let decoder = voice.Decoder.new()
+    let encoded: [u8; 160] = [0; 160]
+    let decoded: [i16; 320] = [0; 320]
+    let ok = true
+    for _ in 0..4 {
+        let scaled: [i16; 960] = [0; 960]
+        let gated: [i16; 960] = [0; 960]
+        let pcm: [i16; 320] = [0; 320]
+        let gcount = gate_mic_frame(mut pipeline, tone.view_of(), mut scaled, mut gated, gain)
+        let down_count = pipeline.down.process(gated[0..gcount], mut pcm)
+        if down_count.written != MIC_FRAME_SAMPLES_16 { return -120.0 }
+        let result: Result<(), voice.Error> = try pipeline.encoder.encode(pcm, mut encoded)
+        if result is .Err(_) { return -120.0 }
+        let decode_result: Result<(), voice.Error> = try decoder.decode(encoded, mut decoded)
+        if decode_result is .Err(_) { ok = false }
+    }
+    if !ok { return -120.0 }
+    voice.level(decoded)
+}
+
+test "microphone input volume changes the encoded level before the gate" {
+    let full_level = t_mic_gain_level(1.0)
+    let half_level = t_mic_gain_level(0.5)
+    assert full_level > -20.0
+    assert (full_level - half_level) > 5.0 && (full_level - half_level) < 7.0
+    let silent_level = t_mic_gain_level(0.0)
+    assert silent_level < -50.0
+}
+
 test "loopback plays a tone through the whole chain and reports speaking" {
     provide { std.Unsafe } {
         provide { TestEnv } {
@@ -1885,6 +2074,27 @@ test "meter reports the capture level and wakes only on change and completion" {
             assert reading.level >= 200 && reading.level <= 300
             assert !reading.missing
             assert wakes >= 2 && wakes <= 4
+            let half_meter = Meter.start(
+                Config { capture: path.clone(), backend: .File, microphone_volume: 50 },
+                -1,
+            )
+            t_sleep_ms(250)
+            let half_reading = half_meter.reading()
+            half_meter.set_volume(0)
+            t_sleep_ms(250)
+            let muted_reading = half_meter.reading()
+            half_meter.stop()
+            let deadline2 = std.sys.Clock.now() + 2_000_000_000
+            while !half_meter.finished() && std.sys.Clock.now() < deadline2 {
+                t_sleep_ms(5)
+            }
+            let half_finished = half_meter.finished()
+            half_meter.reap()
+            assert half_finished
+            assert half_reading.level >= 100 && half_reading.level <= 150
+            assert !half_reading.missing
+            assert muted_reading.level == 0
+            assert !muted_reading.missing
         }
     }
 }
