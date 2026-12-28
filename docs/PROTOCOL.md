@@ -11,7 +11,7 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 1. The server sends `Welcome`. The client answers with `Register`, `Login` or `Resume` within 10 s. Any other request first gives `Unauthenticated`.
 2. `Register` and `Login` create a device login and answer `Session` with a new `token`. `Resume` with cursor 0 answers `Session` with an empty `token`.
 3. `Resume` with a cursor answers `Done`, then replays the missed events in order, then sends live state again: `PresenceChanged` for everyone who is not offline, `VoiceSet` for everyone in voice, `LetterCame` for each waiting letter. On that `Done` the client clears presence, voice and typing.
-4. When the log no longer reaches back to the cursor, the server sends `Reset` instead of `Done` to that request, and nothing more until the client sends `Resume` with cursor 0. `Reset` counts as the answer.
+4. When the log no longer reaches back to the cursor, the server sends `Reset` instead of `Done` to that request, and nothing more until the client sends `Resume` with cursor 0. `Reset` counts as the answer. The same happens when the events that would be replayed add up to more than 128 KiB.
 5. Replay leaves out events the user may no longer see. If the user's own access grew or shrank meanwhile (joined, removed, roles or overwrites changed), the server answers `Reset`.
 
 `cursor` is the highest `at` received. Events with `at` 0 are live only.

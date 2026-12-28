@@ -1,6 +1,8 @@
 namespace chat
 
 const MAX_GROUP_PEOPLE: u64 = 50
+const MAX_GROUPS_CREATED: u64 = 200
+const MAX_GROUPS_MEMBER: u64 = 1_000
 const MAX_DIRECT_NAME: u64 = 100
 
 priv fn clean_direct_name(name: str) -> Option<str> {
@@ -13,10 +15,55 @@ priv fn can_open_direct(engine: Engine, a: wire.Id, b: wire.Id) -> bool {
     shares_community(engine, a, b)
 }
 
+priv fn groups_created(engine: Engine, user: wire.Id) -> u64 {
+    let count: u64 = 0
+    for channel in engine.directs.values() {
+        if channel.kind == .Group && channel.creator == user { count += 1 }
+    }
+    count
+}
+
+priv fn groups_with(engine: Engine, user: wire.Id) -> u64 {
+    let count: u64 = 0
+    for channel in engine.directs.values() {
+        if channel.kind == .Group && channel.members.contains(user) { count += 1 }
+    }
+    count
+}
+
+fn Engine.leave_group(mut engine: Engine, peer: Peer, channel_id: wire.Id) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    let .Some(found) = engine.directs.get_cloned(channel_id) else { fail refuse(.NotFound, NOT_FOUND) }
+    if found.kind != .Group { fail refuse(.BadRequest, "not a group") }
+    if !found.members.contains(peer.user) { fail refuse(.NotFound, NOT_FOUND) }
+    let remaining: Vec<wire.Id> = found.members.filter { member => member != peer.user }
+    let _ = engine.viewers.remove(found.id)
+    if remaining.is_empty() {
+        store.Spaces.drop_channel(found.id) catch { e => fail broken(e) }
+        let _ = engine.directs.remove(found.id)
+        engine.broadcasts.retain({ timeline, _ => timeline.0 != found.id })
+        engine.publish(.User(peer.user), .ChannelRemoved { community: wire.NONE, channel: found.id })?
+        return .Done
+    }
+    let epoch = if found.epoch == std.u64.MAX { std.u64.MAX } else { found.epoch + 1 }
+    let updated = wire.Channel { members: remaining, epoch, ..found.clone() }
+    store.Spaces.put_channel(updated) catch { e => fail broken(e) }
+    engine.directs.insert(updated.id, updated.clone())
+    engine.publish(.Channel(updated.id), .ChannelSet { channel: updated.clone() })?
+    engine.publish(.User(peer.user), .ChannelRemoved { community: wire.NONE, channel: updated.id })?
+    .Done
+}
+
 priv fn Engine.save_direct(mut engine: Engine, channel: wire.Channel) needs { Ports } fails { Problem } {
     let id = channel.id
     store.Spaces.put_channel(channel) catch { e => fail broken(e) }
     engine.directs.insert(id, channel.clone())
+    if channel.kind == .Direct && channel.members.len() == 2 {
+        let .Some(first) = channel.members.get_cloned(0) else { fail .Broken { reason: "direct pair missing" } }
+        let .Some(second) = channel.members.get_cloned(1) else { fail .Broken { reason: "direct pair missing" } }
+        engine.direct_pairs.insert(pair_of(first, second), id)
+    }
     engine.publish(.Channel(id), .ChannelSet { channel: channel.clone() })?
 }
 
@@ -39,12 +86,8 @@ fn Engine.open_direct(mut engine: Engine, peer: Peer, users: Vec<wire.Id>, name:
     }
     if count == 1 {
         let .Some(other) = others.get_cloned(0) else { fail refuse(.BadRequest, "choose someone") }
-        for channel in engine.directs.values() {
-            if channel.kind == .Direct && channel.members.len() == 2 {
-                if channel.members.contains(peer.user) && channel.members.contains(other) {
-                    return .Made { id: channel.id }
-                }
-            }
+        if engine.direct_pairs.get_cloned(pair_of(peer.user, other)) is .Some(existing) {
+            return .Made { id: existing }
         }
         if !can_open_direct(engine, peer.user, other) {
             fail refuse(.NotFound, NOT_FOUND)
@@ -56,6 +99,7 @@ fn Engine.open_direct(mut engine: Engine, peer: Peer, users: Vec<wire.Id>, name:
         let channel = wire.Channel {
             id: engine.new_id()
             community: wire.NONE
+            creator: peer.user
             kind: .Direct
             name: label
             privacy: .Sealed
@@ -71,6 +115,17 @@ fn Engine.open_direct(mut engine: Engine, peer: Peer, users: Vec<wire.Id>, name:
             fail refuse(.NotFound, NOT_FOUND)
         }
     }
+    if groups_created(engine, peer.user) >= MAX_GROUPS_CREATED {
+        fail refuse(.Conflict, "you have created too many groups")
+    }
+    if groups_with(engine, peer.user) >= MAX_GROUPS_MEMBER {
+        fail refuse(.Conflict, "too many groups")
+    }
+    for other in others {
+        if groups_with(engine, other) >= MAX_GROUPS_MEMBER {
+            fail refuse(.Conflict, "too many groups for that person")
+        }
+    }
     let members: Vec<wire.Id> = Vec.with_capacity<wire.Id>(count + 1)
     members.push(peer.user)
     for other in others { members.push(other) }
@@ -78,6 +133,7 @@ fn Engine.open_direct(mut engine: Engine, peer: Peer, users: Vec<wire.Id>, name:
     let channel = wire.Channel {
         id: engine.new_id()
         community: wire.NONE
+        creator: peer.user
         kind: .Group
         name: label
         privacy: .Sealed

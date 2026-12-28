@@ -27,13 +27,34 @@ pub enum MediaView {
     Failed { reason: str }
 }
 
+pub const MEDIA_CACHE_BYTES: u64 = 64 * 1024 * 1024
+const MEDIA_TOUCH_SLOTS: u64 = 4_096
+const MEDIA_TOUCH_PROBES: u64 = 64
+
 pub struct MediaStore {
     entries: Map<str, MediaView>
     pending: u64
+    bytes: u64
+    limit: u64
+    touch_keys: Vec<std.sync.Atomic<u64>>
+    touch_vals: Vec<std.sync.Atomic<u64>>
+    touch_clock: Vec<std.sync.Atomic<u64>>
 }
 
 pub fn MediaStore.new() -> MediaStore {
-    MediaStore { entries: Map.new(), pending: 0 }
+    MediaStore.new_with_limit(MEDIA_CACHE_BYTES)
+}
+
+pub fn MediaStore.new_with_limit(limit: u64) -> MediaStore {
+    MediaStore {
+        entries: Map.new()
+        pending: 0
+        bytes: 0
+        limit
+        touch_keys: std.Vec.zeroed_atomic_u64(MEDIA_TOUCH_SLOTS)
+        touch_vals: std.Vec.zeroed_atomic_u64(MEDIA_TOUCH_SLOTS)
+        touch_clock: std.Vec.zeroed_atomic_u64(1)
+    }
 }
 
 pub fn MediaStore.view(store: MediaStore, url: str) -> MediaView {
@@ -41,6 +62,10 @@ pub fn MediaStore.view(store: MediaStore, url: str) -> MediaView {
 }
 
 pub fn MediaStore.busy(store: MediaStore) -> bool { store.pending > 0 }
+
+pub fn MediaStore.bytes(store: MediaStore) -> u64 { store.bytes }
+
+pub fn MediaStore.limit(store: MediaStore) -> u64 { store.limit }
 
 pub fn MediaStore.begin(mut store: MediaStore, url: str) -> bool {
     if store.entries.get_view(url) is .Some(status) {
@@ -51,9 +76,100 @@ pub fn MediaStore.begin(mut store: MediaStore, url: str) -> bool {
     true
 }
 
-pub fn MediaStore.complete(mut store: MediaStore, url: str, move view: MediaView) {
+@overflow(wrap)
+priv fn touch_key(url: str) -> u64 {
+    let hash: u64 = 14_695_981_039_346_656_037
+    for i in 0..url.len() {
+        hash ^= url.byte(i).to_u64()
+        hash *= 1_099_511_628_211
+    }
+    if hash == 0u64 { 1u64 } else { hash }
+}
+
+priv fn MediaStore.touch(store: MediaStore, url: str) {
+    let tick = std.sync.Atomic.fetch_add(store.touch_clock[0], 1u64, std.sync.Ordering.Relaxed) + 1u64
+    let key = touch_key(url)
+    let mut_slot = key & (MEDIA_TOUCH_SLOTS - 1)
+    let probe = 0u64
+    while probe < MEDIA_TOUCH_PROBES {
+        let current = std.sync.Atomic.load(store.touch_keys[mut_slot], std.sync.Ordering.Relaxed)
+        if current == key || current == 0u64 {
+            std.sync.Atomic.store(store.touch_vals[mut_slot], tick, std.sync.Ordering.Relaxed)
+            if current == 0u64 {
+                std.sync.Atomic.store(store.touch_keys[mut_slot], key, std.sync.Ordering.Release)
+            }
+            return
+        }
+        mut_slot = (mut_slot + 1u64) & (MEDIA_TOUCH_SLOTS - 1)
+        probe += 1
+    }
+}
+
+pub fn MediaStore.mark_shown(store: MediaStore, url: str) {
+    store.touch(url)
+}
+
+priv fn MediaStore.last_shown(store: MediaStore, url: str) -> u64 {
+    let key = touch_key(url)
+    let mut_slot = key & (MEDIA_TOUCH_SLOTS - 1)
+    let probe = 0u64
+    while probe < MEDIA_TOUCH_PROBES {
+        let current = std.sync.Atomic.load(store.touch_keys[mut_slot], std.sync.Ordering.Acquire)
+        if current == key {
+            return std.sync.Atomic.load(store.touch_vals[mut_slot], std.sync.Ordering.Acquire)
+        }
+        if current == 0u64 { return 0u64 }
+        mut_slot = (mut_slot + 1u64) & (MEDIA_TOUCH_SLOTS - 1)
+        probe += 1
+    }
+    0u64
+}
+
+priv fn view_pixel_bytes(view: MediaView) -> u64 {
+    match view {
+        .Ready { width, height, .. } => width.to_u64() * height.to_u64() * 4u64
+        _ => 0u64
+    }
+}
+
+pub fn MediaStore.complete(mut store: MediaStore, url: str, move view: MediaView) -> Vec<ui.ImageId> {
+    let evicted: Vec<ui.ImageId> = []
+    if store.entries.get_view(url) is .Some(old) {
+        store.bytes = store.bytes.saturating_sub(view_pixel_bytes(old))
+    }
+    let added = view_pixel_bytes(view)
+    if added > 0u64 { store.touch(url) }
+    store.bytes += added
     store.entries.insert(url.clone(), move view)
-    if store.pending > 0 { store.pending -= 1 }
+    if store.pending > 0u64 { store.pending -= 1u64 }
+    while store.bytes > store.limit {
+        let found = false
+        let victim_url = ""
+        let victim_stamp = std.u64.MAX
+        let victim_image = ui.ImageId.none()
+        let victim_bytes = 0u64
+        for entry in store.entries.entries() {
+            let entry_url = entry.0
+            match entry.1 {
+                .Ready { image, width, height } => {
+                    let stamp = store.last_shown(entry_url)
+                    if !found || stamp < victim_stamp {
+                        found = true
+                        victim_stamp = stamp
+                        victim_url = entry_url.clone()
+                        victim_image = image
+                        victim_bytes = width.to_u64() * height.to_u64() * 4u64
+                    }
+                }
+                _ => ()
+            }
+        }
+        if !found || victim_bytes == 0u64 { break }
+        store.entries.insert(victim_url.clone(), .Idle)
+        store.bytes = store.bytes.saturating_sub(victim_bytes)
+        if !victim_image.is_none() { evicted.push(victim_image) }
+    }
+    evicted
 }
 
 pub fn is_video_url(url: str) -> bool {
@@ -242,109 +358,161 @@ pub fn load_video(url: str, allow_private: bool) -> MediaOutcome needs {
     }
 }
 
+pub const MEDIA_MAX_WORKERS: u64 = 4
+
+pub struct MediaRouter {
+    queue: Vec<u64>,
+    jobs: Map<u64, QueuedMedia>,
+    outcomes: Vec<MediaReport>,
+}
+
+priv struct MediaReport {
+    id: u64
+    outcome: MediaOutcome,
+}
+
+priv struct MediaSlot {
+    id: u64,
+    task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+priv struct QueuedMedia {
+    url: str,
+    video: bool,
+    allow_private: bool,
+}
+
 pub linear struct Hub {
-    channel: std.sync.Channel<MediaOutcome>
-    producer: std.sync.Sink<MediaOutcome>
-    workers: Vec<std.sys.Thread<()>>
+    router: std.sync.Shared<std.sync.Mutex<MediaRouter>>
+    workers: Vec<MediaSlot>
+    next_id: u64
+    running: u64
 }
 
-priv struct MediaJob {
-    sink: std.sync.Sink<MediaOutcome>
-    url: str
-    video: bool
-    allow_private: bool
-}
-
-priv fn media_worker(move job: MediaJob) needs {
+pub fn media_worker(router: std.sync.Shared<std.sync.Mutex<MediaRouter>>, id: u64) needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Process, std.sys.Fs
 } {
-    let MediaJob { sink, url, video, allow_private } = move job
-    let outcome = if video { load_video(url, allow_private) } else { load_image(url, allow_private) }
-    let _ = sink.send(outcome)
-    std.sync.Sink.release<MediaOutcome>(move sink)
+    let owned = router.share()
+    let job = owned.with_mutex { mut state: MediaRouter => state.jobs.remove(id) }
+    if job is .Some(work) {
+        let outcome = if work.video { load_video(work.url, work.allow_private) } else { load_image(work.url, work.allow_private) }
+        owned.with_mutex { mut state: MediaRouter => state.outcomes.push(MediaReport { id, outcome }) }
+    }
+    std.sync.Shared.release_mutex<MediaRouter>(move owned)
 }
 
 pub fn Hub.new() -> Hub {
-    let channel = std.sync.Channel.unbounded<MediaOutcome>()
-    let producer = channel.sink()
+    let router = std.sync.Shared.new_mutex<MediaRouter>(MediaRouter { queue: [], jobs: Map.new(), outcomes: [] })
     Hub {
-        channel
-        producer
-        workers: Vec.new_linear<std.sys.Thread<()>>()
+        router
+        workers: Vec.new_linear<MediaSlot>()
+        next_id: 1u64
+        running: 0u64
     }
 }
 
-pub fn Hub.start(mut hub: Hub, url: str, video: bool, allow_private: bool) -> bool needs {
-    std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Process, std.sys.Fs
-} {
-    let sink = hub.producer.share()
-    let job = MediaJob { sink, url: url.clone(), video, allow_private }
-    let spawn = std.sys.Thread.spawn(job, std.sys.Thread.Options { name: .Some("hearth-media") }, media_worker)
-    match spawn {
-        .Ok(thread) => {
-            hub.workers.push_linear(move thread)
-            true
+pub fn Hub.router(hub: Hub) -> std.sync.Shared<std.sync.Mutex<MediaRouter>> { hub.router.share() }
+
+pub fn Hub.start(mut hub: Hub, url: str, video: bool, allow_private: bool) -> bool {
+    let id = hub.next_id
+    hub.next_id += 1
+    hub.router.with_mutex { mut state: MediaRouter =>
+        state.jobs.insert(id, QueuedMedia { url: url.clone(), video, allow_private })
+        state.queue.push(id)
+    }
+    true
+}
+
+pub fn Hub.running(hub: Hub) -> u64 { hub.running }
+
+pub fn Hub.queued(hub: Hub) -> u64 {
+    hub.router.with_mutex { mut state: MediaRouter => state.queue.len() }
+}
+
+pub fn Hub.next_job(mut hub: Hub) -> Option<u64> {
+    if hub.running >= MEDIA_MAX_WORKERS { return .None }
+    let id = hub.router.with_mutex { mut state: MediaRouter =>
+        if state.queue.len() == 0 { Option<u64>.None } else { Option<u64>.Some(state.queue.remove(0) ?? 0u64) }
+    }
+    match id {
+        .Some(value) => {
+            hub.running += 1
+            .Some(value)
         }
-        .Err(err) => {
-            let std.sys.Thread.SpawnError { arg, error: _ } = move err
-            std.sync.Sink.release<MediaOutcome>(move arg.sink)
-            false
-        }
+        .None => .None
     }
 }
 
-pub fn Hub.poll(mut hub: Hub, mut out: Vec<MediaOutcome>) -> u64 {
-    let count = 0u64
+pub fn Hub.attach(mut hub: Hub, id: u64, move task: std.tasks.Task<(), std.tasks.NoError>) {
+    hub.workers.push_linear(MediaSlot { id, task: move task })
+}
+
+priv fn Hub.accept(mut hub: Hub, move report: MediaReport, mut out: Vec<MediaOutcome>) needs { std.tasks.Tasks } {
     let n = hub.workers.len()
     for _ in 0..n {
         let popped = try {
             Option.Some(hub.workers.pop_linear()?)
         } catch {
-            std.NotFound { .. } => Option<std.sys.Thread<()>>.None
+            std.NotFound { .. } => Option<MediaSlot>.None
         }
-        let .Some(thread) = popped else { continue }
-        if std.sys.Thread.is_finished(thread) {
-            let _ = std.sys.Thread.join(move thread)
+        let .Some(slot) = popped else { continue }
+        if slot.id == report.id {
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move slot.task)
         } else {
-            hub.workers.push_linear(move thread)
+            hub.workers.push_linear(move slot)
         }
     }
-    loop {
-        match hub.channel.try_recv() {
-            .Ok(item) => {
-                out.push(move item)
-                count += 1
-            }
-            .Err(_) => break
-        }
+    out.push(report.outcome)
+    if hub.running > 0 { hub.running -= 1 }
+}
+
+pub fn Hub.poll(mut hub: Hub, mut out: Vec<MediaOutcome>) -> u64 needs { std.tasks.Tasks } {
+    let reports = hub.router.with_mutex { mut state: MediaRouter => std.mem.take(mut state.outcomes) }
+    let count = reports.len()
+    for report in move reports {
+        hub.accept(move report, mut out)
     }
     count
 }
 
-pub fn Hub.close(move hub: Hub) {
-    let Hub { channel, producer, workers } = move hub
-    Vec.drain_with<std.sys.Thread<()>>(move workers) { move thread =>
-        let _ = std.sys.Thread.join(move thread)
+pub fn Hub.close(move hub: Hub) needs { std.tasks.Tasks } {
+    let Hub { router, workers, next_id: _, running: _ } = move hub
+    Vec.drain_with<MediaSlot>(move workers) { move slot =>
+        std.tasks.Task.cancel<(), std.tasks.NoError>(move slot.task)
     }
-    std.sync.Sink.release<MediaOutcome>(move producer)
-    std.sync.Channel.release<MediaOutcome>(move channel)
+    std.sync.Shared.release_mutex<MediaRouter>(move router)
+}
+
+priv fn release_evicted(handle: u64, evicted: Vec<ui.ImageId>) needs { ui.WindowHost } {
+    for image in evicted {
+        if !image.is_none() { let _ = ui.WindowHost.release_image(handle, image.raw.to_u64()) }
+    }
 }
 
 pub fn App.apply_media_outcome(mut app: App, handle: u64, move outcome: MediaOutcome) needs { ui.WindowHost } {
     match move outcome {
         .Picture { url, picture } => {
             if handle == 0u64 {
-                app.media.complete(url, .Failed { reason: "The window is not ready to display media." })
+                let evicted = app.media.complete(url, .Failed { reason: "The window is not ready to display media." })
+                release_evicted(handle, evicted)
                 return
             }
             let raw = ui.WindowHost.image(handle, 0u64, picture.rgba.view_of(), picture.width.to_u64(), picture.height.to_u64())
             if raw == 0u64 {
-                app.media.complete(url, .Failed { reason: "The image could not be displayed." })
+                let evicted = app.media.complete(url, .Failed { reason: "The image could not be displayed." })
+                release_evicted(handle, evicted)
             } else {
-                app.media.complete(url, .Ready { image: ui.ImageId { raw: raw.to_u32() }, width: picture.width, height: picture.height })
+                let evicted = app.media.complete(url, .Ready { image: ui.ImageId { raw: raw.to_u32() }, width: picture.width, height: picture.height })
+                release_evicted(handle, evicted)
             }
         }
-        .Link { url, reason } => app.media.complete(url, .Link { reason })
-        .Failed { url, reason } => app.media.complete(url, .Failed { reason })
+        .Link { url, reason } => {
+            let evicted = app.media.complete(url, .Link { reason })
+            release_evicted(handle, evicted)
+        }
+        .Failed { url, reason } => {
+            let evicted = app.media.complete(url, .Failed { reason })
+            release_evicted(handle, evicted)
+        }
     }
 }

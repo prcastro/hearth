@@ -16,7 +16,7 @@ test "media loading starts only when asked, finishes once and keeps its fixed st
     assert store.busy()
     assert !store.begin("https://example.com/a.png")
     assert store.view("https://example.com/a.png") is .Loading
-    store.complete("https://example.com/a.png", .Failed { reason: "boom" })
+    let _ = store.complete("https://example.com/a.png", .Failed { reason: "boom" })
     assert !store.busy()
     assert store.view("https://example.com/a.png") is .Failed { reason: "boom" }
     assert store.begin("https://example.com/a.png")
@@ -57,22 +57,229 @@ test "a missing ffmpeg falls back to the video link" {
     }
 }
 
-test "the media hub delivers more than one result" {
-    provide { std.sys.Host, std.sys.Threads.Live, http.LiteralLookup } {
+test "the media hub queues more than four jobs and runs four at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
         let hub = Hub.new()
-        let out: Vec<MediaOutcome> = []
-        assert Hub.start(mut hub, "http://127.0.0.1:9/a.png", false, true)
-        match hub.channel.recv_timeout(2_000_000_000u64) {
-            .Ok(item) => out.push(move item),
-            .Err(_) => assert false,
+        for i in 0..6u64 {
+            assert Hub.start(mut hub, "http://127.0.0.1:9/${i}.png", false, true)
         }
-        assert Hub.start(mut hub, "http://127.0.0.1:9/b.png", false, true)
-        match hub.channel.recv_timeout(2_000_000_000u64) {
-            .Ok(item) => out.push(move item),
-            .Err(_) => assert false,
+        assert Hub.queued(hub) == 6u64
+        let router = Hub.router(hub)
+        scope {
+            while true {
+                let .Some(id) = Hub.next_job(mut hub) else { break }
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker(router, id) }
+                Hub.attach(mut hub, id, move task)
+            }
+            assert Hub.running(hub) == 4u64
+            assert Hub.queued(hub) == 2u64
+            Hub.close(move hub)
         }
-        assert out.len() == 2
-        let _ = Hub.poll(mut hub, mut out)
-        Hub.close(move hub)
+        std.sync.Shared.release_mutex<MediaRouter>(move router)
+    }
+}
+
+priv fn media_stall_accept(
+    listener: std.os.Fd,
+    accepted: std.sync.Atomic<u32>,
+    stop: std.sync.Atomic<u32>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let peer = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    accepted.store(1u32, std.sync.Ordering.Release)
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 {
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    std.sys.Net.close_quiet(move peer)
+}
+
+test "closing the media hub during a stalled download takes under 300 ms" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://127.0.0.1:${port}/stalled.png"
+        let accepted = std.sync.Atomic.new<u32>(0u32)
+        let stop = std.sync.Atomic.new<u32>(0u32)
+        let elapsed_ns = 0u64
+        let accepted_before_close = false
+        scope {
+            let server = fork { media_stall_accept(listener, accepted, stop) }
+            let hub = Hub.new()
+            let router = Hub.router(hub)
+            let started = 0u64
+            scope {
+                assert Hub.start(mut hub, url, false, true)
+                let .Some(id) = Hub.next_job(mut hub) else { assert false; return }
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { media_worker(router, id) }
+                Hub.attach(mut hub, id, move task)
+                let deadline = std.sys.Clock.now() + 3_000_000_000u64
+                while accepted.load(std.sync.Ordering.Acquire) == 0u32 && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+                accepted_before_close = accepted.load(std.sync.Ordering.Acquire) == 1u32
+                started = std.sys.Clock.now()
+                Hub.close(move hub)
+            }
+            elapsed_ns = std.sys.Clock.now() - started
+            stop.store(1u32, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+            std.sync.Shared.release_mutex<MediaRouter>(move router)
+        }
+        assert accepted_before_close
+        assert elapsed_ns < 300_000_000u64
+    }
+}
+
+test "the media cache keeps at most 64 MB and evicts the least recently shown picture" {
+    let store = MediaStore.new()
+    assert MediaStore.limit(store) == 67_108_864u64
+    let per_picture = 1_024u64 * 1_024u64 * 4u64
+    for i in 0..16u64 {
+        let url = "https://example.com/p${i}.png"
+        assert store.begin(url)
+        let evicted = store.complete(url, .Ready { image: ui.ImageId { raw: (i + 1u64).to_u32() }, width: 1024u32, height: 1024u32 })
+        assert evicted.is_empty()
+    }
+    assert MediaStore.bytes(store) == 64u64 * 1024u64 * 1024u64
+    assert !store.busy()
+    store.mark_shown("https://example.com/p0.png")
+    assert store.begin("https://example.com/p16.png")
+    let evicted = store.complete("https://example.com/p16.png", .Ready { image: ui.ImageId { raw: 17u32 }, width: 1024u32, height: 1024u32 })
+    assert evicted.len() == 1u64
+    assert evicted[0u64].raw == 2u32
+    assert store.view("https://example.com/p1.png") is .Idle
+    assert store.view("https://example.com/p0.png") is .Ready { .. }
+    assert store.view("https://example.com/p16.png") is .Ready { .. }
+    assert MediaStore.bytes(store) == 67_108_864u64
+    assert store.begin("https://example.com/p1.png")
+    assert per_picture == 4_194_304u64
+}
+
+test "evicting a picture frees its texture in the window host" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let window = ui.Window.open(64.0, 64.0, "media release", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer window.close()
+        assert window.is_open()
+        let handle = window.host_handle()
+        let app = App.new(theme.Theme.default())
+        app.media = MediaStore.new_with_limit(4u64)
+        let green = b"\x00\xff\x00\xff"
+        let blue = b"\x00\x00\xff\xff"
+        app.apply_media_outcome(handle, .Picture {
+            url: "https://example.com/a.png"
+            picture: MediaPicture { width: 1u32, height: 1u32, rgba: green.to_vec() }
+        })
+        let first = match app.media.view("https://example.com/a.png") {
+            .Ready { image, .. } => image
+            _ => ui.ImageId.none()
+        }
+        assert !first.is_none()
+        let probe = SceneProbe { image: first }
+        let w = ui.Scene.open<SceneMsg>(64, 64.0, 64.0)
+        let kind = w.step_with(probe, mut window, ui.OutlineText {}, scene_probe_draw)
+        let _ = window.flush_offscreen(b"", kind, false)
+        let pixels = Vec.filled<u8>(64u64 * 64u64 * 4u64, 0u8)
+        assert window.read_pixels(mut pixels) == pixels.len()
+        assert pixels[1u64] > 200u8 && pixels[0u64] < 60u8
+        app.apply_media_outcome(handle, .Picture {
+            url: "https://example.com/b.png"
+            picture: MediaPicture { width: 1u32, height: 1u32, rgba: blue.to_vec() }
+        })
+        assert app.media.view("https://example.com/a.png") is .Idle
+        let w2 = ui.Scene.open<SceneMsg>(64, 64.0, 64.0)
+        let kind2 = w2.step_with(probe, mut window, ui.OutlineText {}, scene_probe_draw)
+        let _ = window.flush_offscreen(b"", kind2, false)
+        let after = Vec.filled<u8>(64u64 * 64u64 * 4u64, 0u8)
+        assert window.read_pixels(mut after) == after.len()
+        assert after[1u64] < 60u8
+    }
+}
+
+@derive(Copy)
+priv struct SceneProbe { image: ui.ImageId }
+
+@derive(Copy)
+priv enum SceneMsg { None }
+
+priv fn scene_probe_draw(probe: SceneProbe, mut v: ui.View<SceneMsg>) {
+    v.stack("probe", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.image("picture", ui.Size { w: 64.0, h: 64.0 }, probe.image)
+    }
+}
+
+priv fn ppm_server_run(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<u32>,
+    served: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let response = std.bytes.Bytes.new()
+    let pixels = Vec.filled(320u64 * 180u64 * 3u64, 120u8)
+    let ppm_header = b"P6\n320 180\n255\n"
+    let body_len = ppm_header.len + pixels.len()
+    response.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${body_len}\r\nConnection: close\r\nContent-Type: image/x-portable-pixmap\r\n\r\n")
+    response.push_bytes(ppm_header)
+    response.push_bytes(pixels.view_of())
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { std.sys.IoError { .. } => return }
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 {
+        let peer: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        match peer {
+            .Some(fd) => {
+                let _ = try { std.sys.Net.set_nonblocking(fd, false)? } catch { std.sys.IoError { .. } => () }
+                let request = std.bytes.Bytes.new()
+                let _ = try { std.sys.Net.recv_upto(fd, mut request, 1024u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                let _ = try { std.sys.Net.send(fd, response.view_of())? } catch { std.sys.IoError { .. } => () }
+                let _ = served.fetch_add(1u64, std.sync.Ordering.Release)
+                std.sys.Net.close_quiet(move fd)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+}
+
+test "loading two hundred pictures keeps resident memory bounded under the 64 MB cache" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new<u32>(0u32)
+        let served = std.sync.Atomic.new<u64>(0u64)
+        let before = std.perf.rss_bytes() ?? 0u64
+        let window = ui.Window.open(64.0, 64.0, "media rss", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer window.close()
+        let handle = window.host_handle()
+        let app = App.new(theme.Theme.default())
+        let loaded = 0u64
+        scope {
+            let server = fork { ppm_server_run(listener, stop, served) }
+            for i in 0..200u64 {
+                let url = "http://127.0.0.1:${port}/picture${i}.ppm"
+                let outcome = load_image(url, true)
+                assert app.media.begin(url)
+                app.apply_media_outcome(handle, move outcome)
+                match app.media.view(url) {
+                    .Ready { .. } => loaded += 1u64,
+                    _ => assert false,
+                }
+            }
+            stop.store(1u32, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+        }
+        let after = std.perf.rss_bytes() ?? 0u64
+        assert loaded == 200u64
+        assert served.load(std.sync.Ordering.Acquire) == 200u64
+        assert MediaStore.bytes(app.media) == 46_080_000u64
+        assert MediaStore.bytes(app.media) <= 67_108_864u64
+        assert after >= before
+        assert after - before < 268_435_456u64
     }
 }

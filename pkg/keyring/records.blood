@@ -29,6 +29,13 @@ priv struct StoredReceiver {
     epoch: u64
     chain: [u8; 32]
     index: u64
+    used: bool = false
+}
+
+@derive(Copy)
+priv struct ReceiverRef {
+    device: wire.Id
+    key_id: [u8; 16]
 }
 
 priv struct StoredPending {
@@ -59,6 +66,7 @@ priv const COMPACT_MIN_BYTES: u64 = 262_144
 priv const FRAME_OVERHEAD: u64 = 36
 priv const RECORD_HEADER: u64 = 2
 priv const MAX_STR_BYTES: u64 = 1024
+priv const MAX_RECEIVERS_PER_DEVICE: u64 = 2048
 priv const MAX_LETTER_DATA: u64 = 16_384
 
 @derive(Copy)
@@ -318,14 +326,104 @@ priv fn slot_map_key(device: wire.Id, key_id: [u8; 16], index: u64) -> [u8; 32] 
     out
 }
 
-priv fn put_receiver(mut keyring: Keyring, entry: StoredReceiver) {
-    let key: Vec<u8> = receiver_map_key(entry.device, entry.key_id)
-    keyring.receivers.insert(move key, entry.clone())
-}
-
 priv fn find_receiver(keyring: Keyring, device: wire.Id, key_id: [u8; 16]) -> Option<StoredReceiver> {
     let key: Vec<u8> = receiver_map_key(device, key_id)
     keyring.receivers.get_cloned(key)
+}
+
+priv fn receiver_used(keyring: Keyring, device: wire.Id, key_id: [u8; 16]) -> bool {
+    match find_receiver(keyring, device, key_id) {
+        .Some(entry) => entry.used,
+        .None => false,
+    }
+}
+
+priv fn drop_receiver(mut keyring: Keyring, device: wire.Id, key_id: [u8; 16]) {
+    let map_key: Vec<u8> = receiver_map_key(device, key_id)
+    let _ = keyring.receivers.remove(map_key)
+    let kept_refs: Vec<ReceiverRef> = Vec.new()
+    for entry in keyring.receiver_order {
+        if !(entry.device == device && entry.key_id == key_id) { kept_refs.push(entry) }
+    }
+    keyring.receiver_order = kept_refs
+    if keyring.receiver_orders.get_cloned(device.raw) is .Some(keys) {
+        let kept_keys: Vec<[u8; 16]> = Vec.new()
+        for key in keys {
+            if key != key_id { kept_keys.push(key) }
+        }
+        keyring.receiver_orders.insert(device.raw, kept_keys)
+    }
+}
+
+priv fn evict_one_receiver(mut keyring: Keyring, device: wire.Id) {
+    let keys: Vec<[u8; 16]> = keyring.receiver_orders.get_cloned(device.raw) ?? return
+    if keys.len() == 0 { return }
+    let victim: [u8; 16] = keys[0]
+    let unused: Option<[u8; 16]> = .None
+    for key in keys {
+        if !receiver_used(keyring, device, key) {
+            unused = .Some(key)
+            break
+        }
+    }
+    if unused is .Some(key) { victim = key }
+    drop_receiver(mut keyring, device, victim)
+}
+
+priv fn evict_foreign_receiver(mut keyring: Keyring) -> bool {
+    let chosen: Option<ReceiverRef> = .None
+    for entry in keyring.receiver_order {
+        if entry.device == keyring.device { continue }
+        if !receiver_used(keyring, entry.device, entry.key_id) {
+            chosen = .Some(entry)
+            break
+        }
+    }
+    if chosen is .None {
+        for entry in keyring.receiver_order {
+            if entry.device != keyring.device {
+                chosen = .Some(entry)
+                break
+            }
+        }
+    }
+    let .Some(victim) = chosen else { return false }
+    drop_receiver(mut keyring, victim.device, victim.key_id)
+    true
+}
+
+priv fn put_receiver(mut keyring: Keyring, entry: StoredReceiver) -> bool {
+    let key: Vec<u8> = receiver_map_key(entry.device, entry.key_id)
+    let existing = keyring.receivers.get_view(key) is .Some(_)
+    if existing {
+        keyring.receivers.insert(move key, entry.clone())
+        return true
+    }
+    let own: bool = entry.device == keyring.device
+    if keyring.receivers.len() >= keyring_receiver_limit() {
+        if !evict_foreign_receiver(mut keyring) {
+            if !own { return false }
+        }
+    }
+    let device = entry.device
+    let key_id = entry.key_id
+    let count: u64 = match keyring.receiver_orders.get_view(device.raw) {
+        .Some(keys) => keys.len(),
+        .None => 0,
+    }
+    if count >= MAX_RECEIVERS_PER_DEVICE {
+        evict_one_receiver(mut keyring, device)
+    }
+    keyring.receivers.insert(move key, entry.clone());
+    keyring.receiver_order.push(ReceiverRef { device, key_id })
+    let keys: Vec<[u8; 16]> = keyring.receiver_orders.get_cloned(device.raw) ?? Vec.new()
+    keys.push(key_id)
+    keyring.receiver_orders.insert(device.raw, keys)
+    true
+}
+
+priv fn keyring_receiver_limit() -> u64 {
+    32_768
 }
 
 priv fn claim_key_matches(entry: [u8; 32], device: wire.Id, key_id: [u8; 16], index: u64) -> bool {
@@ -338,13 +436,27 @@ priv fn find_claim(keyring: Keyring, device: wire.Id, key_id: [u8; 16], index: u
     .Some(keyring.claims.values_view()[position])
 }
 
+priv fn mark_receiver_used(mut keyring: Keyring, device: wire.Id, key_id: [u8; 16]) {
+    let map_key: Vec<u8> = receiver_map_key(device, key_id)
+    if keyring.receivers.get_cloned(map_key) is .Some(entry) {
+        let updated = entry.clone()
+        updated.used = true
+        let stored_key: Vec<u8> = receiver_map_key(device, key_id)
+        keyring.receivers.insert(move stored_key, updated)
+    }
+}
+
 priv fn insert_claim(mut keyring: Keyring, device: wire.Id, key_id: [u8; 16], index: u64, message: wire.Id) {
     let key_bytes: [u8; 32] = slot_map_key(device, key_id, index)
-    if keyring.claims.index_of_slice_opt(key_bytes) is .Some(_) { return }
+    if keyring.claims.index_of_slice_opt(key_bytes) is .Some(_) {
+        mark_receiver_used(mut keyring, device, key_id)
+        return
+    }
     if keyring.claim_order.len() < MAX_CLAIMS {
         let owned: Vec<u8> = std.slice.to_vec(key_bytes)
         keyring.claims.insert(move owned, message)
         keyring.claim_order.push(key_bytes)
+        mark_receiver_used(mut keyring, device, key_id)
         return
     }
     let old_key: [u8; 32] = keyring.claim_order[keyring.claim_head]
@@ -354,6 +466,7 @@ priv fn insert_claim(mut keyring: Keyring, device: wire.Id, key_id: [u8; 16], in
     keyring.claims.insert(move owned, message)
     keyring.claim_order[keyring.claim_head] = key_bytes
     keyring.claim_head = (keyring.claim_head + 1) % MAX_CLAIMS
+    mark_receiver_used(mut keyring, device, key_id)
 }
 
 priv fn remove_pending_change(items: Vec<wire.Device>, device: wire.Device) -> (Vec<wire.Device>, bool) {
@@ -369,7 +482,16 @@ priv fn remove_pending_change(items: Vec<wire.Device>, device: wire.Device) -> (
     (out, removed)
 }
 
+priv fn prune_old_senders(mut keyring: Keyring, channel: wire.Id, epoch: u64) {
+    let kept: Vec<StoredSender> = Vec.new()
+    for existing in keyring.senders {
+        if !(existing.channel == channel && existing.epoch < epoch) { kept.push(existing.clone()) }
+    }
+    keyring.senders = kept
+}
+
 priv fn upsert_sender(mut keyring: Keyring, entry: StoredSender) {
+    prune_old_senders(mut keyring, entry.channel, entry.epoch)
     for existing in mut keyring.senders {
         if existing.channel == entry.channel && existing.key_id == entry.key_id {
             existing = entry.clone()
@@ -456,7 +578,7 @@ priv fn apply_receiver_record(mut keyring: Keyring, payload: [u8]) fails { Error
     if find_receiver(keyring, device, key_id) is .None && keyring.receivers.len() >= MAX_RECEIVERS {
         fail Error.TooLarge
     }
-    put_receiver(mut keyring, entry)
+    let _ = put_receiver(mut keyring, entry)
 }
 
 priv fn apply_claim_record(mut keyring: Keyring, payload: [u8]) fails { Error } {
@@ -643,7 +765,11 @@ priv fn snapshot_records(keyring: Keyring) -> Vec<Record> fails { Error } {
         out.push(device_pending_record(DEVICE_PENDING_ADD, device)?)
     }
     for entry in keyring.senders { out.push(sender_record(entry)) }
-    for entry in keyring.receivers.values_view() { out.push(receiver_record(entry)) }
+    for ref_entry in keyring.receiver_order {
+        if find_receiver(keyring, ref_entry.device, ref_entry.key_id) is .Some(receiver) {
+            out.push(receiver_record(receiver))
+        }
+    }
     let order_len: u64 = keyring.claim_order.len()
     for offset in 0..order_len {
         let position: u64 = (keyring.claim_head + offset) % order_len

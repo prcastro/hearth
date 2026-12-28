@@ -1,7 +1,5 @@
 namespace hearth_cli
 
-pub const DIRECT_UNAVAILABLE: str = "private messages require encryption; hearth-cli cannot send them until pkg/client can encrypt";
-
 @derive(Copy, std.Json)
 priv struct MadeLine {
     id: wire.Id,
@@ -32,6 +30,25 @@ priv struct ThreadLine {
     last_seq: u64,
     unread: bool,
     mentions: u32,
+}
+
+@derive(std.Json)
+priv struct EditedLine {
+    message: wire.Id,
+    body: str,
+}
+
+@derive(std.Json)
+priv struct ReactionLine {
+    message: wire.Id,
+    emoji: str,
+}
+
+@derive(Copy, std.Json)
+priv struct TrustLine {
+    device: wire.Id,
+    trusted: bool,
+    handed_over: bool,
 }
 
 priv fn parse_id(text: str) -> Option<wire.Id> {
@@ -95,6 +112,68 @@ priv fn resolve_root(raw: str) -> wire.Id fails { Failure } {
     }
 }
 
+priv fn resolve_user(state: model.State, raw: str) -> wire.Id fails { Failure } {
+    match parse_id(raw) {
+        .Some(id) if id.is_some() => return id,
+        _ => (),
+    }
+    let matches: Vec<wire.Id> = []
+    for entry in state.users.entries() {
+        if entry.1.name == raw || entry.1.display == raw { matches.push(entry.0) }
+    }
+    if matches.len() == 1 { return matches[0] }
+    if matches.len() > 1 { fail Failure.runtime("more than one person is named ${raw}; use their id") }
+    fail Failure.runtime("no person named ${raw}")
+}
+
+priv fn device_ids_text(devices: Vec<wire.Device>) -> str {
+    let out: str = ""
+    for device in devices {
+        if out.len() > 0 { out.push(", ") }
+        std.text.push_u64(mut out, device.id.raw)
+    }
+    out
+}
+
+priv fn wait_channel(mut conn: Conn, channel: wire.Id) -> () needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random } fails { Failure } {
+    let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
+    while conn.client.state.channels.get_view(channel) is .None {
+        let now: u64 = now_ns()
+        if now >= deadline { fail Failure.runtime("timed out waiting for the channel") }
+        let _ = pump(mut conn, clamp_pump((deadline - now) / 1_000_000))?
+    }
+}
+
+priv fn wait_pending_clear(mut conn: Conn) needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random } fails { Failure } {
+    let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
+    while conn.client.state.pending_requests.len() > 0 {
+        let now: u64 = now_ns()
+        if now >= deadline { fail Failure.runtime("timed out waiting for the server reply") }
+        let _ = pump(mut conn, clamp_pump((deadline - now) / 1_000_000))?
+    }
+}
+
+priv fn wait_sealed_done(mut conn: Conn) needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random } fails { Failure } {
+    let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
+    while conn.client.is_sealing() {
+        let extra: Vec<model.Change> = conn.client.tick(wall_ms())
+        for change in extra { conn.changes.push(change.clone()) }
+        for change in conn.changes {
+            match change {
+                .Blocked { devices, .. } => fail Failure.runtime("sealed sharing is blocked for device ${device_ids_text(devices.clone())}; run trust DEVICE"),
+                .ReloginRequired { message } => fail Failure.runtime(message.clone()),
+                .Fault { fault, .. } => fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
+                .Reset => fail Failure.runtime("the server reset the session"),
+                _ => (),
+            }
+        }
+        let now: u64 = now_ns()
+        if now >= deadline { fail Failure.runtime("timed out waiting for the sealed request") }
+        let left_ms: u64 = clamp_pump((deadline - now) / 1_000_000)
+        let _ = pump(mut conn, left_ms)?
+    }
+}
+
 priv fn find_sent_message(frames: [wire.Frame]) -> Option<wire.Message> {
     for frame in frames {
         match frame {
@@ -121,7 +200,7 @@ priv fn find_timeline_message(state: model.State, key: model.ThreadKey, id: wire
 }
 
 priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Message
-    needs { std.sys.Clock, std.sys.Net, std.sys.Random }
+    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random }
     fails { Failure } {
     model.open_timeline(mut conn.client.state, key)
     clear_events(mut conn)
@@ -129,12 +208,14 @@ priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Messa
     flush_outbox(mut conn)?
     let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
     loop {
+        let extra: Vec<model.Change> = conn.client.tick(wall_ms())
+        for change in extra { conn.changes.push(change.clone()) }
         for change in conn.changes {
             match change {
                 .SendConfirmed { message: id, .. } => {
-                    match find_sent_message(conn.inbox.view_of()) {
+                    match find_timeline_message(conn.client.state, key, id) {
                         .Some(message) => return message,
-                        .None => match find_timeline_message(conn.client.state, key, id) {
+                        .None => match find_sent_message(conn.inbox.view_of()) {
                             .Some(message) => return message,
                             .None => return wire.Message {
                                 id: id
@@ -150,7 +231,8 @@ priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Messa
                     }
                 }
                 .SendFailed { fault, .. } => fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
-                .NeedsSealing { .. } => fail Failure.runtime("this channel is sealed; encrypted sending is not available yet"),
+                .Blocked { devices, .. } => fail Failure.runtime("sealed sharing is blocked for device ${device_ids_text(devices.clone())}; run trust DEVICE"),
+                .ReloginRequired { message } => fail Failure.runtime(message.clone()),
                 .Fault { fault, .. } => fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
                 .Reset => fail Failure.runtime("the server reset the session"),
                 _ => (),
@@ -169,7 +251,7 @@ priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Messa
 }
 
 priv fn ask_answer(mut conn: Conn, op: wire.Op) -> wire.Answer
-    needs { std.sys.Clock, std.sys.Net }
+    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random }
     fails { Failure } {
     clear_events(mut conn)
     let n: u64 = conn.client.ask(op)
@@ -220,7 +302,7 @@ priv fn emit_threads(conn: Conn) needs { std.sys.Stdio } fails { Failure } {
     }
 }
 
-priv fn watch_loop(mut conn: Conn) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { Failure } {
+priv fn watch_loop(mut conn: Conn) needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
     loop {
         let _ = pump(mut conn, PUMP_MS)?
         let frames: Vec<wire.Frame> = std.mem.take(mut conn.inbox)
@@ -249,9 +331,8 @@ priv fn execute_prepared(
     password: str,
     body: str,
     raw_n: u64,
-    state_path: str,
     auto_resume: bool,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }
+) needs { std.sys.Clock, client.Store, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { Failure } {
     wait_online(mut conn, IO_TIMEOUT_MS)?
     if auto_resume {
@@ -275,7 +356,6 @@ priv fn execute_prepared(
                     if session.token.len() == 0 {
                         fail Failure.runtime("the server returned no token")
                     }
-                    save_token(state_path, session.token)?
                     emit_json<wire.User>(session.user)?
                 }
                 _ => fail Failure.runtime("unexpected answer to register"),
@@ -293,7 +373,6 @@ priv fn execute_prepared(
                     if session.token.len() == 0 {
                         fail Failure.runtime("the server returned no token")
                     }
-                    save_token(state_path, session.token)?
                     emit_json<wire.User>(session.user)?
                 }
                 _ => fail Failure.runtime("unexpected answer to login"),
@@ -319,15 +398,40 @@ priv fn execute_prepared(
         }
         .Read { channel, limit } => {
             let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
+            let key = model.ThreadKey { channel: channel_id, thread: wire.NONE }
             let answer: wire.Answer = ask_answer(mut conn, .History { channel: channel_id, before: 0, after: 0, limit })?
+            wait_pending_clear(mut conn)?
             match answer {
                 .Page { messages, .. } => {
-                    for message in move messages {
-                        emit_json<wire.Message>(message)?
+                    match conn.client.state.timelines.get_cloned(key) {
+                        .Some(timeline) => {
+                            for message in timeline.messages { emit_json<wire.Message>(message)? }
+                        },
+                        .None => for message in move messages { emit_json<wire.Message>(message)? },
                     }
                 }
                 _ => fail Failure.runtime("unexpected answer to read"),
             }
+        }
+        .Edit { channel, message, .. } => {
+            let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
+            let .Some(message_id) = parse_id(message) else { fail Failure.runtime("MESSAGE must be a message id") }
+            let key = model.ThreadKey { channel: channel_id, thread: wire.NONE }
+            clear_events(mut conn)
+            conn.client.edit(key, message_id, body.clone(), [])
+            flush_outbox(mut conn)?
+            wait_sealed_done(mut conn)?
+            emit_json<EditedLine>(EditedLine { message: message_id, body: body.clone() })?
+        }
+        .React { channel, message, emoji } => {
+            let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
+            let .Some(message_id) = parse_id(message) else { fail Failure.runtime("MESSAGE must be a message id") }
+            let key = model.ThreadKey { channel: channel_id, thread: wire.NONE }
+            clear_events(mut conn)
+            conn.client.react(key, message_id, emoji.clone(), true)
+            flush_outbox(mut conn)?
+            wait_sealed_done(mut conn)?
+            emit_json<ReactionLine>(ReactionLine { message: message_id, emoji: emoji.clone() })?
         }
         .Watch => watch_loop(mut conn)?,
         .CreateCommunity { name } => {
@@ -366,7 +470,75 @@ priv fn execute_prepared(
                 _ => fail Failure.runtime("unexpected answer to create-channel"),
             }
         }
-        .Direct { .. } => fail Failure.runtime(DIRECT_UNAVAILABLE),
+        .Direct { user, .. } => {
+            let me: wire.Id = model.connected_id(conn.client.state)
+            let other: wire.Id = resolve_user(conn.client.state, user)?
+            let existing: Option<wire.Id> = .None
+            for entry in conn.client.state.channels.entries() {
+                if entry.1.privacy is .Sealed && entry.1.kind is .Direct && entry.1.members.len() == 2
+                    && entry.1.members.contains(me) && entry.1.members.contains(other)
+                {
+                    existing = .Some(entry.0)
+                    break
+                }
+            }
+            let channel_id: wire.Id = match existing {
+                .Some(id) => id,
+                .None => {
+                    let answer: wire.Answer = ask_answer(mut conn, .OpenDirect { users: [other], name: "" })?
+                    match answer {
+                        .Made { id } => id,
+                        _ => fail Failure.runtime("unexpected answer to open-direct"),
+                    }
+                },
+            }
+            wait_channel(mut conn, channel_id)?
+            let message: wire.Message = send_body(mut conn, model.ThreadKey { channel: channel_id, thread: wire.NONE }, body)?
+            emit_json<wire.Message>(message)?
+        }
+        .Devices { user } => {
+            let person: wire.Id = resolve_user(conn.client.state, user)?
+            let answer: wire.Answer = ask_answer(mut conn, .ListDevices { users: [person] })?
+            match answer {
+                .Devices { devices } => for device in move devices { emit_json<wire.Device>(device)? },
+                _ => fail Failure.runtime("unexpected answer to devices"),
+            }
+        }
+        .Trust { device } => {
+            let .Some(device_id) = parse_id(device) else { fail Failure.runtime("DEVICE must be a device id") }
+            let mut_users: Vec<wire.Id> = conn.client.state.users.keys()
+            let me: wire.Id = model.connected_id(conn.client.state)
+            if me.is_some() && !mut_users.contains(me) { mut_users.push(me) }
+            if mut_users.len() > 200 { mut_users.truncate(200) }
+            if conn.client.device(device_id) is .None && mut_users.len() > 0 {
+                let _ = ask_answer(mut conn, .ListDevices { users: mut_users })?
+            }
+            let .Some(device_record) = conn.client.device(device_id) else {
+                fail Failure.runtime("no device with id ${device}")
+            }
+            let trusted: bool = conn.client.accept(device_record.clone())
+            if !trusted { fail Failure.runtime("device ${device} is not waiting for trust") }
+            let handed_over: bool = false
+            if device_record.user == me {
+                let answer: wire.Answer = ask_answer(mut conn, .ClaimKeys { devices: [device_id] })?
+                match answer {
+                    .Bundles { bundles } => {
+                        let chosen: Option<wire.KeyBundle> = .None
+                        for bundle in bundles {
+                            if bundle.device.id == device_id { chosen = .Some(bundle.clone()) }
+                        }
+                        let .Some(bundle) = chosen else { fail Failure.runtime("the server has no bundle for device ${device}") }
+                        if bundle.one_time is .None { fail Failure.runtime("the device has no one-time key left; log in on it again") }
+                        if !conn.client.hand_over(bundle) { fail Failure.runtime("cannot hand over keys to device ${device}") }
+                        flush_outbox(mut conn)?
+                        wait_pending_clear(mut conn)?
+                        handed_over = true
+                    },
+                    _ => fail Failure.runtime("unexpected answer to claim-keys"),
+                }
+            }
+            emit_json<TrustLine>(TrustLine { device: device_id, trusted: true, handed_over })?
+        }
         .Threads { limit } => {
             let answer: wire.Answer = ask_answer(mut conn, .Threads { limit })?
             match answer {
@@ -438,12 +610,32 @@ pub fn client_main(command: Command) -> Result<(), Failure>
         http.HostLookup,
     } {
     if command.kind is .Enter { return enter_main(command) }
+    let root: str = match command.state {
+        .Some(path) => path.clone(),
+        .None => client.default_root(),
+    }
+    provide { client.Store.File(root.clone()) } {
+        run_client(command, root)
+    }
+}
+
+priv fn run_client(command: Command, root: str) -> Result<(), Failure>
+    needs {
+        std.sys.Clock,
+        client.Store,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Unix,
+        std.sys.Poll,
+        std.sys.TlsRoots,
+        std.tasks.Tasks,
+        http.HostLookup,
+    } {
     let result: Result<(), Failure> = try {
-        if command.kind is .Direct { fail Failure.runtime(DIRECT_UNAVAILABLE) }
-        let state_path: str = match command.state {
-            .Some(path) => path.clone(),
-            .None => default_state_path(),
-        }
         let raw_info: (u64, bool) = raw_request_info(command.kind)?
         let raw_n: u64 = raw_info.0
         let raw_auth: bool = raw_info.1
@@ -452,30 +644,24 @@ pub fn client_main(command: Command) -> Result<(), Failure>
             _ => "",
         };
         let body: str = match command.kind {
-            .Send { body, .. } | .Reply { body, .. } | .Direct { body, .. } => read_body(body)?,
+            .Send { body, .. } | .Reply { body, .. } | .Direct { body, .. } | .Edit { body, .. } => read_body(body)?,
             _ => "",
         };
         let requires_session: bool = match command.kind {
             .Register { .. } | .Login { .. } | .Raw { .. } | .Help | .Load { .. } => false,
             _ => true,
         };
-        let saved: Option<str> = load_token(state_path)?
-        if requires_session && saved is .None {
-            fail Failure.runtime("no saved token in ${state_path}; run login or register first")
-        }
-        let auto_resume: bool = match saved {
-            .Some(_) => match command.kind {
-                .Register { .. } | .Login { .. } | .Help | .Load { .. } => false,
-                .Raw { .. } => !raw_auth,
-                _ => true,
-            },
-            .None => false,
+        let fresh_auth: bool = match command.kind {
+            .Register { .. } | .Login { .. } | .Help | .Load { .. } => true,
+            .Raw { .. } => raw_auth,
+            _ => false,
         };
-        let saved_token: str = match saved {
-            .Some(token) => token.clone(),
-            .None => "",
+        let session_client: client.Client = client.Client.new_for_server(command.url.clone())
+        let saved: bool = if fresh_auth { false } else { session_client.restore() }
+        if requires_session && !saved {
+            fail Failure.runtime("no saved session in ${root}; run login or register first")
         }
-        let conn_token: str = if auto_resume { saved_token.clone() } else { "" }
+        let auto_resume: bool = saved && !fresh_auth
         let opened: Result<(link.Client, link.Worker, link.Wake), std.sys.IoError> = try {
             .Ok(link.open()?)
         } catch {
@@ -491,25 +677,16 @@ pub fn client_main(command: Command) -> Result<(), Failure>
         let conn = Conn {
             net: net_client
             wake: wake_handle
-            client: client.Client.new()
-            token: conn_token.clone()
+            client: session_client
             conn: 0
             online: false
             down: .None
             inbox: []
             changes: []
         }
-        if auto_resume {
-            conn.client.state.session = .Some(model.Session {
-                user: wire.User { id: wire.NONE, name: "", display: "" }
-                server: ""
-                device: wire.NONE
-                token: conn_token.clone()
-            })
-        }
         let config: link.Config = link.Config {
             url: command.url.clone()
-            allow_insecure: true
+            allow_insecure: link.plain_allowed(command.url)
             allow_private_ips: true
             connect_timeout_ms: 8_000
             reconnect_min_ms: 100
@@ -519,7 +696,7 @@ pub fn client_main(command: Command) -> Result<(), Failure>
         scope {
             let network = fork { link.run(config, worker) }
             let inner: Result<(), Failure> = try {
-                execute_prepared(mut conn, command.clone(), password.clone(), body.clone(), raw_n, state_path.clone(), auto_resume)?
+                execute_prepared(mut conn, command.clone(), password.clone(), body.clone(), raw_n, auto_resume)?
                 .Ok(())
             } catch {
                 err => .Err(err),

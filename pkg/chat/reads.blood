@@ -2,6 +2,7 @@ namespace chat
 
 priv const MENTION_PAGE: u32 = 100
 priv const MENTION_PAGE_CAP: u64 = 20
+const MAX_FOLLOWED: u64 = 1_000
 
 priv struct MarkChange {
     pub user: wire.Id,
@@ -193,10 +194,10 @@ pub fn Engine.marks_for(engine: Engine, user: wire.Id) -> Vec<wire.ReadMark>
         }
         marks.push(with_broadcasts(engine, effective, user))
     }
-    for known in stored {
-        if known.thread.is_none() || !known.following || !seen.contains(known.channel) { continue () }
-        let latest = mark_latest(known.channel, known.thread)?
-        marks.push(with_broadcasts(engine, wire.ReadMark { latest, ..known }, user))
+    let followed = store.Reads.followed_marks(user) catch { e => fail broken(e) }
+    for known in followed {
+        if !seen.contains(known.channel) { continue () }
+        marks.push(with_broadcasts(engine, known, user))
     }
     marks
 }
@@ -231,6 +232,31 @@ fn Engine.mark_read(mut engine: Engine, peer: Peer, channel: wire.Id, thread: wi
     .Done
 }
 
+fn Engine.cap_followed(engine: Engine, user: wire.Id, keep_channel: wire.Id, keep_thread: wire.Id) -> Vec<wire.ReadMark>
+    needs { store.Reads }
+    fails { Problem } {
+    let stored = store.Reads.of_user(user) catch { e => fail broken(e) }
+    let followed: Vec<wire.ReadMark> = stored.filter { mark => mark.thread.is_some() && mark.following }
+    if followed.len() <= MAX_FOLLOWED { return [] }
+    followed.sort_by { a, b =>
+        if a.thread.raw < b.thread.raw { .Less }
+        else if a.thread.raw > b.thread.raw { .Greater }
+        else if a.channel.raw < b.channel.raw { .Less }
+        else if a.channel.raw > b.channel.raw { .Greater }
+        else { .Equal }
+    }
+    let excess = followed.len() - MAX_FOLLOWED
+    let dropped: Vec<wire.ReadMark> = []
+    for mark in followed {
+        if dropped.len() >= excess { break }
+        if mark.channel == keep_channel && mark.thread == keep_thread { continue }
+        let updated = wire.ReadMark { following: false, ..mark.clone() }
+        mark_put(user, updated.clone())?
+        dropped.push(updated)
+    }
+    dropped
+}
+
 fn Engine.follow(mut engine: Engine, peer: Peer, channel: wire.Id, thread: wire.Id, on: bool) -> wire.Answer
     needs { Ports }
     fails { Problem } {
@@ -246,12 +272,20 @@ fn Engine.follow(mut engine: Engine, peer: Peer, channel: wire.Id, thread: wire.
             mark_put(peer.user, updated)?
             let shown = with_broadcasts(engine, updated, peer.user)
             engine.publish(.User(peer.user), .ReadMoved { mark: shown })?
+            for dropped in engine.cap_followed(peer.user, found.id, thread)? {
+                let old = with_broadcasts(engine, dropped, peer.user)
+                engine.publish(.User(peer.user), .ReadMoved { mark: old })?
+            }
             return .Done
         }
         let mark = mark_default(found.id, thread, latest)
         mark_put(peer.user, mark)?
         let shown = with_broadcasts(engine, mark, peer.user)
         engine.publish(.User(peer.user), .ReadMoved { mark: shown })?
+        for dropped in engine.cap_followed(peer.user, found.id, thread)? {
+            let old = with_broadcasts(engine, dropped, peer.user)
+            engine.publish(.User(peer.user), .ReadMoved { mark: old })?
+        }
         return .Done
     }
     let .Some(mark) = existing else { return .Done }
@@ -274,26 +308,35 @@ priv fn thread_order(a: wire.ReadMark, b: wire.ReadMark) -> std.Ordering {
     .Equal
 }
 
+priv fn Engine.channel_visible(engine: Engine, user: wire.Id, channel_id: wire.Id) -> bool {
+    let .Some(channel) = engine.find_channel(channel_id) else { return false }
+    if channel.community.is_none() {
+        access.effective_direct(channel, user) & access.VIEW != 0
+    } else if engine.communities.get_view(channel.community) is .Some(community) {
+        access.effective(community, .Some(channel), user, engine.now_ms) & access.VIEW != 0
+    } else {
+        false
+    }
+}
+
 fn Engine.threads(mut engine: Engine, peer: Peer, limit: u32) -> wire.Answer
     needs { Ports }
     fails { Problem } {
     if limit == 0 { return .ThreadList { roots: [], reads: [] } }
     let capped: u64 = if limit > wire.MAX_PAGE { wire.MAX_PAGE.to_u64() } else { limit.to_u64() }
-    let marks = Engine.marks_for(engine, peer.user)?
-    let followed: Vec<wire.ReadMark> = []
-    for mark in marks {
-        if mark.thread.is_some() { followed.push(mark.clone()) }
+    let entries = store.Reads.followed_threads(peer.user, capped.to_u32()) catch { e => fail broken(e) }
+    let visible: Vec<store.ThreadEntry> = []
+    for entry in move entries {
+        if !engine.channel_visible(peer.user, entry.mark.channel) { continue () }
+        visible.push(entry)
     }
-    followed.sort_by { a, b => thread_order(a, b) }
-    let take = if followed.len() < capped { followed.len() } else { capped }
+    visible.sort_by { a, b => thread_order(a.mark, b.mark) }
+    let take = if visible.len() < capped { visible.len() } else { capped }
     let roots: Vec<wire.Message> = Vec.with_capacity(take)
     let reads: Vec<wire.ReadMark> = Vec.with_capacity(take)
-    for mark in followed.view_of()[0..take] {
-        let root = store.Messages.get(mark.channel, mark.thread) catch { e => fail broken(e) }
-        if root is .Some(found) {
-            roots.push(found)
-            reads.push(mark.clone())
-        }
+    for entry in visible.view_of()[0..take] {
+        roots.push(entry.root.clone())
+        reads.push(with_broadcasts(engine, entry.mark.clone(), peer.user))
     }
     .ThreadList { roots, reads }
 }

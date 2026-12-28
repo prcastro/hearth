@@ -49,10 +49,20 @@ priv fn auth_bucket_key(prefix: str, value: str) -> str {
     key
 }
 
+priv fn address_prefix(address: str) -> str {
+    if !address.contains(":") { return address.clone() }
+    let parsed: Option<std.sys.Ipv6Addr> = try { .Some(std.sys.Ipv6Addr.parse(address)?) } catch { std.Malformed { .. } => .None }
+    let .Some(parsed) = parsed else { return address.clone() }
+    let octets = parsed.octets()
+    let prefix: [u8; 16] = [0; 16]
+    for i in 0..8 { prefix[i] = octets[i] }
+    std.sys.Ipv6Addr.from_octets(prefix).text()
+}
+
 fn Engine.auth_address_limit(mut engine: Engine, address: str) fails { Problem } {
     let per_min: u64 = engine.settings.logins_per_minute.to_u64()
     let burst: u64 = if per_min > LOGIN_TRIES { per_min } else { LOGIN_TRIES }
-    engine.take(auth_bucket_key("auth:address:", address), burst, per_min, 1)?
+    engine.take(auth_bucket_key("auth:address:", address_prefix(address)), burst, per_min, 1)?
 }
 
 fn Engine.auth_user_entry_limit(mut engine: Engine, user: wire.Id) fails { Problem } {
@@ -66,7 +76,7 @@ fn Engine.auth_limit(mut engine: Engine, address: str, name: str) fails { Proble
     engine.take(auth_bucket_key("auth:name:", name), LOGIN_TRIES, LOGIN_TRIES_PER_MIN, 1)?
 }
 
-fn Engine.cancel_waiting(mut engine: Engine, conn: u64) {
+fn Engine.drop_waiting(mut engine: Engine, conn: u64) {
     let stale: Vec<u64> = []
     for ticket in engine.waiting.keys_view() {
         if engine.waiting.get_view(ticket) is .Some(waiting) {
@@ -78,6 +88,28 @@ fn Engine.cancel_waiting(mut engine: Engine, conn: u64) {
         }
     }
     for ticket in stale { let _ = engine.waiting.remove(ticket) }
+}
+
+fn Engine.cancel_waiting(mut engine: Engine, conn: u64) {
+    let stale: Vec<(u64, u64)> = []
+    for ticket in engine.waiting.keys_view() {
+        if engine.waiting.get_view(ticket) is .Some(waiting) {
+            let waiting_conn: u64 = match waiting {
+                .Register { conn: owner, .. } => owner,
+                .Login { conn: owner, .. } => owner,
+            }
+            let waiting_n: u64 = match waiting {
+                .Register { n: request, .. } => request,
+                .Login { n: request, .. } => request,
+            }
+            if waiting_conn == conn { stale.push((ticket, waiting_n)) }
+        }
+    }
+    for entry in stale {
+        let (ticket, n) = entry
+        let _ = engine.waiting.remove(ticket)
+        engine.fault(conn, n, Refused { code: .Conflict, message: "another sign-in is already waiting" })
+    }
 }
 
 /// A one-time invite for the very first account, which administers the server.
@@ -173,7 +205,16 @@ fn Engine.resume(mut engine: Engine, peer: Peer, n: u64, token: str, cursor: u64
         fail refuse(.Unauthenticated, "log in first")
     }
     if engine.is_shut_out(login.user)? { fail refuse(.Forbidden, "account is disabled") }
+    if login.seen_at_ms != 0 && login.created_at_ms != 0 {
+        let idle = engine.now_ms.saturating_sub(login.seen_at_ms)
+        let age = engine.now_ms.saturating_sub(login.created_at_ms)
+        if idle > store.LOGIN_IDLE_MS || age > store.LOGIN_MAX_AGE_MS {
+            fail refuse(.Unauthenticated, "log in first")
+        }
+    }
     engine.take("resume:${login.user.raw}", 240, 60, 1)?
+    let waiting_letters = store.Keys.count_letters(login.device) catch { e => fail broken(e) }
+    if waiting_letters >= MAX_LETTERS { engine.devices_changed(login.user)? }
     let .Some(bound) = engine.attach_peer(peer.conn, login) else {
         fail refuse(.Unauthenticated, "log in first")
     }
@@ -195,7 +236,7 @@ fn Engine.resume(mut engine: Engine, peer: Peer, n: u64, token: str, cursor: u64
         engine.send_frame([peer.conn], .Reset)
         return .None
     }
-    let needs_reset = engine.replay_needs_reset(login.user, cursor)?
+    let needs_reset = engine.replay_needs_reset(bound.clone(), cursor)?
     if needs_reset {
         let paused = bound.clone()
         paused.paused = true

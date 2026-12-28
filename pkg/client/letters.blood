@@ -1,0 +1,109 @@
+namespace client
+
+priv fn mark_letter_processed(mut client: Client, id: wire.Id) {
+    if !id.is_some() { return }
+    if client.processed_letters.contains(id) { return }
+    if client.processed_letters.len() >= 2048 { client.processed_letters.drop_front(1) }
+    client.processed_letters.push(id)
+}
+
+priv fn defer_letter(mut client: Client, letter: wire.Id, user: wire.Id) {
+    if deferred_letter_user(client, letter) is .Some(_) { return }
+    client.deferred_letters.push(DeferredLetter { letter, user })
+}
+
+priv fn undefer_letter(mut client: Client, letter: wire.Id) {
+    let kept: Vec<DeferredLetter> = Vec.new()
+    for entry in client.deferred_letters {
+        if entry.letter != letter { kept.push(entry) }
+    }
+    client.deferred_letters = kept
+}
+
+priv fn deferred_letter_user(client: Client, letter: wire.Id) -> Option<wire.Id> {
+    match (client.deferred_letters.find_index { entry => entry.letter == letter }) {
+        .Some(index) => .Some(client.deferred_letters[index].user),
+        .None => .None,
+    }
+}
+
+priv fn letter_error_is_temporary(error: keyring.Error) -> bool {
+    match error {
+        .Storage | .Random | .WrongDevice => true,
+        .Corrupt | .TooLarge | .Crypto | .Malformed | .WrongUser | .StaleEpoch | .NotSealed | .NotMember | .UntrustedDevice => false,
+    }
+}
+
+priv fn request_devices_for(mut client: Client, user: wire.Id) {
+    if user.is_none() || client.requested_users.contains(user) { return }
+    client.requested_users.push(user)
+    let _ = send_keyring_op(mut client, .ListDevices { users: [user] }, .None)
+}
+
+priv fn process_letters(mut client: Client, retry_users: Vec<wire.Id>, retry_all: bool) -> Vec<wire.Id> needs { Store, std.sys.Random } {
+    let accepted: Vec<wire.Id> = Vec.new()
+    let candidates: Vec<wire.Letter> = Vec.new()
+    for letter in client.state.letters {
+        if !letter.id.is_some() { continue }
+        if client.processed_letters.contains(letter.id) { continue }
+        match deferred_letter_user(client, letter.id) {
+            .Some(user) => {
+                if retry_all || retry_users.contains(user) { candidates.push(letter.clone()) }
+            },
+            .None => candidates.push(letter.clone()),
+        }
+    }
+    for letter in candidates {
+        let .Some(sender) = client.devices.get_cloned(letter.from_device) else {
+            request_devices_for(mut client, letter.from_user)
+            defer_letter(mut client, letter.id, letter.from_user)
+            continue
+        }
+        match kr_receive(mut client, letter, sender) {
+            .Ok(received) => {
+                if received.ack.is_some() {
+                    client.pending_acks.push(received.ack)
+                    mark_letter_processed(mut client, letter.id)
+                    undefer_letter(mut client, letter.id)
+                } else {
+                    defer_letter(mut client, letter.id, letter.from_user)
+                }
+                for channel in received.channels { push_unique_id(mut accepted, channel) }
+            },
+            .Err(error) => {
+                if letter_error_is_temporary(error) {
+                    defer_letter(mut client, letter.id, letter.from_user)
+                    if error is .Storage {
+                        report_keyring_problem(mut client, "Could not read an encrypted letter. Check disk space and permissions.")
+                    }
+                } else {
+                    if letter.id.is_some() { client.pending_acks.push(letter.id) }
+                    mark_letter_processed(mut client, letter.id)
+                    undefer_letter(mut client, letter.id)
+                }
+            },
+        }
+    }
+    accepted
+}
+
+pub fn Client.accept(mut client: Client, device: wire.Device) -> bool needs { Store, std.sys.Random } {
+    let accepted: bool = match kr_accept(mut client, device) {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+    if !accepted { return false }
+    let _ = remember_device(mut client, device)
+    let unblocked: Vec<model.Change> = unblock_channels_for_device(mut client, device)
+    for entry in unblocked { client.pending_changes.push(entry.clone()) }
+    let retry_users: Vec<wire.Id> = [device.user]
+    let channels: Vec<wire.Id> = process_letters(mut client, retry_users, false)
+    let keys: Vec<model.ThreadKey> = collect_timeline_keys(client, channels)
+    open_timelines(mut client, keys, true)
+    let waiting_keys: Vec<model.ThreadKey> = collect_waiting_keys(client)
+    open_timelines(mut client, waiting_keys, true)
+    sync_notices(mut client)
+    maybe_publish(mut client)
+    drive_actions(mut client, client.state.now_ms)
+    true
+}
