@@ -3,7 +3,6 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${HEARTH_BIN:-/tmp/opencode/hearth-proof-bin}
 PORT=${HEARTH_PROOF_PORT:-18120}
-URL="ws://127.0.0.1:${PORT}/gateway"
 DISPLAY_NUM=${HEARTH_PROOF_DISPLAY:-451}
 OUT=${HEARTH_PROOF_DIR:-/tmp/opencode/hearth-window-proof}
 unset HEARTH_BIN HEARTH_PROOF_PORT HEARTH_PROOF_DISPLAY HEARTH_PROOF_DIR || true
@@ -19,6 +18,59 @@ if [ ! -x "$BIN/hearthd" ] || [ ! -x "$BIN/hearth-cli" ] || [ ! -x "$BIN/hearth-
 fi
 
 D="$BIN/hearthd"; C="$BIN/hearth-cli"; W="$BIN/hearth-window"
+PROXY_PORT=$((PORT + 1))
+URL="ws://127.0.0.1:${PROXY_PORT}/gateway"
+WINDOW_URL="$URL"
+cat > "$OUT/frame_proxy.py" <<'PYEOF'
+import socket, sys, threading
+log_path = sys.argv[1]
+listen_port = int(sys.argv[2])
+target_port = int(sys.argv[3])
+log = open(log_path, "ab", buffering=0)
+
+def pump(src, dst, lock):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            with lock:
+                log.write(data)
+            dst.sendall(data)
+    except Exception:
+        pass
+    try:
+        dst.shutdown(socket.SHUT_WR)
+    except Exception:
+        pass
+
+def handle(client):
+    try:
+        upstream = socket.create_connection(("127.0.0.1", target_port))
+    except Exception:
+        client.close()
+        return
+    lock = threading.Lock()
+    one = threading.Thread(target=pump, args=(client, upstream, lock), daemon=True)
+    two = threading.Thread(target=pump, args=(upstream, client, lock), daemon=True)
+    one.start()
+    two.start()
+    one.join()
+    two.join()
+    client.close()
+    upstream.close()
+
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("127.0.0.1", listen_port))
+server.listen(16)
+while True:
+    conn, _ = server.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+PYEOF
+: > "$OUT/frames.log"
+python3 "$OUT/frame_proxy.py" "$OUT/frames.log" "$PROXY_PORT" "$PORT" &
+PROXY=$!
 printf 'password123\n' > "$OUT/pw"
 "$D" --listen "127.0.0.1:${PORT}" --media-port 0 --name Hearth --data-dir "$OUT/server" > "$OUT/server.out" 2> "$OUT/server.err" &
 SERVER=$!
@@ -27,6 +79,7 @@ cleanup() {
   [ -n "${GUI:-}" ] && kill "$GUI" 2>/dev/null || true
   [ -n "${XVFB:-}" ] && kill "$XVFB" 2>/dev/null || true
   kill "$SERVER" 2>/dev/null || true
+  kill "${PROXY:-0}" 2>/dev/null || true
   wait 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -45,7 +98,7 @@ Xvfb "$DISPLAY" -screen 0 1100x720x24 >/dev/null 2>&1 &
 XVFB=$!
 sleep 1
 start_window() {
-  XDG_DATA_HOME="$OUT/ann" "$W" "$URL" > "$OUT/window.log" 2>&1 &
+  XDG_DATA_HOME="$OUT/ann" "$W" "$WINDOW_URL" > "$OUT/window.log" 2>&1 &
   GUI=$!
   sleep 3
 }
@@ -70,6 +123,48 @@ send_from_window "from window secret"
 run_cli "$OUT/ben" read "$DID" --limit 5 | grep -Fq '"body":"from window secret"'
 echo "PASS window to cli sealed dm"
 
+xdotool mousemove 600 680 click 1
+sleep 0.3
+xdotool key Up
+sleep 0.5
+xdotool key ctrl+a
+sleep 0.2
+xdotool type --delay 25 "edited from window secret"
+sleep 0.2
+xdotool key Return
+sleep 2.5
+run_cli "$OUT/ben" read "$DID" --limit 5 | grep -Fq '"body":"edited from window secret"'
+echo "PASS window edit sealed dm"
+
+xdotool mousemove 450 630
+sleep 0.5
+xdotool mousemove 840 566 click 1
+sleep 2.5
+run_cli "$OUT/ben" read "$DID" --limit 5 | grep -Fq '"emoji":"👍"'
+echo "PASS window reaction sealed dm"
+
+for marker in "from window secret" "edited from window secret" "👍"; do
+  if grep -a -F -q "$marker" "$OUT/frames.log"; then
+    echo "FAIL plain text in captured frames: $marker" >&2
+    exit 1
+  fi
+done
+DB_DUMP=$(sqlite3 "$OUT/server/hearth.db" "SELECT body FROM messages WHERE channel_id=$DID; SELECT emoji FROM reactions;")
+for marker in "from window secret" "edited from window secret" "👍"; do
+  if printf '%s' "$DB_DUMP" | grep -F -q "$marker"; then
+    echo "FAIL plain text in server database: $marker" >&2
+    exit 1
+  fi
+  for db in "$OUT/server"/hearth.db*; do
+    [ -f "$db" ] || continue
+    if grep -a -F -q "$marker" "$db"; then
+      echo "FAIL plain text in database file $db: $marker" >&2
+      exit 1
+    fi
+  done
+done
+echo "PASS sealed edit and reaction absent from frames and server database"
+
 run_cli "$OUT/ben" dm ann "from cli secret" >/dev/null
 sleep 2
 import -window root "$OUT/window-cli.png"
@@ -89,7 +184,7 @@ kill "$GUI"; sleep 0.6; GUI=""
 run_cli "$OUT/ann2" --password-file "$OUT/pw" login ann --device Phone >/dev/null
 PHONE_ID=$(run_cli "$OUT/ann" devices ann | python3 -c 'import sys,json; ds=[json.loads(l) for l in sys.stdin if l.strip()]; print([d["id"] for d in ds if d["name"]=="Phone"][0])')
 run_cli "$OUT/ann" trust "$PHONE_ID" >/dev/null
-run_cli "$OUT/ann2" read "$DID" --limit 5 | grep -Fq '"body":"from window secret"'
+run_cli "$OUT/ann2" read "$DID" --limit 5 | grep -Fq '"body":"edited from window secret"'
 run_cli "$OUT/ann2" dm ann "from phone secret" >/dev/null
 start_window
 open_dm
