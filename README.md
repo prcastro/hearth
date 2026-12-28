@@ -10,12 +10,13 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 
 - **Channels, direct messages and group chats,** with threads, mentions, reactions, quotes, edits and unread marks
 - **Rich text:** tables, lists, highlighted code, linked images and video that load only when you click
+- **Image messages:** click the paperclip, choose a PNG or JPEG (up to 8 MiB and 16 megapixels), preview the resized copy and select **Send image**. Community members need **Attach files** permission. Use the paper airplane or Enter to send text.
 - **Voice channels**
 - **Roles and permissions,** per community and per channel
 - **Several servers in one window,** standing alone or linked through a central server
 - **A command line client** for scripts, bots and tests
 
-Not built yet: file sharing, search, game streaming, and apps for macOS and phones. A Windows app builds from Linux but has not been tried on a real Windows PC yet; see [WINDOWS.md](docs/WINDOWS.md).
+Not built yet: general file sharing, search, game streaming, and apps for macOS and phones. A Windows app builds from Linux but has not been tried on a real Windows PC yet; see [WINDOWS.md](docs/WINDOWS.md).
 
 | Voice channel | Quick switcher |
 |---|---|
