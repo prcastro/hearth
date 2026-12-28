@@ -2,11 +2,27 @@
 /// command line both drive it: they pass in what the connection delivered and send what `take_outbox` holds.
 namespace client
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Status {
     Connecting
     Online
     Waiting { retry_at_ms: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedSession {
+    pub server: str
+    pub user: wire.User
+    pub device: wire.Id
+    pub token: str
+    pub cursor: u64
+}
+
+@derive(Eq, Show)
+priv enum SealedAction {
+    Send { nonce: str, channel: wire.Id, thread: wire.Id, body: str, mentions: Vec<wire.Id>, quote: wire.Id }
+    Edit { channel: wire.Id, thread: wire.Id, message: wire.Id, body: str, mentions: Vec<wire.Id> }
+    React { channel: wire.Id, thread: wire.Id, message: wire.Id, emoji: str, on: bool }
 }
 
 pub struct Client {
@@ -14,11 +30,323 @@ pub struct Client {
     pub status: Status
     pub conn: u64
     outbox: Vec<str>
+    keyring: Option<keyring.Keyring>
+    devices: Map<wire.Id, wire.Device>
+    requested_users: Vec<wire.Id>
+    pending_keyring_ops: Map<u64, wire.Op>
+    action_queue: Vec<SealedAction>
+    action_waiting_keyring: bool
+    action_op_ns: Vec<u64>
+    action_waiting_send: bool
+    action_request_n: Option<u64>
+    action_blocked: bool
+    blocked_devices: Vec<wire.Device>
+    pending_acks: Vec<wire.Id>
+    processed_letters: Vec<wire.Id>
+    pending_changes: Vec<model.Change>
+    saved_token: str
+    server_address: str
+    server_key: str
+    session_dirty: bool
+    forget_session: bool
+    publish_in_flight: bool
 }
 
-/// `token` is empty until the user has logged in once on this machine.
 pub fn Client.new() -> Client {
-    Client { state: model.State.new(), status: .Connecting, conn: 0, outbox: [] }
+    Client {
+        state: model.State.new()
+        status: .Connecting
+        conn: 0
+        outbox: []
+        keyring: .None
+        devices: Map.new()
+        requested_users: []
+        pending_keyring_ops: Map.new()
+        action_queue: []
+        action_waiting_keyring: false
+        action_op_ns: []
+        action_waiting_send: false
+        action_request_n: .None
+        action_blocked: false
+        blocked_devices: []
+        pending_acks: []
+        processed_letters: []
+        pending_changes: []
+        saved_token: ""
+        server_address: ""
+        server_key: "default"
+        session_dirty: false
+        forget_session: false
+        publish_in_flight: false
+    }
+}
+
+pub fn Client.new_for_server(address: str) -> Client {
+    let client = Client.new()
+    client.set_server(address)
+    client
+}
+
+pub fn Client.set_server(mut client: Client, address: str) {
+    if address.is_empty() { return }
+    client.server_address = address.clone()
+    client.server_key = server_key(address)
+}
+
+priv fn effective_server(client: Client) -> str {
+    if !client.server_address.is_empty() { return client.server_address.clone() }
+    if client.state.session is .Some(session) { return session.server.clone() }
+    "default"
+}
+
+pub fn Client.restore(mut client: Client) -> bool needs { Store } {
+    let key: str = client.server_key.clone()
+    let text: Option<str> = Store.load_session(key) catch { StoreError.Storage => return false }
+    let .Some(raw) = text else { return false }
+    let saved: Option<SavedSession> = try {
+        .Some(std.json.decode<SavedSession>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(item) = saved else { return false }
+    if item.server.len() > 0 && client.server_address.is_empty() {
+        client.set_server(item.server)
+    }
+    client.saved_token = item.token.clone()
+    client.state.session = .Some(model.Session {
+        user: item.user
+        server: item.server
+        device: item.device
+        token: item.token
+    })
+    client.state.cursor = item.cursor
+    true
+}
+
+pub fn Client.reset_storage(mut client: Client) -> bool needs { Store } {
+    let key: str = client.server_key.clone()
+    Store.clear_session(key) catch { StoreError.Storage => return false }
+    Store.save_keyring(key, Vec.new()) catch { StoreError.Storage => return false }
+    client.keyring = .None
+    client.state = model.State.new()
+    client.saved_token = ""
+    client.session_dirty = false
+    client.forget_session = false
+    client.action_queue.clear()
+    client.pending_keyring_ops.clear()
+    client.pending_acks.clear()
+    client.processed_letters.clear()
+    clear_action_flags(mut client)
+    true
+}
+
+pub fn Client.forget_saved_session(mut client: Client) {
+    client.forget_session = true
+    client.saved_token = ""
+    client.state.session = .None
+}
+
+pub fn Client.persist(mut client: Client) -> bool needs { Store } {
+    let key: str = client.server_key.clone()
+    if client.forget_session {
+        Store.clear_session(key) catch { StoreError.Storage => return false }
+        client.forget_session = false
+    }
+    if client.session_dirty && client.state.session is .Some(session) {
+        let token: str = if session.token.len() > 0 { session.token.clone() } else { client.saved_token.clone() }
+        let server: str = effective_server(client)
+        let saved = SavedSession {
+            server: server.clone()
+            user: session.user.clone()
+            device: session.device
+            token
+            cursor: client.state.cursor
+        }
+        let text: str = std.json.encode<SavedSession>(saved)
+        Store.save_session(key, text) catch { StoreError.Storage => return false }
+        client.session_dirty = false
+    }
+    flush_acks(mut client)
+    true
+}
+
+priv fn take_keyring(mut client: Client) -> Option<keyring.Keyring> {
+    std.mem.replace(mut client.keyring, .None)
+}
+
+priv fn kr_open(mut client: Client, user: wire.Id, device: wire.Id) -> Result<bool, keyring.Error> needs { Store, std.sys.Random } {
+    if client.keyring is .Some(_) { return Result.Ok(true) }
+    let server: str = client.server_key.clone()
+    let outcome: Result<keyring.Keyring, keyring.Error> = try {
+        provide { StoreShelf(server) } {
+            let opened: keyring.Keyring = keyring.Keyring.open(user, device)?
+            opened
+        }
+    }
+    match outcome {
+        .Ok(value) => {
+            client.keyring = .Some(value)
+            Result.Ok(true)
+        },
+        .Err(error) => Result.Err(error),
+    }
+}
+
+priv fn kr_publish(mut client: Client) -> Result<wire.Op, keyring.Error> needs { Store, std.sys.Random } {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<wire.Op, keyring.Error> = try {
+        provide { StoreShelf(client.server_key.clone()) } {
+            let op: wire.Op = keyring.publish(mut kr)?
+            op
+        }
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_receive(mut client: Client, letter: wire.Letter, sender: wire.Device) -> Result<keyring.Received, keyring.Error> needs { Store } {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<keyring.Received, keyring.Error> = try {
+        provide { StoreShelf(client.server_key.clone()) } {
+            let received: keyring.Received = keyring.receive(mut kr, letter, sender)?
+            received
+        }
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_learn(mut client: Client, op: wire.Op, answer: wire.Answer) -> Result<bool, keyring.Error> needs { Store } {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<bool, keyring.Error> = try {
+        provide { StoreShelf(client.server_key.clone()) } {
+            keyring.learn(mut kr, op, answer)?
+            true
+        }
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_failed(mut client: Client, op: wire.Op) -> Result<bool, keyring.Error> needs { Store } {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<bool, keyring.Error> = try {
+        provide { StoreShelf(client.server_key.clone()) } {
+            keyring.failed(mut kr, op)?
+            true
+        }
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_notices(mut client: Client) -> Result<Vec<keyring.Notice>, keyring.Error> needs { Store } {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<Vec<keyring.Notice>, keyring.Error> = try {
+        provide { StoreShelf(client.server_key.clone()) } {
+            let list: Vec<keyring.Notice> = keyring.notices(mut kr)?
+            list
+        }
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_devices_changed(mut client: Client, user: wire.Id) -> Result<bool, keyring.Error> {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<bool, keyring.Error> = try {
+        keyring.devices_changed(mut kr, user)?
+        true
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_accept(mut client: Client, device: wire.Device) -> Result<bool, keyring.Error> needs { Store } {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<bool, keyring.Error> = try {
+        provide { StoreShelf(client.server_key.clone()) } {
+            let accepted: bool = keyring.accept(mut kr, device)?
+            accepted
+        }
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_hand_over(mut client: Client, bundle: wire.KeyBundle) -> Result<Vec<wire.Op>, keyring.Error> needs { std.sys.Random } {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<Vec<wire.Op>, keyring.Error> = try {
+        let ops: Vec<wire.Op> = keyring.hand_over(mut kr, bundle)?
+        ops
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_seal(
+    mut client: Client,
+    channel: wire.Channel,
+    thread: wire.Id,
+    target: wire.Id,
+    purpose: seal.Purpose,
+    note: keyring.Note,
+    now_ms: u64,
+) -> Result<keyring.Sealing, keyring.Error> needs { Store, std.sys.Random } {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<keyring.Sealing, keyring.Error> = try {
+        provide { StoreShelf(client.server_key.clone()) } {
+            let outcome: keyring.Sealing = keyring.seal(mut kr, channel, thread, target, purpose, note, now_ms)?
+            outcome
+        }
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_seal_reaction(
+    mut client: Client,
+    channel: wire.Channel,
+    thread: wire.Id,
+    message: wire.Id,
+    emoji: str,
+    now_ms: u64,
+) -> Result<keyring.Sealing, keyring.Error> needs { Store, std.sys.Random } {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<keyring.Sealing, keyring.Error> = try {
+        provide { StoreShelf(client.server_key.clone()) } {
+            let outcome: keyring.Sealing = keyring.seal_reaction(mut kr, channel, thread, message, emoji, now_ms)?
+            outcome
+        }
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_open_all(mut client: Client, messages: Vec<wire.Message>) -> Result<Vec<keyring.Opening>, keyring.Error> needs { Store } {
+    let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
+    let outcome: Result<Vec<keyring.Opening>, keyring.Error> = try {
+        provide { StoreShelf(client.server_key.clone()) } {
+            let list: Vec<keyring.Opening> = keyring.open_all(mut kr, messages)?
+            list
+        }
+    }
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_open_reaction(mut client: Client, message: wire.Message, user: wire.Id, sealed_text: str) -> Option<str> {
+    let .Some(kr) = take_keyring(mut client) else { return .None }
+    let outcome: Option<str> = keyring.open_reaction(mut kr, message, user, sealed_text)
+    client.keyring = .Some(kr)
+    outcome
+}
+
+priv fn kr_devices_for(client: Client, user: wire.Id) -> Vec<wire.Device> {
+    match client.keyring {
+        .Some(kr) => keyring.devices_for(kr, user),
+        .None => Vec.new(),
+    }
 }
 
 pub fn Client.link_up(mut client: Client, conn: u64) {
@@ -28,45 +356,771 @@ pub fn Client.link_up(mut client: Client, conn: u64) {
     if model.resume(mut client.state) is .Some(request) { client.queue(request) }
 }
 
-pub fn Client.link_down(mut client: Client, retry_at_ms: u64) {
+pub fn Client.link_down(mut client: Client, retry_at_ms: u64) needs { Store } {
     client.status = .Waiting { retry_at_ms }
     client.outbox.clear()
+    let ops: Vec<u64> = client.pending_keyring_ops.keys()
+    for n in ops {
+        if client.pending_keyring_ops.remove(n) is .Some(op) {
+            let _ = kr_failed(mut client, op)
+        }
+    }
+    client.action_waiting_keyring = false
+    client.action_op_ns.clear()
+    client.action_request_n = .None
+    client.publish_in_flight = false
+    client.requested_users.clear()
+    if client.action_waiting_send && client.action_queue.len() > 0 {
+        if client.action_queue[0] is .Send { nonce, .. } {
+            let _ = model.restart_sealed_send(mut client.state, nonce.clone())
+        }
+    }
+    client.action_waiting_send = false
     model.disconnected(mut client.state)
 }
 
-/// Takes one text frame from the server and returns what changed, for the screen.
-pub fn Client.receive(mut client: Client, text: str, now_ms: u64) -> Vec<model.Change> {
-    client.state.now_ms = now_ms
-    let decoded: Option<wire.Frame> = try { .Some(wire.decode_frame(text)?) } catch { _ => .None }
-    let .Some(frame) = decoded else { return [] }
-    let changes = model.apply(mut client.state, frame)
-    for change in changes {
-        if change is .Session { .. } {
-            for request in model.unsent(mut client.state) { client.queue(request) }
-        }
-    }
-    changes
+pub fn Client.take_outbox(mut client: Client) -> Vec<str> { std.mem.take(mut client.outbox) }
+
+pub fn Client.take_changes(mut client: Client) -> Vec<model.Change> { std.mem.take(mut client.pending_changes) }
+
+pub fn Client.is_sealing(client: Client) -> bool { client.action_queue.len() > 0 }
+
+fn Client.queue(mut client: Client, request: wire.Request) {
+    if client.status == .Online { client.outbox.push(wire.encode_request(request)) }
 }
 
-pub fn Client.tick(mut client: Client, now_ms: u64) -> Vec<model.Change> { model.advance(mut client.state, now_ms) }
-
-/// Sends any request except a message, and returns its number.
 pub fn Client.ask(mut client: Client, op: wire.Op) -> u64 {
+    let tracked: bool = op is .ListDevices { .. } || op is .ClaimKeys { .. }
+    let request = model.begin(mut client.state, op, "", "")
+    if tracked { client.pending_keyring_ops.insert(request.n, op.clone()) }
+    client.queue(request)
+    request.n
+}
+
+priv fn send_keyring_op(mut client: Client, op: wire.Op) -> u64 {
+    let request = model.begin(mut client.state, op, "", "")
+    client.pending_keyring_ops.insert(request.n, op.clone())
+    client.queue(request)
+    request.n
+}
+
+priv fn send_plain_op(mut client: Client, op: wire.Op) -> u64 {
     let request = model.begin(mut client.state, op, "", "")
     client.queue(request)
     request.n
 }
 
-/// Shows a message at once and sends it. In a sealed channel it is encrypted first.
-pub fn Client.say(mut client: Client, key: model.ThreadKey, body: str, mentions: Vec<wire.Id>, quote: wire.Id) needs { std.sys.Random } {
-    let nonce = vault.new_token() catch { _ => return }
-    let op: wire.Op = .Send { channel: key.channel, thread: key.thread, nonce: nonce.clone(), body: body.clone(), mentions: mentions.clone(), quote }
-    client.queue(model.begin(mut client.state, op, nonce, body))
+pub fn Client.say(mut client: Client, key: model.ThreadKey, body: str, mentions: Vec<wire.Id>, quote: wire.Id) needs { Store, std.sys.Random } {
+    let sealed_channel: bool = match client.state.channels.get_view(key.channel) {
+        .Some(channel) => channel.privacy is .Sealed,
+        .None => false,
+    }
+    if !sealed_channel {
+        let nonce: str = vault.new_token() catch { vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => return }
+        let op: wire.Op = .Send { channel: key.channel, thread: key.thread, nonce: nonce.clone(), body: body.clone(), mentions: mentions.clone(), quote }
+        let request = model.begin(mut client.state, op, nonce, body)
+        client.queue(request)
+        return
+    }
+    let nonce: str = vault.new_token() catch { vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => return }
+    model.queue_sealed_send(mut client.state, key.channel, key.thread, nonce, body, mentions, quote)
+    client.action_queue.push(.Send {
+        nonce
+        channel: key.channel
+        thread: key.thread
+        body: body.clone()
+        mentions: mentions.clone()
+        quote
+    })
+    drive_actions(mut client, client.state.now_ms)
 }
 
-/// The messages to send on connection `client.conn`, oldest first.
-pub fn Client.take_outbox(mut client: Client) -> Vec<str> { std.mem.take(mut client.outbox) }
+pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, body: str, mentions: Vec<wire.Id>) needs { Store, std.sys.Random } {
+    let sealed_channel: bool = match client.state.channels.get_view(key.channel) {
+        .Some(channel) => channel.privacy is .Sealed,
+        .None => false,
+    }
+    if !sealed_channel {
+        let op: wire.Op = .Edit { channel: key.channel, message, body: body.clone(), mentions: mentions.clone() }
+        let request = model.begin(mut client.state, op, "", "")
+        client.queue(request)
+        return
+    }
+    client.action_queue.push(.Edit {
+        channel: key.channel
+        thread: key.thread
+        message
+        body: body.clone()
+        mentions: mentions.clone()
+    })
+    drive_actions(mut client, client.state.now_ms)
+}
 
-fn Client.queue(mut client: Client, request: wire.Request) {
-    if client.status == .Online { client.outbox.push(wire.encode_request(request)) }
+pub fn Client.react(mut client: Client, key: model.ThreadKey, message: wire.Id, emoji: str, on: bool) needs { Store, std.sys.Random } {
+    let sealed_channel: bool = match client.state.channels.get_view(key.channel) {
+        .Some(channel) => channel.privacy is .Sealed,
+        .None => false,
+    }
+    if !sealed_channel {
+        let op: wire.Op = .React { channel: key.channel, message, emoji: emoji.clone(), on }
+        let request = model.begin(mut client.state, op, "", "")
+        client.queue(request)
+        return
+    }
+    client.action_queue.push(.React {
+        channel: key.channel
+        thread: key.thread
+        message
+        emoji: emoji.clone()
+        on
+    })
+    drive_actions(mut client, client.state.now_ms)
+}
+
+priv fn action_channel(action: SealedAction) -> wire.Id {
+    match action {
+        .Send { channel, .. } | .Edit { channel, .. } | .React { channel, .. } => channel,
+    }
+}
+
+priv fn action_nonce(action: SealedAction) -> str {
+    match action {
+        .Send { nonce, .. } => nonce.clone(),
+        _ => "",
+    }
+}
+
+priv fn action_thread(action: SealedAction) -> wire.Id {
+    match action {
+        .Send { thread, .. } | .Edit { thread, .. } | .React { thread, .. } => thread,
+    }
+}
+
+priv fn clear_action_flags(mut client: Client) {
+    client.action_waiting_keyring = false
+    client.action_op_ns.clear()
+    client.action_waiting_send = false
+    client.action_request_n = .None
+    client.action_blocked = false
+    client.blocked_devices.clear()
+}
+
+priv fn pop_action(mut client: Client) {
+    if client.action_queue.len() > 0 { let _ = client.action_queue.try_remove(0) }
+    clear_action_flags(mut client)
+}
+
+priv fn drive_actions(mut client: Client, now_ms: u64) needs { Store, std.sys.Random } {
+    if client.keyring is .None { return }
+    if client.status != .Online { return }
+    if client.action_queue.len() == 0 { return }
+    if client.action_waiting_keyring || client.action_waiting_send || client.action_request_n is .Some(_) || client.action_blocked { return }
+    let action: SealedAction = client.action_queue[0].clone()
+    let channel_id: wire.Id = action_channel(action)
+    let .Some(channel) = client.state.channels.get_cloned(channel_id) else {
+        pop_action(mut client)
+        return
+    }
+    let outcome: Result<keyring.Sealing, keyring.Error> = match action {
+        .Send { channel: target_channel, thread, body, mentions, quote, .. } => kr_seal(
+            mut client,
+            channel,
+            thread,
+            wire.NONE,
+            .Message,
+            keyring.Note { body: body.clone(), mentions: mentions.clone(), quote },
+            now_ms,
+        ),
+        .Edit { thread, message, body, mentions, .. } => kr_seal(
+            mut client,
+            channel,
+            thread,
+            message,
+            .Edit,
+            keyring.Note { body: body.clone(), mentions: mentions.clone(), quote: wire.NONE },
+            now_ms,
+        ),
+        .React { thread, message, emoji, .. } => kr_seal_reaction(
+            mut client,
+            channel,
+            thread,
+            message,
+            emoji,
+            now_ms,
+        ),
+    }
+    match outcome {
+        .Ok(keyring.Sealing.Ready { sealed, epoch }) => {
+            match action {
+                .Send { nonce, channel: target_channel, thread, body, mentions, quote } => {
+                    let op: wire.Op = .Send { channel: target_channel, thread, nonce: nonce.clone(), body: "", sealed: sealed.clone(), epoch, mentions: mentions.clone(), quote }
+                    let request = model.begin(mut client.state, op, nonce, body)
+                    client.queue(request)
+                    client.action_waiting_send = true
+                },
+                .Edit { channel: target_channel, thread, message, body, mentions } => {
+                    let op: wire.Op = .Edit { channel: target_channel, message, body: "", sealed: sealed.clone(), epoch, mentions: mentions.clone() }
+                    let request = model.begin(mut client.state, op, "", "")
+                    client.queue(request)
+                    client.action_request_n = .Some(request.n)
+                },
+                .React { channel: target_channel, message, emoji, on, .. } => {
+                    let op: wire.Op = .React { channel: target_channel, message, emoji: sealed.clone(), on }
+                    let request = model.begin(mut client.state, op, "", "")
+                    client.queue(request)
+                    client.action_request_n = .Some(request.n)
+                },
+            }
+        },
+        .Ok(keyring.Sealing.Needs { ops }) => {
+            client.action_waiting_keyring = true
+            let mut_ns: Vec<u64> = Vec.new()
+            for op in ops {
+                let n: u64 = send_keyring_op(mut client, op)
+                mut_ns.push(n)
+            }
+            client.action_op_ns = mut_ns
+        },
+        .Ok(keyring.Sealing.Blocked { devices }) => {
+            client.action_blocked = true
+            client.blocked_devices = devices.clone()
+            let blocked = model.Change.Blocked {
+                channel: channel_id
+                thread: action_thread(action)
+                nonce: action_nonce(action)
+                devices: devices.clone()
+            }
+            client.pending_changes.push(blocked)
+        },
+        .Err(error) => {
+            let nonce: str = action_nonce(action)
+            let fault = model.FaultInfo {
+                code: .Internal
+                message: "sealing failed: ${std.text.show(error)}"
+                retry_ms: 0
+            }
+            client.pending_changes.push(.SendFailed {
+                channel: channel_id
+                thread: action_thread(action)
+                nonce
+                fault
+            })
+            pop_action(mut client)
+        },
+    }
+}
+
+priv fn maybe_publish(mut client: Client, changes: Vec<model.Change>) needs { Store, std.sys.Random } {
+    if client.keyring is .None || client.publish_in_flight { return }
+    let should = match client.keyring {
+        .Some(kr) => keyring.should_publish(kr),
+        .None => false,
+    }
+    if !should { return }
+    let outcome: Result<wire.Op, keyring.Error> = kr_publish(mut client)
+    match outcome {
+        .Ok(op) => {
+            let n: u64 = send_keyring_op(mut client, op)
+            let _ = n
+            client.publish_in_flight = true
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn sync_notices(mut client: Client) needs { Store } {
+    match kr_notices(mut client) {
+        .Ok(notices) => {
+            let owned: Vec<keyring.Notice> = notices.clone()
+            for notice in owned {
+                match notice {
+                    .NewDevice { device } => client.pending_changes.push(.DeviceNotice { device: device.clone(), changed: false }),
+                    .ChangedIdentity { device } => client.pending_changes.push(.DeviceNotice { device: device.clone(), changed: true }),
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn remember_device(mut client: Client, device: wire.Device) {
+    client.devices.insert(device.id, device.clone())
+}
+
+priv fn forget_devices_of(mut client: Client, user: wire.Id) {
+    let keys: Vec<wire.Id> = client.devices.keys()
+    for key in keys {
+        if client.devices.get_view(key) is .Some(device) && device.user == user {
+            let _ = client.devices.remove(key)
+        }
+    }
+}
+
+priv fn process_letters(mut client: Client) -> Vec<wire.Id> needs { Store } {
+    let channels: Vec<wire.Id> = Vec.new()
+    let waiting: Vec<wire.Letter> = client.state.letters.clone()
+    for letter in waiting {
+        if !letter.id.is_some() { continue }
+        if client.processed_letters.contains(letter.id) { continue }
+        let device: Option<wire.Device> = client.devices.get_cloned(letter.from_device)
+        let .Some(sender) = device else {
+            if !client.requested_users.contains(letter.from_user) {
+                client.requested_users.push(letter.from_user)
+                let _ = send_keyring_op(mut client, .ListDevices { users: [letter.from_user] })
+            }
+            continue
+        }
+        match kr_receive(mut client, letter, sender) {
+            .Ok(received) => {
+                if received.ack.is_some() {
+                    client.pending_acks.push(received.ack)
+                    if client.processed_letters.len() >= 2048 { client.processed_letters.drop_front(1) }
+                    client.processed_letters.push(letter.id)
+                }
+                for channel in received.channels { push_unique_id(mut channels, channel) }
+            },
+            .Err(_) => (),
+        }
+    }
+    channels
+}
+
+priv fn push_unique_key(mut keys: Vec<model.ThreadKey>, key: model.ThreadKey) {
+    if !keys.contains(key) { keys.push(key) }
+}
+
+priv fn open_timelines(mut client: Client, keys: Vec<model.ThreadKey>) needs { Store } {
+    for key in keys {
+        let .Some(timeline) = client.state.timelines.get_cloned(key) else { continue }
+        let sealed_messages: Vec<wire.Message> = Vec.new()
+        for message in timeline.messages {
+            if message.sealed.len() > 0 && !message.deleted {
+                sealed_messages.push(message.clone())
+            }
+        }
+        let changed: bool = false
+        if sealed_messages.len() > 0 {
+            match kr_open_all(mut client, sealed_messages) {
+                .Ok(openings) => {
+                    for i in 0..sealed_messages.len() {
+                        if i >= openings.len() { break }
+                        if openings[i] is .Text { note, .. } {
+                            let message: wire.Message = sealed_messages[i].clone()
+                            if message.body != note.body {
+                                if model.open_message(mut client.state, key, message.id, note.body) {
+                                    changed = true
+                                }
+                            }
+                        } else if openings[i] is .Waiting {
+                            let message: wire.Message = sealed_messages[i].clone()
+                            if client.devices.get_view(message.device) is .None && !client.requested_users.contains(message.author) {
+                                client.requested_users.push(message.author)
+                                let _ = send_keyring_op(mut client, .ListDevices { users: [message.author] })
+                            }
+                        }
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        let sealed_channel: bool = match client.state.channels.get_view(key.channel) {
+            .Some(channel) => channel.privacy is .Sealed,
+            .None => false,
+        }
+        if sealed_channel {
+            if client.state.timelines.get_cloned(key) is .Some(updated) {
+                let messages: Vec<wire.Message> = updated.messages.clone()
+                for message in messages {
+                    for i in 0..message.reactions.len() {
+                        let reaction: wire.Reaction = message.reactions[i].clone()
+                        if reaction.users.is_empty() { continue }
+                        let sender: wire.Id = reaction.users[0]
+                        if kr_open_reaction(mut client, message, sender, reaction.emoji) is .Some(text) {
+                            if text != reaction.emoji {
+                                if model.set_reaction_emoji(mut client.state, key, message.id, i, text) {
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if changed { client.pending_changes.push(.Timeline { key }) }
+    }
+}
+
+priv fn collect_timeline_keys(client: Client, channels: Vec<wire.Id>) -> Vec<model.ThreadKey> {
+    let keys: Vec<model.ThreadKey> = Vec.new()
+    if channels.len() == 0 { return keys }
+    let all: Vec<model.ThreadKey> = client.state.timelines.keys()
+    for key in all {
+        if channels.contains(key.channel) { push_unique_key(mut keys, key) }
+    }
+    keys
+}
+
+priv fn collect_waiting_keys(client: Client) -> Vec<model.ThreadKey> {
+    let keys: Vec<model.ThreadKey> = Vec.new()
+    let all: Vec<model.ThreadKey> = client.state.timelines.keys()
+    for key in all {
+        if client.state.timelines.get_view(key) is .Some(timeline) {
+            let waiting: bool = timeline.messages.any({ message => message.sealed.len() > 0 && !message.deleted && message.body.len() == 0 })
+            if waiting { push_unique_key(mut keys, key) }
+        }
+    }
+    keys
+}
+
+priv fn setup_session(mut client: Client, old_token: str) needs { Store, std.sys.Random } {
+    let session_opt: Option<model.Session> = client.state.session.clone()
+    let .Some(session) = session_opt else { return }
+    let token: str = if session.token.len() > 0 {
+        session.token.clone()
+    } else if old_token.len() > 0 {
+        old_token.clone()
+    } else {
+        client.saved_token.clone()
+    }
+    if session.token.len() == 0 && token.len() > 0 {
+        let updated = session.clone()
+        updated.token = token.clone()
+        client.state.session = .Some(updated)
+    }
+    client.saved_token = token
+    client.session_dirty = true
+    if client.server_address.is_empty() && !session.server.is_empty() {
+        client.server_address = session.server.clone()
+        client.server_key = server_key(session.server)
+    }
+    client.devices.clear()
+    client.requested_users.clear()
+    client.action_waiting_keyring = false
+    client.action_op_ns.clear()
+    client.action_waiting_send = false
+    client.action_request_n = .None
+    client.action_blocked = false
+    client.blocked_devices.clear()
+    client.publish_in_flight = false
+    let _ = kr_open(mut client, session.user.id, session.device)
+    for device in kr_devices_for(client, session.user.id) {
+        remember_device(mut client, device)
+    }
+    let accepted: Vec<wire.Id> = process_letters(mut client)
+    let keys: Vec<model.ThreadKey> = collect_timeline_keys(client, accepted)
+    open_timelines(mut client, keys)
+    maybe_publish(mut client, Vec.new())
+    drive_actions(mut client, client.state.now_ms)
+}
+
+priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer) needs { Store } {
+    match answer {
+        .Devices { devices } => {
+            for device in devices.clone() {
+                remember_device(mut client, device)
+            }
+        },
+        .Bundles { bundles } => {
+            for bundle in bundles.clone() {
+                remember_device(mut client, bundle.device)
+            }
+        },
+        _ => (),
+    }
+    if client.pending_keyring_ops.remove(n) is .Some(op) {
+        let was_publish: bool = op is .PublishKeys { .. }
+        match op {
+            .ListDevices { users } => {
+                for user in users {
+                    let kept: Vec<wire.Id> = Vec.new()
+                    for requested in client.requested_users {
+                        if requested != user { kept.push(requested) }
+                    }
+                    client.requested_users = kept
+                }
+            },
+            _ => (),
+        }
+        let _ = kr_learn(mut client, op, answer);
+        if was_publish { client.publish_in_flight = false }
+        if client.action_waiting_keyring {
+            let remaining: Vec<u64> = Vec.new()
+            for waiting in client.action_op_ns {
+                if waiting != n { remaining.push(waiting) }
+            }
+            client.action_op_ns = remaining
+            if client.action_op_ns.len() == 0 { client.action_waiting_keyring = false }
+        }
+    }
+}
+
+priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode, message: str) needs { Store } {
+    if client.pending_keyring_ops.remove(n) is .Some(op) {
+        let publish: bool = op is .PublishKeys { .. }
+        let _ = kr_failed(mut client, op);
+        if publish {
+            client.publish_in_flight = false
+            if code is .Conflict {
+                let text: str = "This device's key file is missing or changed. Log in again as a new device."
+                client.forget_session = true
+                client.state.session = .None
+                client.pending_changes.push(.ReloginRequired { message: text })
+            }
+        }
+        if client.action_waiting_keyring {
+            let remaining: Vec<u64> = Vec.new()
+            for waiting in client.action_op_ns {
+                if waiting != n { remaining.push(waiting) }
+            }
+            client.action_op_ns = remaining
+            if client.action_op_ns.len() == 0 { client.action_waiting_keyring = false }
+        }
+        return
+    }
+    let _ = message
+}
+
+priv fn complete_action_by_nonce(mut client: Client, nonce: str) {
+    let found: Option<u64> = client.action_queue.find_index { action => action_nonce(action) == nonce }
+    if found is .Some(index) {
+        let _ = client.action_queue.try_remove(index)
+        clear_action_flags(mut client)
+    }
+}
+
+pub fn Client.receive(mut client: Client, text: str, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
+    client.state.now_ms = now_ms
+    let decoded: Option<wire.Frame> = try { .Some(wire.decode_frame(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(frame) = decoded else { return Vec.new() }
+    let old_token: str = match client.state.session {
+        .Some(session) => session.token.clone(),
+        .None => "",
+    }
+    let action_replied: bool = false
+    let retry_actions: bool = false
+    let devices_refreshed: bool = false
+    match frame.clone() {
+        .Reply { n, answer } => {
+            if answer is .Devices { .. } { devices_refreshed = true }
+            if client.action_request_n is .Some(action_n) && action_n == n && client.action_queue.len() > 0 {
+                if answer is .Done || answer is .Sent { .. } {
+                    action_replied = true
+                }
+            }
+            handle_keyring_reply(mut client, n, answer)
+        },
+        .Fault { n, code, message, .. } => handle_keyring_fault(mut client, n, code, message),
+        _ => (),
+    }
+    let changes: Vec<model.Change> = model.apply(mut client.state, frame)
+    if action_replied {
+        pop_action(mut client)
+        retry_actions = true
+    }
+    let session_seen: bool = false
+    let timeline_keys: Vec<model.ThreadKey> = Vec.new()
+    let letter_channels: Vec<wire.Id> = Vec.new()
+    let reset_seen: bool = false
+    let kept: Vec<model.Change> = Vec.new()
+    for change in changes {
+        match change {
+            .Session { .. } => {
+                session_seen = true
+                kept.push(change.clone())
+            },
+            .Done => {
+                if client.keyring is .None && client.state.session is .Some(_) {
+                    session_seen = true
+                }
+                kept.push(change.clone())
+            },
+            .Reset => {
+                reset_seen = true
+                kept.push(change.clone())
+            },
+            .NeedsSealing { nonce } => {
+                if client.action_waiting_send || client.action_request_n is .Some(_) {
+                    let matching: bool = client.action_queue.len() > 0 && action_nonce(client.action_queue[0]) == nonce
+                    if matching {
+                        client.action_waiting_send = false
+                        client.action_request_n = .None
+                        retry_actions = true
+                    }
+                }
+            },
+            .SendConfirmed { nonce, .. } => {
+                complete_action_by_nonce(mut client, nonce)
+                retry_actions = true
+                kept.push(change.clone())
+            },
+            .SendFailed { nonce, .. } => {
+                complete_action_by_nonce(mut client, nonce)
+                retry_actions = true
+                kept.push(change.clone())
+            },
+            .DevicesChanged { user } => {
+                let _ = kr_devices_changed(mut client, user);
+                forget_devices_of(mut client, user)
+                client.requested_users = without_id(client.requested_users, user)
+                if client.action_blocked {
+                    let nonce: str = if client.action_queue.len() > 0 { action_nonce(client.action_queue[0]) } else { "" }
+                    clear_action_flags(mut client)
+                    client.pending_changes.push(.Unblocked { nonce })
+                    retry_actions = true
+                }
+                kept.push(change.clone())
+            },
+            .Letter { .. } => {
+                kept.push(change.clone())
+            },
+            .Channel { channel, removed: false } => {
+                kept.push(change.clone())
+                if client.action_blocked && client.action_queue.len() > 0 && action_channel(client.action_queue[0]) == channel {
+                    let nonce: str = action_nonce(client.action_queue[0])
+                    clear_action_flags(mut client)
+                    client.pending_changes.push(.Unblocked { nonce })
+                    retry_actions = true
+                }
+                let timeline = model.ThreadKey { channel, thread: wire.NONE }
+                push_unique_key(mut timeline_keys, timeline)
+            },
+            .Timeline { key } => {
+                push_unique_key(mut timeline_keys, key)
+                kept.push(change.clone())
+            },
+            .Fault { n, fault } => {
+                if client.action_request_n is .Some(action_n) && action_n == n && client.action_queue.len() > 0 {
+                    if fault.code is .StaleEpoch {
+                        client.action_request_n = .None
+                        retry_actions = true
+                    } else {
+                        pop_action(mut client)
+                        retry_actions = true
+                    }
+                }
+                kept.push(change.clone())
+            },
+            _ => kept.push(change.clone()),
+        }
+    }
+    if reset_seen {
+        let ops: Vec<u64> = client.pending_keyring_ops.keys()
+        for n in ops {
+            if client.pending_keyring_ops.remove(n) is .Some(op) { let _ = kr_failed(mut client, op) }
+        }
+        clear_action_flags(mut client)
+        client.publish_in_flight = false
+        if model.resume(mut client.state) is .Some(request) { client.queue(request) }
+    }
+    if session_seen { setup_session(mut client, old_token) }
+    let before_letters: u64 = client.state.letters.len()
+    let accepted_letters: Vec<wire.Id> = process_letters(mut client)
+    for channel in accepted_letters { push_unique_id(mut letter_channels, channel) }
+    let letter_keys: Vec<model.ThreadKey> = collect_timeline_keys(client, letter_channels)
+    for key in letter_keys { push_unique_key(mut timeline_keys, key) }
+    if devices_refreshed {
+        let waiting_keys: Vec<model.ThreadKey> = collect_waiting_keys(client)
+        for key in waiting_keys { push_unique_key(mut timeline_keys, key) }
+    }
+    open_timelines(mut client, timeline_keys)
+    sync_notices(mut client)
+    maybe_publish(mut client, Vec.new())
+    if retry_actions || client.action_queue.len() > 0 { drive_actions(mut client, now_ms) }
+    let _ = before_letters
+    let pending: Vec<model.Change> = std.mem.take(mut client.pending_changes)
+    for change in pending { kept.push(change.clone()) }
+    kept
+}
+
+pub fn Client.tick(mut client: Client, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
+    client.state.now_ms = now_ms
+    let changes: Vec<model.Change> = model.advance(mut client.state, now_ms)
+    drive_actions(mut client, now_ms)
+    let pending: Vec<model.Change> = std.mem.take(mut client.pending_changes)
+    for change in pending { changes.push(change.clone()) }
+    changes
+}
+
+pub fn Client.accept(mut client: Client, device: wire.Device) -> bool needs { Store, std.sys.Random } {
+    let accepted: bool = match kr_accept(mut client, device) {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+    if !accepted { return false }
+    if client.action_blocked && client.action_queue.len() > 0 {
+        let nonce: str = action_nonce(client.action_queue[0])
+        clear_action_flags(mut client)
+        client.pending_changes.push(.Unblocked { nonce })
+    }
+    let channels: Vec<wire.Id> = Vec.new()
+    process_letters(mut client)
+    let keys: Vec<model.ThreadKey> = collect_timeline_keys(client, channels)
+    open_timelines(mut client, keys)
+    sync_notices(mut client)
+    maybe_publish(mut client, Vec.new())
+    drive_actions(mut client, client.state.now_ms)
+    true
+}
+
+pub fn Client.hand_over(mut client: Client, bundle: wire.KeyBundle) -> bool needs { std.sys.Random } {
+    match kr_hand_over(mut client, bundle) {
+        .Ok(ops) => {
+            for op in ops {
+                let _ = send_keyring_op(mut client, op)
+            }
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn Client.devices(client: Client, user: wire.Id) -> Vec<wire.Device> {
+    let out: Vec<wire.Device> = Vec.new()
+    for device in kr_devices_for(client, user) {
+        if !out.any({ item => item.id == device.id }) { out.push(device.clone()) }
+    }
+    for device in client.devices.values_view() {
+        if device.user == user && !out.any({ item => item.id == device.id }) {
+            out.push(device.clone())
+        }
+    }
+    out
+}
+
+pub fn Client.device(client: Client, id: wire.Id) -> Option<wire.Device> {
+    match client.devices.get_cloned(id) {
+        .Some(device) => return .Some(device),
+        .None => (),
+    }
+    if client.keyring is .Some(kr) {
+        if keyring.device_by_id(kr, id) is .Some(device) { return .Some(device) }
+    }
+    .None
+}
+
+pub fn Client.safety_number(client: Client, user: wire.Id) -> Option<str> {
+    let session = client.state.session ?? return .None
+    let mine: Vec<wire.Device> = Client.devices(client, session.user.id)
+    let theirs: Vec<wire.Device> = Client.devices(client, user)
+    if mine.len() == 0 || theirs.len() == 0 { return .None }
+    .Some(seal.letter.safety_number(mine, theirs))
+}
+
+priv fn without_id(ids: Vec<wire.Id>, id: wire.Id) -> Vec<wire.Id> {
+    let out: Vec<wire.Id> = Vec.new()
+    for entry in ids {
+        if entry != id { out.push(entry) }
+    }
+    out
+}
+
+priv fn push_unique_id(mut ids: Vec<wire.Id>, id: wire.Id) {
+    if !ids.contains(id) { ids.push(id) }
+}
+
+priv fn flush_acks(mut client: Client) {
+    if client.status != .Online { return }
+    let acks: Vec<wire.Id> = std.mem.take(mut client.pending_acks)
+    if acks.len() == 0 { return }
+    let _ = send_plain_op(mut client, .AckLetters { letters: acks })
 }

@@ -1,0 +1,238 @@
+namespace client
+
+@derive(Copy, Eq, Show)
+pub enum StoreError {
+    Storage
+}
+
+pub service Store {
+    fn load_session(server: str) -> Option<str> fails { StoreError };
+    fn save_session(server: str, text: str) fails { StoreError };
+    fn clear_session(server: str) fails { StoreError };
+    fn load_keyring(server: str) -> Vec<keyring.Record> fails { StoreError };
+    fn save_keyring(server: str, records: Vec<keyring.Record>) fails { StoreError };
+}
+
+priv const DIR_MODE: u32 = 448
+priv const FILE_MODE: u32 = 384
+priv const SESSION_MAX_BYTES: u64 = 65_536
+
+pub fn default_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("XDG_DATA_HOME") {
+        .Some(base) => std.path.join(base, "hearth"),
+        .None => match std.sys.Env.var_non_empty("HOME") {
+            .Some(home) => std.path.join(home, ".local/share/hearth"),
+            .None => ".hearth",
+        },
+    }
+}
+
+pub fn server_key(address: str) -> str {
+    let out: str = ""
+    for rune in address.chars() {
+        let c: u8 = if rune < 128u32 { rune.to_u8() } else { 0u8 }
+        let keep: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        if keep { out.push(std.text.from_scalar(c.to_u32())) } else { out.push("_") }
+    }
+    if out.is_empty() || out == "." || out == ".." { return "default" }
+    if out.len() > 120 {
+        return out[0..120].clone()
+    }
+    out
+}
+
+priv struct MemoryEntry {
+    session: Option<str>
+    records: Vec<keyring.Record>
+}
+
+pub layer Store.Memory: Store {
+    let servers: std.sync.Shared<std.sync.Mutex<Map<str, MemoryEntry>>> =
+        std.sync.Shared.new_mutex<Map<str, MemoryEntry>>(Map.new())
+
+    fn load_session(server: str) -> Option<str> fails { StoreError } {
+        std.sync.Shared.with_mutex<Map<str, MemoryEntry>, Option<str>>(servers, |mut items: Map<str, MemoryEntry>| -> Option<str> {
+            match items.get_cloned(server) {
+                .Some(entry) => match entry.session {
+                    .Some(text) => .Some(text.clone()),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        })
+    }
+
+    fn save_session(server: str, text: str) fails { StoreError } {
+        std.sync.Shared.with_mutex<Map<str, MemoryEntry>, ()>(servers, |mut items: Map<str, MemoryEntry>| -> () {
+            let entry: MemoryEntry = match items.get_cloned(server) {
+                .Some(found) => found,
+                .None => MemoryEntry { session: .None, records: Vec.new() },
+            }
+            let updated = MemoryEntry { session: .Some(text.clone()), records: entry.records.clone() }
+            items.insert(server.clone(), updated)
+        })
+    }
+
+    fn clear_session(server: str) fails { StoreError } {
+        std.sync.Shared.with_mutex<Map<str, MemoryEntry>, ()>(servers, |mut items: Map<str, MemoryEntry>| -> () {
+            if items.get_cloned(server) is .Some(found) {
+                let updated = MemoryEntry { session: .None, records: found.records.clone() }
+                items.insert(server.clone(), updated)
+            }
+        })
+    }
+
+    fn load_keyring(server: str) -> Vec<keyring.Record> fails { StoreError } {
+        std.sync.Shared.with_mutex<Map<str, MemoryEntry>, Vec<keyring.Record>>(servers, |mut items: Map<str, MemoryEntry>| -> Vec<keyring.Record> {
+            match items.get_cloned(server) {
+                .Some(entry) => entry.records.clone(),
+                .None => Vec.new(),
+            }
+        })
+    }
+
+    fn save_keyring(server: str, records: Vec<keyring.Record>) fails { StoreError } {
+        std.sync.Shared.with_mutex<Map<str, MemoryEntry>, ()>(servers, |mut items: Map<str, MemoryEntry>| -> () {
+            let session: Option<str> = match items.get_cloned(server) {
+                .Some(found) => found.session,
+                .None => .None,
+            }
+            items.insert(server.clone(), MemoryEntry { session, records: records.clone() })
+        })
+    }
+}
+
+priv fn ensure_private_chain(path: str) needs { std.sys.Fs } fails { StoreError } {
+    if path.is_empty() || path == "." || path == "/" { return }
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.Storage
+    }
+    if present { return }
+    let parent: str = std.path.parent(path) ?? ""
+    if parent != "" && parent != path && parent != "/" && parent != "." {
+        ensure_private_chain(parent)?
+    }
+    try {
+        std.sys.Fs.create_dir_mode(path, DIR_MODE)?
+    } catch {
+        std.sys.IoError { kind, .. } => if !(kind is std.sys.IoKind.Exists) { fail StoreError.Storage },
+    }
+}
+
+priv fn server_folder(root: str, server: str) -> str {
+    std.path.join(root, server_key(server))
+}
+
+priv fn session_path(root: str, server: str) -> str {
+    std.path.join(server_folder(root, server), "session.json")
+}
+
+priv fn keyring_path(root: str, server: str) -> str {
+    std.path.join(server_folder(root, server), "keys.log")
+}
+
+priv fn write_private(path: str, data: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    let created: Result<std.sys.AtomicFile, std.sys.IoError> = try std.sys.AtomicFile.create(path, FILE_MODE)
+    let staged: std.sys.AtomicFile = match created {
+        .Ok(value) => value,
+        .Err(_) => fail StoreError.Storage,
+    }
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, data)?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    if failed is .Some(_) {
+        std.sys.AtomicFile.abort(move staged)
+        fail StoreError.Storage
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.Storage,
+    }
+}
+
+pub layer Store.File(root: str): Store needs { std.sys.Fs } {
+    fn load_session(server: str) -> Option<str> fails { StoreError } {
+        let path: str = session_path(root, server)
+        let present: bool = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => fail StoreError.Storage,
+        }
+        if !present { return .None }
+        let bytes: std.bytes.Bytes = try {
+            std.sys.Fs.read_regular_bounded(path, SESSION_MAX_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => fail StoreError.Storage,
+        }
+        try {
+            .Some(bytes.to_str()?)
+        } catch {
+            std.Malformed { .. } => fail StoreError.Storage,
+        }
+    }
+
+    fn save_session(server: str, text: str) fails { StoreError } {
+        let folder: str = server_folder(root, server)
+        ensure_private_chain(folder)?
+        let bytes: Vec<u8> = std.bytes.of_str(text)
+        write_private(session_path(root, server), bytes.view_of())?
+    }
+
+    fn clear_session(server: str) fails { StoreError } {
+        let path: str = session_path(root, server)
+        let present: bool = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => fail StoreError.Storage,
+        }
+        if !present { return }
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            std.sys.IoError { .. } => fail StoreError.Storage,
+        }
+    }
+
+    fn load_keyring(server: str) -> Vec<keyring.Record> fails { StoreError } {
+        let path: str = keyring_path(root, server)
+        provide { keyring.Shelf.File(path) } {
+            let records = keyring.Shelf.load() catch {
+                _ => fail StoreError.Storage,
+            }
+            records
+        }
+    }
+
+    fn save_keyring(server: str, records: Vec<keyring.Record>) fails { StoreError } {
+        let folder: str = server_folder(root, server)
+        ensure_private_chain(folder)?
+        let path: str = keyring_path(root, server)
+        provide { keyring.Shelf.File(path) } {
+            keyring.Shelf.replace(records) catch {
+                _ => fail StoreError.Storage,
+            }
+        }
+    }
+}
+
+priv layer StoreShelf(server: str): keyring.Shelf needs { Store } {
+    fn load() -> Vec<keyring.Record> fails { keyring.Error } {
+        Store.load_keyring(server) catch { _ => fail keyring.Error.Storage }
+    }
+
+    fn append(records: Vec<keyring.Record>) fails { keyring.Error } {
+        let existing = Store.load_keyring(server) catch { _ => fail keyring.Error.Storage }
+        for record in records { existing.push(record.clone()) }
+        Store.save_keyring(server, existing) catch { _ => fail keyring.Error.Storage }
+    }
+
+    fn replace(records: Vec<keyring.Record>) fails { keyring.Error } {
+        Store.save_keyring(server, records) catch { _ => fail keyring.Error.Storage }
+    }
+}

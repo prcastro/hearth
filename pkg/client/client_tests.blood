@@ -1,0 +1,152 @@
+namespace client
+
+priv fn test_user() -> wire.User {
+    wire.User { id: wire.Id { raw: 42u64 }, name: "ann", display: "Ann" }
+}
+
+priv fn test_session(token: str) -> wire.Session {
+    wire.Session {
+        user: test_user()
+        server: "Test"
+        device: wire.Id { raw: 9u64 }
+        token: token.clone()
+        cursor: 3u64
+        users: []
+        communities: []
+        directs: []
+        reads: []
+        voice: []
+        letters: []
+    }
+}
+
+priv fn test_record(tag: str) -> keyring.Record {
+    keyring.Record { data: std.bytes.of_str(tag) }
+}
+
+test "Store.Memory keeps sessions and keyring records per server" {
+    provide { Store.Memory } {
+        assert Store.load_session("one")? is .None
+        Store.save_session("one", "hello")?
+        Store.save_session("two", "other")?
+        Store.save_keyring("one", [test_record("key")])?
+        assert Store.load_session("one")? == .Some("hello")
+        assert Store.load_session("two")? == .Some("other")
+        assert Store.load_keyring("one")? == [test_record("key")]
+        assert Store.load_keyring("two")?.is_empty()
+        Store.clear_session("one")?
+        assert Store.load_session("one")? is .None
+        assert Store.load_keyring("one")? == [test_record("key")]
+    }
+}
+
+test "Store.File makes private directories and files under the server folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-client-store-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.path.join(std.r#test.TempDir.path(dir), "hearth")
+        let address: str = "ws://127.0.0.1:8080/gateway"
+        let key: str = server_key(address)
+        provide { Store.File(root.clone()) } {
+            Store.save_session(key, "{\"token\":\"t\"}")?
+            Store.save_keyring(key, [test_record("one")])?
+            assert Store.load_session(key)? == .Some("{\"token\":\"t\"}")
+            assert Store.load_keyring(key)? == [test_record("one")]
+            let folder: str = std.path.join(root, key)
+            let session_file: str = std.path.join(folder, "session.json")
+            let keys_file: str = std.path.join(folder, "keys.log")
+            assert (std.sys.Fs.stat(folder)?.mode & 0o7777u16) == 0o700u16
+            assert (std.sys.Fs.stat(session_file)?.mode & 0o7777u16) == 0o600u16
+            assert (std.sys.Fs.stat(keys_file)?.mode & 0o7777u16) == 0o600u16
+            Store.clear_session(key)?
+            assert Store.load_session(key)? is .None
+            assert Store.load_keyring(key)? == [test_record("one")]
+        }
+    }
+}
+
+test "a session publishes keys, persists without text, and restores to resume" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://example/gateway")
+        client.link_up(1)
+        let changes = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        assert changes.any({ change => change is .Session { .. } })
+        let out = client.take_outbox()
+        assert out.len() == 1u64
+        let request: wire.Request = wire.decode_request(out[0])?
+        assert request.op is .PublishKeys { .. }
+        assert client.persist()
+        let again = Client.new_for_server("ws://example/gateway")
+        assert again.restore()
+        assert again.state.session is .Some(session) && session.token == "token-1"
+        assert again.state.cursor == 3u64
+        again.link_up(2)
+        let resume_out = again.take_outbox()
+        assert resume_out.len() == 1u64
+        let resume: wire.Request = wire.decode_request(resume_out[0])?
+        assert resume.op == .Resume { token: "token-1", cursor: 3u64 }
+    }
+}
+
+test "a PublishKeys Conflict asks for a new login and clears the saved session" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://example/gateway")
+        client.link_up(1)
+        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let out = client.take_outbox()
+        let request: wire.Request = wire.decode_request(out[0])?
+        let changes = client.receive(wire.encode_frame(.Fault { n: request.n, code: .Conflict, message: "device identity cannot change", retry_ms: 0 }), 2_000)
+        assert changes.any({ change => change is .ReloginRequired { .. } })
+        assert client.persist()
+        let again = Client.new_for_server("ws://example/gateway")
+        assert !again.restore()
+    }
+}
+
+test "reset storage forgets the old session and keyring before a fresh login" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://example/gateway")
+        client.link_up(1)
+        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        assert client.persist()
+        let fresh = Client.new_for_server("ws://example/gateway")
+        fresh.reset_storage()
+        assert !fresh.restore()
+        assert fresh.state.session is .None
+    }
+}
+
+priv fn test_device(id: u64, user: wire.Id, keys: seal.letter.DeviceKeys) -> wire.Device {
+    keys.public(wire.Id { raw: id }, user, "test")
+}
+
+test "device list answers produce notices, trust and a safety number" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://example/gateway")
+        client.link_up(1)
+        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = client.take_outbox()
+        let other = wire.Id { raw: 43u64 }
+        let keys = seal.letter.DeviceKeys.new()?
+        let first = test_device(1001u64, other, keys)
+        let second = test_device(1002u64, other, keys)
+        let n1: u64 = client.ask(.ListDevices { users: [other] })
+        let _ = client.take_outbox()
+        let first_changes = client.receive(wire.encode_frame(.Reply { n: n1, answer: .Devices { devices: [first.clone()] } }), 2_000)
+        assert !first_changes.any({ change => change is .DeviceNotice { .. } })
+        let n2: u64 = client.ask(.ListDevices { users: [other] })
+        let _ = client.take_outbox()
+        let second_changes = client.receive(wire.encode_frame(.Reply { n: n2, answer: .Devices { devices: [first.clone(), second.clone()] } }), 3_000)
+        assert second_changes.any({ change =>
+            match change {
+                .DeviceNotice { device, changed } => device.id == second.id && !changed,
+                _ => false,
+            }
+        })
+        let devices = Client.devices(client, other)
+        assert devices.len() == 2u64
+        assert client.accept(second)
+        let number: Option<str> = Client.safety_number(client, other)
+        assert number is .Some(value) && value.len() == 60u64
+    }
+}
