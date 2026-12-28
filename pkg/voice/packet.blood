@@ -8,6 +8,8 @@ pub const OVERHEAD: u64 = HEADER_LEN + COUNTER_LEN + TAG_LEN
 pub const MAX_PACKET: u64 = 1200
 pub const MAX_PAYLOAD: u64 = MAX_PACKET - OVERHEAD
 pub const FLAG_KEEPALIVE: u8 = 1
+pub const FLAG_CHALLENGE: u8 = 2
+pub const FLAG_CHALLENGE_ACK: u8 = 4
 pub const WINDOW: u64 = 1024
 
 @derive(Copy, Eq, Show)
@@ -52,10 +54,11 @@ pub struct Opened {
 }
 
 pub struct MediaKey {
-    priv cipher: vault.AeadKey
+    priv key_bytes: [u8; 32]
     pub direction: Direction
     priv next_counter: u64
-    priv exhausted: bool
+    priv exhausted: bool,
+    priv can_send: bool = true
 }
 
 pub struct ReplayWindow {
@@ -78,6 +81,38 @@ pub fn keepalive(source: u32, sequence: u16) -> Header {
 
 pub fn Header.is_keepalive(header: Header) -> bool {
     header.stream is .Control && (header.flags & FLAG_KEEPALIVE) != 0
+}
+
+pub fn challenge(source: u32, sequence: u16, timestamp: u32) -> Header {
+    Header {
+        version: VERSION
+        stream: .Control
+        codec: .Raw
+        source: source
+        sequence: sequence
+        timestamp: timestamp
+        flags: FLAG_CHALLENGE
+    }
+}
+
+pub fn challenge_answer(header: Header) -> Header {
+    Header {
+        version: VERSION
+        stream: .Control
+        codec: .Raw
+        source: header.source
+        sequence: header.sequence
+        timestamp: header.timestamp
+        flags: FLAG_CHALLENGE_ACK | FLAG_KEEPALIVE
+    }
+}
+
+pub fn Header.is_challenge(header: Header) -> bool {
+    header.stream is .Control && (header.flags & FLAG_CHALLENGE) != 0
+}
+
+pub fn Header.is_challenge_answer(header: Header) -> bool {
+    header.stream is .Control && (header.flags & FLAG_CHALLENGE_ACK) != 0
 }
 
 priv fn stream_tag(stream: StreamKind) -> u8 {
@@ -167,8 +202,27 @@ priv fn nonce_for(direction: Direction, counter: u64) -> [u8; 12] {
 
 /// Seals with `direction`; `open_into` authenticates packets sealed in the opposite direction.
 pub fn MediaKey.new(key: [u8; 32], direction: Direction) -> MediaKey fails { PacketError } {
-    let cipher = vault.AeadKey.new(key) catch { _ => fail .Crypto }
-    MediaKey { cipher: cipher, direction: direction, next_counter: 0, exhausted: false }
+    let _ = vault.AeadKey.new(key) catch { _ => fail .Crypto }
+    MediaKey { key_bytes: key, direction: direction, next_counter: 0, exhausted: false, can_send: true }
+}
+
+pub fn MediaKey.receiver(key: [u8; 32], direction: Direction) -> MediaKey fails { PacketError } {
+    let created = MediaKey.new(key, direction)?
+    created.can_send = false
+    created
+}
+
+pub fn MediaKey.wipe(mut key: MediaKey) {
+    std.mem.volatile_zero(mut key.key_bytes)
+    key.exhausted = true
+    key.can_send = false
+}
+
+priv fn media_key_at(key: [u8; 32], direction: Direction, counter: u64) -> MediaKey fails { PacketError } {
+    let created = MediaKey.new(key, direction)?
+    let result = created
+    result.next_counter = counter
+    result
 }
 
 pub fn MediaKey.seal_into(
@@ -181,13 +235,15 @@ pub fn MediaKey.seal_into(
     let total = OVERHEAD + plain.len
     if out.len < total { fail .TooSmall }
     if key.exhausted { fail .CounterExhausted }
+    if !key.can_send { fail .Crypto }
     let counter = key.next_counter
     let aad: [u8; 14] = [0u8; 14]
     let _ = encode_into(header, mut aad)?
     for i in 0..HEADER_LEN { out[i] = aad[i] }
     std.bytes.store_u64_be_slice(mut out, HEADER_LEN, counter)
     let nonce = nonce_for(key.direction, counter)
-    vault.seal_into(key.cipher, nonce, aad, plain, mut out[HEADER_LEN + COUNTER_LEN..total]) catch {
+    let cipher = vault.AeadKey.new(key.key_bytes) catch { _ => fail .Crypto }
+    vault.seal_into(cipher, nonce, aad, plain, mut out[HEADER_LEN + COUNTER_LEN..total]) catch {
         _ => fail .Crypto
     }
     if counter == std.u64.MAX {
@@ -206,13 +262,15 @@ pub fn MediaKey.open_into(
 ) -> Opened fails { PacketError } {
     if input.len < OVERHEAD { fail .Truncated }
     if input.len > MAX_PACKET { fail .TooLarge }
+    if key.exhausted { fail .Crypto }
     let payload_len = input.len - OVERHEAD
     if out.len < payload_len { fail .TooSmall }
     let header = decode(input[0..HEADER_LEN])?
     let counter = std.bytes.load_u64_be(input, HEADER_LEN)
     let nonce = nonce_for(flip(key.direction), counter)
     let sealed = input[HEADER_LEN + COUNTER_LEN..input.len]
-    vault.open_into(key.cipher, nonce, input[0..HEADER_LEN], sealed, mut out[0..payload_len]) catch {
+    let cipher = vault.AeadKey.new(key.key_bytes) catch { _ => fail .Crypto }
+    vault.open_into(cipher, nonce, input[0..HEADER_LEN], sealed, mut out[0..payload_len]) catch {
         _ => fail .Authentication
     }
     if !replay.accept(counter) {
