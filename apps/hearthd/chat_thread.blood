@@ -8,6 +8,7 @@ priv const TICK_NS: u64 = 1_000_000_000
 priv const CLOSE_GRACE_NS: u64 = 1_000_000_000
 priv const STOP_CONN: u64 = 0
 priv const SHUTDOWN_CODE: u16 = 1001
+priv const FLEET_POLL_NS: u64 = 20_000_000
 
 @derive(Copy)
 priv enum BatchFailure {
@@ -25,6 +26,7 @@ pub struct ChatArgs {
     pub passwords: std.sync.Sink<PasswordJob>
     pub results: std.sync.Channel<PasswordResult>
     pub finished: std.sync.Shared<std.sync.Atomic<bool>>
+    pub fleet: Option<link.Client>
 }
 
 priv struct Runtime {
@@ -33,6 +35,7 @@ priv struct Runtime {
     relay: std.sync.Sink<relay.Command>
     relay_waker: std.sys.Waker
     passwords: std.sync.Sink<PasswordJob>
+    fleet: Option<link.Client>
     pending: u64
 }
 
@@ -76,6 +79,7 @@ priv fn apply_batch(mut engine: chat.Engine, inputs: Vec<chat.Input>, now_ms: u6
                 store.Reads.Sql,
                 store.Keys.Sql,
                 store.Log.Sql,
+                store.Fleet.Sql,
             } {
                 for input in inputs {
                     engine.step(input, now_ms) catch {
@@ -153,7 +157,23 @@ priv fn Runtime.queue_password(mut rt: Runtime, mut engine: chat.Engine, move jo
     }
 }
 
-priv fn dispatch(mut rt: Runtime, mut engine: chat.Engine, outputs: Vec<chat.Output>) {
+priv fn link_event_input(event: link.Event) -> chat.FleetInput {
+    match event {
+        .Up { conn } => chat.FleetInput.Up { conn }
+        .Text(text) => chat.FleetInput.Text { text: text.clone() }
+        .Down { reason: _ } => chat.FleetInput.Down { conn: 0 }
+        .Retry { in_ms: _ } => chat.FleetInput.Down { conn: 0 }
+    }
+}
+
+priv fn Runtime.next_fleet(mut rt: Runtime) -> Option<link.Event> {
+    match rt.fleet {
+        .Some(client) => link.Client.try_next(client),
+        .None => .None,
+    }
+}
+
+priv fn dispatch(mut rt: Runtime, mut engine: chat.Engine, outputs: Vec<chat.Output>) needs { std.sys.Net, std.sys.Stdio } {
     for i in 0..outputs.len() {
         let output = outputs[i].clone()
         match move output {
@@ -193,11 +213,20 @@ priv fn dispatch(mut rt: Runtime, mut engine: chat.Engine, outputs: Vec<chat.Out
                 let _ = rt.relay.try_send(relay.Command.Mute { source, muted })
                 rt.relay_waker.wake()
             }
+            .FleetSend { conn, text } => {
+                if rt.fleet is .Some(client) { let _ = link.Client.send_text(client, conn, text) }
+            }
+            .FleetClose { conn: _ } => {
+                if rt.fleet is .Some(client) { let _ = link.Client.close_connection(client) }
+            }
+            .Log { text } => {
+                std.sys.Stdio.eprintln("hearthd: error: ${text}")
+            }
         }
     }
 }
 
-pub fn chat_run(move args: ChatArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn chat_run(move args: ChatArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } {
     let path = args.db_path.clone()
     try {
         provide { sql.sqlite.Open(path, .{}) } {
@@ -224,9 +253,9 @@ pub fn chat_run(move args: ChatArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, st
     }
 }
 
-priv fn chat_cleanup_unopened(move args: ChatArgs, code: u8) -> u8 {
-    let ChatArgs { engine: _, db_path: _, inbox, gate, gate_waker, relay, relay_waker, passwords, results, finished } = move args
-    finish_resources(move inbox, move gate, move gate_waker, move relay, move relay_waker, move passwords, move results, move finished)
+priv fn chat_cleanup_unopened(move args: ChatArgs, code: u8) -> u8 needs { std.sys.Net } {
+    let ChatArgs { engine: _, db_path: _, inbox, gate, gate_waker, relay, relay_waker, passwords, results, finished, fleet } = move args
+    finish_resources(move inbox, move gate, move gate_waker, move relay, move relay_waker, move passwords, move results, move finished, move fleet)
     code
 }
 
@@ -239,7 +268,12 @@ priv fn finish_resources(
     move passwords: std.sync.Sink<PasswordJob>,
     move results: std.sync.Channel<PasswordResult>,
     move finished: std.sync.Shared<std.sync.Atomic<bool>>,
-) {
+    move fleet: Option<link.Client>,
+) needs { std.sys.Net } {
+    match move fleet {
+        .Some(client) => link.Client.deinit(move client),
+        .None => (),
+    }
     let _ = gate_sink.try_send(gate.Outbound.Stop)
     gate_waker.wake()
     std.sync.Sink.release<gate.Outbound>(move gate_sink)
@@ -255,9 +289,9 @@ priv fn finish_resources(
     std.sync.Shared.release_atomic<bool>(move finished)
 }
 
-priv fn chat_loop(move args: ChatArgs) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    let ChatArgs { engine, db_path: _, inbox, gate, gate_waker, relay, relay_waker, passwords, results, finished } = move args
-    let rt: Runtime = Runtime { gate, gate_waker, relay, relay_waker, passwords, pending: 0 }
+priv fn chat_loop(move args: ChatArgs) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } {
+    let ChatArgs { engine, db_path: _, inbox, gate, gate_waker, relay, relay_waker, passwords, results, finished, fleet } = move args
+    let rt: Runtime = Runtime { gate, gate_waker, relay, relay_waker, passwords, fleet, pending: 0 }
     let next_tick_ns = std.perf.now_ns() + TICK_NS
     let exit_code: u8 = 0
     let keep_running = true
@@ -268,6 +302,10 @@ priv fn chat_loop(move args: ChatArgs) -> u8 needs { sql.Db, std.sys.Clock, std.
         let tried_wait = false
         while true {
             while !stop_seen && inputs.len() < MAX_BATCH {
+                if rt.next_fleet() is .Some(event) {
+                    inputs.push(chat.Input.Fleet { event: link_event_input(event) })
+                    continue
+                }
                 let next_result: Option<PasswordResult> = try {
                     .Some(results.try_recv()?)
                 } catch {
@@ -307,6 +345,9 @@ priv fn chat_loop(move args: ChatArgs) -> u8 needs { sql.Db, std.sys.Clock, std.
             let wait_ns = next_tick_ns - now_ns
             if rt.pending > 0 && wait_ns > PASSWORD_POLL_NS {
                 wait_ns = PASSWORD_POLL_NS
+            }
+            if rt.fleet is .Some(_) && wait_ns > FLEET_POLL_NS {
+                wait_ns = FLEET_POLL_NS
             }
             match inbox.recv_timeout(wait_ns) {
                 .Ok(event) => match inbox_item(event) {
@@ -389,7 +430,7 @@ priv fn chat_loop(move args: ChatArgs) -> u8 needs { sql.Db, std.sys.Clock, std.
             break
         }
     }
-    let Runtime { gate, gate_waker, relay, relay_waker, passwords, pending: _ } = move rt
-    finish_resources(move inbox, move gate, move gate_waker, move relay, move relay_waker, move passwords, move results, move finished)
+    let Runtime { gate, gate_waker, relay, relay_waker, passwords, fleet, pending: _ } = move rt
+    finish_resources(move inbox, move gate, move gate_waker, move relay, move relay_waker, move passwords, move results, move finished, move fleet)
     exit_code
 }

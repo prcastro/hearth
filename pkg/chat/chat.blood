@@ -3,7 +3,14 @@
 namespace chat
 
 /// Everything the engine needs from outside.
-pub bundle Ports = { store.Accounts, store.Spaces, store.Messages, store.Reads, store.Keys, store.Log, std.sys.Random }
+pub bundle Ports = { store.Accounts, store.Spaces, store.Messages, store.Reads, store.Keys, store.Log, store.Fleet, std.sys.Random }
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Solo
+    Hub
+    Node,
+}
 
 @derive(Eq, Show)
 pub struct Settings {
@@ -12,6 +19,18 @@ pub struct Settings {
     pub media_host: str = ""
     pub media_port: u16 = 0
     pub logins_per_minute: u32 = 6
+    pub mode: Mode = .Solo
+    pub hub_address: str = ""
+    pub hub_token: str = ""
+    pub public_address: str = ""
+    pub fleet_open: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum FleetInput {
+    Up { conn: u64 }
+    Text { text: str }
+    Down { conn: u64 }
 }
 
 @derive(Eq, Show)
@@ -23,6 +42,7 @@ pub enum Input {
     Hashed { ticket: u64, hash: str }
     Checked { ticket: u64, matches: bool }
     Tick
+    Fleet { event: FleetInput }
 }
 
 /// Password work leaves as `Hash` and `Check`, because it takes tens of milliseconds and must not
@@ -36,6 +56,9 @@ pub enum Output {
     OpenMedia { source: u32, channel: wire.Id, key: str }
     CloseMedia { source: u32 }
     MuteMedia { source: u32, muted: bool }
+    FleetSend { conn: u64, text: str }
+    FleetClose { conn: u64 }
+    Log { text: str }
 }
 
 /// A refusal found before anything was written. A handler checks everything first and writes
@@ -80,6 +103,13 @@ pub struct Speaker {
     pub member: wire.VoiceMember
 }
 
+@derive(Eq, Show)
+pub struct ServerPeer {
+    pub conn: u64
+    pub server: wire.Id
+    pub address: str
+}
+
 pub struct Engine {
     pub settings: Settings
     pub mint: base.Mint
@@ -92,6 +122,8 @@ pub struct Engine {
     pub homes: Map<wire.Id, wire.Id>
     pub broadcasts: Map<(wire.Id, wire.Id), Vec<store.Broadcast>>
     pub peers: Map<u64, Peer>
+    pub server_conns: Map<u64, ServerPeer>
+    pub server_by_id: Map<wire.Id, u64>
     pub online: Map<wire.Id, Vec<u64>>
     pub viewers: Map<wire.Id, Vec<u64>>
     pub speakers: Map<u32, Speaker>
@@ -103,15 +135,50 @@ pub struct Engine {
     /// Events before this position are already forgotten.
     pub log_from: u64
     pub nonce_swept_at_ms: u64
+    pub fleet_state: store.FleetState
+    pub servers: Map<wire.Id, store.FleetServer>
+    pub fleet_conn: u64
+    pub fleet_n: u64
+    pub fleet_ready: bool
     pub outbox: Vec<Output>
 }
 
 /// Loads everything the engine keeps in memory.
+fn load_hub_seed(engine: Engine) -> [u8; 32] {
+    let raw = vault.hex_decode(engine.fleet_state.hub_seed) catch {
+        vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => {
+            return [0; 32]
+        }
+    }
+    if raw.len() != 32 { return [0; 32] }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    seed
+}
+
 pub fn Engine.load(settings: Settings, highest: wire.Id, now_ms: u64) -> Engine
-    needs { store.Accounts, store.Spaces, store.Messages, store.Log } fails { store.Error } {
+    needs { store.Accounts, store.Spaces, store.Messages, store.Log, store.Fleet, std.sys.Random } fails { store.Error } {
+    let fleet_state = store.Fleet.state()?
+    if settings.mode == .Hub && fleet_state.hub_seed.len() == 0 {
+        let raw = vault.random(32) catch { _ => fail .Broken { reason: "random" } }
+        if raw.len() != 32 { fail .Broken { reason: "random" } }
+        let seed_bytes: [u8; 32] = [0; 32]
+        for i in 0..32 { seed_bytes[i] = raw[i] }
+        fleet_state.hub_seed = vault.hex_encode(raw.view_of())
+        fleet_state.hub_key = ticket.public_key(seed_bytes)
+        store.Fleet.put_state(fleet_state)?
+    } else if fleet_state.hub_seed.len() > 0 && fleet_state.hub_key.len() == 0 {
+        let raw = vault.hex_decode(fleet_state.hub_seed) catch { _ => fail .Broken { reason: "fleet key" } }
+        if raw.len() != 32 { fail .Broken { reason: "fleet key" } }
+        let seed_bytes: [u8; 32] = [0; 32]
+        for i in 0..32 { seed_bytes[i] = raw[i] }
+        fleet_state.hub_key = ticket.public_key(seed_bytes)
+        store.Fleet.put_state(fleet_state)?
+    }
+    let node_number: u16 = if fleet_state.node != 0 { fleet_state.node } else { settings.node }
     let engine = Engine {
         settings: settings.clone()
-        mint: base.Mint.resume(settings.node, highest)
+        mint: base.Mint.resume(node_number, highest)
         now_ms
         people: Map.new()
         names: Map.new()
@@ -120,6 +187,8 @@ pub fn Engine.load(settings: Settings, highest: wire.Id, now_ms: u64) -> Engine
         homes: Map.new()
         broadcasts: Map.new()
         peers: Map.new()
+        server_conns: Map.new()
+        server_by_id: Map.new()
         online: Map.new()
         viewers: Map.new()
         speakers: Map.new()
@@ -130,6 +199,11 @@ pub fn Engine.load(settings: Settings, highest: wire.Id, now_ms: u64) -> Engine
         log_at: store.Log.newest()?
         log_from: store.Log.oldest()?
         nonce_swept_at_ms: 0
+        fleet_state: fleet_state.clone()
+        servers: Map.new()
+        fleet_conn: 0
+        fleet_n: 1
+        fleet_ready: false
         outbox: []
     }
     for account in store.Accounts.all()? {
@@ -139,6 +213,7 @@ pub fn Engine.load(settings: Settings, highest: wire.Id, now_ms: u64) -> Engine
     for community in store.Spaces.load()? { engine.index_community(community) }
     for direct in store.Spaces.load_directs()? { engine.directs.insert(direct.id, direct.clone()) }
     for item in store.Messages.broadcasts()? { broadcast_remember(mut engine, item) }
+    for server in store.Fleet.servers()? { engine.servers.insert(server.id, server.clone()) }
     engine
 }
 
@@ -154,6 +229,7 @@ pub fn Engine.step(mut engine: Engine, input: Input, now_ms: u64)
         .Hashed { ticket, hash } => engine.hashed(ticket, hash)?
         .Checked { ticket, matches } => engine.checked(ticket, matches)?
         .Tick => engine.tick()?
+        .Fleet { event } => engine.fleet_event(event)?
     }
 }
 
@@ -162,6 +238,10 @@ pub fn Engine.take_outbox(mut engine: Engine) -> Vec<Output> { std.mem.take(mut 
 fn Engine.received(mut engine: Engine, conn: u64, text: str)
     needs { Ports }
     fails { Problem } {
+    if engine.server_conns.contains(conn) {
+        engine.server_received(conn, text)?
+        return
+    }
     let .Some(peer) = engine.peers.get_cloned(conn) else { return }
     let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { _ => .None }
     let .Some(request) = decoded else {
@@ -185,6 +265,8 @@ fn Engine.dispatch(mut engine: Engine, peer: Peer, n: u64, op: wire.Op) -> Optio
         .Register { invite, name, password, device } => return engine.register(peer, n, invite, name, password, device)?
         .Login { name, password, device } => return engine.login(peer, n, name, password, device)?
         .Resume { token, cursor } => return engine.resume(peer, n, token, cursor)?
+        .Announce { token, address } => return engine.announce_peer(peer, n, token, address)?
+        .Enter { ticket, device } => return engine.enter(peer, n, ticket, device)?
         .Ping => return .Some(.Done)
         _ => ()
     }
@@ -238,6 +320,13 @@ fn Engine.dispatch(mut engine: Engine, peer: Peer, n: u64, op: wire.Op) -> Optio
         .SetVoice { muted, deafened } => engine.set_voice(peer, muted, deafened)?
 
         .CreateBot { community, name, scopes } => engine.create_bot(peer, community, name, scopes)?
+
+        .AddServer { name } => engine.add_server(peer, name)?
+        .RemoveServer { server } => engine.remove_server(peer, server)?
+        .Announce { .. } | .Enter { .. } => .Done
+        .ListServers => engine.list_servers(peer)?
+        .GetTicket { server } => engine.get_ticket(peer, server)?
+        .BlockPerson { user, blocked } => engine.block_person(peer, user, blocked)?
     }
     .Some(answer)
 }

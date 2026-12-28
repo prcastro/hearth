@@ -27,6 +27,7 @@ Requests:
 - `ListServers` → `Servers { servers }`.
 - `GetTicket { server }` → `Ticket { ticket, address }`. `NotFound` for an unknown server, `Unavailable` when it has never announced itself.
 - `Enter { ticket, device }` → `Session`, like `Login`. Sent to a server instead of `Login`.
+- `BlockPerson { user, blocked }` → `Done`. Admins only: disables or enables the account, ends its connections and drops its logins; works in solo mode too.
 
 Events: `ServerSet { server }`, `ServerRemoved { server }` to every hub user; `PersonBlocked { user, blocked }` to servers only.
 

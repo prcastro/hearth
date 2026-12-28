@@ -1,0 +1,488 @@
+namespace chat
+
+priv const MAX_FLEET_SERVER_NAME: u64 = 100
+priv const MAX_FLEET_ADDRESS: u64 = 512
+priv const MAX_FLEET_SERVERS: u64 = 1024
+priv const TICKET_DEVICE_MAX: u64 = 64
+priv const FLEET_NODE_MAX: u16 = 1023
+
+priv fn fleet_server_view(engine: Engine, server: store.FleetServer) -> wire.FleetServer {
+    wire.FleetServer {
+        id: server.id
+        name: server.name.clone()
+        address: server.address.clone()
+        online: engine.server_by_id.contains(server.id)
+    }
+}
+
+priv fn fleet_seed(engine: Engine) -> [u8; 32] fails { Problem } {
+    let raw = vault.hex_decode(engine.fleet_state.hub_seed) catch {
+        vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => fail .Broken { reason: "fleet key" }
+    }
+    if raw.len() != 32 { fail .Broken { reason: "fleet key" } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    seed
+}
+
+priv fn blocked_ids(engine: Engine) -> Vec<wire.Id> needs { store.Fleet } fails { Problem } {
+    let ids: Vec<wire.Id> = []
+    for user in store.Fleet.blocked() catch { e => fail broken(e) } {
+        ids.push(user)
+    }
+    ids
+}
+
+priv fn is_admin(engine: Engine, user: wire.Id) -> bool {
+    match engine.people.get_view(user) {
+        .Some(account) => account.admin,
+        .None => false,
+    }
+}
+
+priv fn fleet_server_event(mut engine: Engine, event: wire.Event) needs { store.Log } fails { Problem } {
+    engine.publish(.Everyone, event)?
+}
+
+fn Engine.server_received(mut engine: Engine, conn: u64, text: str)
+    needs { Ports }
+    fails { Problem } {
+    let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(request) = decoded else {
+        engine.outbox.push(.Close { conn, code: 1007 })
+        return
+    }
+    match request.op {
+        .Ping => engine.reply(conn, request.n, .Done)
+        .Announce { token, address } => {
+            let .Some(server_peer) = engine.server_conns.get_cloned(conn) else { return }
+            let existing = server_peer.server
+            try {
+                engine.announce(conn, server_peer.address, request.n, token, address, .Some(existing))?
+            } catch {
+                Problem.Refused(refused) => engine.fault(conn, request.n, refused),
+                Problem.Broken { reason } => fail Problem.Broken { reason },
+            }
+        }
+        _ => engine.fault(conn, request.n, Refused { code: .Forbidden, message: "servers may only announce and ping" })
+    }
+}
+
+fn Engine.server_closed(mut engine: Engine, conn: u64) needs { store.Log } {
+    let removed = engine.server_conns.remove(conn)
+    let .Some(peer) = removed else { return }
+    if engine.server_by_id.get_cloned(peer.server) is .Some(held) && held == conn {
+        let _ = engine.server_by_id.remove(peer.server)
+    }
+    if engine.settings.mode == .Hub {
+        if engine.servers.get_cloned(peer.server) is .Some(server) {
+            let view = fleet_server_view(engine, server)
+            fleet_server_event(mut engine, .ServerSet { server: view }) catch {
+                e => engine.outbox.push(.Log { text: "cannot publish server state: ${e}" })
+            }
+        }
+    }
+}
+
+fn Engine.close_server(mut engine: Engine, conn: u64, code: u16) {
+    let removed = engine.server_conns.remove(conn)
+    let .Some(peer) = removed else { return }
+    if engine.server_by_id.get_cloned(peer.server) is .Some(held) && held == conn {
+        let _ = engine.server_by_id.remove(peer.server)
+    }
+    engine.outbox.push(.Close { conn, code })
+}
+
+fn Engine.server_conns(engine: Engine) -> Vec<u64> {
+    let conns: Vec<u64> = []
+    for peer in engine.server_conns.values() { conns.push(peer.conn) }
+    conns
+}
+
+fn Engine.show_person_blocked(mut engine: Engine, user: wire.Id, blocked: bool) {
+    let conns = engine.server_conns()
+    if conns.is_empty() { return }
+    engine.send_frame(conns, .Event { at: 0, event: .PersonBlocked { user, blocked } })
+}
+
+fn Engine.disconnect_user(mut engine: Engine, user: wire.Id, code: u16) {
+    let closing: Vec<u64> = []
+    for conn in engine.online.get_cloned(user) ?? [] {
+        closing.push(conn)
+    }
+    for conn in closing {
+        engine.disconnect(conn, code)
+    }
+}
+
+pub fn Engine.apply_blocked_user(mut engine: Engine, user: wire.Id, blocked: bool)
+    needs { Ports }
+    fails { Problem } {
+    store.Fleet.set_blocked(user, blocked) catch { e => fail broken(e) }
+    store.Fleet.set_disabled(user, blocked) catch { e => fail broken(e) }
+    if engine.people.get_cloned(user) is .Some(account) {
+        account.disabled = blocked
+        engine.people.insert(user, account)
+    }
+    if blocked {
+        store.Fleet.drop_logins(user) catch { e => fail broken(e) }
+        engine.disconnect_user(user, 4001)
+    }
+}
+
+fn Engine.apply_blocked_list(mut engine: Engine, blocked: Vec<wire.Id>)
+    needs { Ports }
+    fails { Problem } {
+    let previous: Set<wire.Id> = Set.new()
+    for id in store.Fleet.blocked() catch { e => fail broken(e) } {
+        previous.insert(id)
+    }
+    let next: Set<wire.Id> = Set.new()
+    for id in blocked { next.insert(id) }
+    store.Fleet.replace_blocked(blocked) catch { e => fail broken(e) }
+    let people_ids: Vec<wire.Id> = []
+    for id in engine.people.keys_view() { people_ids.push(id) }
+    for id in people_ids {
+        let .Some(account) = engine.people.get_cloned(id) else { continue () }
+        let should = next.contains(id)
+        if account.disabled != should {
+            store.Fleet.set_disabled(id, should) catch { e => fail broken(e) }
+            account.disabled = should
+            engine.people.insert(id, account)
+        }
+        if should && !previous.contains(id) {
+            store.Fleet.drop_logins(id) catch { e => fail broken(e) }
+            engine.disconnect_user(id, 4001)
+        }
+    }
+    for id in blocked {
+        if !previous.contains(id) && none_account(engine, id) {
+            store.Fleet.drop_logins(id) catch { e => fail broken(e) }
+            engine.disconnect_user(id, 4001)
+        }
+    }
+}
+
+priv fn none_account(engine: Engine, user: wire.Id) -> bool {
+    !engine.people.contains(user)
+}
+
+fn Engine.announce_peer(mut engine: Engine, peer: Peer, n: u64, token: str, address: str) -> Option<wire.Answer>
+    needs { Ports }
+    fails { Problem } {
+    if engine.settings.mode != .Hub { fail refuse(.BadRequest, "not a hub") }
+    if peer.user.is_some() { fail refuse(.BadRequest, "already signed in") }
+    engine.announce(peer.conn, peer.address, n, token, address, .None)?
+    .None
+}
+
+fn Engine.announce(
+    mut engine: Engine,
+    conn: u64,
+    peer_address: str,
+    n: u64,
+    token: str,
+    address: str,
+    existing: Option<wire.Id>,
+)
+    needs { Ports }
+    fails { Problem } {
+    let _ = n
+    if engine.settings.mode != .Hub { fail refuse(.BadRequest, "not a hub") }
+    if token.len() == 0 || token.len() > 1024 { fail refuse(.NotFound, "no such server") }
+    engine.auth_limit(peer_address, vault.token_hash(token))?
+    let found = store.Fleet.server_by_token(vault.token_hash(token)) catch { e => fail broken(e) }
+    let .Some(stored) = found else { fail refuse(.NotFound, "no such server") }
+    if existing is .Some(id) && id != stored.id { fail refuse(.Forbidden, "token does not match this server") }
+    if address.is_empty() || address.len() > MAX_FLEET_ADDRESS || has_fleet_control(address) {
+        fail refuse(.BadRequest, "invalid server address")
+    }
+    let server = stored.clone()
+    if server.node == 0 {
+        let next = engine.fleet_state.next_node
+        if next == 0 || next > FLEET_NODE_MAX { fail refuse(.Unavailable, "no server numbers left") }
+        engine.fleet_state.next_node = next + 1
+        server.node = next
+    }
+    server.address = address.clone()
+    store.Fleet.update_server(server) catch { e => fail broken(e) }
+    store.Fleet.put_state(engine.fleet_state) catch { e => fail broken(e) }
+    engine.servers.insert(server.id, server.clone())
+    if existing is .None {
+        let _ = engine.peers.remove(conn)
+    }
+    if engine.server_by_id.get_cloned(server.id) is .Some(old_conn) && old_conn != conn {
+        engine.close_server(old_conn, 4001)
+    }
+    engine.server_conns.insert(conn, ServerPeer { conn, server: server.id, address: peer_address.clone() })
+    engine.server_by_id.insert(server.id, conn)
+    let view = fleet_server_view(engine, server)
+    fleet_server_event(mut engine, .ServerSet { server: view })?;
+    let blocked: Vec<wire.Id> = blocked_ids(engine)?
+    engine.reply(conn, n, .Fleet {
+        server: server.id
+        node: server.node
+        key: engine.fleet_state.hub_key.clone()
+        blocked: blocked
+    })
+}
+
+priv fn has_fleet_control(value: str) -> bool {
+    for c: u32 in value.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return true }
+    }
+    false
+}
+
+priv fn local_name(engine: Engine, name: str) -> Option<str> {
+    let .Some(base_name) = base.check_name(name) else { return .None }
+    if !engine.names.contains(base_name.clone()) { return .Some(base_name) }
+    let index = 2u64
+    while index < 1000 {
+        let suffix = ""
+        std.text.push_u64(mut suffix, index)
+        let room = 32 - suffix.len()
+        let candidate = ""
+        if base_name.len() > room { candidate.push(base_name[0..room]) } else { candidate.push(base_name) }
+        candidate.push(suffix)
+        if !engine.names.contains(candidate.clone()) { return .Some(candidate) }
+        index += 1
+    }
+    .None
+}
+
+fn Engine.enter(mut engine: Engine, peer: Peer, n: u64, ticket_text: str, device: str) -> Option<wire.Answer>
+    needs { Ports }
+    fails { Problem } {
+    if engine.settings.mode != .Node { fail refuse(.BadRequest, "not a fleet node") }
+    if peer.user.is_some() { fail refuse(.BadRequest, "already signed in") }
+    let label = device_label(device)?
+    engine.auth_limit(peer.address, "enter")?
+    if engine.fleet_state.server_id.is_none() || engine.fleet_state.hub_key.len() == 0 {
+        fail refuse(.Unavailable, "this server has not joined a hub yet")
+    }
+    let opened = ticket.open(ticket_text, engine.fleet_state.server_id, engine.now_ms, engine.fleet_state.hub_key) catch {
+        ticket.Reason.Late => fail refuse(.BadRequest, "ticket has expired"),
+        ticket.Reason.WrongServer => fail refuse(.BadRequest, "ticket is for another server"),
+        ticket.Reason.BadSignature => fail refuse(.BadRequest, "ticket signature is not valid"),
+        ticket.Reason.Malformed => fail refuse(.BadRequest, "ticket is not valid"),
+    }
+    let blocked_now = store.Fleet.blocked() catch { e => fail broken(e) }
+    if blocked_now.contains(opened.user) {
+        fail refuse(.Forbidden, "account is blocked")
+    }
+    if store.Fleet.seen(opened.nonce) catch { e => fail broken(e) } {
+        fail refuse(.BadRequest, "ticket was already used")
+    }
+    if engine.people.contains(opened.user) {
+        fail refuse(.Conflict, "account already exists on this server")
+    }
+    let .Some(local) = local_name(engine, opened.name) else {
+        fail refuse(.Conflict, "name is not available")
+    }
+    let display: str = match base.check_label(opened.display, 64) {
+        .Some(value) => value,
+        .None => local.clone(),
+    }
+    store.Fleet.add_seen(opened.nonce, opened.expires_at_ms) catch { e => fail broken(e) }
+    let account = store.Account {
+        user: wire.User { id: opened.user, name: local.clone(), display: display.clone() }
+        password: ""
+        admin: false
+        disabled: false
+    }
+    let device_id = engine.new_id()
+    let token = vault.new_token() catch { _ => fail .Broken { reason: "random" } }
+    let login = store.Login {
+        token_hash: vault.token_hash(token)
+        user: opened.user
+        device: device_id
+        label: label.clone()
+        scopes: access.ALL
+        created_at_ms: engine.now_ms
+        seen_at_ms: engine.now_ms
+    }
+    store.Accounts.add(account) catch { e => fail broken(e) }
+    store.Accounts.add_login(login) catch { e => fail broken(e) }
+    engine.names.insert(local, opened.user)
+    engine.people.insert(opened.user, account)
+    if engine.settings.fleet_open {
+        let communities: Vec<wire.Id> = []
+        for community in engine.communities.values() { communities.push(community.id) }
+        for community in communities {
+            if store.Spaces.banned(community, opened.user) catch { e => fail broken(e) } { continue () }
+            if !(engine.communities.get_view(community) is .Some(found) && (found.owner == opened.user || found.members.any({ member => member.user == opened.user }))) {
+                engine.add_member(community, opened.user)?
+            }
+        }
+    }
+    engine.sign_on(peer.conn, login)
+    let .Some(bound) = engine.peers.get_cloned(peer.conn) else {
+        fail .Broken { reason: "entering connection vanished" }
+    }
+    let session = engine.session(bound)?
+    let answered = session
+    answered.token = token
+    engine.reply(peer.conn, n, .Session { session: answered })
+    .None
+}
+
+fn Engine.add_server(mut engine: Engine, peer: Peer, name: str) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    if engine.settings.mode != .Hub { fail refuse(.BadRequest, "not a hub") }
+    if !is_admin(engine, peer.user) { fail refuse(.Forbidden, "only administrators can add servers") }
+    let .Some(label) = base.check_label(name, MAX_FLEET_SERVER_NAME) else {
+        fail refuse(.BadRequest, "invalid server name")
+    }
+    if engine.servers.len() >= MAX_FLEET_SERVERS {
+        fail refuse(.Conflict, "too many servers")
+    }
+    let id = engine.new_id()
+    let token = vault.new_token() catch { _ => fail .Broken { reason: "random" } }
+    let server = store.FleetServer {
+        id
+        name: label
+        address: ""
+        node: 0
+        token_hash: vault.token_hash(token)
+    }
+    store.Fleet.add_server(server) catch { e => fail broken(e) }
+    engine.servers.insert(id, server.clone())
+    let view = fleet_server_view(engine, server)
+    fleet_server_event(mut engine, .ServerSet { server: view.clone() })?
+    .ServerAdded { server: view, token }
+}
+
+fn Engine.remove_server(mut engine: Engine, peer: Peer, server_id: wire.Id) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    if engine.settings.mode != .Hub { fail refuse(.BadRequest, "not a hub") }
+    if !is_admin(engine, peer.user) { fail refuse(.Forbidden, "only administrators can remove servers") }
+    let .Some(server) = engine.servers.get_cloned(server_id) else {
+        fail refuse(.NotFound, "no such server")
+    }
+    let _ = server
+    store.Fleet.drop_server(server_id) catch { e => fail broken(e) }
+    let _ = engine.servers.remove(server_id)
+    if engine.server_by_id.get_cloned(server_id) is .Some(conn) {
+        engine.close_server(conn, 4001)
+    }
+    fleet_server_event(mut engine, .ServerRemoved { server: server_id })?
+    .Done
+}
+
+fn Engine.list_servers(mut engine: Engine, peer: Peer) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    let _ = peer
+    if engine.settings.mode != .Hub { fail refuse(.BadRequest, "not a hub") }
+    let servers: Vec<wire.FleetServer> = []
+    for server in engine.servers.values() {
+        servers.push(fleet_server_view(engine, server))
+    }
+    .Servers { servers }
+}
+
+priv fn random_nonce(mut engine: Engine) -> u64 needs { std.sys.Random } {
+    let raw = vault.random(8) catch {
+        vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => return engine.new_id().raw
+    }
+    if raw.len() != 8 { return engine.new_id().raw }
+    let value: u64 = 0
+    for i in 0..8 { value |= raw[i].to_u64() << (i * 8) }
+    value
+}
+
+fn Engine.get_ticket(mut engine: Engine, peer: Peer, server_id: wire.Id) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    if engine.settings.mode != .Hub { fail refuse(.BadRequest, "not a hub") }
+    let .Some(account) = engine.people.get_cloned(peer.user) else {
+        fail refuse(.Unauthenticated, "log in first")
+    }
+    engine.auth_limit(peer.address, account.user.name)?
+    let .Some(server) = engine.servers.get_cloned(server_id) else {
+        fail refuse(.NotFound, "no such server")
+    }
+    if server.address.len() == 0 {
+        fail refuse(.Unavailable, "server has not announced itself")
+    }
+    let seed = fleet_seed(engine)?
+    let token = ticket.make(seed, server.id, peer.user, account.user.name, account.user.display, random_nonce(mut engine), engine.now_ms)
+    .Ticket { ticket: token, address: server.address.clone() }
+}
+
+fn Engine.block_person(mut engine: Engine, peer: Peer, user: wire.Id, blocked: bool) -> wire.Answer
+    needs { Ports }
+    fails { Problem } {
+    if !is_admin(engine, peer.user) { fail refuse(.Forbidden, "only administrators can block people") }
+    if blocked && user == peer.user { fail refuse(.BadRequest, "you cannot block yourself") }
+    if !engine.people.contains(user) { fail refuse(.NotFound, "no such user") }
+    engine.apply_blocked_user(user, blocked)?
+    engine.show_person_blocked(user, blocked)
+    .Done
+}
+
+fn Engine.fleet_event(mut engine: Engine, event: FleetInput)
+    needs { Ports }
+    fails { Problem } {
+    match event {
+        .Up { conn } => {
+            engine.fleet_conn = conn
+            engine.fleet_ready = false
+        }
+        .Down { conn } => {
+            let _ = conn
+            engine.fleet_conn = 0
+            engine.fleet_ready = false
+        }
+        .Text { text } => {
+            if engine.settings.mode != .Node { return }
+            let decoded: Option<wire.Frame> = try { .Some(wire.decode_frame(text)?) } catch { std.json.Bad { .. } => .None }
+            let .Some(frame) = decoded else { return }
+            match frame {
+                .Welcome { .. } => {
+                    let conn = engine.fleet_conn
+                    if conn == 0 { return }
+                    let n = engine.fleet_n
+                    engine.fleet_n += 1
+                    let request = wire.Request {
+                        n
+                        op: .Announce { token: engine.settings.hub_token.clone(), address: engine.settings.public_address.clone() }
+                    }
+                    engine.outbox.push(.FleetSend { conn, text: wire.encode_request(request) })
+                }
+                .Reply { answer: .Fleet { server, node, key, blocked }, .. } => {
+                    if node == 0 || node > FLEET_NODE_MAX {
+                        engine.outbox.push(.FleetClose { conn: engine.fleet_conn })
+                        engine.outbox.push(.Log { text: "hub assigned an invalid node number" })
+                        return
+                    }
+                    if engine.fleet_state.hub_key.len() > 0 && engine.fleet_state.hub_key != key {
+                        engine.outbox.push(.FleetClose { conn: engine.fleet_conn })
+                        engine.outbox.push(.Log { text: "hub key changed" })
+                        return
+                    }
+                    engine.fleet_state.server_id = server
+                    engine.fleet_state.node = node
+                    engine.fleet_state.hub_key = key.clone()
+                    store.Fleet.put_state(engine.fleet_state) catch { e => fail broken(e) }
+                    engine.mint.node = node
+                    engine.apply_blocked_list(blocked)?
+                    engine.fleet_ready = true
+                }
+                .Event { event: .PersonBlocked { user, blocked }, .. } => {
+                    engine.apply_blocked_user(user, blocked)?
+                }
+                .Fault { message, .. } => {
+                    if !engine.fleet_ready {
+                        engine.outbox.push(.FleetClose { conn: engine.fleet_conn })
+                        engine.outbox.push(.Log { text: "hub refused announce: ${message}" })
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
