@@ -141,7 +141,7 @@ echo "PASS window edit sealed dm"
 
 xdotool mousemove 450 630
 sleep 0.5
-xdotool mousemove 840 566 click 1
+xdotool mousemove 953 566 click 1
 sleep 0.8
 import -window root "$OUT/window-reaction-picker.png"
 xdotool key Return
