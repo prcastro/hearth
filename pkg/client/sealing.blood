@@ -3,7 +3,7 @@ namespace client
 @derive(Eq, Show)
 priv enum SealedAction {
     Send { nonce: str, channel: wire.Id, thread: wire.Id, body: str, mentions: Vec<wire.Id>, quote: wire.Id }
-    Edit { channel: wire.Id, thread: wire.Id, message: wire.Id, body: str, mentions: Vec<wire.Id>, quote: wire.Id }
+    Edit { channel: wire.Id, thread: wire.Id, message: wire.Id, body: str, mentions: Vec<wire.Id>, quote: wire.Id, origin: keyring.OrderOrigin }
     React { channel: wire.Id, thread: wire.Id, message: wire.Id, emoji: str, on: bool }
 }
 
@@ -169,23 +169,33 @@ pub fn Client.message_thread(client: Client, channel: wire.Id, message: wire.Id)
             }
         }
     }
-    client.sent_threads.get_cloned(message.raw)
+    let .Some(source) = client.sent_sources.get_view(message) else { return .None }
+    if source.channel == channel { .Some(source.thread) } else { .None }
 }
 
-priv fn message_quote(client: Client, channel: wire.Id, message: wire.Id) -> wire.Id {
-    let keys: Vec<model.ThreadKey> = client.state.timelines.keys()
-    for key in keys {
+pub fn Client.edit_source(client: Client, channel: wire.Id, message: wire.Id) -> Option<wire.Message> {
+    let me = model.connected_id(client.state)
+    if me.is_none() { return .None }
+    for key in client.state.timelines.keys_view() {
         if key.channel != channel { continue }
-        if client.state.timelines.get_view(key) is .Some(timeline) {
-            for row in timeline.messages {
-                if row.id == message { return row.quote }
-            }
+        if model.opened_message(client.state, key, message) is .Some(row) && row.author == me {
+            return .Some(row)
         }
     }
-    for pending in client.state.pending_sends {
-        if pending.message.id == message { return pending.quote }
+    .None
+}
+
+priv fn edit_target(client: Client, channel: wire.Id, message: wire.Id) -> Option<(wire.Id, wire.Id, keyring.OrderOrigin)> {
+    let .Some(ring) = client.keyring else { return .None }
+    if client.edit_source(channel, message) is .Some(source) {
+        let .Some(origin) = keyring.edit_origin(ring, source) else { return .None }
+        return .Some((source.thread, source.quote, origin))
     }
-    wire.NONE
+    if model.has_message(client.state, channel, message) { return .None }
+    let .Some(session) = client.state.session else { return .None }
+    let .Some(source) = client.sent_sources.get_view(message) else { return .None }
+    if source.channel != channel { return .None }
+    .Some((source.thread, source.quote, keyring.OrderOrigin { device: session.device, order: source.order }))
 }
 
 priv fn message_thread(client: Client, channel: wire.Id, message: wire.Id, fallback: wire.Id) -> wire.Id {
@@ -404,7 +414,6 @@ pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, b
         .Some(value) => value
         .None => return
     }
-    let thread: wire.Id = message_thread(client, key.channel, message, key.thread)
     if !safety {
         let op: wire.Op = .Edit { channel: key.channel, message, body: body.clone(), mentions: mentions.clone() }
         let request = model.begin(mut client.state, op, "", "")
@@ -412,10 +421,13 @@ pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, b
         return
     }
     if client.keyring is .None {
-        report_send_failure(mut client, key.channel, thread, "", "Encryption keys are not available for this device.", false)
+        report_send_failure(mut client, key.channel, key.thread, "", "Encryption keys are not available for this device.", false)
         return
     }
-    let quote: wire.Id = message_quote(client, key.channel, message)
+    let .Some((thread, quote, origin)) = edit_target(client, key.channel, message) else {
+        report_send_failure(mut client, key.channel, key.thread, "", "Open the original message before editing it.", false)
+        return
+    }
     let index: u64 = ensure_channel_index(mut client, key.channel)
     client.sending[index].actions.push(.Edit {
         channel: key.channel
@@ -424,6 +436,7 @@ pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, b
         body: body.clone()
         mentions: mentions.clone()
         quote
+        origin
     })
     drive_actions(mut client, client.state.now_ms)
 }
@@ -535,15 +548,22 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             keyring.Note { body: body.clone(), mentions: mentions.clone(), quote },
             now_ms,
         ),
-        .Edit { thread, message, body, mentions, quote, .. } => kr_seal(
-            mut client,
-            channel,
-            thread,
-            message,
-            .Edit,
-            keyring.Note { body: body.clone(), mentions: mentions.clone(), quote },
-            now_ms,
-        ),
+        .Edit { thread, message, body, mentions, quote, origin, .. } => {
+            if edit_target(client, channel.id, message) != .Some((thread, quote, origin)) {
+                report_send_failure(mut client, channel.id, thread, "", "Open the original message before editing it.", false)
+                pop_channel_action(mut client, index)
+                return
+            }
+            let input = KeyringInput.SealEdit {
+                channel: channel.clone(), thread, target: message, origin, now_ms,
+                note: keyring.Note { body: body.clone(), mentions: mentions.clone(), quote },
+            }
+            match keyring_call(mut client, input) {
+                .Ok(.Sealing { value }) => .Ok(value),
+                .Ok(_) => .Err(keyring.Error.Corrupt),
+                .Err(error) => .Err(error),
+            }
+        },
         .React { thread, message, emoji, .. } => kr_seal_reaction(mut client, channel, thread, message, emoji, now_ms),
     }
     match outcome {
