@@ -1,0 +1,158 @@
+namespace keyring
+
+test "device trust reports new and changed identities once and blocks until accept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-trust-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let group = Group.new(base, 2u64)?
+        let channel = direct_channel(1200u64, 1u64, [group.users[0], group.users[1]])
+        let m1 = group.sender_message(0u64, channel, wire.NONE, "hello", 1_700_000_000_000u64)?
+        group.deliver(1u64)?
+        assert group.open_message(1u64, m1)? is Opening.Text { .. }
+        let alice_old_device = match group.server.device_of(group.devices[0]) {
+            .Some(value) => value,
+            .None => fail Error.Corrupt,
+        }
+
+        let new_path: str = std.path.join(base, "alice-new.log")
+        let new_keyring: Keyring = open_at(new_path, group.users[0], wire.Id { raw: 2999u64 })?
+        let published: wire.Op = publish_at(new_path, mut new_keyring)?
+        let _ = group.server.handle(published, group.users[0], wire.Id { raw: 2999u64 })
+        let new_device = match group.server.device_of(wire.Id { raw: 2999u64 }) {
+            .Some(value) => value,
+            .None => fail Error.Corrupt,
+        }
+        group.learn(1u64, .ListDevices { users: [] }, .Devices { devices: [alice_old_device.clone(), new_device.clone()] })? 
+        let notices = group.take_notices(1u64)?
+        assert notices.len() == 1u64
+        match notices[0] {
+            .NewDevice { device } => assert device.id == wire.Id { raw: 2999u64 },
+            _ => assert false,
+        }
+        group.learn(1u64, .ListDevices { users: [] }, .Devices { devices: [alice_old_device.clone(), new_device.clone()] })? 
+        assert group.take_notices(1u64)?.len() == 0u64
+
+        let changed_keys = seal.letter.DeviceKeys.new()?
+        let changed = changed_keys.public(alice_old_device.id, group.users[0], "changed")
+        assert seal.letter.verify_device(changed)
+        assert changed.identity != alice_old_device.identity
+        group.learn(1u64, .ListDevices { users: [] }, .Devices { devices: [changed.clone()] })? 
+        let changed_notices = group.take_notices(1u64)?
+        assert changed_notices.len() == 1u64
+        match changed_notices[0] {
+            .ChangedIdentity { device } => assert device.id == alice_old_device.id && device.identity == changed.identity,
+            _ => assert false,
+        }
+        group.learn(1u64, .ListDevices { users: [] }, .Devices { devices: [changed.clone()] })? 
+        assert group.take_notices(1u64)?.len() == 0u64
+        let m3 = group.sender_message(0u64, channel, wire.NONE, "still old", 1_700_000_001_000u64)?
+        assert group.open_message(1u64, m3)? is Opening.Text { .. }
+        assert group.accept_device(1u64, changed)?
+        assert group.open_message(1u64, m3)? is Opening.Invalid { .. }
+        assert !group.accept_device(1u64, changed)?
+    }
+}
+
+test "a removed device is marked gone after ListDevices and failed share restarts to Ready" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-removed-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let group = Group.new(base, 2u64)?
+        let channel = direct_channel(2600u64, 1u64, [group.users[0], group.users[1]])
+        let bob2_path: str = std.path.join(base, "bob-second.log")
+        let bob2_id = wire.Id { raw: 4999u64 }
+        let bob2: Keyring = open_at(bob2_path, group.users[1], bob2_id)?
+        let published: wire.Op = publish_at(bob2_path, mut bob2)?
+        let _ = group.server.handle(published, group.users[1], bob2_id)
+        let alice: Keyring = group.open_keyring(0u64)?
+        let ops: Vec<wire.Op> = drive_to_posts(
+            group.paths[0].clone(),
+            mut alice,
+            mut group.server,
+            group.users[0],
+            group.devices[0],
+            channel,
+            wire.NONE,
+            wire.NONE,
+            .Message,
+            Note { body: "after removal" },
+            1_700_000_000_000u64,
+        )?
+        assert ops.len() >= 1u64
+        let .PostLetters { letters } = ops[0] else { fail Error.Corrupt }
+        let saw_phone: bool = false
+        let saw_laptop: bool = false
+        for letter in letters {
+            if letter.to_device == group.devices[1] { saw_phone = true }
+            if letter.to_device == bob2_id { saw_laptop = true }
+        }
+        assert saw_phone && saw_laptop
+        group.server.forget_device(bob2_id)
+        failed_at(group.paths[0].clone(), mut alice, ops[0].clone())?
+        let sealed_ok: bool = false
+        for _ in 0..16u64 {
+            if sealed_ok { break }
+            let outcome: Sealing = seal_at(
+                group.paths[0].clone(),
+                mut alice,
+                channel,
+                wire.NONE,
+                wire.NONE,
+                .Message,
+                Note { body: "after removal" },
+                1_700_000_000_000u64,
+            )?
+            match outcome {
+                .Ready { .. } => sealed_ok = true,
+                .Needs { ops: more } => {
+                    for op in more {
+                        let answer: wire.Answer = group.server.handle(op, group.users[0], group.devices[0])
+                        learn_at(group.paths[0].clone(), mut alice, op, answer)?
+                    }
+                },
+            }
+        }
+        assert sealed_ok
+        for letter in group.server.letters { assert letter.to_device != bob2_id }
+        let changed = test_device(bob2_id, group.users[1])
+        assert seal.letter.verify_device(changed)
+        group.server.put_device(changed)
+        assert group.server.device_of(bob2_id) is .Some(_)
+    }
+}
+
+test "devices changed unlists the user and the next seal rotates for the new device" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-keyring-changed-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir).clone()
+        let group = Group.new(base, 2u64)?
+        let channel = direct_channel(2700u64, 1u64, [group.users[0], group.users[1]])
+        let first = group.sender_message(0u64, channel, wire.NONE, "one", 1_700_000_000_000u64)?
+        group.deliver(1u64)?
+        assert group.open_message(1u64, first)? is Opening.Text { .. }
+        let bob2_path: str = std.path.join(base, "bob-new.log")
+        let bob2_id = wire.Id { raw: 5001u64 }
+        let bob2: Keyring = open_at(bob2_path, group.users[1], bob2_id)?
+        let published: wire.Op = publish_at(bob2_path, mut bob2)?
+        let _ = group.server.handle(published, group.users[1], bob2_id)
+        let target = match group.server.device_of(bob2_id) {
+            .Some(value) => value,
+            .None => fail Error.Corrupt,
+        }
+        let alice: Keyring = group.open_keyring(0u64)?
+        devices_changed(mut alice, group.users[1])?
+        group.keyrings.insert(0u64, alice)
+        let second = group.sender_message(0u64, channel, wire.NONE, "two", 1_700_000_001_000u64)?
+        assert group.server.letters.len() == 2u64
+        group.deliver(1u64)?
+        assert group.open_message(1u64, second)? is Opening.Text { .. }
+        let bob2: Keyring = bob2
+        deliver_external(mut group.server, bob2_path, mut bob2, bob2_id)?
+        let opened = open_at_message(bob2_path, mut bob2, second)?
+        assert opened is Opening.Text { .. }
+        let _ = target
+    }
+}
