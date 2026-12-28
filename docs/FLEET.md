@@ -16,7 +16,7 @@ Everything else follows from existing parts:
 ## Settings
 - `mode = solo` (default): no fleet code runs.
 - `mode = hub`: the server signs tickets. Its Ed25519 key is made at first start and stored in its database.
-- `mode = node`: needs `hub_address` and `hub_token`. `public_address` is the `wss://` address clients use.
+- `mode = node`: needs `hub_address`, `hub_token` and `public_address`. `public_address` is the `wss://` address clients use. `ws://` is accepted only for localhost and private addresses.
 - `fleet_open` (node, default false): a person who enters for the first time joins every community of this server. When false they need an invite as usual.
 
 ## Frames
@@ -36,8 +36,9 @@ Events: `ServerSet { server }`, `ServerRemoved { server }` to every hub user; `P
 ## Rules
 - A ticket names the server, the user (ID, name, display name), a random number and an end time 60 s ahead. The signature covers a fixed prefix `hearth ticket v1` and all of it. A server refuses a ticket for another server, a late one, a repeated one, and one signed by another key.
 - A server pins the hub key at its first `Announce`. A different key later is refused and logged; the admin clears the pin on purpose.
-- A person has the same ID on every server of the fleet. When the ID already belongs to a local account, the server refuses. When only the name is taken, it adds a number to the new name.
+- A person has the same ID on every server of the fleet. Entering again with a new ticket signs in a new device on the existing ticket account, keeps its local name and does not join its communities again. When the ID already belongs to an account with a password, the server refuses (`Conflict`). A disabled account is refused (`Forbidden`). When only the name is taken, it adds a number to the new name.
 - An account made by a ticket has no password on that server: `Login` never works for it.
+- A server keeps its own disabled accounts and the hub's blocked list apart: a person is shut out when either says so. The hub sends its disabled accounts as the `blocked` list; a node's own admin block stays local.
 - A connection that announced itself is a server, not a person: it may send nothing but `Announce` and `Ping`, and receives only `PersonBlocked`.
 - Blocking an account at the hub ends that person's connections and logins on every connected server, and on the others when they connect again.
 - `Announce`, `Enter` and `GetTicket` are limited like `Login`.

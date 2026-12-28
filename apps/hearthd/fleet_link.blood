@@ -5,6 +5,17 @@ pub struct FleetThreadArgs {
     pub worker: link.Worker
 }
 
+pub struct FleetWakeArgs {
+    pub wake: link.Wake
+    pub sink: std.sync.Sink<gate.Inbound>
+}
+
+pub struct FleetStarted {
+    pub client: link.Client
+    pub thread: std.sys.Thread<()>
+    pub wake: std.sys.Thread<()>
+}
+
 pub fn fleet_thread(move args: FleetThreadArgs) -> ()
     needs {
         std.sys.Net,
@@ -13,10 +24,130 @@ pub fn fleet_thread(move args: FleetThreadArgs) -> ()
         std.sys.Random,
         std.sys.TlsRoots,
         std.sys.Dns,
+        std.tasks.Tasks,
     } {
     let FleetThreadArgs { config, worker } = move args
     provide { http.DnsLookup } {
         link.run(config, worker)
     }
     link.release_worker(move worker)
+}
+
+pub fn fleet_wake_thread(move args: FleetWakeArgs) -> () needs { std.sys.Net, std.sys.Poll } {
+    let FleetWakeArgs { wake, sink } = move args
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .Err(std.sys.io(std.sys.IoKind.Invalid, "poll"))
+    }
+    let .Ok(poller) = opened else {
+        std.sync.Sink.release<gate.Inbound>(move sink)
+        link.Wake.close(move wake)
+        return
+    }
+    let token = std.sys.Token { raw: 1 }
+    let registered: bool = try {
+        std.sys.Poll.register(mut poller, link.Wake.raw(wake), token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if registered {
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(2)
+        let running: bool = true
+        while running {
+            events.clear()
+            let count: u64 = try {
+                std.sys.Poll.wait(mut poller, mut events, .None)?
+            } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            if count == 0 {
+                if std.sys.Poller.was_interrupted(poller) { continue }
+                break
+            }
+            let drained: u64 = link.Wake.drain(wake)
+            if drained == 0 { break }
+            match sink.try_send(gate.Inbound.Wake) {
+                .Ok(_) => (),
+                .Err(.Full { item: _ }) => (),
+                .Err(.Closed { item: _ }) => break,
+            }
+        }
+    }
+    let _ = std.sys.Poll.close(mut poller) ?? ()
+    std.sync.Sink.release<gate.Inbound>(move sink)
+    link.Wake.close(move wake)
+}
+
+priv fn fleet_config(cfg: config.Config) -> link.Config fails { StartError } {
+    if !link.plain_allowed(cfg.hub_address) {
+        fail StartError.InsecureHub
+    }
+    link.Config {
+        url: cfg.hub_address.clone()
+        allow_insecure: cfg.hub_address.starts_with("ws://")
+        allow_private_ips: true
+        connect_timeout_ms: 8_000
+        reconnect_min_ms: 1_000
+        reconnect_max_ms: 60_000
+        stable_after_ms: 30_000
+        idle_timeout_ms: 60_000
+    }
+}
+
+pub fn start_fleet(cfg: config.Config, move sink: std.sync.Sink<gate.Inbound>) -> Result<FleetStarted, StartError>
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Threads,
+        std.sys.Unix,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        std.sys.Dns,
+        std.tasks.Tasks,
+    } {
+    let config: link.Config = fleet_config(cfg) catch {
+        err => {
+            std.sync.Sink.release<gate.Inbound>(move sink)
+            return .Err(err)
+        }
+    }
+    let opened: Result<(link.Client, link.Worker, link.Wake), std.sys.IoError> = try {
+        .Ok(link.open()?)
+    } catch {
+        std.sys.IoError { .. } => .Err(std.sys.io(std.sys.IoKind.Invalid, "link"))
+    }
+    let .Ok(pair) = opened else {
+        std.sync.Sink.release<gate.Inbound>(move sink)
+        return .Err(StartError.Threads)
+    }
+    let (client, fleet_worker, wake_handle) = pair
+    let wake_arg = FleetWakeArgs { wake: wake_handle, sink }
+    let wake_thread = match std.sys.Thread.spawn(wake_arg, std.sys.Thread.Options {}, fleet_wake_thread) {
+        .Ok(thread) => thread,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            let FleetWakeArgs { wake: link_wake, sink: arg_sink } = move arg
+            std.sync.Sink.release<gate.Inbound>(move arg_sink)
+            link.Wake.close(move link_wake)
+            link.release_worker(move fleet_worker)
+            link.Client.deinit(move client)
+            return .Err(StartError.Threads)
+        }
+    }
+    let thread_arg = FleetThreadArgs { config, worker: fleet_worker }
+    let handle = match std.sys.Thread.spawn(thread_arg, std.sys.Thread.Options {}, fleet_thread) {
+        .Ok(thread) => thread,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            let FleetThreadArgs { config: _, worker: link_worker } = move arg
+            link.release_worker(move link_worker)
+            link.Client.deinit(move client)
+            let _ = std.sys.Thread.join(move wake_thread)
+            return .Err(StartError.Threads)
+        }
+    }
+    .Ok(FleetStarted { client, thread: handle, wake: wake_thread })
 }
