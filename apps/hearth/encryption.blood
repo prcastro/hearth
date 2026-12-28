@@ -17,6 +17,7 @@ pub struct OwnDeviceNotice {
     pub at_ms: u64
     pub state: ApprovalState
     pub problem: str = ""
+    pub conflict: bool = false
 }
 
 @derive(Eq, Show)
@@ -84,6 +85,7 @@ pub enum EncryptionMsg {
     AcceptAndSend { nonce: str }
     LeaveCancel
     ConfirmLeave { channel: wire.Id }
+    ChangePassword
 }
 
 priv const MAX_VERIFIED: u64 = 512
@@ -107,7 +109,11 @@ pub fn approval_action_label(state: ApprovalState) -> str {
 }
 
 pub fn own_notice_text(notice: OwnDeviceNotice, zone_offset: i64) -> str {
-    "A new device signed in: ${device_label(notice.device)}, ${time_label_at(notice.at_ms, zone_offset)}"
+    if notice.conflict {
+        "The keys for ${device_label(notice.device)} changed unexpectedly. The server may be dishonest or damaged. Log in again as a new device."
+    } else {
+        "A new device signed in: ${device_label(notice.device)}, ${time_label_at(notice.at_ms, zone_offset)}"
+    }
 }
 
 pub fn own_removed_text(notice: OwnDeviceNotice) -> str {
@@ -134,13 +140,12 @@ pub fn contact_notice_text(state: model.State, notice: ContactNotice) -> str {
     let who = person_name(state, notice.user)
     let count = notice.devices.len()
     if notice.changed {
-        let tail: str = if notice.again { "changed keys again" } else { "changed keys" }
         if count >= 2u64 {
-            "${who} has ${count} new devices and ${tail}."
+            "${who} has ${count} new devices, and an existing device key changed unexpectedly. The server may be dishonest or damaged."
         } else if count == 1u64 {
-            "${who} has a new device and ${tail}."
+            "${who} has a new device, and an existing device key changed unexpectedly. The server may be dishonest or damaged."
         } else {
-            "${who}'s device keys ${if notice.again { "changed again" } else { "changed" }}."
+            "${who}'s device key changed unexpectedly for an existing device. The server may be dishonest or damaged."
         }
     } else if count == 1u64 {
         "${who} has a new device: ${notice.devices[0].name}."
@@ -155,12 +160,12 @@ pub fn blocked_reason(state: model.State, blocked: BlockedSend) -> str {
     if blocked.devices.len() > 0 {
         let who = person_name(state, blocked.devices[0].user)
         if blocked.keys_changed_again {
-            "Not sent: ${who}'s device keys changed again."
+            "Not sent: ${who}'s device key changed for an existing device. The server may be dishonest or damaged."
         } else {
-            "Not sent: ${who} has new or changed device keys."
+            "Not sent: ${who} has a new device waiting for you to accept it."
         }
     } else {
-        "Not sent: someone here has new or changed device keys."
+        "Not sent: someone here has a new device waiting for you to accept it."
     }
 }
 
@@ -276,7 +281,7 @@ pub fn App.reconcile_verified(mut app: App) needs { client.Store } {
     }
 }
 
-pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> {
+pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> needs { client.Store, std.sys.Random } {
     match move msg {
         .ApproveDevice { device: target } => {
             let at: Option<u64> = .None
@@ -289,16 +294,17 @@ pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> {
             }
             let .Some(index) = at else { return [] }
             let notice = app.own_notices[index].clone()
+            if notice.conflict { return [] }
             match app.client.device(target) {
-                .Some(current) if same_device_key(notice.device, current) => {
+                .Some(current) if same_device_key(notice.device, current) && !app.client.device_key_changed(notice.device) => {
                     app.own_notices[index].state = .Working
                     app.own_notices[index].problem = ""
                     [.ApproveDevice { device: notice.device.clone() }]
                 }
-                .Some(current) => {
-                    app.own_notices[index].device = current
+                .Some(_) => {
                     app.own_notices[index].state = .Waiting
-                    app.own_notices[index].problem = "The keys changed again. Review this device before approving."
+                    app.own_notices[index].problem = "The keys for ${device_label(notice.device)} changed unexpectedly. The server may be dishonest or damaged. Log in again as a new device."
+                    app.own_notices[index].conflict = true
                     []
                 }
                 .None => {
@@ -318,15 +324,18 @@ pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> {
                 }
             }
             let .Some(index) = at else { return [] }
+            let _ = app.client.acknowledge_notice(target)
             app.own_notices[index].state = .Removing
             app.own_notices[index].problem = ""
             [.Ask(.RemoveDevice { device: target })]
         }
         .DismissOwn { device: target } => {
-            app.own_notices.retain { entry => !(entry.device.id == target && entry.state is .Removed) }
+            let _ = app.client.acknowledge_notice(target)
+            app.own_notices.retain { entry => !(entry.device.id == target && (entry.state is .Removed || entry.conflict)) }
             []
         }
         .DismissContact { user: target } => {
+            let _ = app.client.acknowledge_notices_for(target)
             app.contact_notices.retain { entry => entry.user != target }
             []
         }
@@ -347,27 +356,13 @@ pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> {
             }
             let .Some(index) = at else { return [] }
             let blocked = app.blocked_sends[index].clone()
-            let updated: Vec<wire.Device> = Vec.new()
-            let mismatched = false
-            for stored in blocked.devices {
-                match app.client.device(stored.id) {
-                    .Some(current) => if same_device_key(stored, current) {
-                        updated.push(stored.clone())
-                    } else {
-                        updated.push(current.clone())
-                        mismatched = true
-                    },
-                    .None => {
-                        updated.push(stored.clone())
-                        mismatched = true
+            let changed = blocked.devices.any { stored => app.client.device_key_changed(stored) }
+            if changed || blocked.keys_changed_again || blocked.devices.len() == 0u64 {
+                if !blocked.keys_changed_again {
+                    app.blocked_sends[index].keys_changed_again = true
+                    for stored in blocked.devices {
+                        app.encryption_contact_changed_again(stored.user)
                     }
-                }
-            }
-            if mismatched || updated.len() == 0u64 {
-                app.blocked_sends[index].devices = updated
-                app.blocked_sends[index].keys_changed_again = true
-                for stored in blocked.devices {
-                    app.encryption_contact_changed_again(stored.user)
                 }
                 return []
             }
@@ -375,6 +370,7 @@ pub fn App.on_encryption(mut app: App, move msg: EncryptionMsg) -> Vec<Act> {
         }
         .LeaveCancel => [.Dismiss],
         .ConfirmLeave { channel } => [.LeaveGroup { channel }],
+        .ChangePassword => [.Show(.ChangePassword)],
     }
 }
 
@@ -415,7 +411,11 @@ priv fn App.encryption_device_notice(mut app: App, device: wire.Device, changed:
         let had = app.verified.len() > 0u64
         app.verified = []
         if had { app.save_verified() }
-        if !changed { app.encryption_own_new(device) }
+        if changed {
+            app.encryption_own_conflict(device)
+        } else {
+            app.encryption_own_new(device)
+        }
         return
     }
     let before = app.verified.len()
@@ -443,15 +443,41 @@ priv fn App.encryption_own_new(mut app: App, device: wire.Device) {
                 app.own_notices[index] = OwnDeviceNotice { device: device.clone(), at_ms: app.now_ms, state: .Waiting, problem: "" }
             } else if existing.state is .Waiting || existing.state is .Failed {
                 if !same_device_key(existing.device, device) {
-                    app.own_notices[index].device = device.clone()
                     app.own_notices[index].state = .Waiting
-                    app.own_notices[index].problem = "The keys changed again. Review this device before approving."
+                    app.own_notices[index].problem = "The keys for ${device_label(device)} changed unexpectedly. The server may be dishonest or damaged. Log in again as a new device."
+                    app.own_notices[index].conflict = true
                 }
             }
         }
         .None => {
             app.own_notices.push(OwnDeviceNotice { device: device.clone(), at_ms: app.now_ms, state: .Waiting, problem: "" })
         }
+    }
+}
+
+priv fn App.encryption_own_conflict(mut app: App, device: wire.Device) {
+    let at: Option<u64> = .None
+    for i in 0..app.own_notices.len() {
+        if app.own_notices[i].device.id == device.id {
+            at = .Some(i)
+            break
+        }
+    }
+    let text: str = "The keys for ${device_label(device)} changed unexpectedly. The server may be dishonest or damaged. Log in again as a new device."
+    match at {
+        .Some(index) => {
+            app.own_notices[index].device = device.clone()
+            app.own_notices[index].state = .Waiting
+            app.own_notices[index].problem = text
+            app.own_notices[index].conflict = true
+        },
+        .None => app.own_notices.push(OwnDeviceNotice {
+            device: device.clone()
+            at_ms: app.now_ms
+            state: .Waiting
+            problem: text
+            conflict: true
+        }),
     }
 }
 
@@ -603,7 +629,8 @@ priv fn App.encryption_removal_fault(mut app: App, n: u64, fault: model.FaultInf
 
 priv fn App.encryption_blocked(mut app: App, channel: wire.Id, thread: wire.Id, nonce: str, devices: Vec<wire.Device>) {
     let kept: Vec<BlockedSend> = app.blocked_sends.filter { entry => entry.nonce != nonce }
-    kept.push(BlockedSend { channel, thread, nonce: nonce.clone(), devices: devices.clone(), keys_changed_again: false })
+    let changed = devices.any { device => app.client.device_key_changed(device) }
+    kept.push(BlockedSend { channel, thread, nonce: nonce.clone(), devices: devices.clone(), keys_changed_again: changed })
     app.blocked_sends = if kept.len() > 16u64 { kept.slice(kept.len() - 16u64, kept.len()) } else { kept }
     let fault = model.FaultInfo { code: .Forbidden, message: "Check the safety number before sending.", retry_ms: 0 }
     let _ = model.fail_pending_send(mut app.client.state, nonce, fault)
@@ -650,6 +677,7 @@ pub fn draw_own_notices(app: App, mut v: ui.View<Msg>) {
                     match notice.state {
                         .Removed => {
                             v.text_box("text", own_removed_text(notice.clone()), .Fill, .Hug, text_style)
+                            button(mut v, "change_password", "Change password", .Hug, .Fixed { pt: 28.0 }, primary_button(colors), primary_text, .Encryption(.ChangePassword))
                             button(mut v, "dismiss", "Dismiss", .Hug, .Fixed { pt: 28.0 }, ghost(colors), ghost_text, .Encryption(.DismissOwn { device: notice.device.id }))
                         }
                         .Working => {
@@ -671,12 +699,16 @@ pub fn draw_own_notices(app: App, mut v: ui.View<Msg>) {
                         }
                         .Waiting => {
                             v.text_box("text", own_notice_text(notice.clone(), app.zone_offset), .Fill, .Hug, text_style)
-                            button(mut v, "approve", approval_action_label(notice.state), .Hug, .Fixed { pt: 28.0 }, primary_button(colors), primary_text, .Encryption(.ApproveDevice { device: notice.device.id }))
-                            button(mut v, "reject", "Not me", .Hug, .Fixed { pt: 28.0 }, secondary_button(colors), secondary_text, .Encryption(.RejectDevice { device: notice.device.id }))
+                            if notice.conflict {
+                                button(mut v, "dismiss", "Dismiss", .Hug, .Fixed { pt: 28.0 }, secondary_button(colors), secondary_text, .Encryption(.DismissOwn { device: notice.device.id }))
+                            } else {
+                                button(mut v, "approve", approval_action_label(notice.state), .Hug, .Fixed { pt: 28.0 }, primary_button(colors), primary_text, .Encryption(.ApproveDevice { device: notice.device.id }))
+                                button(mut v, "reject", "Not me", .Hug, .Fixed { pt: 28.0 }, secondary_button(colors), secondary_text, .Encryption(.RejectDevice { device: notice.device.id }))
+                            }
                         }
                     }
                 }
-                if !notice.problem.is_empty() && (notice.state is .Waiting || notice.state is .Failed || notice.state is .RemoveFailed) {
+                if !notice.conflict && !notice.problem.is_empty() && (notice.state is .Waiting || notice.state is .Failed || notice.state is .RemoveFailed) {
                     v.text_box("note", notice.problem, .Fill, .Hug, note_style)
                 }
             }
@@ -747,7 +779,9 @@ pub fn draw_blocked_panels(app: App, side: Side, mut v: ui.View<Msg>) {
                 v.text_box("reason", blocked_reason(app.client.state, blocked.clone()), .Fill, .Hug, reason_style)
                 v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_8, justify: .End, align: .Center }) { mut v =>
                     button(mut v, "check_safety", "Check safety number", .Hug, .Fixed { pt: 26.0 }, secondary_button(colors), secondary_text, .Encryption(.CheckSafety { user: target }))
-                    button(mut v, "accept_send", "Accept and send", .Hug, .Fixed { pt: 26.0 }, primary_button(colors), primary_text, .Encryption(.AcceptAndSend { nonce: blocked.nonce.clone() }))
+                    if !blocked.keys_changed_again {
+                        button(mut v, "accept_send", "Accept and send", .Hug, .Fixed { pt: 26.0 }, primary_button(colors), primary_text, .Encryption(.AcceptAndSend { nonce: blocked.nonce.clone() }))
+                    }
                 }
             }
         }

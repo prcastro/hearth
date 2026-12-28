@@ -57,32 +57,6 @@ pub fn restart_sealed_send(mut state: State, nonce: str) -> bool {
     false
 }
 
-pub fn set_reaction_emoji(
-    mut state: State,
-    key: ThreadKey,
-    message_id: wire.Id,
-    index: u64,
-    emoji: str,
-) -> bool {
-    let locator = MessageLocator { key, id: message_id }
-    let seq: Option<u64> = state.message_index.get_cloned(locator)
-    let target_seq: u64 = seq ?? return false
-    if state.timelines.index_of_opt(key) is .None { return false }
-    let idx: u64 = state.timelines.index_of_opt(key) ?? return false
-    let found: bool = false
-    {
-        let values: [Timeline] = state.timelines.values_view_mut()
-        let at: u64 = locate_seq(values[idx].messages.view_of(), target_seq)
-        if at < values[idx].messages.len() && values[idx].messages[at].seq == target_seq {
-            if index < values[idx].messages[at].reactions.len() {
-                values[idx].messages[at].reactions[index].emoji = emoji.clone()
-                found = true
-            }
-        }
-    }
-    found
-}
-
 pub fn message_state(state: State, key: ThreadKey, id: wire.Id) -> Option<OpenState> {
     if id.is_none() { return .None }
     let locator = MessageLocator { key, id }
@@ -94,18 +68,66 @@ pub fn message_state(state: State, key: ThreadKey, id: wire.Id) -> Option<OpenSt
 
 pub fn messages_needing_open(state: State, key: ThreadKey, retry_waiting: bool) -> Vec<wire.Message> {
     let out: Vec<wire.Message> = Vec.new()
+    if !retry_waiting && !state.message_opens.is_empty() {
+        for locator in state.sealed_dirty.items_view() {
+            if locator.key != key { continue }
+            if locate_message(state, key, locator.id) is .Some((_, message)) {
+                if !message.deleted && message.sealed.len() > 0 { out.push(message) }
+            }
+        }
+        return out
+    }
     let .Some(timeline) = state.timelines.get_view(key) else { return out }
     for message in timeline.messages {
         if message.deleted || message.sealed.len() == 0 || message.id.is_none() { continue }
         let locator = MessageLocator { key, id: message.id }
         let needed: bool = match state.message_opens.get_view(locator) {
             .None => true,
-            .Some(entry) => entry.sealed != message.sealed
-                || (retry_waiting && (entry.state is .Some(OpenState.Waiting) || entry.state is .Some(OpenState.BeforeDevice))),
+            .Some(entry) => !record_matches_open(entry, message)
+                || entry.state is .Some(OpenState.Waiting)
+                || entry.state is .Some(OpenState.BeforeDevice),
         }
         if needed { out.push(message.clone()) }
     }
     out
+}
+
+priv fn locate_message(state: State, key: ThreadKey, id: wire.Id) -> Option<(u64, wire.Message)> {
+    let locator = MessageLocator { key, id }
+    let .Some(target_seq) = state.message_index.get_cloned(locator) else { return .None }
+    let .Some(timeline) = state.timelines.get_view(key) else { return .None }
+    let at: u64 = locate_seq(timeline.messages.view_of(), target_seq)
+    if at >= timeline.messages.len() || timeline.messages[at].seq != target_seq { return .None }
+    .Some((target_seq, timeline.messages[at].clone()))
+}
+
+priv fn write_message_fields(
+    mut state: State,
+    key: ThreadKey,
+    target_seq: u64,
+    body: str,
+    quote: wire.Id,
+    mentions: Vec<wire.Id>,
+    sent_at_ms: u64,
+) -> bool {
+    if state.timelines.index_of_opt(key) is .None { return false }
+    let idx: u64 = state.timelines.index_of_opt(key) ?? return false
+    let changed = false
+    {
+        let values: [Timeline] = state.timelines.values_view_mut()
+        let at: u64 = locate_seq(values[idx].messages.view_of(), target_seq)
+        if at < values[idx].messages.len() && values[idx].messages[at].seq == target_seq {
+            let row = values[idx].messages[at].clone()
+            if row.body != body || row.quote != quote || row.mentions != mentions || row.sent_at_ms != sent_at_ms {
+                values[idx].messages[at].body = body.clone()
+                values[idx].messages[at].quote = quote
+                values[idx].messages[at].mentions = mentions.clone()
+                values[idx].messages[at].sent_at_ms = sent_at_ms
+                changed = true
+            }
+        }
+    }
+    changed
 }
 
 pub fn mark_message_open(
@@ -117,7 +139,107 @@ pub fn mark_message_open(
 ) {
     if id.is_none() { return }
     let locator = MessageLocator { key, id }
-    state.message_opens.insert(locator, MessageOpen { sealed: sealed.clone(), state: open_state })
+    let row: Option<(u64, wire.Message)> = locate_message(state, key, id)
+    let .Some((seq, message)) = row else {
+        state.message_opens.insert(locator, MessageOpen {
+            sealed: sealed.clone(),
+            author: wire.NONE,
+            device: wire.NONE,
+            edited_at_ms: 0,
+            state: open_state,
+            body: "",
+            quote: wire.NONE,
+            mentions: [],
+            sent_at_ms: 0,
+        })
+        let _ = state.sealed_dirty.remove(locator)
+        return
+    }
+    let content_body: str = if open_state is .None { message.body.clone() } else { "" }
+    let content_quote: wire.Id = if open_state is .None { message.quote } else { wire.NONE }
+    let content_mentions: Vec<wire.Id> = if open_state is .None { message.mentions.clone() } else { [] }
+    let content_time: u64 = if open_state is .None { message.sent_at_ms } else { 0 }
+    state.message_opens.insert(locator, MessageOpen {
+        sealed: sealed.clone(),
+        author: message.author,
+        device: message.device,
+        edited_at_ms: message.edited_at_ms,
+        state: open_state,
+        body: content_body.clone(),
+        quote: content_quote,
+        mentions: content_mentions.clone(),
+        sent_at_ms: content_time,
+    })
+    let _ = state.sealed_dirty.remove(locator)
+    if open_state is .Some(_) {
+        let _ = write_message_fields(mut state, key, seq, "", wire.NONE, [], 0)
+    }
+}
+
+pub fn apply_open_text(
+    mut state: State,
+    key: ThreadKey,
+    id: wire.Id,
+    sealed: str,
+    body: str,
+    quote: wire.Id,
+    mentions: Vec<wire.Id>,
+    sent_at_ms: u64,
+) -> bool {
+    if id.is_none() { return false }
+    let locator = MessageLocator { key, id }
+    let .Some((seq, message)) = locate_message(state, key, id) else { return false }
+    let previous: Option<MessageOpen> = state.message_opens.get_cloned(locator)
+    let record = MessageOpen {
+        sealed: sealed.clone(),
+        author: message.author,
+        device: message.device,
+        edited_at_ms: message.edited_at_ms,
+        state: .None,
+        body: body.clone(),
+        quote,
+        mentions: mentions.clone(),
+        sent_at_ms,
+    }
+    let record_changed: bool = match previous {
+        .Some(old) => old.sealed != record.sealed || old.author != record.author || old.device != record.device
+            || old.edited_at_ms != record.edited_at_ms || old.state is .Some(_)
+            || old.body != record.body || old.quote != record.quote || old.mentions != record.mentions
+            || old.sent_at_ms != record.sent_at_ms,
+        .None => true,
+    }
+    state.message_opens.insert(locator, record)
+    let _ = state.sealed_dirty.remove(locator)
+    let fields_changed = write_message_fields(mut state, key, seq, body, quote, mentions, sent_at_ms)
+    record_changed || fields_changed
+}
+
+pub fn open_message(mut state: State, key: ThreadKey, message: wire.Id, body: str) -> bool {
+    let row: Option<(u64, wire.Message)> = locate_message(state, key, message)
+    let .Some((_, current)) = row else { return false }
+    let locator = MessageLocator { key, id: message }
+    let previous: Option<MessageOpen> = state.message_opens.get_cloned(locator)
+    let record = MessageOpen {
+        sealed: current.sealed.clone(),
+        author: current.author,
+        device: current.device,
+        edited_at_ms: current.edited_at_ms,
+        state: .None,
+        body: body.clone(),
+        quote: current.quote,
+        mentions: current.mentions.clone(),
+        sent_at_ms: current.sent_at_ms,
+    }
+    let changed: bool = match previous {
+        .Some(old) => old.body != record.body || old.quote != record.quote || old.mentions != record.mentions
+            || old.sent_at_ms != record.sent_at_ms || old.state is .Some(_) || old.sealed != record.sealed
+            || old.author != record.author || old.device != record.device || old.edited_at_ms != record.edited_at_ms,
+        .None => true,
+    }
+    state.message_opens.insert(locator, record)
+    let _ = state.sealed_dirty.remove(locator)
+    let _ = write_message_fields(mut state, key, current.seq, body, current.quote, current.mentions, current.sent_at_ms)
+    changed
 }
 
 pub fn fail_pending_send(mut state: State, nonce: str, fault: FaultInfo) -> bool {
@@ -129,15 +251,4 @@ pub fn fail_pending_send(mut state: State, nonce: str, fault: FaultInfo) -> bool
         }
     }
     false
-}
-
-pub fn messages_with_reactions(state: State, key: ThreadKey) -> Vec<(wire.Id, Vec<wire.Reaction>)> {
-    let out: Vec<(wire.Id, Vec<wire.Reaction>)> = Vec.new()
-    let .Some(timeline) = state.timelines.get_view(key) else { return out }
-    for message in timeline.messages {
-        if message.id.is_some() && message.reactions.len() > 0 {
-            out.push((message.id, message.reactions.clone()))
-        }
-    }
-    out
 }

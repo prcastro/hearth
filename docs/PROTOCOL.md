@@ -16,6 +16,13 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 
 `cursor` is the highest `at` received. Events with `at` 0 are live only.
 
+## Passwords and devices
+- `ChangePassword { current, new }` is for a signed-in person account. The current password is checked on the password worker only, never on the chat thread. Attempts are limited like login, per account and address. The new password has the same 8 to 256 character rule as `Register`. Bot accounts and ticket-only accounts have no local password and are refused with `Forbidden`; the message says where their password or token is managed.
+- Changing a password drops every other login of that account and closes those connections with 4001 except the requester's connection and login. The new password hash, the dropped logins and the close list are committed in one transaction, so a crash leaves either the old password with its logins or the new password with only the requester. The requester keeps working and can sign in again with the new password.
+- `hearthd reset-password NAME` is the server owner's command. It prints one code, stored only as a hash, that works once and expires after one hour. There is no email. `ResetPassword { name, code, new }` is signed out; it checks the name, code and new password, then does the same password and login change as `ChangePassword` but keeps no login or connection at all, answers `Done`, and consumes the code in the same transaction. A wrong, reused or expired code is refused with `Unauthenticated`, and expired codes are not hashed.
+- A password change or reset does not remove device key records or waiting letters. Devices remain listed and an existing login that was cut off must sign in again; signing in always creates a new device ID and a fresh keyring, so it needs the usual approval from an existing device and does not receive the old device's sender keys. Old sealed messages show as sent before this device was added, the new device cannot read encrypted history on its own, and letters addressed to an old device stay waiting for that old device ID rather than being delivered to the new one. Removing a device (`RemoveDevice`) immediately drops its logins and closes its connections with 4001, and removes its keys and waiting letters.
+- Passwords and reset codes are never logged, returned in errors, written to client state files or shown in `Show` output. Temporary secrets are wiped after use on the password worker and on the command line.
+
 ## Messages
 - `seq` is per channel and shared by the main timeline and all threads, so gaps in `seq` are normal.
 - `History` without `after` gives the newest page before `before` (0 means the end); with `after`, the page following it. Always ascending. `more` says whether more exists in the asked direction.
@@ -35,10 +42,22 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 - `MarkRead` never moves backwards.
 
 ## Sealed channels
-- `Send` and `Edit` need `sealed`, an empty `body` and the channel's current `epoch`; otherwise `BadRequest` or `StaleEpoch`. In open channels `sealed` must be empty.
-- After `StaleEpoch` the client fetches devices, makes and hands out a new sender key, encrypts the same message again and sends it with the same nonce.
+- `Direct` and `Group` channels are always sealed, whatever their `privacy` field says. A channel update never opens one, and a client refuses content for a channel it does not know rather than treating it as open.
+- `Send` and `Edit` need `sealed`, an empty `body` and the channel's current `epoch`; otherwise `BadRequest` or `StaleEpoch`. In open channels `sealed` must be empty. A sealed `React` carries ciphertext in `emoji` and the server refuses a plain one.
+- One gate guards every outgoing frame: a plain `Send`, `Edit` or `React` for a sealed channel cannot be queued. The window's edits and reactions use the sealing path; `Client.ask` refuses them.
+- Edits and reactions choose the message's own thread for the associated data, even when the caller passed the channel's main key.
+- The server's body, quote, mentions, sent time and reaction emoji are never shown for a sealed channel. Only successfully opened content is shown. It is held with a key covering message ID, channel, thread, author, device, edit state and ciphertext; changing any of them reopens the message or marks it unreadable. Quote, mentions and sent time come from the sealed note, and edits keep the note's quote.
+- Reaction results are cached per message, user and ciphertext. Every listed user is checked; a reaction that does not open is not shown. Taking back a reaction reuses the stored ciphertext because the server matches the emoji string.
+- After `StaleEpoch` the client fetches devices, makes and hands out a new sender key, encrypts the same message again and sends it with the same nonce. Failed sealed sends stay in the channel queue for retry and reconnect without duplicates.
 - `ChannelSet` announces a new epoch. `DevicesChanged` tells everyone who shares a sealed channel with that user to fetch their devices again.
-- Letters stay on the server until `AckLetters`. The client acknowledges only after the content is saved.
+- A `Session` answer starts a new login only for the client's own pending `Register`, `Login` or `Enter`; any other token in a `Session` answer is ignored. A new login moves the old key file aside instead of erasing it. `published_upto` advances only when the server confirms `PublishKeys` with `Done`.
+- Letters stay on the server until `AckLetters`, and the client acknowledges only after the content is saved. A processed letter that returns in `Session.letters` is acknowledged again. A letter from a device the server removed uses the keyring's known device; one whose sender is gone is acknowledged. The server caps waiting letters per sender.
+- Two programs on one state directory take an exclusive lock per server folder and never remove the lock file; the second reports what to do (`--state`).
+- A storage failure drops the in-memory keyring and reopens it from disk. The safety number is always computed from the keys in use, not from the server's device list.
+- Device notices stay on disk and return after a restart until the window or CLI acknowledges them, one device at a time, all together, or all for one person.
+- A device's identity and agreement keys never change under the same device ID: a new installation signs in as a new device. The server refuses `PublishKeys` with a different identity for an existing device, and a saved session whose key file is missing, damaged or belongs to another device requires a new login instead of creating new keys for the old device.
+- A different key served for a known device is refused as a sign of a dishonest or damaged server. The old key stays for opening messages sent under it, the window explains the warning, and it offers no accept for that key. New devices keep the normal accept flow, and `Client.accept` takes the exact device and identity shown.
+- A hand-over reports completion only after the server confirms every letter carrying the keys. A failed hand-over is reported to the caller and can be repeated for an approved device.
 
 ## Limits and faults
 - `RateLimited` carries `retry_ms`. `NotFound` is also the answer for things the user may not see, so that their existence does not leak. `Forbidden` is for things the user can see but not do.

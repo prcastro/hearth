@@ -141,19 +141,14 @@ priv fn fake_message(channel: wire.Id, thread: wire.Id, seq: u64, body: str) -> 
     }
 }
 
-priv fn seed_saved_session(root: str, address: str, name: str, token: str) needs { std.sys.Fs } fails { Failure } {
-    provide { client.Store.File(root.clone()) } {
-        let user = wire.User { id: fake_id(42), name: name.clone(), display: "Ann" }
-        let saved = client.SavedSession {
-            server: address.clone()
-            user
-            device: fake_id(9)
-            token: token.clone()
-        }
-        let text: str = std.json.encode<client.SavedSession>(saved)
-        client.Store.save_session(address, text) catch {
-            _ => fail Failure.runtime("cannot seed saved session"),
-        }
+priv fn seed_saved_session(root: str, address: str, name: str, token: str) needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    provide { client.Store.File(root.clone()), std.sys.Random.Fixed } {
+        let session_client = client.Client.new_for_server(address)
+        session_client.link_up(1)
+        let session = fake_session(name, token)
+        let _ = session_client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session } }), 1_000)
+        let _ = session_client.take_outbox()
+        if !session_client.persist() { fail Failure.runtime("cannot seed saved session") }
     }
 }
 
@@ -262,6 +257,20 @@ priv fn respond_fake(
         }
         .ClaimKeys { .. } => {
             write_server_frame(mut sock, deadline, .Reply { n, answer: .Bundles { bundles: [] } })?
+        }
+        .ChangePassword { current, new } => {
+            if current == password && new.len() > 0 {
+                write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?
+            } else {
+                reply_fault(mut sock, deadline, n, .Unauthenticated, "current password is wrong")?
+            }
+        }
+        .ResetPassword { name, code, new } => {
+            if name == "ann" && code == "RESET" && new == password {
+                write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?
+            } else {
+                reply_fault(mut sock, deadline, n, .Unauthenticated, "wrong name or reset code")?
+            }
         }
         _ => reply_fault(mut sock, deadline, n, .BadRequest, "unsupported request")?,
     }
@@ -749,5 +758,111 @@ test "dm without a saved session fails before connecting" {
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err: str = std.sys.Stdio.Capture.stderr_text()?
         assert err.contains("no saved session")
+    }
+}
+
+test "a second command on the same state directory says to use another one" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-lock-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir).clone()
+        let url: str = "ws://127.0.0.1:9/gateway"
+        provide { client.Store.File(root.clone()) } {
+            assert client.Store.lock(url)?
+            let code: u8 = run([url.clone(), "--state", root, "whoami"])
+            assert code == 1
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("different --state")
+            client.Store.unlock(url)
+        }
+    }
+}
+
+test "change-password reads two secrets from a file and never prints them" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-change")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let password_path: str = std.path.join(std.r#test.TempDir.path(dir), "passwords")
+        std.sys.Fs.write(password_path, std.bytes.of_str("current-secret\nnew-secret\n"))?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        seed_saved_session(state_path.clone(), url.clone(), "ann", "tok-ann")?
+        scope {
+            let server_task = fork { fake_server(listener, 1, "current-secret") }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "--password-file", password_path.clone(), "change-password"])
+            assert code == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert out.contains("\"changed\":true")
+            assert !out.contains("current-secret") && !out.contains("new-secret")
+            assert !err.contains("current-secret") && !err.contains("new-secret")
+        }
+    }
+}
+
+test "reset-password uses a one-time code and a password file without a saved session" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-cli-reset")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let password_path: str = std.path.join(std.r#test.TempDir.path(dir), "password")
+        std.sys.Fs.write(password_path, std.bytes.of_str("new-secret\n"))?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        scope {
+            let server_task = fork { fake_server(listener, 1, "new-secret") }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "--password-file", password_path.clone(), "reset-password", "ann", "RESET"])
+            assert code == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert out.contains("\"changed\":true")
+            assert !out.contains("new-secret") && !err.contains("new-secret")
+        }
     }
 }

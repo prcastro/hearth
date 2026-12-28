@@ -20,14 +20,14 @@
 - `store.Log`: the position must never be reused after the log is trimmed to empty. Check in package 18.
 - `pkg/video`: starts ffmpeg with `-version` and then ffprobe before every use; one missing-program error from the real call is enough. A Player offers each operation twice (free function and method). ffmpeg itself may follow a URL to a private address.
 
-## Encryption review (open, being fixed on branch r2)
-Until these are closed, direct chats and groups are not protected against the server.
-- The window sends edits and reactions in sealed chats as plain text; the server stores plain reactions there.
-- One channel update from the server can switch a chat to plain text.
-- The server can show forged text, authors, quotes and reactions in a sealed chat.
-- The safety number is built from the server's device list, not from the keys in use.
-- An unexpected session answer erases the key file.
-- Messages or keys can get lost: unconfirmed key publishing, two programs on one state directory, stuck retries, letters from removed devices, unrepeated acknowledgements.
+## Encryption review (second round open, being fixed on branch r2)
+Until these are closed, direct chats and groups are not protected against the server operator.
+- The server can present a direct chat as an open channel after a reset, so the client sends plain text.
+- The server can place forged plain text in a direct chat, and in the thread list.
+- A silently added third member can read a direct chat that still shows as verified.
+- Messages queued offline are lost when the server answers a reconnect with `Reset`.
+- Thirteen smaller findings: key file, letters, retries, hand-over, order, reactions, quotes, notices, lock.
 
 ## Later
 - `wire.Community.members` is engine-only and left out of JSON. Move it to an engine type so it can never be sent by accident.
+- A password change signs out every other device, but not the bots the account made. Offer to stop those too, because someone who had the account could have made one.

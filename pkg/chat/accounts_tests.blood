@@ -899,3 +899,319 @@ test "resuming touches a login at most once an hour" {
         world.give(.Closed { conn: second })?
     }
 }
+
+priv fn e2_device_at(mut world: World, user: wire.Id, address: str, token_hash: str) -> Peer
+    needs { Ports } fails { Problem } {
+    let conn = e1_open_from(mut world, address)?
+    let device = world.engine.new_id()
+    let login = store.Login { token_hash: token_hash.clone(), user, device, scopes: access.ALL, created_at_ms: world.clock_ms, seen_at_ms: world.clock_ms }
+    store.Accounts.add_login(login) catch { e => fail broken(e) }
+    world.engine.sign_on(conn, login)
+    world.collect()?
+    world.engine.peers.get_cloned(conn) ?? Peer { conn, address: "192.0.2.1", opened_at_ms: 0 }
+}
+
+priv fn e2_change_start(mut world: World, peer: Peer, current: str, new: str) -> (u64, u64, str)
+    needs { Ports } fails { Problem } {
+    let n = e1_send(mut world, peer, .ChangePassword { current: current.clone(), new: new.clone() })?
+    let ticket: u64 = 0
+    let stored: str = ""
+    for output in std.mem.take(mut world.work) {
+        match output {
+            .Change { ticket: got, current: checked, new: replacement, stored: hash } => {
+                ticket = got
+                stored = hash.clone()
+                assert checked == current
+                assert replacement == new
+            }
+            _ => ()
+        }
+    }
+    (n, ticket, stored)
+}
+
+priv fn e2_reset_start(mut world: World, peer: Peer, name: str, code: str, new: str) -> (u64, u64)
+    needs { Ports } fails { Problem } {
+    let n = e1_send(mut world, peer, .ResetPassword { name: name.clone(), code: code.clone(), new: new.clone() })?
+    let ticket: u64 = 0
+    for output in std.mem.take(mut world.work) {
+        match output {
+            .Hash { ticket: got, password } => {
+                ticket = got
+                assert password == new
+            }
+            _ => ()
+        }
+    }
+    (n, ticket)
+}
+
+test "changing a password verifies the current one keeps the requester and cuts other devices" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let other = world.device_of(ann.user)?
+        let requester_hash = "token-${ann.device.raw}"
+        let other_hash = "token-${other.device.raw}"
+        let (n, ticket, stored) = e2_change_start(mut world, ann, "password123", "new-password123")?
+        assert ticket > 0
+        assert stored == "hashed-password"
+        assert ann.conn != other.conn
+        world.give(.Verified { ticket, matches: true, hash: "hashed-new" })?
+        match e1_answer(world, ann, n)? {
+            .Reply { answer, .. } => assert answer == .Done,
+            _ => assert false
+        }
+        assert !world.closed.contains(ann.conn)
+        assert world.closed.contains(other.conn)
+        assert world.engine.peers.get_view(other.conn) is .None
+        assert world.engine.peers.get_view(ann.conn) is .Some(_)
+        let account = store.Accounts.by_name("ann") catch { e => fail broken(e) }
+        let .Some(updated) = account else { assert false; return }
+        assert updated.password == "hashed-new"
+        assert (store.Accounts.login(requester_hash) catch { e => fail broken(e) }) is .Some
+        assert (store.Accounts.login(other_hash) catch { e => fail broken(e) }) is .None
+        let login_conn = world.open()?
+        let login_peer = e1_peer(login_conn)
+        let (login_n, _, login_stored) = e1_login_start(mut world, login_peer, "ann", "new-password123")?
+        assert login_n > 0 && login_stored == "hashed-new"
+    }
+}
+
+test "a wrong current password leaves password and logins alone and changes are rate limited" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let other = world.device_of(ann.user)?
+        let (n, ticket, stored) = e2_change_start(mut world, ann, "wrong-password", "new-password123")?
+        assert ticket > 0 && stored == "hashed-password"
+        world.give(.Verified { ticket, matches: false, hash: "" })?
+        match e1_answer(world, ann, n)? {
+            .Fault { code, message, .. } => {
+                assert code == .Unauthenticated
+                assert message == "current password is wrong"
+            }
+            _ => assert false
+        }
+        assert !world.closed.contains(other.conn)
+        let account = store.Accounts.by_name("ann") catch { e => fail broken(e) }
+        let .Some(unchanged) = account else { assert false; return }
+        assert unchanged.password == "hashed-password"
+        for _ in 0..9u64 {
+            let (attempt_n, attempt_ticket, _) = e2_change_start(mut world, ann, "bad-password", "new-password123")?
+            assert attempt_ticket > 0
+            world.give(.Verified { ticket: attempt_ticket, matches: false, hash: "" })?
+            match e1_answer(world, ann, attempt_n)? {
+                .Fault { code, .. } => assert code == .Unauthenticated,
+                _ => assert false
+            }
+        }
+        let (limited_n, limited_ticket, _) = e2_change_start(mut world, ann, "bad-password", "new-password123")?
+        assert limited_ticket == 0
+        match e1_answer(world, ann, limited_n)? {
+            .Fault { code, retry_ms, .. } => {
+                assert code == .RateLimited
+                assert retry_ms > 0
+            }
+            _ => assert false
+        }
+        let second = e2_device_at(mut world, ann.user, "198.51.100.4", "other-token")?
+        let (elsewhere_n, elsewhere_ticket, _) = e2_change_start(mut world, second, "bad-password", "new-password123")?
+        assert elsewhere_ticket == 0
+        match e1_answer(world, second, elsewhere_n)? {
+            .Fault { code, .. } => assert code == .RateLimited,
+            _ => assert false
+        }
+    }
+}
+
+test "bots and ticket-only accounts cannot change their password and are told where to go" {
+    provide { Memory } {
+        let world = World.new()?
+        let bot_user = wire.Id { raw: 900 }
+        let bot = store.Account {
+            user: wire.User { id: bot_user, name: "bot", display: "Bot", kind: .Bot }
+        }
+        store.Accounts.add(bot.clone()) catch { e => fail broken(e) }
+        world.engine.names.insert("bot", bot_user)
+        world.engine.people.insert(bot_user, bot)
+        let bot_peer = e2_device_at(mut world, bot_user, "192.0.2.10", "bot-token")?
+        let (bot_n, bot_ticket, _) = e2_change_start(mut world, bot_peer, "anything", "new-password123")?
+        assert bot_ticket == 0
+        match e1_answer(world, bot_peer, bot_n)? {
+            .Fault { code, message, .. } => {
+                assert code == .Forbidden
+                assert message.contains("token")
+            }
+            _ => assert false
+        }
+        let ticket_user = wire.Id { raw: 901 }
+        let ticket_account = store.Account {
+            user: wire.User { id: ticket_user, name: "ticket", display: "Ticket" }
+            password: ""
+        }
+        store.Accounts.add(ticket_account.clone()) catch { e => fail broken(e) }
+        world.engine.names.insert("ticket", ticket_user)
+        world.engine.people.insert(ticket_user, ticket_account)
+        let ticket_peer = e2_device_at(mut world, ticket_user, "192.0.2.11", "ticket-token")?
+        let (ticket_n, ticket_job, _) = e2_change_start(mut world, ticket_peer, "anything", "new-password123")?
+        assert ticket_job == 0
+        match e1_answer(world, ticket_peer, ticket_n)? {
+            .Fault { code, message, .. } => {
+                assert code == .Forbidden
+                assert message.contains("server where it was created")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "reset password consumes a one-time code updates the password and cuts every session" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let other = world.device_of(ann.user)?
+        let code = "reset-code"
+        store.Accounts.put_reset_code(ann.user, vault.token_hash(code), world.clock_ms + 3_600_000) catch { e => fail broken(e) }
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+        let (n, ticket) = e2_reset_start(mut world, peer, "ann", code, "new-password123")?
+        assert ticket > 0
+        let remembered = world.engine.waiting.get_cloned(ticket) ?? .Login { conn, n, name: "", device: "", stored: "" }
+        match remembered {
+            .ResetPassword { user, code_hash, .. } => {
+                assert user == ann.user
+                assert code_hash == vault.token_hash(code)
+                assert code_hash != code
+            }
+            _ => assert false
+        }
+        world.give(.Hashed { ticket, hash: "hashed-reset" })?
+        match e1_answer(world, peer, n)? {
+            .Reply { answer, .. } => assert answer == .Done,
+            _ => assert false
+        }
+        assert world.closed.contains(ann.conn)
+        assert world.closed.contains(other.conn)
+        let account = store.Accounts.by_name("ann") catch { e => fail broken(e) }
+        let .Some(updated) = account else { assert false; return }
+        assert updated.password == "hashed-reset"
+        assert (store.Accounts.reset_code(ann.user) catch { e => fail broken(e) }) is .None
+        let ann_hash = "token-${ann.device.raw}"
+        assert (store.Accounts.login(ann_hash) catch { e => fail broken(e) }) is .None
+
+        let reuse_conn = world.open()?
+        let reuse = e1_peer(reuse_conn)
+        let (reuse_n, reuse_ticket) = e2_reset_start(mut world, reuse, "ann", code, "another-password123")?
+        assert reuse_ticket == 0
+        match e1_answer(world, reuse, reuse_n)? {
+            .Fault { code: fault, message, .. } => {
+                assert fault == .Unauthenticated
+                assert message == "wrong name or reset code"
+            }
+            _ => assert false
+        }
+        let account2 = store.Accounts.by_name("ann") catch { e => fail broken(e) }
+        let .Some(still) = account2 else { assert false; return }
+        assert still.password == "hashed-reset"
+    }
+}
+
+test "expired reset codes are refused before hashing" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let code = "expired-code"
+        store.Accounts.put_reset_code(ann.user, vault.token_hash(code), world.clock_ms - 1) catch { e => fail broken(e) }
+        let conn = world.open()?
+        let peer = e1_peer(conn)
+        let (n, ticket) = e2_reset_start(mut world, peer, "ann", code, "new-password123")?
+        assert ticket == 0
+        match e1_answer(world, peer, n)? {
+            .Fault { code: fault, message, .. } => {
+                assert fault == .Unauthenticated
+                assert message == "reset code has expired"
+            }
+            _ => assert false
+        }
+        assert (store.Accounts.reset_code(ann.user) catch { e => fail broken(e) }) is .Some
+    }
+}
+
+test "reset password validates passwords and refuses bots ticket accounts and bad codes" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let peer_conn = world.open()?
+        let peer = e1_peer(peer_conn)
+        let (n1, ticket1) = e2_reset_start(mut world, peer, "ann", "code", "short")?
+        assert ticket1 == 0
+        match e1_answer(world, peer, n1)? {
+            .Fault { code, .. } => assert code == .BadRequest,
+            _ => assert false
+        }
+        let (n2, ticket2) = e2_reset_start(mut world, peer, "nobody", "code", "new-password123")?
+        assert ticket2 == 0
+        match e1_answer(world, peer, n2)? {
+            .Fault { code, .. } => assert code == .Unauthenticated,
+            _ => assert false
+        }
+        let bot_user = wire.Id { raw: 800 }
+        let bot = store.Account { user: wire.User { id: bot_user, name: "bot", display: "Bot", kind: .Bot } }
+        store.Accounts.add(bot.clone()) catch { e => fail broken(e) }
+        world.engine.names.insert("bot", bot_user)
+        world.engine.people.insert(bot_user, bot)
+        store.Accounts.put_reset_code(bot_user, vault.token_hash("code"), world.clock_ms + 1000) catch { e => fail broken(e) }
+        let (n3, ticket3) = e2_reset_start(mut world, peer, "bot", "code", "new-password123")?
+        assert ticket3 == 0
+        match e1_answer(world, peer, n3)? {
+            .Fault { code, message, .. } => {
+                assert code == .Forbidden
+                assert message.contains("token")
+            }
+            _ => assert false
+        }
+        let ticket_user = wire.Id { raw: 801 }
+        let ticket_account = store.Account { user: wire.User { id: ticket_user, name: "ticket", display: "Ticket" }, password: "" }
+        store.Accounts.add(ticket_account.clone()) catch { e => fail broken(e) }
+        world.engine.names.insert("ticket", ticket_user)
+        world.engine.people.insert(ticket_user, ticket_account)
+        store.Accounts.put_reset_code(ticket_user, vault.token_hash("code"), world.clock_ms + 1000) catch { e => fail broken(e) }
+        let (n4, ticket4) = e2_reset_start(mut world, peer, "ticket", "code", "new-password123")?
+        assert ticket4 == 0
+        match e1_answer(world, peer, n4)? {
+            .Fault { code, message, .. } => {
+                assert code == .Forbidden
+                assert message.contains("server where it was created")
+            }
+            _ => assert false
+        }
+        let before = store.Accounts.by_name("ann") catch { e => fail broken(e) }
+        let .Some(account) = before else { assert false; return }
+        assert account.password == "hashed-password"
+        assert ann.user == account.user.id
+    }
+}
+
+test "a login checked against the old password is refused once the password has changed" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let (_, change, _) = e2_change_start(mut world, ann, "password123", "new-password123")?
+        let conn = world.open()?
+        let thief = e1_peer(conn)
+        let (n, check, stored) = e1_login_start(mut world, thief, "ann", "password123")?
+        assert stored == "hashed-password"
+        world.give(.Verified { ticket: change, matches: true, hash: "hashed-new" })?
+        world.give(.Checked { ticket: check, matches: true })?
+        match e1_answer(world, thief, n)? {
+            .Fault { code, message, .. } => {
+                assert code == .Unauthenticated
+                assert message == "wrong name or password"
+            }
+            _ => assert false
+        }
+        let .Some(after) = world.engine.peers.get_cloned(conn) else { assert false; return }
+        assert after.user.is_none()
+    }
+}

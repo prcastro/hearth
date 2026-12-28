@@ -1,0 +1,369 @@
+namespace client
+
+priv struct Pair {
+    hub: TestHub
+    a: Client
+    b: Client
+}
+
+priv const ALICE: wire.Id = wire.Id { raw: 42 }
+priv const BOB: wire.Id = wire.Id { raw: 43 }
+priv const ADEV: wire.Id = wire.Id { raw: 9 }
+priv const BDEV: wire.Id = wire.Id { raw: 8 }
+priv const DM: wire.Id = wire.Id { raw: 500 }
+priv const DMKEY: model.ThreadKey = model.ThreadKey { channel: wire.Id { raw: 500 }, thread: wire.Id { raw: 0 } }
+
+priv fn feed(mut c: Client, frame: wire.Frame) -> Vec<model.Change> needs { Store, std.sys.Random } {
+    c.receive(wire.encode_frame(frame), 5_000)
+}
+
+priv fn deliver(mut p: Pair) needs { Store, std.sys.Random } {
+    for letter in p.hub.letters.clone() {
+        if letter.to_device == BDEV { let _ = feed(mut p.b, .Event { at: 0, event: .LetterCame { letter: letter.clone() } }) }
+    }
+    let _ = hub_pump(mut p.hub, mut p.b, BOB, BDEV, 5_000)
+}
+
+priv fn last_sent(p: Pair) -> wire.Message {
+    let found = sample_message(DM, ALICE)
+    for event in p.hub.events {
+        if event is .MessageSent { message, .. } { found = message.clone() }
+    }
+    found
+}
+
+priv fn ready_pair() -> Pair needs { Store, std.sys.Random } {
+    let p = Pair { hub: test_hub(), a: Client.new_for_server("ws://a"), b: Client.new_for_server("ws://b") }
+    p.a.link_up(1)
+    p.b.link_up(2)
+    let _ = feed(mut p.a, .Reply { n: 0, answer: .Session { session: pair_session(42, 9, "ta", 500) } })
+    let _ = feed(mut p.b, .Reply { n: 0, answer: .Session { session: pair_session(43, 8, "tb", 500) } })
+    let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 1_100)
+    let _ = hub_pump(mut p.hub, mut p.b, BOB, BDEV, 1_100)
+    model.open_timeline(mut p.b.state, DMKEY)
+    model.open_timeline(mut p.a.state, DMKEY)
+    p
+}
+
+priv fn talk(mut p: Pair, text: str) -> wire.Message needs { Store, std.sys.Random } {
+    p.a.say(DMKEY, text, [], wire.NONE)
+    let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+    let m = last_sent(p)
+    deliver(mut p)
+    let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: m.clone(), nonce: "" } })
+    let _ = hub_pump(mut p.hub, mut p.b, BOB, BDEV, 2_000)
+    deliver(mut p)
+    m
+}
+
+priv fn shown(c: Client, seq: u64) -> str {
+    match model.message_at(c.state, DMKEY, seq) { .Some(m) => m.body.clone(), .None => "<none>" }
+}
+
+test "a sealed message opens" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let m = talk(mut p, "hi")
+        assert shown(p.b, m.seq) == "hi"
+    }
+}
+
+test "an unsealed body in a sealed chat is not shown as a message" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let fake = wire.Message { id: wire.Id { raw: 900 }, channel: DM, seq: 7, author: ALICE, sent_at_ms: 1, body: "forged", device: ADEV, info: .None }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: fake, nonce: "" } })
+        assert shown(p.b, 7) != "forged"
+    }
+}
+
+test "an opened message cannot be given to another author" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let m = talk(mut p, "hi")
+        let moved = wire.Message { author: wire.Id { raw: 77 }, ..m.clone() }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: moved } })
+        let .Some(now) = model.message_at(p.b.state, DMKEY, m.seq) else {
+            assert false
+            return
+        }
+        assert now.author == ALICE || now.body != "hi"
+    }
+}
+
+test "a body beside known ciphertext does not replace the opened text" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let m = talk(mut p, "hi")
+        let forged = wire.Message { body: "forged", ..m.clone() }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: forged } })
+        assert shown(p.b, m.seq) == "hi"
+    }
+}
+
+test "a plain reaction in a sealed chat is not credited to anyone" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let m = talk(mut p, "hi")
+        let forged = wire.Message { reactions: [wire.Reaction { emoji: "YES", users: [ALICE, BOB] }], ..m.clone() }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: forged } })
+        let .Some(now) = model.message_at(p.b.state, DMKEY, m.seq) else {
+            assert false
+            return
+        }
+        assert !now.reactions.any({ r => r.emoji == "YES" })
+    }
+}
+
+test "a sealed reaction does not count for other users or other messages" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let m = talk(mut p, "one")
+        let m2 = talk(mut p, "two")
+        p.a.react(DMKEY, m.id, "OK", true)
+        let sealed = ""
+        for text in p.a.take_outbox() {
+            let request = wire.decode_request(text)?
+            if request.op is .React { emoji, .. } { sealed = emoji.clone() }
+        }
+        assert sealed.len() > 60
+        let first = wire.Message { reactions: [wire.Reaction { emoji: sealed.clone(), users: [ALICE] }], ..m.clone() }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: first } })
+        let .Some(good) = model.message_at(p.b.state, DMKEY, m.seq) else { return }
+        assert good.reactions[0].emoji == "OK"
+        let copied = wire.Message { reactions: [wire.Reaction { emoji: sealed.clone(), users: [BOB, wire.Id { raw: 77 }] }], ..m2.clone() }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: copied } })
+        let .Some(now) = model.message_at(p.b.state, DMKEY, m2.seq) else { return }
+        assert !now.reactions.any({ r => r.emoji == "OK" })
+    }
+}
+
+test "a sealed chat turned open by the server never sends plain text" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "hi")
+        let open = pair_session(42, 9, "", 500).directs[0].clone()
+        open.privacy = .Open
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: open } })
+        let _ = p.a.take_outbox()
+        p.a.say(DMKEY, "top secret", [], wire.NONE)
+        assert !p.a.take_outbox().any({ text => text.contains("top secret") })
+    }
+}
+
+test "ask cannot send a plain edit or reaction to a sealed chat" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let m = talk(mut p, "hi")
+        let _ = p.a.take_outbox()
+        let _ = p.a.ask(.Edit { channel: DM, message: m.id, body: "top secret", mentions: [] })
+        assert !p.a.take_outbox().any({ text => text.contains("top secret") })
+    }
+}
+
+test "a session token in answer to resume does not wipe the keys" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "hi")
+        let before = Client.devices(p.b, BOB)[0].identity.clone()
+        let _ = feed(mut p.b, .Reply { n: 9_999, answer: .Session { session: pair_session(43, 8, "evil", 500) } })
+        assert Client.devices(p.b, BOB)[0].identity == before
+    }
+}
+
+test "quote and mentions come from the sealed note" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let m0 = talk(mut p, "zero")
+        p.a.say(DMKEY, "agreed", [BOB], m0.id)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let m = last_sent(p)
+        m.quote = wire.Id { raw: 12_345 }
+        m.mentions = []
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: m.clone(), nonce: "" } })
+        assert shown(p.b, m.seq) == "agreed"
+        let .Some(now) = model.message_at(p.b.state, DMKEY, m.seq) else { return }
+        assert now.quote == m0.id
+    }
+}
+
+test "a lost acknowledgement is sent again after reconnect" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        p.a.say(DMKEY, "hi", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        deliver(mut p)
+        assert p.b.processed_letters.len() == 1
+        assert p.b.persist()
+        p.b.link_down(6_000)
+        p.b.link_up(3)
+        let again = pair_session(43, 8, "", 500)
+        again.letters = p.hub.letters.filter { letter => letter.to_device == BDEV }
+        assert again.letters.len() == 1
+        let _ = feed(mut p.b, .Reply { n: 1, answer: .Session { session: again } })
+        assert p.b.persist()
+        assert p.b.take_outbox().any({ text => text.contains("AckLetters") || text.contains("ack_letters") })
+    }
+}
+
+test "two chats with the same people can both start" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = pair_session(42, 9, "", 501).directs[0].clone()
+        group.kind = .Group
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: group } })
+        p.a.say(DMKEY, "one", [], wire.NONE)
+        p.a.say(model.ThreadKey { channel: wire.Id { raw: 501 }, thread: wire.NONE }, "two", [], wire.NONE)
+        let changes = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        for change in p.a.take_changes() { changes.push(change.clone()) }
+        let sent: u64 = 0
+        for event in p.hub.events { if event is .MessageSent { .. } { sent += 1 } }
+        assert !changes.any({ change => change is .Blocked { .. } })
+        assert sent == 2
+    }
+}
+
+test "a rate limited sealed message survives a reconnect with a new epoch" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        p.a.say(DMKEY, "slow", [], wire.NONE)
+        let n: u64 = 0
+        for text in p.a.take_outbox() { n = wire.decode_request(text)?.n }
+        let _ = feed(mut p.a, .Fault { n, code: .RateLimited, message: "slow down", retry_ms: 100 })
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let _ = p.a.take_outbox()
+        let next = pair_session(42, 9, "", 500)
+        next.directs[0].epoch = 2
+        let _ = feed(mut p.a, .Reply { n: 1, answer: .Session { session: next } })
+        for text in p.a.take_outbox() {
+            let request = wire.decode_request(text)?
+            if request.op is .Send { epoch, .. } {
+                assert epoch == 1
+                let _ = feed(mut p.a, .Fault { n: request.n, code: .StaleEpoch, message: "old", retry_ms: 0 })
+            }
+        }
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        assert p.a.state.pending_sends.is_empty() || p.a.is_sealing()
+    }
+}
+
+test "two processes on one store do not lose a message" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        assert p.a.persist()
+        let twin = Client.new_for_server("ws://a")
+        assert twin.restore()
+        twin.link_up(9)
+        let _ = feed(mut twin, .Reply { n: 0, answer: .Session { session: pair_session(42, 9, "", 500) } })
+        let _ = hub_pump(mut p.hub, mut twin, ALICE, ADEV, 2_000)
+        twin.say(DMKEY, "from cli", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut twin, ALICE, ADEV, 2_000)
+        let one = last_sent(p)
+        p.a.say(DMKEY, "from window", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let two = last_sent(p)
+        assert one.id != two.id
+        deliver(mut p)
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: one.clone(), nonce: "" } })
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: two.clone(), nonce: "" } })
+        assert shown(p.b, one.seq) == "from cli"
+        assert shown(p.b, two.seq) == "from window"
+    }
+}
+
+test "a letter from a known device that was removed still opens" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = p.b.ask(.ListDevices { users: [ALICE] })
+        let _ = hub_pump(mut p.hub, mut p.b, BOB, BDEV, 1_200)
+        assert Client.device(p.b, ADEV) is .Some(_)
+        p.a.say(DMKEY, "last words", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let m = last_sent(p)
+        p.hub.devices = p.hub.devices.filter { device => device.id != ADEV }
+        let _ = feed(mut p.b, .Event { at: 0, event: .DevicesChanged { user: ALICE } })
+        deliver(mut p)
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: m.clone(), nonce: "" } })
+        let _ = hub_pump(mut p.hub, mut p.b, BOB, BDEV, 5_000)
+        assert keyring.device_by_id(p.b.keyring ?? return, ADEV) is .Some(_)
+        assert shown(p.b, m.seq) == "last words"
+    }
+}
+
+test "the number on screen covers the keys used for encryption" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let fake = seal.letter.DeviceKeys.new()?.public(BDEV, BOB, "x")
+        let n = p.a.ask(.ListDevices { users: [BOB] })
+        let _ = feed(mut p.a, .Reply { n, answer: .Devices { devices: [fake.clone()] } })
+        let real = hub_device(p.hub, BDEV) ?? return
+        let n2 = p.a.ask(.ListDevices { users: [BOB] })
+        let _ = feed(mut p.a, .Reply { n: n2, answer: .Devices { devices: [real.clone()] } })
+        let used = Client.devices(p.a, BOB)[0].identity.clone()
+        let on_screen = p.a.state.devices.get_cloned(BDEV) ?? return
+        assert used == fake.identity
+        assert on_screen.identity == used
+    }
+}
+
+test "keys are published again when the first publish was lost" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://a")
+        c.link_up(1)
+        let _ = feed(mut c, .Reply { n: 0, answer: .Session { session: pair_session(42, 9, "ta", 500) } })
+        assert c.persist()
+        let lost = c.take_outbox()
+        assert lost.len() == 1
+        c.link_down(6_000)
+        c.link_up(2)
+        let _ = c.take_outbox()
+        let _ = feed(mut c, .Reply { n: 1, answer: .Session { session: pair_session(42, 9, "", 500) } })
+        let found = false
+        for text in c.take_outbox() { if wire.decode_request(text)?.op is .PublishKeys { .. } { found = true } }
+        assert found
+    }
+}
+
+test "a reaction in a sealed chat can be taken back" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let m = talk(mut p, "one")
+        let seen: Vec<str> = []
+        for on in [true, false] {
+            p.a.react(DMKEY, m.id, "OK", on)
+            for text in p.a.take_outbox() {
+                let request = wire.decode_request(text)?
+                if request.op is .React { emoji, .. } {
+                    seen.push(emoji.clone())
+                    let _ = feed(mut p.a, .Reply { n: request.n, answer: .Done })
+                }
+            }
+        }
+        assert seen.len() == 2
+        assert seen[0] == seen[1]
+    }
+}
+
+test "editing a reply with the main key as the command line does stays readable" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let root = talk(mut p, "root")
+        let key = model.ThreadKey { channel: DM, thread: root.id }
+        model.open_timeline(mut p.b.state, key)
+        p.a.say(key, "reply", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let reply = last_sent(p)
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: reply.clone(), nonce: "" } })
+        p.a.edit(DMKEY, reply.id, "fixed", [])
+        let sealed = ""
+        for text in p.a.take_outbox() { if wire.decode_request(text)?.op is .Edit { sealed: s, .. } { sealed = s.clone() } }
+        assert sealed.len() > 0
+        let changed = wire.Message { sealed, edited_at_ms: 3_000, body: "", ..reply.clone() }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: changed } })
+        let .Some(now) = model.message_at(p.b.state, key, reply.seq) else { return }
+        assert now.body == "fixed"
+    }
+}
