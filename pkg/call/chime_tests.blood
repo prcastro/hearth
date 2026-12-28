@@ -1,5 +1,20 @@
 namespace call
 
+@target(os: "linux")
+priv shareable extern service FakeAlsa {
+    fn reset() = "hearth_alsa_fake_reset";
+    fn set_open_busy(calls: i32) = "hearth_alsa_fake_set_open_busy";
+    fn set_eagain(calls: i32) = "hearth_alsa_fake_set_eagain";
+    fn set_max_write(frames: u64) = "hearth_alsa_fake_set_max_write";
+    fn function(which: i32) -> u64 = "hearth_alsa_fake_function";
+    fn last_mode() -> i32 = "hearth_alsa_fake_last_mode";
+    fn bad_modes() -> i32 = "hearth_alsa_fake_bad_modes";
+    fn open_calls() -> i32 = "hearth_alsa_fake_open_calls";
+    fn write_calls() -> i32 = "hearth_alsa_fake_write_calls";
+    fn close_calls() -> i32 = "hearth_alsa_fake_close_calls";
+    fn written_frames() -> u64 = "hearth_alsa_fake_written_frames";
+}
+
 priv fn chime_wait(chime: Chime) needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + 3_000_000_000
     while !chime.finished() {
@@ -51,6 +66,114 @@ test "notification chime bounds unavailable device retries and stop cancels prom
             let drain_elapsed = std.sys.Clock.now() - drain_start
             silent.reap()
             assert drain_elapsed < 50_000_000
+        }
+    }
+}
+
+test "notification chime retries busy ALSA and handles EAGAIN with bounded stop-aware writes" {
+    provide { std.Unsafe } {
+        provide { TestEnv, FakeAlsa } {
+            let api = sound.AlsaApi {
+                lib: 1,
+                f_open: FakeAlsa.function(0),
+                f_close: FakeAlsa.function(1),
+                f_params: FakeAlsa.function(2),
+                f_read: FakeAlsa.function(3),
+                f_write: FakeAlsa.function(4),
+                f_recover: FakeAlsa.function(5),
+            }
+            FakeAlsa.reset()
+            FakeAlsa.set_open_busy(2)
+            FakeAlsa.set_eagain(3)
+            FakeAlsa.set_max_write(240)
+            let control = std.sync.Shared.new_mutex<ChimeControl>(ChimeControl {})
+            let job = ChimeJob {
+                control: std.sync.Shared.share(control),
+                backend: .Alsa,
+                playback: "fake",
+                api: .Some(api),
+            }
+            let started = std.sys.Clock.now()
+            let ok = provide { sound.Null } { chime_session(job) }
+            let elapsed = std.sys.Clock.now() - started
+            assert ok
+            assert elapsed >= CHIME_DRAIN_NS && elapsed < 600_000_000
+            assert FakeAlsa.open_calls() >= 3
+            assert FakeAlsa.last_mode() == 1 && FakeAlsa.bad_modes() == 0
+            assert FakeAlsa.written_frames() == CHIME_FRAMES * sound.FRAMES_PER_PACKET
+            assert FakeAlsa.write_calls() > 3
+            assert FakeAlsa.close_calls() == 1
+            let ChimeJob { control: shared, backend: _, playback: _, api: _ } = job
+            std.sync.Shared.release_mutex<ChimeControl>(move shared)
+            std.sync.Shared.release_mutex<ChimeControl>(move control)
+
+            FakeAlsa.reset()
+            FakeAlsa.set_open_busy(1000)
+            let busy_control = std.sync.Shared.new_mutex<ChimeControl>(ChimeControl {})
+            let busy_job = ChimeJob {
+                control: std.sync.Shared.share(busy_control),
+                backend: .Alsa,
+                playback: "fake",
+                api: .Some(api),
+            }
+            let busy_started = std.sys.Clock.now()
+            let busy_ok = provide { sound.Null } { chime_session(busy_job) }
+            let busy_elapsed = std.sys.Clock.now() - busy_started
+            assert busy_ok
+            assert busy_elapsed < 350_000_000
+            assert FakeAlsa.open_calls() > 1
+            assert FakeAlsa.last_mode() == 1 && FakeAlsa.bad_modes() == 0
+            assert FakeAlsa.write_calls() == 0 && FakeAlsa.close_calls() == 0
+            let ChimeJob { control: busy_shared, backend: _, playback: _, api: _ } = busy_job
+            std.sync.Shared.release_mutex<ChimeControl>(move busy_shared)
+            std.sync.Shared.release_mutex<ChimeControl>(move busy_control)
+
+            FakeAlsa.reset()
+            FakeAlsa.set_eagain(1000)
+            let port = new_port(.Alsa, "fake", false, .Some(api))
+            let samples: [i16; 960] = [0; 960]
+            chime_samples(0, mut samples)
+            let write_control = std.sync.Shared.new_mutex<ChimeControl>(ChimeControl {})
+            let write_started = std.sys.Clock.now()
+            let wrote: bool = provide { sound.Null } {
+                port_open_notification(mut port, write_started)
+                assert port.opened
+                let result = chime_write_frame(mut port, samples, write_control, write_started + 40_000_000)
+                port_close(mut port)
+                result
+            }
+            let write_elapsed = std.sys.Clock.now() - write_started
+            assert !wrote
+            assert write_elapsed >= 35_000_000 && write_elapsed < 250_000_000
+            assert FakeAlsa.write_calls() > 1
+            std.sync.Shared.release_mutex<ChimeControl>(move write_control)
+
+            FakeAlsa.reset()
+            FakeAlsa.set_eagain(1000)
+            let stop_port = new_port(.Alsa, "fake", false, .Some(api))
+            let stop_control = std.sync.Shared.new_mutex<ChimeControl>(ChimeControl {})
+            let stopped = Chime { control: stop_control, thread: .None }
+            stopped.stop()
+            let stopped_result: bool = provide { sound.Null } {
+                port_open_notification(mut stop_port, std.sys.Clock.now())
+                assert stop_port.opened
+                let result = chime_write_frame(mut stop_port, samples, stopped.control, std.sys.Clock.now() + 100_000_000)
+                port_close(mut stop_port)
+                result
+            }
+            assert !stopped_result && FakeAlsa.write_calls() == 0
+            stopped.reap()
+        }
+    }
+}
+
+test "notification chime plays through a real nonblocking ALSA null device" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let chime = Chime.start(Config { backend: .Alsa, playback: "null" })
+            chime_wait(chime)
+            assert chime.finished()
+            chime.reap()
         }
     }
 }

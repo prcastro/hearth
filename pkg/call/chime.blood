@@ -5,7 +5,9 @@ pub const CHIME_NOTE_FRAMES: u64 = 4
 pub const CHIME_PEAK: i16 = 6000
 pub const CHIME_DRAIN_NS: u64 = 65_000_000
 const CHIME_OPEN_BUDGET_NS: u64 = 100_000_000
+const CHIME_WRITE_BUDGET_NS: u64 = 500_000_000
 const CHIME_RETRY_STEP_NS: u64 = 20_000_000
+const CHIME_WRITE_STEP_NS: u64 = 2_000_000
 const CHIME_STOP_STEP_NS: u64 = 5_000_000
 
 @derive(Copy)
@@ -139,6 +141,45 @@ priv fn chime_drain(control: std.sync.Shared<std.sync.Mutex<ChimeControl>>, ns: 
     let _ = chime_sleep(control, ns)
 }
 
+priv fn chime_write_frame(
+    mut port: Port,
+    samples: [i16],
+    control: std.sync.Shared<std.sync.Mutex<ChimeControl>>,
+    deadline_ns: u64,
+) -> bool needs { sound.Device, std.sys.Clock, sound.AlsaDyn } {
+    if !(port.backend is .Alsa) {
+        return port_write(mut port, samples, std.sys.Clock.now())
+    }
+    let device: sound.AlsaDevice = match port.alsa {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let offset: u64 = 0
+    while offset < sound.FRAMES_PER_PACKET {
+        if chime_stopped(control) { return false }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns { return false }
+        match sound.AlsaDevice.write_nonblocking(device, samples, offset) {
+            .Wrote(frames) => {
+                if frames == 0 { return false }
+                offset += frames
+                port.missing = false
+            }
+            .Blocked => {
+                let remaining = deadline_ns - now_ns
+                let wait = if remaining > CHIME_WRITE_STEP_NS { CHIME_WRITE_STEP_NS } else { remaining }
+                if chime_sleep(control, wait) { return false }
+            }
+            .Failed { code: _ } => {
+                sound.AlsaDevice.close(device)
+                port_failed(mut port, now_ns)
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn chime_session(job: ChimeJob) -> bool needs {
     sound.Device,
     std.sys.Clock,
@@ -151,7 +192,7 @@ priv fn chime_session(job: ChimeJob) -> bool needs {
         if chime_stopped(control) { break }
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline { break }
-        port_open(mut port, now_ns)
+        port_open_notification(mut port, now_ns)
         if port.opened { break }
         if port.retry_at == std.u64.MAX { break }
         let remaining = deadline - now_ns
@@ -159,15 +200,17 @@ priv fn chime_session(job: ChimeJob) -> bool needs {
         if chime_sleep(control, wait) { break }
     }
     if port.opened {
+        let write_deadline = std.sys.Clock.now() + CHIME_WRITE_BUDGET_NS
         let samples: [i16; 960] = [0; 960]
         let frame: u64 = 0
         while frame < CHIME_FRAMES {
-            if chime_stopped(control) { break }
+            if chime_stopped(control) || std.sys.Clock.now() >= write_deadline { break }
             chime_samples(frame, mut samples)
-            if !port_write(mut port, samples, std.sys.Clock.now()) { break }
+            if !chime_write_frame(mut port, samples, control, write_deadline) { break }
             frame += 1
         }
-        if frame == CHIME_FRAMES && !chime_stopped(control) && job.backend is .Wasapi {
+        let drains = job.backend is .Wasapi || job.backend is .Alsa
+        if frame == CHIME_FRAMES && !chime_stopped(control) && drains {
             chime_drain(control, CHIME_DRAIN_NS)
         }
         port_close(mut port)
