@@ -30,9 +30,19 @@ Markdown (GFM) source is the stored form. The client renders it with `pkg/md`; t
 
 Emoji in messages, names, channels, reactions and notices are drawn with the Noto Emoji font embedded in the `hearth` binary; no font file is installed. Linux loads it from memory; Windows keeps a checked copy in `%LOCALAPPDATA%\Hearth`. Noto Emoji is licensed under the SIL Open Font License 1.1, with the licence text in `assets/fonts/NotoEmoji-OFL.txt` and included in Linux packages.
 
-Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. Every packet names its stream type and codec. The v1 codec is G.722 at 16 kHz; Opus is the first planned addition. On Linux, ALSA is loaded at run time and is optional. On Windows, calls use the system audio service (WASAPI).
+Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. Every packet names its stream type and codec. On Linux, ALSA is loaded at run time and is optional. On Windows, calls use the system audio service (WASAPI).
+
+The microphone and **Hear yourself** use the same path. Optional RNNoise suppression runs on two 10 ms blocks at a time. The app then levels speech, applies the microphone volume slider, limits peaks and encodes a 20 ms frame of mono Opus at 48 kHz. Each listener keeps a jitter buffer and Opus decoder per speaker, uses the decoder to cover short gaps, and mixes the speakers locally.
 
 Game sharing is planned as its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
+
+## Desktop notifications
+
+Linux sends native notifications through the freedesktop.org `org.freedesktop.Notifications` D-Bus service on a background worker, using a descriptor to wake the window. Notifications are shown only while Hearth is unfocused and desktop notifications are enabled, never for the user's own messages, history pages or reconnect replays. Profile settings has a persisted desktop notifications toggle, enabled by default on Linux and stored beside the message sound toggle in `settings.json`; both stage changes and save or cancel together. The notification requests that the daemon suppress its own sound so Hearth's message chime is the only one. The summary names the conversation and the body names the author; message text is never sent. Markup in the body is escaped before it reaches the service. Notifications are resolved only from the current unique owner of the service and the standard object path, and bindings are dropped when the owner changes, the connection closes or an id is reused.
+
+Selecting a notification switches servers if needed, opens the channel's main timeline and sidebar, then opens a thread when the message is a reply. The normal overlay dismissal runs first, wiping secrets and stopping voice settings meter and loopback while keeping composer drafts.
+
+On X11 the click asks the window manager to activate and raise this process's window. Wayland is limited: Blood 0.0.25's native Wayland host does not expose an activation token or an `xdg_activation_v1` request for its surface, and a separate Wayland connection cannot attach that surface to an activation token. Hearth therefore navigates and leaves raising the window to the compositor, without private ABI or offsets. Windows and other systems have no notification adapter yet and build with a no-op layer. The native adapter test is `tools/test-notify-linux.sh`.
 
 ## End-to-end encryption
 

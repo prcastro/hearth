@@ -5,6 +5,7 @@ Machine: 16-core arm64 Neoverse-V2, 30 GiB RAM, Ubuntu 24.04, kernel 7.0.0, loop
 release builds with `BLOOD_CC=$PWD/tools/cc`:
 
 ```sh
+tools/audio-libs.sh linux
 blood build hearthd.main --release -o bin/hearthd
 blood build hearth_cli.main --release -o bin/hearth-cli
 blood build hearth.main --release -o bin/hearth

@@ -4,7 +4,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
 usage() {
-    printf '%s\n' "usage: tools/build.sh [--release | --dev]"
+    printf '%s\n' "usage: [HEARTH_AUTO_UPDATE=0|1] [HEARTH_VERSION=vX.Y.Z] tools/build.sh [--release | --dev]"
 }
 
 mode=release
@@ -35,6 +35,10 @@ if [ -z "${BLOOD_CC:-}" ] && [ -f "$ROOT/tools/cc" ]; then
     export BLOOD_CC
 fi
 
+if [ "$mode" = dev ]; then
+    "$ROOT/tools/audio-libs.sh" linux
+fi
+
 build_one() {
     dir=$1
     name=${dir##*/}
@@ -52,7 +56,11 @@ build_one() {
     fi
     mkdir -p "$ROOT/bin"
     printf '%s\n' "building $name ($entry, $mode) -> ${out#"$ROOT"/}"
-    (cd "$ROOT" && blood build "$entry" "$flag" -o "$out")
+    if [ "$name" = hearth ] && [ "$mode" = release ]; then
+        "$ROOT/tools/build-gui.sh" "$out"
+    else
+        (cd "$ROOT" && blood build "$entry" "$flag" -o "$out")
+    fi
 }
 
 found=0

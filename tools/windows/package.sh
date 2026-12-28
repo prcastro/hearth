@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+fixture=false
+if [[ ${1:-} == --test-update ]]; then
+    fixture=true
+    shift
+fi
 if [ "$#" -gt 1 ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    echo "usage: LLVM_MINGW=DIR tools/windows/package.sh [OUTPUT_DIR]" >&2
+    echo "usage: LLVM_MINGW=DIR tools/windows/package.sh [--test-update] [OUTPUT_DIR]" >&2
     exit 2
 fi
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 sdk=$(cd "${LLVM_MINGW:?set LLVM_MINGW to an unpacked llvm-mingw release}" && pwd)
-out=${1:-$root/bin/windows}
+if $fixture; then
+    out=${1:-$root/bin/update-test}
+else
+    out=${1:-$root/bin/windows}
+fi
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
@@ -18,9 +27,13 @@ export BLOOD_CPU="${BLOOD_CPU:-x86-64-v2}"
 export INCLUDE="$root/tools/windows/include;$sdk/generic-w64-mingw32/include;$(echo "$sdk"/lib/clang/*/include)"
 
 cd "$root"
-for app in hearth:hearth hearth_cli:hearth-cli; do
-    blood build "${app%%:*}.main" --release --target x86_64-pc-windows-msvc -o "$out/${app##*:}.exe"
-done
+if $fixture; then
+    tools/build-gui.sh "$out/fixture.exe" --test-update --target x86_64-pc-windows-msvc
+    cp tools/test-update.py "$out/"
+    exit
+fi
+tools/build-gui.sh "$out/hearth.exe" --target x86_64-pc-windows-msvc
+blood build hearth_cli.main --release --target x86_64-pc-windows-msvc -o "$out/hearth-cli.exe"
 
 system_dlls='^(kernel32|user32|gdi32|ole32|oleaut32|imm32|dwmapi|dwrite|dcomp|dxgi|d3d12|bcrypt|ws2_32|api-ms-win-(core|crt)-.*)\.dll$'
 for exe in "$out"/hearth.exe "$out"/hearth-cli.exe; do
@@ -31,5 +44,6 @@ for exe in "$out"/hearth.exe "$out"/hearth-cli.exe; do
     fi
 done
 
-cp assets/fonts/NotoEmoji-OFL.txt "$out/"
+cp LICENSE assets/fonts/NotoEmoji-OFL.txt "$out/"
+cp licenses/Opus-COPYING.txt licenses/RNNoise-COPYING.txt "$out/"
 ls -l "$out"

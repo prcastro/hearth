@@ -18,6 +18,8 @@ if [ -z "${BLOOD_CC:-}" ] && [ -f "$ROOT/tools/cc" ]; then
     export BLOOD_CC
 fi
 
+"$ROOT/tools/audio-libs.sh" linux
+
 check_comments() {
     list=$(mktemp "${TMPDIR:-/tmp}/hearth-comments.XXXXXX")
     find "$ROOT" \( -name .git -o -name .blood -o -name bin \) -prune -o -type f -name '*.blood' -print | sort > "$list"

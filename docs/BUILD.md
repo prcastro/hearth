@@ -1,32 +1,54 @@
-# Hearth: how to build a module
+# Building Hearth on a shared machine
 
-Read `docs/DECISIONS.md`, then `pkg/wire/*.blood` and, for server work, `pkg/store/store.blood`. Those files are the contract. Do not change them. If a contract blocks you, say so in your report.
+Several agents build and test here at the same time. The [README](../README.md#try-it) has the toolchain setup and [CODING_STANDARDS.md](../CODING_STANDARDS.md) the code and test rules.
 
-## Setup
-- `export PATH=$HOME/.blood/toolchains/v0.0.25:$PATH`. UI builds also need `export BLOOD_CC=$PWD/tools/cc`.
-- Work only in your worktree and only in the files your task names. Other agents own the rest. Never edit `workspace.blood`, `package.lock` or another package. Need a dependency? Report it.
-- Load the Blood skill files first: /home/ubuntu/.config/opencode/skills/blood/SKILL.md, references/language.md, references/traps.md. Matching source with examples: /tmp/opencode/blood-src-0.0.25 (read only). Working experiments: /tmp/opencode/hearth-r/NN, reports in docs/research. Never guess syntax.
-- 16 cores are shared by about 25 agents. One build or test at a time, always `timeout 300`, always targeted: `blood test pkg/NAME`.
-- Never use `sudo` and never change the machine: no firewall or network rules, system packages, services or files outside your worktree and your folder in /tmp/opencode. If a test seems to need that, put the behaviour in the test program (for example a proxy the client is pointed at) or report it as not proven.
+Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. `tools/build.sh` and `tools/check.sh` do this for you.
 
-## Code rules
-- Write NO comments. The only exceptions are a `///` contract line on a public item when the signature cannot say it, and a short note with an external link for a bug in a dependency.
-- Idiomatic Blood: `pub` for exports, `priv` for helpers, no redundant `std.` prefixes, `.Some(x)`, `for` over index loops, small functions, clear names, no abbreviations, no stutter with the namespace.
-- Pure logic stays pure: pass time and randomness in, or use `needs`. Host access only through services.
-- Never trap on outside input: no `v[i]`, `+` or slicing on untrusted values without a check. Return typed errors. Cap every size and count.
-- No allocation per frame or per packet in media and render paths.
-- Use `std.SecureMap` for keys an attacker controls.
-- No dead code, no speculative options, no TODOs.
-- Never pack statements or remove blank lines to lower a line count.
+## Share the machine
 
-## Tests
-- In `*_tests.blood` beside the code. Titles are sentences. Test behaviour through the public API: normal cases, limits, malformed input, and `verify.property` where a law exists. Use published vectors for crypto and codecs, and name the source in the test title.
-- A test that cannot fail is worthless. Break the code once to see it fail.
+- Work in your own git worktree, and keep scratch files in your own folder under `/tmp/opencode`.
+- Run one build or test at a time, with a time limit and a target: `timeout 300 blood test pkg/NAME`. Save `tools/check.sh` for the end.
+- Leave the machine as it is: no `sudo`, firewall or network rules, system packages or services. If a test needs one of those, build the behaviour into the test program, for example a proxy the client connects to, or report it as not proven.
+- Blood shares 16 job slots between all its processes (`/tmp/blood-jobserver-<uid>`). A build that starts while others hold them runs one C compiler at a time, so a cold window build takes 108 s instead of 25 s with the same processor time. Set `BLOOD_JOBSERVER=off` only to measure build times.
 
-## Finish
-1. `blood test pkg/NAME`, `blood check`, `blood lint pkg/NAME` clean.
-2. `git add` your files and `git commit -m "NAME: what it does"` on your branch. No push, no PR.
-3. Reply in at most 150 words: public signatures that differ from the task, test count and result (paste the final line), what is NOT done or not verified, contract problems. Never claim something you did not run.
+## Look up Blood instead of guessing
 
-## Build times
-Blood shares 16 job slots between all its processes on a machine (`/tmp/blood-jobserver-<uid>`). A build that starts while tests or other builds hold them runs one C compiler at a time: a cold window build then takes 108 s instead of 25 s, with the same processor time. Measure with `BLOOD_JOBSERVER=off`, and do not set it for ordinary agent work.
+Load the `blood` skill with its `references/language.md` and `references/traps.md`. [docs/research](research) has the experiments behind Hearth's design.
+
+## Rules the coding standards leave out
+
+- Remove dead code, speculative options and TODOs.
+- Keep one statement per line and blank lines between functions. Never pack code to lower a line count.
+- Test crypto and codecs against published vectors, and name the source in the test title.
+- Keep `workspace.blood`, `package.lock` and the contracts in `pkg/wire` and `pkg/store` unchanged unless your task calls for it. Report a contract that blocks you.
+
+## Desktop updates
+
+Desktop release builds prefill `wss://hearth-chat-6rdk9.fly.dev/gateway` on first sign-in. The address is editable. Development builds and update fixtures keep the localhost default.
+
+`tools/build.sh --release`, `tools/package-linux.sh` and `tools/windows/package.sh` use `tools/build-gui.sh` for the desktop app. On a stable `vMAJOR.MINOR.PATCH` tag it embeds the version in an isolated build directory. `HEARTH_VERSION` supplies the tag for source archives and CI. Development builds, unversioned builds, prerelease builds and direct `blood build hearth.main` builds have updates disabled.
+
+```sh
+HEARTH_AUTO_UPDATE=0 tools/package-linux.sh
+HEARTH_AUTO_UPDATE=1 HEARTH_VERSION=v1.2.3 tools/build.sh --release
+```
+
+`0` disables the updater even on a release tag. `1` requires a stable version. These are build settings; the server and CLI never self-update.
+
+### Test offline
+
+Once the toolchain and dependencies are installed (`blood pkg fetch` and `tools/audio-libs.sh linux`), no release, credentials, chat server or internet connection is needed:
+
+```sh
+blood test apps/hearth/update*_tests.blood
+tools/test-update.sh
+tools/test-update.sh --manual
+```
+
+The automated test uses Python 3, Xvfb, xauth and xdotool on Linux. It runs a temporary copy of Hearth with isolated settings, serves GitHub-shaped responses on loopback, clicks the down arrow, sends a damaged file, retries with a good file and verifies that the new executable starts with the same arguments. The replacement is the fixture executable with a marker appended so the test can check its exact bytes.
+
+![Community bar during the automated test: update available, downloading, and retry after a failed verification](images/update.png)
+
+`--manual` opens the window on your desktop. Click the down arrow once. The server pauses for two seconds so you can see the spinner. After the restart, check that the arrow is gone. Press Enter in the terminal to close the test copy. Both modes clean up the temporary files.
+
+Only `--test-update` builds read `HEARTH_FIXTURE_PORT` and allow HTTP to the local fixture. Keep those executables out of release packages. [Windows instructions](WINDOWS.md#test-updates-offline) use the same fixture.

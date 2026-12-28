@@ -1,38 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${HEARTH_BIN:-/tmp/opencode/u4-servers/bin}
-OUT=${HEARTH_TWO_WINDOWS_DIR:-/tmp/opencode/hearth-two-windows}
-DISPLAY_NUM=${HEARTH_TWO_WINDOWS_DISPLAY:-458}
-PORT=${HEARTH_TWO_WINDOWS_PORT:-18150}
-unset HEARTH_BIN HEARTH_TWO_WINDOWS_DIR HEARTH_TWO_WINDOWS_DISPLAY HEARTH_TWO_WINDOWS_PORT
-OUT_ABS="$OUT"
-export ROOT BIN OUT_ABS DISPLAY_NUM PORT
-mkdir -p "$OUT"
+. "$ROOT/tools/proof-lib.sh"
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/hearth-two-windows.XXXXXX")
+BIN="$OUT/bin"
+echo "proof files: $OUT"
+build_programs "$BIN" \
+  hearthd hearthd.main --release \
+  hearth hearth.main --release \
+  hearth-cli hearth_cli.main --release
+PORT=$(free_ports 1)
+start_display "$OUT/display"
+trap 'kill "$DISPLAY_PID" 2>/dev/null || true' EXIT
+export BIN OUT PORT DISPLAY="$DISPLAY_NAME"
 python3 - <<'PY'
-import json, os, shutil, subprocess, time
-root = os.environ["ROOT"]
+import json, os, subprocess, time
 bin_dir = os.environ["BIN"]
-out = os.environ["OUT_ABS"]
-display = ":" + os.environ["DISPLAY_NUM"]
+out = os.environ["OUT"]
 port = os.environ["PORT"]
-shutil.rmtree(out, ignore_errors=True)
 for d in ["server", "data", "shots"]:
     os.makedirs(os.path.join(out, d), exist_ok=True)
-env = dict(os.environ, DISPLAY=display, XDG_DATA_HOME=os.path.join(out, "data"), XDG_CONFIG_HOME=os.path.join(out, "cfg"))
+env = dict(os.environ, XDG_DATA_HOME=os.path.join(out, "data"), XDG_CONFIG_HOME=os.path.join(out, "cfg"))
 procs = []
 try:
     server = subprocess.Popen([os.path.join(bin_dir, "hearthd"), "--listen", f"127.0.0.1:{port}", "--media-port", "0", "--name", "Hearth", "--data-dir", os.path.join(out, "server")], stdout=open(os.path.join(out, "server.out"), "w"), stderr=subprocess.STDOUT)
     procs.append(server)
     time.sleep(1.5)
+    assert server.poll() is None, f"the server stopped at startup; logs are in {out}"
     invite = [l.split(": ")[1].strip() for l in open(os.path.join(out, "server.out")) if l.startswith("admin invite")][0]
     pw = os.path.join(out, "pw")
     open(pw, "w").write("password123")
     url = f"ws://127.0.0.1:{port}/gateway"
     reg = subprocess.run([os.path.join(bin_dir, "hearth-cli"), url, "--password-file", pw, "register", "ann", invite, "--device", "Desktop"], env=env, capture_output=True, text=True, check=True)
-    xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", "1100x720x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    procs.append(xvfb)
-    time.sleep(1)
     first = subprocess.Popen([os.path.join(bin_dir, "hearth"), url], env=env, stdout=open(os.path.join(out, "first.log"), "w"), stderr=subprocess.STDOUT)
     procs.append(first)
     manifest = os.path.join(out, "data", "hearth", "servers.json")
@@ -61,3 +60,4 @@ finally:
         except Exception:
             p.kill()
 PY
+rm -rf "$BIN"

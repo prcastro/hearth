@@ -2,6 +2,9 @@
 
 Decided before the design is written. Research behind each one is in `docs/research/NN-*.md`.
 
+## Backward compatibility (owner decision, 2026-12-28)
+Client and server changes may break backward compatibility in either direction, including changes to the wire protocol. We can require everyone to upgrade together and remove obsolete paths. This policy stays in effect until the owner explicitly changes it. The 1.0 release is a likely time to revisit it.
+
 ## Threads (owner requirement, v1)
 Modelled on Google Chat's in-line threads.
 - Any top-level message in a channel, group or DM can start a thread. Replies do not appear in the main timeline.
@@ -40,7 +43,9 @@ Modelled on Google Chat's in-line threads.
 
 ## Voice and streams
 - Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. End-to-end calls come later. Every packet names its stream type and codec.
-- v1 codec is G.722 at 16 kHz. Opus is the first planned addition. ALSA is loaded at run time and optional.
+- [Voice processing](research/52-voice-processing.md): Opus at 48 kHz mono, 20 ms per packet, over the existing UDP relay. All callers must upgrade together. The desktop app links libopus and RNNoise statically. ALSA is loaded at run time and optional.
+- Level speech at the microphone, apply the user's microphone volume, then limit peaks before encoding. RNNoise is optional because it adds about 20 ms. Keep speech processing out of game and system audio.
+- Revisit WebRTC for screen sharing, webcams or a browser client. A remote desktop needs its own latency budget and input permissions.
 - Game sharing will be its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 
 ## Crypto

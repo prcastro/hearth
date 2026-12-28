@@ -1,31 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${HEARTH_BIN:-$ROOT/bin}
-PORT=${HEARTH_PROOF_PORT:-18331}
-MEDIA=${HEARTH_VOICE_PORT:-19331}
-DISPLAY_A=${HEARTH_PROOF_DISPLAY_A:-471}
-DISPLAY_B=${HEARTH_PROOF_DISPLAY_B:-472}
-OUT=${HEARTH_VOICE_PROOF_DIR:-/tmp/opencode/hearth-voice-proof}
-unset HEARTH_BIN HEARTH_VOICE_PORT HEARTH_PROOF_PORT HEARTH_PROOF_DISPLAY_A HEARTH_PROOF_DISPLAY_B HEARTH_VOICE_PROOF_DIR
-PROXY_PORT=$((MEDIA + 1))
+. "$ROOT/tools/proof-lib.sh"
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/hearth-voice-proof.XXXXXX")
+BIN="$OUT/bin"
+mkdir "$OUT"/{server,ann,ben,live}
+echo "proof files: $OUT"
+build_programs "$BIN" \
+  hearthd hearthd.main --release \
+  hearth hearth.main --release \
+  hearth-cli hearth_cli.main --release
+read -r PORT MEDIA PROXY_PORT < <(free_ports 3)
 URL="ws://127.0.0.1:${PORT}/gateway"
-
-for exe in hearthd hearth hearth-cli; do
-  if [ ! -x "$BIN/$exe" ]; then
-    export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
-    export BLOOD_CC="$ROOT/tools/cc"
-    case "$exe" in
-      hearthd) (cd "$ROOT" && timeout 300 blood build hearthd.main --release -o "$BIN/hearthd" >/dev/null) ;;
-      hearth) (cd "$ROOT" && timeout 300 blood build hearth.main --release -o "$BIN/hearth" >/dev/null) ;;
-      hearth-cli) (cd "$ROOT" && timeout 300 blood build hearth_cli.main --release -o "$BIN/hearth-cli" >/dev/null) ;;
-    esac
-  fi
-done
-
-rm -rf "$OUT/server" "$OUT/ann" "$OUT/ben" "$OUT/live"
-mkdir -p "$OUT/server" "$OUT/ann" "$OUT/ben" "$OUT/live"
-rm -f "$OUT/ann_out.raw" "$OUT/ben_out.raw" "$OUT/proxy.log" "$OUT/window-ann.log" "$OUT/window-ben.log"
 
 cat > "$OUT/udp_proxy.py" <<'PY'
 import selectors, socket, struct, random, time, sys, heapq, signal, json
@@ -138,11 +124,6 @@ while not stop:
             except OSError:
                 pass
             stats['server_to_client'] += 1
-            if hdr and hdr['stream'] == 4:
-                if hdr['flags'] & 1:
-                    stats['keepalive_s2c'] += 1
-            else:
-                stats['audio_s2c'] += 1
             note_order('s2c', hdr)
         else:
             try:
@@ -178,6 +159,7 @@ while not stop:
             elif hdr and hdr['stream'] == 4 and (hdr['flags'] & 1):
                 stats['keepalive_c2s'] += 1
             elif hdr and hdr['stream'] == 0:
+                assert hdr['codec'] == 2, hdr
                 stats['audio_c2s'] += 1
             if random.random() < LOSS:
                 stats['dropped_c2s'] += 1
@@ -191,6 +173,7 @@ while not stop:
             elif hdr and hdr['stream'] == 4 and (hdr['flags'] & 1):
                 stats['keepalive_s2c'] += 1
             elif hdr and hdr['stream'] == 0:
+                assert hdr['codec'] == 2, hdr
                 stats['audio_s2c'] += 1
             if random.random() < LOSS:
                 stats['dropped_s2c'] += 1
@@ -221,8 +204,17 @@ trap cleanup EXIT
 
 VOICE_PROOF_MEDIA_PORT="$PROXY_PORT" "$BIN/hearthd" --listen "127.0.0.1:${PORT}" --media-port "$MEDIA" --public-host 127.0.0.2 --name Hearth --data-dir "$OUT/server" >"$OUT/server.out" 2>"$OUT/server.err" &
 SPID=$!
-sleep 1.2
+for ((attempt=0; attempt<100; attempt++)); do
+  if [ -f "$OUT/server.out" ] && grep -q '^admin invite: .' "$OUT/server.out"; then break; fi
+  kill -0 "$SPID" 2>/dev/null || break
+  sleep 0.1
+done
+require_running "$SPID" "the server" "$OUT"
 INV=$(sed -n 's/^admin invite: //p' "$OUT/server.out")
+if [ -z "$INV" ]; then
+  echo "hearthd printed no admin invite" >&2
+  exit 1
+fi
 printf 'password123\n' > "$OUT/pw"
 XDG_DATA_HOME="$OUT/ann" "$BIN/hearth-cli" "$URL" --password-file "$OUT/pw" register ann "$INV" --device Desktop > "$OUT/ann-reg.out"
 COMM=$(XDG_DATA_HOME="$OUT/ann" "$BIN/hearth-cli" "$URL" create-community Club | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
@@ -239,32 +231,34 @@ for name, freq in [('ann_in.raw', 440), ('ben_in.raw', 880)]:
             f.write(struct.pack('<h', int(8000 * math.sin(2 * math.pi * freq * i / 48000.0))))
 PY
 
-Xvfb ":$DISPLAY_A" -screen 0 1100x720x24 >/dev/null 2>&1 & XVFB1=$!
-Xvfb ":$DISPLAY_B" -screen 0 1100x720x24 >/dev/null 2>&1 & XVFB2=$!
-sleep 1
-DISPLAY=":$DISPLAY_A" XDG_DATA_HOME="$OUT/ann" HEARTH_VOICE_BACKEND=File HEARTH_VOICE_CAPTURE="$OUT/ann_in.raw" HEARTH_VOICE_PLAYBACK="$OUT/ann_out.raw" HEARTH_VOICE_STATS=1 "$BIN/hearth" "$URL" >"$OUT/window-ann.log" 2>&1 & GA=$!
-DISPLAY=":$DISPLAY_B" XDG_DATA_HOME="$OUT/ben" HEARTH_VOICE_BACKEND=File HEARTH_VOICE_CAPTURE="$OUT/ben_in.raw" HEARTH_VOICE_PLAYBACK="$OUT/ben_out.raw" HEARTH_VOICE_STATS=1 "$BIN/hearth" "$URL" >"$OUT/window-ben.log" 2>&1 & GB=$!
+start_display "$OUT/display-ann"
+XVFB1=$DISPLAY_PID; DISPLAY_A=$DISPLAY_NAME
+start_display "$OUT/display-ben"
+XVFB2=$DISPLAY_PID; DISPLAY_B=$DISPLAY_NAME
+DISPLAY="$DISPLAY_A" XDG_DATA_HOME="$OUT/ann" XDG_CONFIG_HOME="$OUT/ann/config" HEARTH_VOICE_BACKEND=File HEARTH_VOICE_CAPTURE="$OUT/ann_in.raw" HEARTH_VOICE_PLAYBACK="$OUT/ann_out.raw" HEARTH_VOICE_STATS=1 "$BIN/hearth" "$URL" >"$OUT/window-ann.log" 2>&1 & GA=$!
+DISPLAY="$DISPLAY_B" XDG_DATA_HOME="$OUT/ben" XDG_CONFIG_HOME="$OUT/ben/config" HEARTH_VOICE_BACKEND=File HEARTH_VOICE_CAPTURE="$OUT/ben_in.raw" HEARTH_VOICE_PLAYBACK="$OUT/ben_out.raw" HEARTH_VOICE_STATS=1 "$BIN/hearth" "$URL" >"$OUT/window-ben.log" 2>&1 & GB=$!
 sleep 3
 python3 "$OUT/udp_proxy.py" 127.0.0.2 "$PROXY_PORT" "$MEDIA" 30 "$OUT/proxy.log" >"$OUT/proxy.out" 2>"$OUT/proxy.err" &
 PROXY_PID=$!
 sleep 0.2
-WA=$(DISPLAY=":$DISPLAY_A" xdotool search --name Hearth | head -1)
-WB=$(DISPLAY=":$DISPLAY_B" xdotool search --name Hearth | head -1)
-DISPLAY=":$DISPLAY_A" xdotool windowfocus "$WA"; sleep 0.2
-DISPLAY=":$DISPLAY_A" xdotool mousemove 110 159 click 1; sleep 0.8
-DISPLAY=":$DISPLAY_A" xdotool mousemove 1007 94 click 1
-DISPLAY=":$DISPLAY_B" xdotool windowfocus "$WB"; sleep 0.2
-DISPLAY=":$DISPLAY_B" xdotool mousemove 110 159 click 1; sleep 0.8
-DISPLAY=":$DISPLAY_B" xdotool mousemove 1007 94 click 1
+require_running "$PROXY_PID" "the voice proxy" "$OUT"
+WA=$(DISPLAY="$DISPLAY_A" xdotool search --name Hearth | head -1)
+WB=$(DISPLAY="$DISPLAY_B" xdotool search --name Hearth | head -1)
+DISPLAY="$DISPLAY_A" xdotool windowfocus "$WA"; sleep 0.2
+DISPLAY="$DISPLAY_A" xdotool mousemove 110 159 click 1; sleep 0.8
+DISPLAY="$DISPLAY_A" xdotool mousemove 1007 94 click 1
+DISPLAY="$DISPLAY_B" xdotool windowfocus "$WB"; sleep 0.2
+DISPLAY="$DISPLAY_B" xdotool mousemove 110 159 click 1; sleep 0.8
+DISPLAY="$DISPLAY_B" xdotool mousemove 1007 94 click 1
 sleep 1.6
-DISPLAY=":$DISPLAY_A" import -window "$WA" "$OUT/live/01-ann-before-move.png"
-DISPLAY=":$DISPLAY_B" import -window "$WB" "$OUT/live/01-ben-before-move.png"
+DISPLAY="$DISPLAY_A" import -window "$WA" "$OUT/live/01-ann-before-move.png"
+DISPLAY="$DISPLAY_B" import -window "$WB" "$OUT/live/01-ben-before-move.png"
 sleep 2.8
-DISPLAY=":$DISPLAY_A" import -window "$WA" "$OUT/live/02-ann-after-move1.png"
-DISPLAY=":$DISPLAY_B" import -window "$WB" "$OUT/live/02-ben-after-move1.png"
+DISPLAY="$DISPLAY_A" import -window "$WA" "$OUT/live/02-ann-after-move1.png"
+DISPLAY="$DISPLAY_B" import -window "$WB" "$OUT/live/02-ben-after-move1.png"
 sleep 3.0
-DISPLAY=":$DISPLAY_A" import -window "$WA" "$OUT/live/03-ann-after-move2.png"
-DISPLAY=":$DISPLAY_B" import -window "$WB" "$OUT/live/03-ben-after-move2.png"
+DISPLAY="$DISPLAY_A" import -window "$WA" "$OUT/live/03-ann-after-move2.png"
+DISPLAY="$DISPLAY_B" import -window "$WB" "$OUT/live/03-ben-after-move2.png"
 sleep 1.0
 kill "$GA" "$GB" 2>/dev/null || true
 wait "$GA" 2>/dev/null || true; wait "$GB" 2>/dev/null || true
@@ -292,35 +286,30 @@ def read_pcm(path):
     n = len(data) // 2
     return struct.unpack('<%dh' % n, data[:n * 2])
 
-def amp_at(samples, freq, start_s, dur=0.4, rate=48000):
-    a = int(start_s * rate)
-    b = min(len(samples), a + int(dur * rate))
-    if a < 0 or b <= a:
-        return 0.0
+def tone_amplitude(samples, freq, rate=48000):
     coeff = 2 * math.cos(2 * math.pi * freq / rate)
     s1 = s2 = 0.0
-    for x in samples[a:b]:
+    for x in samples:
         s = s1
         s1 = x + coeff * s1 - s2
         s2 = s
     power = s1 * s1 + s2 * s2 - coeff * s1 * s2
-    return math.sqrt(abs(power)) * 2.0 / (b - a)
+    return math.sqrt(abs(power)) * 2.0 / len(samples)
+
+def tone_windows(samples, freq):
+    size = 2400
+    return [tone_amplitude(samples[i:i + size], freq) for i in range(0, len(samples) - size + 1, size)]
 
 for who, other in [('ann', 880), ('ben', 440)]:
     samples = read_pcm(P + '/' + who + '_out.raw')
     total = len(samples) / 48000.0
     print(who, 'output_seconds', round(total, 2), 'len_samples', len(samples))
-    hits = []
-    t = 0.5
-    while t + 0.5 < total:
-        amp = amp_at(samples, other, t, 0.5)
-        if amp > 1500:
-            hits.append((round(t, 2), round(amp, 1)))
-        t += 1.0
-    tail_start = max(0.0, total - 1.2)
-    tail = amp_at(samples, other, tail_start, min(1.0, total - tail_start))
-    print(who, 'tone_windows', hits, 'tail_amp', round(tail, 1))
-    if not hits or tail < 1500:
+    windows = tone_windows(samples, other)
+    tail = windows[-24:-4]
+    hits = sum(amp > 1500 for amp in windows)
+    tail_hits = sum(amp > 1500 for amp in tail)
+    print(who, '50ms tone windows', hits, '/', len(windows), 'tail', tail_hits, '/', len(tail))
+    if total < 8 or hits < len(windows) / 2 or tail_hits < 12 or sum(tail) < 1500 * len(tail):
         sys.exit(f'{who} did not hear {other} Hz after address changes')
 
 assert summary['audio_c2s'] > 200, summary
@@ -333,3 +322,4 @@ assert len(events.get('challenge_s2c', [])) >= 4
 assert len(events.get('challenge_answer_c2s', [])) >= 2
 print('PASS voice proxy proof')
 PY
+rm -rf "$BIN"

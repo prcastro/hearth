@@ -2,6 +2,10 @@
 
 Types are in `pkg/wire`. This file says how they behave. Server and client are both built against it.
 
+## Voice over UDP
+
+`pkg/voice/packet.blood` defines the media header. For voice, `Audio` (stream 0) carries one 20 ms Opus packet (codec 2), 1–256 bytes. The clock is 48 kHz: the timestamp advances by 960 samples per frame. A jump of more than 24 sequence numbers starts a fresh talk spurt and resets decoder state. Listeners reject other codecs and durations. The relay forwards the compressed payload unchanged. There is no codec negotiation: upgrade everyone in a call together.
+
 ## Order
 - One WebSocket at `/gateway`, JSON text frames. The server handles everything on one thread and sends frames in the order things happened. On one connection, the frame that arrives later is always the newer truth. The client never compares versions: a newly received message, channel or mark replaces the old one.
 - Every `Request` gets exactly one `Reply` or `Fault` with the same `n`. Nothing is acknowledged before it is saved.
@@ -25,6 +29,7 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 - Passwords and reset codes are never logged, returned in errors, written to client state files or shown in `Show` output. Temporary secrets are wiped after use on the password worker and on the command line.
 
 ## Messages
+- An image message has a standalone body of `![Image](data:image/png;base64,...)` or `![Image](data:image/jpeg;base64,...)` with standard padded base64. The desktop client resizes the image to at most 480 pixels on its longest side and compresses it to fit the 16 KiB body limit. The server checks `ATTACH` on community sends and edits. In sealed chats the entire body follows the usual encryption path. Recipients decode the image locally on **Load**.
 - `seq` is per channel and shared by the main timeline and all threads, so gaps in `seq` are normal.
 - `History` without `after` gives the newest page before `before` (0 means the end); with `after`, the page following it. Always ascending. `more` says whether more exists in the asked direction.
 - A page of a thread holds replies. The page that reaches the start of the thread (`more` false, no `after`) begins with the root message.

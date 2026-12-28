@@ -10,11 +10,13 @@ Accounts, keys and settings are kept in `%LOCALAPPDATA%\Hearth`. Deleting that f
 
 Each server folder has one `session.json` and one lock shared by the desktop and CLI. Keys are under `accounts/<user ID>/<device ID>/keys.log`; comparisons are under `accounts/<user ID>/verified.json`. A matching legacy login is migrated by copying the keys and comparisons before replacing `session.json`. The original files are kept. Windows uses the directory's inherited access controls rather than Unix mode bits. If you pass `--state` to the CLI, use a directory that other users cannot access.
 
+Stable standalone builds check for desktop updates. Keep the executable in a writable directory. Clicking the down arrow in the community bar moves the running executable to a sibling `.old` file and puts the verified download in its place. If that fails, Hearth tries to move the old file back. Existing backups are left alone, so later backups may have a numeric suffix. You can remove backups after confirming the new version works.
+
 Playing video links inside the app needs ffmpeg and has not been tried on Windows; they can be opened in the browser instead. The server does not build for Windows.
 
 ## Build it
 
-The build runs on Linux with Blood 0.0.25 and an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) release that uses UCRT:
+The build runs on Linux with Blood 0.0.25, CMake, Make, curl and an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) release that uses UCRT. The packaging script builds and links Opus and RNNoise for Windows:
 
 ```sh
 export LLVM_MINGW=/path/to/llvm-mingw
@@ -25,6 +27,10 @@ tools/windows/package.sh
 The programs land in `bin/windows`. The script fails if either one needs a library that Windows does not include.
 
 `tools/windows/clang` lets Blood, which expects Microsoft's compiler and SDK, use llvm-mingw's open source headers and libraries. The headers in `tools/windows/include` replace the few that contain inline assembly, which Blood refuses in packages.
+
+## Test updates offline
+
+On the Linux build host, run `tools/windows/package.sh --test-update` with the same `LLVM_MINGW` setting. Copy `bin/update-test` to Windows and run `python test-update.py fixture.exe` inside it. Add `--manual` to click the arrow yourself and see the spinner. The test uses an isolated folder and checks the backup, replacement and restart. The fixture is only for testing.
 
 ## How it differs from Linux
 

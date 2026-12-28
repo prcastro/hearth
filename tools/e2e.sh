@@ -2,29 +2,23 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-BIN="$ROOT/bin"
-BIN_HEARTHD="$BIN/hearthd"
-BIN_CLI="$BIN/hearth-cli"
-BIN_WINDOW="$BIN/hearth"
+. "$ROOT/tools/proof-lib.sh"
 
 fail() {
     printf 'e2e: FAIL: %s\n' "$*" >&2
     exit 1
 }
 
-[ -x "$BIN_HEARTHD" ] || fail "missing $BIN_HEARTHD; run tools/build.sh --release"
-[ -x "$BIN_CLI" ] || fail "missing $BIN_CLI; run tools/build.sh --release"
-[ -x "$BIN_WINDOW" ] || fail "missing $BIN_WINDOW; run tools/build.sh --release"
-
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/hearth-e2e.XXXXXX")
-PORT=$(python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(('127.0.0.1', 0))
-print(s.getsockname()[1])
-s.close()
-PY
-)
+BIN="$WORK/bin"
+BIN_HEARTHD="$BIN/hearthd"
+BIN_CLI="$BIN/hearth-cli"
+BIN_WINDOW="$BIN/hearth"
+build_programs "$BIN" \
+    hearthd hearthd.main --release \
+    hearth-cli hearth_cli.main --release \
+    hearth hearth.main --release
+PORT=$(free_ports 1)
 
 SERVER_PID=""
 WATCH_PID=""
@@ -239,28 +233,14 @@ grep -qiE 'not found|NotFound|no such channel' "$WORK/private.err" || fail "priv
 printf 'e2e: refusals ok\n'
 
 if command -v Xvfb >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
-    display_number=200
-    while [ "$display_number" -lt 900 ]; do
-        if [ ! -e "/tmp/.X11-unix/X$display_number" ] && [ ! -e "/tmp/.X$display_number-lock" ]; then
-            Xvfb ":$display_number" -screen 0 1100x720x24 >/dev/null 2>&1 &
-            XVFB_PID=$!
-            sleep 0.4
-            if kill -0 "$XVFB_PID" 2>/dev/null; then
-                DISPLAY=":$display_number"
-                export DISPLAY
-                break
-            fi
-            wait "$XVFB_PID" 2>/dev/null || true
-            XVFB_PID=""
-        fi
-        display_number=$((display_number + 1))
-    done
-    [ -n "$DISPLAY" ] || fail "could not start Xvfb"
+    start_display "$WORK/display"
+    XVFB_PID=$DISPLAY_PID
+    export DISPLAY="$DISPLAY_NAME"
     cli --state "$ANN" create-channel Club window >"$WORK/window-channel.json" 2>"$WORK/last.err" || { cat "$WORK/last.err" >&2; fail "create window channel failed"; }
     WINDOW_CHANNEL=$(extract_id "$WORK/window-channel.json")
     [ -n "$WINDOW_CHANNEL" ] || fail "window channel returned no id"
 
-    "$BIN_WINDOW" "$URL" >"$WORK/window.log" 2>&1 &
+    XDG_DATA_HOME="$WORK/window-data" XDG_CONFIG_HOME="$WORK/window-config" "$BIN_WINDOW" "$URL" >"$WORK/window.log" 2>&1 &
     WINDOW_PID=$!
     i=0
     while [ "$i" -lt 50 ]; do
@@ -275,7 +255,7 @@ if command -v Xvfb >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
     sleep 0.5
     import -window root "$WORK/window-01-door.png"
 
-    xdotool mousemove 610 327 click 1
+    xdotool mousemove 610 280 click 1
     sleep 0.2
     xdotool type --delay 20 ann
     xdotool key Tab
@@ -284,7 +264,7 @@ if command -v Xvfb >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
     sleep 0.2
     xdotool key Return
     sleep 2.5
-    xdotool mousemove 130 164 click 1
+    xdotool mousemove 130 213 click 1
     sleep 1
     import -window root "$WORK/window-02-channel.png"
 
@@ -351,4 +331,5 @@ else
     printf 'e2e: Xvfb or xdotool not found; skipped the window flow\n'
 fi
 
+rm -rf "$BIN"
 printf 'e2e: PASS; artifacts in %s\n' "$WORK"

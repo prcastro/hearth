@@ -1,0 +1,169 @@
+namespace hearth
+
+priv const RELEASES_API: str = "https://api.github.com/repos/prcastro/hearth/releases"
+
+priv struct UpdateChannel {
+    tag: str
+    api: str = RELEASES_API
+    transport: http.ClientFetchConfig = http.ClientFetchConfig {}
+}
+
+priv shareable extern service UpdateNative {
+    @target(os = "windows")
+    fn prepare() -> i32 = "hearth_update_prepare";
+    fn install(@ptr bytes: [u8], size: u64) -> i32 = "hearth_update_install";
+}
+
+@derive(Eq, Show)
+pub enum UpdateState {
+    Disabled
+    Checking
+    Idle
+    Available(UpdateRelease)
+    Installing(UpdateRelease)
+    Installed(str)
+    Failed { release: UpdateRelease, reason: str }
+}
+
+priv fn initial_update_state(tag: str) -> UpdateState needs { UpdateNative } {
+    if !stable_update_tag(tag) { return .Disabled }
+    if std.os.target() is .Windows {
+        if UpdateNative.prepare() != 1 { return .Disabled }
+    }
+    .Checking
+}
+
+priv fn update_action(state: UpdateState, msg: Msg) -> UpdateState {
+    match state {
+        .Idle if msg is .CheckUpdate => .Checking
+        .Available(release) | .Failed { release, .. } if msg is .InstallUpdate => .Installing(release.clone())
+        _ => state.clone()
+    }
+}
+
+priv fn release_request(channel: UpdateChannel, asset: Option<UpdateRelease>) -> Option<Vec<u8>> needs { http.Client } {
+    let binary = asset.is_some()
+    let url = if asset is .Some(release) { "${channel.api}/assets/${release.id}" } else { "${channel.api}/latest" }
+    let limit = if asset is .Some(release) { release.size } else { MAX_RELEASE_JSON }
+    let accept = if binary { "application/octet-stream" } else { "application/vnd.github+json" }
+    let timeout = http.ClientTimeout {
+        connect_ms: 5_000, headers_ms: 10_000, idle_ms: 10_000,
+        total_ms: if binary { 60_000 } else { 12_000 }
+    }
+    try {
+        let request = http.ClientRequest.get(url)
+            .with_timeout(timeout)
+            .with_max_response_bytes(limit)
+            .with_header("User-Agent", "Hearth-Updater")?
+            .with_header("Accept", accept)?
+        let response = if binary {
+            http.execute_with_redirects(request, http.RedirectConfig { max_redirects: 3 })?
+        } else {
+            http.Client.execute(request)?
+        }
+        if response.status == 200 && response.body.len() <= limit { .Some(response.body) } else { .None }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken
+        | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => .None
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None
+    }
+}
+
+priv fn check_release(channel: UpdateChannel, asset: str) -> UpdateState needs { http.Client } {
+    if !stable_update_tag(channel.tag) || asset.is_empty() { return .Disabled }
+    let .Some(body) = release_request(channel, .None) else { return .Idle }
+    match update_release(channel.tag, asset, body.view_of()) {
+        .Some(release) => .Available(release)
+        .None => .Idle
+    }
+}
+
+priv enum UpdateResult {
+    State(UpdateState)
+    Verified { release: UpdateRelease, bytes: Vec<u8> }
+}
+
+priv fn download_release(channel: UpdateChannel, release: UpdateRelease) -> UpdateResult needs { http.Client } {
+    let .Some(body) = release_request(channel, .Some(release.clone())) else {
+        return .State(.Failed { release: release.clone(), reason: "Download failed." })
+    }
+    if !update_verified(release, body.view_of()) {
+        return .State(.Failed { release: release.clone(), reason: "Verification failed." })
+    }
+    .Verified { release: release.clone(), bytes: body }
+}
+
+priv fn finish_update(move result: UpdateResult, install: ([u8]) -> Option<str>) -> UpdateState {
+    match move result {
+        .State(state) => state
+        .Verified { release, bytes } => match install(bytes.view_of()) {
+            .Some(path) => .Installed(path)
+            .None => .Failed { release, reason: "Cannot replace Hearth. Check permissions." }
+        }
+    }
+}
+
+priv fn replace_executable(bytes: [u8]) -> Option<str> needs { UpdateNative, std.os.Libc } {
+    let path = std.os.self_path() catch { std.os.Errno { .. } => return .None }
+    if UpdateNative.install(bytes, bytes.len()) != 1 { return .None }
+    .Some(path)
+}
+
+priv fn restart_after_update(state: UpdateState) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Installed(path) = state else { return }
+    let command = std.sys.command(path)
+    for arg in move std.os.args() { std.sys.arg(mut command, arg) }
+    if launch_detached(command).is_none() {
+        std.sys.Stdio.eprintln("hearth: The update was installed. Open Hearth again to finish restarting.")
+    }
+}
+
+priv struct UpdateJob {
+    state: UpdateState
+    channel: UpdateChannel
+}
+
+priv fn update_worker(move job: UpdateJob) -> UpdateResult needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    let UpdateJob { state, channel } = move job
+    provide { http.ClientFetch(channel.transport) } {
+        match state {
+            .Checking => {
+                let .Some(arch) = std.os.host_arch_raw() else { return .State(.Disabled) }
+                let .Some(asset) = update_asset_name(std.os.target(), arch) else { return .State(.Disabled) }
+                .State(check_release(channel, asset))
+            }
+            .Installing(release) => download_release(channel, release)
+            _ => .State(.Disabled)
+        }
+    }
+}
+
+priv fn poll_updates(
+    mut state: UpdateState,
+    move pending: Option<std.sys.Thread<UpdateResult>>,
+) -> Option<std.sys.Thread<UpdateResult>> needs {
+    std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, std.sys.Threads, UpdateNative, std.os.Libc
+} {
+    match move pending {
+        .Some(thread) => {
+            if !std.sys.Thread.is_finished(thread) { return .Some(move thread) }
+            state = finish_update(std.sys.Thread.join(move thread), replace_executable)
+            return .None
+        }
+        .None => ()
+    }
+    let job = UpdateJob { state: state.clone(), channel: update_channel() }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("hearth-update") }, update_worker) {
+        .Ok(thread) => .Some(move thread)
+        .Err(err) => {
+            state = match err.arg.state {
+                .Installing(release) => .Failed { release, reason: "Could not start the update." }
+                _ => .Idle
+            }
+            .None
+        }
+    }
+}

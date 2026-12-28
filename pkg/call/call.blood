@@ -8,6 +8,10 @@ pub const SLOT_TIMEOUT_MS: u64 = 10_000
 pub const ANSWER_TIMEOUT_MS: u64 = 10_000
 pub const ALSA_LIBRARY: str = "libasound.so.2"
 pub const ALSA_DEFAULT_DEVICE: str = "default"
+pub const VOLUME_MIN: u16 = 0
+pub const VOLUME_DEFAULT: u16 = 100
+pub const VOLUME_MAX: u16 = 200
+pub const VOLUME_STEP: u16 = 5
 
 priv const KEEPALIVE_NS: u64 = 1_000_000_000
 priv const ANSWER_TIMEOUT_NS: u64 = 10_000_000_000
@@ -33,6 +37,10 @@ pub struct Config {
     pub capture: str = ""
     pub playback: str = ""
     pub backend: Backend = .Null
+    pub playback_volume: u16 = VOLUME_DEFAULT
+    pub microphone_volume: u16 = VOLUME_DEFAULT
+    pub noise_suppression: bool = false
+    pub initial_voice: Voice = Voice {}
 }
 
 @derive(Copy, Eq, Show)
@@ -93,6 +101,12 @@ priv struct Control {
     audio_capture: str = "",
     audio_playback: str = "",
     audio_epoch: u64 = 0,
+    playback_volume: u16 = VOLUME_DEFAULT,
+    microphone_volume: u16 = VOLUME_DEFAULT,
+    source_volumes: Map<u32, u16> = Map.new(),
+    mic_epoch: u64 = 0,
+    unmute_epoch: u64 = 0,
+    noise_suppression: bool = false,
     challenge_pending: bool = false,
     challenge_sequence: u16 = 0,
     challenge_timestamp: u32 = 0,
@@ -108,6 +122,11 @@ priv struct Flags {
     stopped: bool,
     muted: bool,
     deafened: bool,
+    microphone_volume: u16 = VOLUME_DEFAULT,
+    audio_epoch: u64,
+    mic_epoch: u64,
+    unmute_epoch: u64,
+    noise_suppression: bool,
 }
 
 pub struct Call {
@@ -151,6 +170,7 @@ pub fn Call.start(
     sound.Dl,
     sound.AlsaDyn,
     sound.WasapiNative,
+    NativeAudio,
 } {
     let key_result = parse_key(grant.key)
     let .Some(key) = key_result else {
@@ -176,6 +196,7 @@ pub fn Loopback.start(
     sound.Dl,
     sound.AlsaDyn,
     sound.WasapiNative,
+    NativeAudio,
 } {
     let raw_result: Result<Vec<u8>, vault.Error> = try {
         Result.Ok(vault.random(32)?)
@@ -208,8 +229,45 @@ pub fn Call.state(call: Call) -> State {
     std.sync.Shared.with_mutex(call.control, |c| c.state.clone())
 }
 
+pub fn clamp_volume(volume: u16) -> u16 {
+    if volume > VOLUME_MAX { VOLUME_MAX } else { volume }
+}
+
+pub fn volume_gain(volume: u16) -> f32 {
+    clamp_volume(volume).to_f32() / 100.0
+}
+
+pub fn Call.set_playback_volume(call: Call, volume: u16) {
+    let clamped = clamp_volume(volume)
+    std.sync.Shared.with_mutex(call.control, |mut c| {
+        c.playback_volume = clamped
+    })
+}
+
+pub fn Call.set_microphone_volume(call: Call, volume: u16) {
+    let clamped = clamp_volume(volume)
+    std.sync.Shared.with_mutex(call.control, |mut c| {
+        if (c.microphone_volume == 0) != (clamped == 0) {
+            c.mic_epoch += 1
+            if clamped > 0 { c.unmute_epoch = c.mic_epoch }
+        }
+        c.microphone_volume = clamped
+    })
+}
+
+pub fn Call.set_participant_volume(call: Call, source: u32, volume: u16) {
+    let clamped = clamp_volume(volume)
+    std.sync.Shared.with_mutex(call.control, |mut c| {
+        set_source_volume(mut c, source, clamped)
+    })
+}
+
 pub fn Call.set(call: Call, voice: Voice) needs { std.sys.Net } {
     std.sync.Shared.with_mutex(call.control, |mut c| {
+        if c.voice.muted != voice.muted {
+            c.mic_epoch += 1
+            if !voice.muted { c.unmute_epoch = c.mic_epoch }
+        }
         c.voice = voice
         if voice.muted {
             let changed = clear_speaking(mut c, c.own_source)
@@ -221,13 +279,18 @@ pub fn Call.set(call: Call, voice: Voice) needs { std.sys.Net } {
 pub fn Call.reconfigure(call: Call, config: Config) {
     std.sync.Shared.with_mutex(call.control, |mut c| {
         if c.stopped { return }
-        if c.audio_backend == config.backend && c.audio_capture == config.capture && c.audio_playback == config.playback {
-            return
+        let device_changed = c.audio_backend != config.backend
+            || c.audio_capture != config.capture
+            || c.audio_playback != config.playback
+        if !device_changed && c.noise_suppression == config.noise_suppression { return }
+        c.mic_epoch += 1
+        c.noise_suppression = config.noise_suppression
+        if device_changed {
+            c.audio_backend = config.backend
+            c.audio_capture = config.capture.clone()
+            c.audio_playback = config.playback.clone()
+            c.audio_epoch += 1
         }
-        c.audio_backend = config.backend
-        c.audio_capture = config.capture.clone()
-        c.audio_playback = config.playback.clone()
-        c.audio_epoch += 1
     })
 }
 
@@ -384,9 +447,45 @@ priv fn mark_speaking(mut c: Control, source: u32, now_ms: u64, hold_ms: u64) ->
     false
 }
 
+priv fn set_source_volume(mut c: Control, source: u32, volume: u16) {
+    if volume == VOLUME_DEFAULT {
+        let _ = c.source_volumes.remove(source)
+    } else {
+        c.source_volumes.insert(source, volume)
+    }
+}
+
+priv fn lookup_source_volume(c: Control, source: u32) -> u16 {
+    c.source_volumes.lookup(source) ?? VOLUME_DEFAULT
+}
+
 priv fn read_flags(control: std.sync.Shared<std.sync.Mutex<Control>>) -> Flags {
     std.sync.Shared.with_mutex(control, |c| {
-        Flags { stopped: c.stopped, muted: c.voice.muted, deafened: c.voice.deafened }
+        Flags {
+            stopped: c.stopped,
+            muted: c.voice.muted,
+            deafened: c.voice.deafened,
+            microphone_volume: c.microphone_volume,
+            audio_epoch: c.audio_epoch,
+            mic_epoch: c.mic_epoch,
+            unmute_epoch: c.unmute_epoch,
+            noise_suppression: c.noise_suppression,
+        }
+    })
+}
+
+priv fn read_playback_levels(
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    sources: [u32; 25],
+) -> (u16, [u16; 25]) {
+    std.sync.Shared.with_mutex(control, |c| {
+        let gains: [u16; 25] = [VOLUME_DEFAULT; 25]
+        for i in 0..MAX_SOURCES {
+            if sources[i] != 0 {
+                gains[i] = lookup_source_volume(c, sources[i])
+            }
+        }
+        (c.playback_volume, gains)
     })
 }
 
@@ -395,10 +494,6 @@ priv struct AudioChoice {
     capture: str,
     playback: str,
     epoch: u64,
-}
-
-priv fn audio_epoch(control: std.sync.Shared<std.sync.Mutex<Control>>) -> u64 {
-    std.sync.Shared.with_mutex(control, |c| c.audio_epoch)
 }
 
 priv fn read_audio(control: std.sync.Shared<std.sync.Mutex<Control>>) -> AudioChoice {
@@ -517,9 +612,11 @@ priv fn socket_matches_family(
 priv fn send_control(
     control: std.sync.Shared<std.sync.Mutex<Control>>,
     bytes: [u8],
+    mic_epoch: Option<u64> = .None,
 ) -> bool needs { std.sys.Net } {
     std.sync.Shared.with_mutex(control, |c| -> bool {
-        if c.socket_raw < 0 { return false }
+        if c.stopped || c.socket_raw < 0 { return false }
+        if mic_epoch is .Some(epoch) && (c.voice.muted || c.microphone_volume == 0 || c.mic_epoch != epoch) { return false }
         match c.destination {
             .Some(addr) => send_datagram(c.socket_raw, addr, bytes),
             .None => false,
@@ -619,7 +716,7 @@ priv fn publish_mic(
         let changed = c.stats.mic_missing != delta.missing
         c.stats.mic_missing = delta.missing
         let expired = expire_speaking(mut c, now_ms)
-        let spoke = if speaking {
+        let spoke = if speaking && !c.voice.muted {
             mark_speaking(mut c, source, now_ms, SPEAK_HOLD_MS)
         } else {
             clear_speaking(mut c, source)
@@ -678,6 +775,7 @@ priv fn start_engine(
     std.sys.Threads,
     sound.AlsaDyn,
     sound.WasapiNative,
+    NativeAudio,
 } {
     let mic_result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.new(key, .ClientToServer)
     let .Ok(mic_key) = mic_result else {
@@ -689,11 +787,15 @@ priv fn start_engine(
         return failed_call("bad key", source, wake)
     }
     let control = control_new(source, wake)
+    control.voice = config.initial_voice
     control.stats.running = true
     control.audio_backend = config.backend
     control.audio_capture = config.capture.clone()
     control.audio_playback = config.playback.clone()
     control.audio_epoch = 1
+    control.playback_volume = clamp_volume(config.playback_volume)
+    control.microphone_volume = clamp_volume(config.microphone_volume)
+    control.noise_suppression = config.noise_suppression
     let control_ref = std.sync.Shared.new_mutex<Control>(control)
     let mic_job = MicJob {
         control: std.sync.Shared.share(control_ref),
