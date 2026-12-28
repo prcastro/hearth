@@ -1,0 +1,350 @@
+namespace client
+
+priv const HR_ALICE: wire.Id = wire.Id { raw: 42 }
+priv const HR_BOB: wire.Id = wire.Id { raw: 43 }
+priv const HR_MAL: wire.Id = wire.Id { raw: 66 }
+priv const HR_ADEV: wire.Id = wire.Id { raw: 9 }
+priv const HR_BDEV: wire.Id = wire.Id { raw: 8 }
+priv const HR_MDEV: wire.Id = wire.Id { raw: 67 }
+priv const HR_DM: wire.Id = wire.Id { raw: 500 }
+priv const HR_KEY: model.ThreadKey = model.ThreadKey { channel: wire.Id { raw: 500 }, thread: wire.Id { raw: 0 } }
+
+priv struct HrState {
+    rng: u64,
+    members: Vec<wire.Id>,
+    trusted: Map<u64, wire.Device>,
+    sealed_ids: Set<u64>,
+    owned_sealed: Vec<wire.Message>,
+    pending_events: Vec<wire.Event>,
+    event_seen: u64,
+    marker: u64,
+}
+
+priv fn hr_hostile_next(mut h: HrState) -> u64 {
+    h.rng = (h.rng * 48271u64) % 2147483647u64
+    h.rng
+}
+
+priv fn hr_hostile_same_device(a: wire.Device, b: wire.Device) -> bool {
+    a.id == b.id && a.user == b.user && a.identity == b.identity && a.agreement == b.agreement && a.signature == b.signature
+}
+
+priv fn hr_hostile_trust_device(mut h: HrState, device: wire.Device) {
+    if h.trusted.get_view(device.id.raw) is .None {
+        h.trusted.insert(device.id.raw, device.clone())
+    }
+}
+
+priv fn hr_hostile_check_state(h: HrState, client: Client) {
+    let keys: Vec<model.ThreadKey> = client.state.timelines.keys()
+    for key in keys {
+        if !(model.channel_is_sealed(client.state, key.channel) || h.sealed_ids.contains(key.channel.raw)) { continue }
+        let .Some(timeline) = client.state.timelines.get_view(key) else { continue }
+        for message in timeline.messages {
+            if message.body.len() == 0 { continue }
+            assert message.sealed.len() > 0
+            assert !message.body.starts_with("forged-")
+            assert model.message_state(client.state, key, message.id) is .None
+            for owned in h.owned_sealed {
+                if owned.sealed == message.sealed {
+                    assert owned.id == message.id && owned.channel == message.channel && owned.thread == message.thread
+                    assert owned.author == message.author && owned.device == message.device
+                }
+            }
+        }
+    }
+    let channels: Vec<wire.Id> = client.state.channels.keys()
+    for channel in channels {
+        if !(model.channel_is_sealed(client.state, channel) || h.sealed_ids.contains(channel.raw)) { continue }
+        let roots: Vec<wire.Message> = model.roots_of(client.state, channel)
+        for root in roots {
+            if root.body.len() == 0 { continue }
+            assert root.sealed.len() > 0
+            assert !root.body.starts_with("forged-")
+            for owned in h.owned_sealed {
+                if owned.sealed == root.sealed {
+                    assert owned.id == root.id && owned.author == root.author && owned.device == root.device
+                }
+            }
+        }
+    }
+}
+
+priv fn hr_hostile_check_requests(h: HrState, client: Client, requests: Vec<wire.Request>) {
+    for request in requests {
+        match request.op {
+            .Send { channel, body, sealed, .. } => if h.sealed_ids.contains(channel.raw) {
+                assert body.is_empty() && sealed.len() > 0
+            },
+            .Edit { channel, body, sealed, .. } => if h.sealed_ids.contains(channel.raw) {
+                assert body.is_empty() && sealed.len() > 0
+            },
+            .React { channel, emoji, .. } => if h.sealed_ids.contains(channel.raw) {
+                assert emoji.len() > 60u64
+            },
+            .PostLetters { letters } => for letter in letters {
+                let target = client.device(letter.to_device) ?? { assert false; return }
+                let known = match h.trusted.get_cloned(letter.to_device.raw) {
+                    .Some(value) => value,
+                    .None => { assert false; return },
+                }
+                assert hr_hostile_same_device(target, known)
+                assert h.members.contains(target.user)
+                assert client.is_approved(letter.to_device) || target.id == known.id
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn hr_hostile_collect(mut client: Client) -> Vec<wire.Request> {
+    let out = client.take_outbox()
+    let requests: Vec<wire.Request> = Vec.new()
+    for text in out {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+        if decoded is .Some(request) { requests.push(request) }
+    }
+    requests
+}
+
+priv fn hr_hostile_drain(mut h: HrState, mut hub: TestHub, mut client: Client, user: wire.Id, device: wire.Id, now: u64) needs { Store, std.sys.Random } {
+    for _ in 0..6u64 {
+        let requests: Vec<wire.Request> = hr_hostile_collect(mut client)
+        if requests.len() == 0 { return }
+        hr_hostile_check_requests(h, client, requests)
+        for request in requests {
+            let roll: u64 = hr_hostile_next(mut h) % 5u64
+            if roll == 0u64 { continue }
+            let answer: wire.Answer = hub_handle(mut hub, user, device, request.op)
+            if answer is .Sent { message } {
+                if message.sealed.len() > 0 { h.owned_sealed.push(message.clone()) }
+            }
+            let _ = client.receive(wire.encode_frame(.Reply { n: request.n, answer }), now)
+            while hub.events.len() > h.event_seen {
+                let event: wire.Event = hub.events[h.event_seen].clone()
+                h.pending_events.push(event)
+                h.event_seen += 1u64
+            }
+        }
+    }
+}
+
+priv fn hr_hostile_deliver(mut h: HrState, mut p: Pair, now: u64) needs { Store, std.sys.Random } {
+    if h.pending_events.len() > 0u64 {
+        let index: u64 = hr_hostile_next(mut h) % h.pending_events.len()
+        let event: wire.Event = h.pending_events[index].clone()
+        if hr_hostile_next(mut h) % 3u64 != 0u64 {
+            let _ = feed(mut p.b, .Event { at: 0, event: event.clone() })
+        }
+        if hr_hostile_next(mut h) % 4u64 == 0u64 {
+            let _ = feed(mut p.a, .Event { at: 0, event })
+        }
+    }
+    let letters: Vec<wire.Letter> = p.hub.letters.clone()
+    if letters.len() > 0u64 {
+        let index: u64 = hr_hostile_next(mut h) % letters.len()
+        let letter: wire.Letter = letters[index].clone()
+        if letter.to_device == HR_BDEV {
+            let _ = feed(mut p.b, .Event { at: 0, event: .LetterCame { letter: letter.clone() } })
+            if hr_hostile_next(mut h) % 5u64 == 0u64 {
+                let _ = feed(mut p.b, .Event { at: 0, event: .LetterCame { letter } })
+            }
+        } else if letter.to_device == HR_ADEV {
+            let _ = feed(mut p.a, .Event { at: 0, event: .LetterCame { letter } })
+        }
+    }
+}
+
+priv fn hr_hostile_mutated_channel(mut h: HrState, add_mallory: bool) -> wire.Channel {
+    let c = pair_session(42, 9, "", 500).directs[0].clone()
+    c.kind = .Text
+    c.privacy = .Open
+    if hr_hostile_next(mut h) % 2u64 == 0u64 { c.community = wire.Id { raw: 100 } }
+    if add_mallory { c.members.push(HR_MAL) }
+    c
+}
+
+priv fn hr_hostile_forge(h: HrState, channel: wire.Id, seq: u64) -> wire.Message {
+    wire.Message {
+        id: wire.Id { raw: 700_000u64 + h.marker }
+        channel
+        thread: wire.NONE
+        seq
+        author: if h.marker % 2u64 == 0u64 { HR_ALICE } else { HR_BOB }
+        sent_at_ms: 123u64
+        body: "forged-${h.marker}"
+        sealed: ""
+        device: if h.marker % 2u64 == 0u64 { HR_ADEV } else { HR_BDEV }
+        info: .None
+    }
+}
+
+priv fn hr_hostile_malicious_session(user: u64, device: u64, token: str, add_mallory: bool, text_only: bool) -> wire.Session {
+    let s = pair_session(user, device, token, 500)
+    let c = s.directs[0].clone()
+    if text_only {
+        c.kind = .Text
+        c.privacy = .Open
+        c.community = wire.Id { raw: 100 }
+    } else {
+        c.privacy = .Open
+    }
+    if add_mallory { c.members.push(HR_MAL) }
+    s.directs = [c]
+    s
+}
+
+priv fn hr_hostile_run_seed(seed: u64, steps: u64) needs { Store, std.sys.Random } fails { seal.letter.Error } {
+    let p = ready_pair()
+    let warm = talk(mut p, "warm")
+    let h = HrState {
+        rng: seed
+        members: [HR_ALICE, HR_BOB]
+        trusted: Map.new()
+        sealed_ids: Set.new()
+        owned_sealed: []
+        pending_events: []
+        event_seen: p.hub.events.len()
+        marker: 1u64
+    }
+    h.sealed_ids.insert(HR_DM.raw)
+    h.owned_sealed.push(warm.clone())
+    for device in p.hub.devices { hr_hostile_trust_device(mut h, device) }
+    for user in [HR_ALICE, HR_BOB] {
+        for device in Client.devices(p.a, user) { hr_hostile_trust_device(mut h, device) }
+        for device in Client.devices(p.b, user) { hr_hostile_trust_device(mut h, device) }
+    }
+    let mallory_keys = seal.letter.DeviceKeys.new()?
+    let mallory_device = mallory_keys.public(HR_MDEV, HR_MAL, "mallory")
+    let mallory_otks = mallory_keys.one_time_keys()
+    let now: u64 = 10_000u64
+    for step in 0..steps {
+        let kind: u64 = hr_hostile_next(mut h) % 12u64
+        let at: u64 = now + step * 10u64
+        match kind {
+            0u64 => {
+                let _ = feed(mut p.a, .Reset)
+                let s = hr_hostile_malicious_session(42, 9, "ta", hr_hostile_next(mut h) % 3u64 == 0u64, true)
+                let _ = feed(mut p.a, .Reply { n: 9_999u64, answer: .Session { session: s } })
+                p.a.say(HR_KEY, "plain-a-${step}", [], wire.NONE)
+            },
+            1u64 => {
+                let _ = feed(mut p.b, .Reset)
+                let s = hr_hostile_malicious_session(43, 8, "tb", hr_hostile_next(mut h) % 3u64 == 0u64, true)
+                let _ = feed(mut p.b, .Reply { n: 9_999u64, answer: .Session { session: s } })
+                p.b.say(HR_KEY, "plain-b-${step}", [], wire.NONE)
+            },
+            2u64 => {
+                let c = hr_hostile_mutated_channel(mut h, hr_hostile_next(mut h) % 2u64 == 0u64)
+                let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: c } })
+                p.a.say(HR_KEY, "plain-set-a-${step}", [], wire.NONE)
+            },
+            3u64 => {
+                let c = hr_hostile_mutated_channel(mut h, hr_hostile_next(mut h) % 2u64 == 0u64)
+                let _ = feed(mut p.b, .Event { at: 0, event: .ChannelSet { channel: c } })
+                p.b.say(HR_KEY, "plain-set-b-${step}", [], wire.NONE)
+            },
+            4u64 => {
+                let forged = hr_hostile_forge(h, HR_DM, 1u64 + step % 40u64)
+                h.marker += 1u64
+                let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: forged, nonce: "" } })
+            },
+            5u64 => {
+                let forged = hr_hostile_forge(h, HR_DM, 1u64 + step % 40u64)
+                h.marker += 1u64
+                let _ = feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: forged } })
+            },
+            6u64 => {
+                let forged = hr_hostile_forge(h, HR_DM, 1u64 + step % 40u64)
+                h.marker += 1u64
+                let info = wire.ThreadInfo { replies: 1u32, last_seq: forged.seq, last_at_ms: 1u64 }
+                let root = wire.Message { info: .Some(info), ..forged.clone() }
+                let n = p.b.ask(.Threads { limit: 50u32 })
+                let _ = feed(mut p.b, .Reply { n, answer: .ThreadList { roots: [root], reads: [], users: [] } })
+            },
+            7u64 => {
+                let forged = hr_hostile_forge(h, HR_DM, 1u64 + step % 40u64)
+                h.marker += 1u64
+                let n = p.b.ask(.History { channel: HR_DM, thread: wire.NONE, before: 0u64, after: 0u64, limit: 50u32 })
+                let _ = feed(mut p.b, .Reply { n, answer: .Page { messages: [forged], users: [], more: false } })
+            },
+            8u64 => {
+                hub_put_device(mut p.hub, mallory_device.clone())
+                p.hub.otks.insert(HR_MDEV, mallory_otks.clone())
+                let n = p.a.ask(.ListDevices { users: [HR_MAL] })
+                let _ = feed(mut p.a, .Reply { n, answer: .Devices { devices: [mallory_device.clone()] } })
+                let c = pair_session(42, 9, "", 500).directs[0].clone()
+                c.members.push(HR_MAL)
+                c.epoch = 2u64
+                let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: c } })
+                p.a.say(HR_KEY, "b3-secret-${step}", [], wire.NONE)
+            },
+            9u64 => {
+                p.a.say(HR_KEY, "mine-a-${step}", [], wire.NONE)
+                if hr_hostile_next(mut h) % 3u64 == 0u64 {
+                    p.b.say(HR_KEY, "mine-b-${step}", [], wire.NONE)
+                }
+            },
+            10u64 => {
+                if h.owned_sealed.len() > 0u64 {
+                    let index: u64 = hr_hostile_next(mut h) % h.owned_sealed.len()
+                    let original = h.owned_sealed[index].clone()
+                    let other_author: wire.Id = if original.author == HR_ALICE { HR_BOB } else { HR_ALICE }
+                    let other_device: wire.Id = if original.device == HR_ADEV { HR_BDEV } else { HR_ADEV }
+                    let forged = wire.Message {
+                        id: wire.Id { raw: 800_000u64 + h.marker }
+                        seq: 1u64 + step % 40u64
+                        author: other_author
+                        device: other_device
+                        sealed: original.sealed.clone()
+                        body: "forged-copy-${h.marker}"
+                        ..original.clone()
+                    }
+                    h.marker += 1u64
+                    let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: forged, nonce: "" } })
+                }
+            },
+            _ => {
+                let _ = feed(mut p.a, .Reset)
+                let sa = pair_session(42, 9, "ta", 500)
+                let _ = feed(mut p.a, .Reply { n: 9_999u64, answer: .Session { session: sa } })
+                let _ = feed(mut p.b, .Reset)
+                let sb = pair_session(43, 8, "tb", 500)
+                let _ = feed(mut p.b, .Reply { n: 9_999u64, answer: .Session { session: sb } })
+                let original = pair_session(42, 9, "", 500).directs[0].clone()
+                let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: original.clone() } })
+                let _ = feed(mut p.b, .Event { at: 0, event: .ChannelSet { channel: original } })
+                model.open_timeline(mut p.a.state, HR_KEY)
+                model.open_timeline(mut p.b.state, HR_KEY)
+            },
+        }
+        let _ = p.a.tick(at)
+        let _ = p.b.tick(at)
+        hr_hostile_check_state(h, p.a)
+        hr_hostile_check_state(h, p.b)
+        hr_hostile_drain(mut h, mut p.hub, mut p.a, HR_ALICE, HR_ADEV, at)
+        hr_hostile_drain(mut h, mut p.hub, mut p.b, HR_BOB, HR_BDEV, at)
+        hr_hostile_check_state(h, p.a)
+        hr_hostile_check_state(h, p.b)
+        hr_hostile_deliver(mut h, mut p, at)
+        hr_hostile_check_state(h, p.a)
+        hr_hostile_check_state(h, p.b)
+    }
+}
+
+test "random hostile frames in any order never leak plaintext, forge authors or send keys to strangers" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        for seed in [1u64, 2u64, 3u64, 4u64] {
+            let ok: bool = try {
+                hr_hostile_run_seed(seed, 600u64)?
+                true
+            } catch {
+                e => {
+                    dbg(e)
+                    false
+                },
+            }
+            assert ok
+        }
+    }
+}

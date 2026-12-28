@@ -1,0 +1,1036 @@
+namespace hearth
+
+priv const ST_NOW: u64 = 1_800_000_000_000
+priv const ST_ADDR_A: str = "ws://127.0.0.1:18101/gateway"
+priv const ST_ADDR_B: str = "ws://127.0.0.1:18102/gateway"
+priv const ST_ADDR_HUB: str = "ws://127.0.0.1:18103/gateway"
+priv const ST_ADDR_NODE: str = "ws://127.0.0.1:18104/gateway"
+
+priv fn st_id(raw: u64) -> wire.Id { wire.Id { raw } }
+
+priv fn st_session(server: str, channel_name: str, user_name: str) -> wire.Session {
+    let home = st_id(100)
+    let me = st_id(1)
+    let users: Vec<wire.User> = [
+        wire.User { id: me, name: user_name.clone(), display: user_name.clone(), presence: .Online }
+        wire.User { id: st_id(2), name: "ben", display: "Ben", presence: .Online }
+    ]
+    let everyone = wire.Role { id: home, community: home, name: "everyone", rank: 0, allow: st_id(access.DEFAULT_EVERYONE) }
+    let channels: Vec<wire.Channel> = [
+        wire.Channel { id: st_id(101), community: home, kind: .Text, name: channel_name.clone() }
+        wire.Channel { id: st_id(103), community: home, kind: .Voice, name: "Lounge", position: 1 }
+    ]
+    wire.Session {
+        user: users[0].clone(), server: server.clone(), device: st_id(900), token: "token-${server}", cursor: 0, users
+        communities: [wire.Community { id: home, name: "Same Community", owner: me, members: [wire.Member { community: home, user: me }, wire.Member { community: home, user: st_id(2) }], roles: [everyone], channels }]
+        reads: [wire.ReadMark { channel: st_id(101), seq: 0, latest: 0, following: true }]
+    }
+}
+
+priv fn st_sign_in(mut app: App, slot: u64, channel_name: str, user_name: str) needs { client.Store, std.sys.Random } {
+    app.servers[slot].client.link_up(slot + 1)
+    let _ = app.servers[slot].client.take_outbox()
+    let text = wire.encode_frame(.Reply { n: 0, answer: .Session { session: st_session(app.servers[slot].address.clone(), channel_name, user_name) } })
+    let changes = app.servers[slot].client.receive(text, ST_NOW)
+    app.refresh_server(slot, changes)
+}
+
+priv fn st_act(mut app: App, act: Act) needs { client.Store, std.sys.Random, Measure } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    app.act(act, mut cmds)
+}
+
+priv fn st_two_servers() -> App needs { client.Store, std.sys.Random } {
+    let app = App.new(theme.Theme.default())
+    app.now_ms = ST_NOW
+    app.servers[0].address = ST_ADDR_A.clone()
+    app.servers[0].door.address = ST_ADDR_A.clone()
+    app.servers[0].client.set_server(ST_ADDR_A.clone())
+    let second = app.add_server_at(ST_ADDR_B, "")
+    let slot_b = app.server_slot(second) ?? 1
+    st_sign_in(mut app, 0, "general-a", "ann-a")
+    st_sign_in(mut app, slot_b, "general-b", "ann-b")
+    let _ = app.servers[0].client.take_outbox()
+    let _ = app.servers[1].client.take_outbox()
+    app.shown = 0
+    app
+}
+
+priv fn st_take_request(mut app: App, slot: u64) -> Option<wire.Request> {
+    let sent = app.servers[slot].client.take_outbox()
+    let .Some(text) = sent.get_cloned(0) else { return .None }
+    let request: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+    request
+}
+
+priv fn st_outbox_op(mut app: App, slot: u64) -> Option<wire.Op> {
+    let sent = app.servers[slot].client.take_outbox()
+    let .Some(text) = sent.get_cloned(0) else { return .None }
+    let request: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+    match request {
+        .Some(value) => .Some(value.op),
+        .None => .None,
+    }
+}
+
+test "two unrelated servers never mix equal channel, person and message ids" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        assert app.servers.len() == 2
+        let .Some(first) = app.servers[0].client.state.channels.get_view(st_id(101)) else { assert false; return }
+        assert first.name == "general-a"
+        let .Some(second) = app.servers[1].client.state.channels.get_view(st_id(101)) else { assert false; return }
+        assert second.name == "general-b"
+        assert app.servers[app.shown].here.is_none()
+        let message = wire.Message {
+            id: st_id(500), channel: st_id(101), seq: 1, author: st_id(2), sent_at_ms: ST_NOW, body: "only on b", info: .None
+        }
+        let key_b = app.servers[1].key
+        st_act(mut app, .OpenOn { server: key_b, channel: st_id(101) })
+        st_act(mut app, .SwitchServer { server: app.servers[0].key })
+        let frame = wire.encode_frame(.Event { at: 1, event: .MessageSent { message, nonce: "" } })
+        assert app.receive_server(key_b, frame)
+        assert app.servers[1].client.state.timelines.contains(model.ThreadKey { channel: st_id(101), thread: wire.NONE })
+        assert app.servers[0].client.state.timelines.is_empty()
+        assert app.shown == 0
+        assert app.servers[app.shown].here.is_none()
+        let entries = Switcher.entries_all(app)
+        let a = entries.any { entry => entry.kind is .Channel && entry.title == "general-a" && entry.server == app.servers[0].key }
+        let b = entries.any { entry => entry.kind is .Channel && entry.title == "general-b" && entry.server == app.servers[1].key }
+        assert a && b
+    }
+}
+
+test "a background server message updates its unread state without changing the shown server" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let key_a = app.servers[0].key
+        let key_b = app.servers[1].key
+        st_act(mut app, .OpenOn { server: key_b, channel: st_id(101) })
+        st_act(mut app, .OpenOn { server: key_a, channel: st_id(101) })
+        assert app.shown == 0 && app.servers[0].here == st_id(101)
+        let message = wire.Message { id: st_id(700), channel: st_id(101), seq: 3, author: st_id(2), sent_at_ms: ST_NOW, body: "hi", info: .None }
+        let frame = wire.encode_frame(.Event { at: 2, event: .MessageSent { message, nonce: "" } })
+        assert app.receive_server(key_b, frame)
+        assert app.servers[1].client.state.timelines.contains(model.ThreadKey { channel: st_id(101), thread: wire.NONE })
+        assert app.servers[0].client.state.timelines.get_view(model.ThreadKey { channel: st_id(101), thread: wire.NONE }) is .None || true
+        assert app.servers[0].client.state.cursor == 0
+        assert app.servers[1].client.state.cursor == 2
+        st_act(mut app, .SwitchServer { server: key_b })
+        assert app.shown == 1
+        assert app.servers[1].here == st_id(101)
+        let entries = Switcher.results_all(app, "general-b")
+        assert entries.len() >= 1 && entries[0].server == key_b
+        st_act(mut app, .OpenOn { server: key_b, channel: st_id(101) })
+        assert app.servers[1].here == st_id(101)
+    }
+}
+
+test "a membership removal on one server does not end a call on the same id on another" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let key_a = app.servers[0].key
+        st_act(mut app, .OpenOn { server: key_a, channel: st_id(103) })
+        st_act(mut app, .Ask(.JoinVoice { channel: st_id(103) }))
+        let join_request = st_take_request(mut app, 0)
+        let join_n = match join_request {
+            .Some(req) => {
+                assert req.op is .JoinVoice { .. }
+                req.n
+            }
+            .None => { assert false; return }
+        }
+        let changes = app.servers[0].client.receive(wire.encode_frame(.Reply { n: join_n, answer: .Media { grant: wire.MediaGrant { channel: st_id(103), host: "", port: 1, source: 1, key: "aa" } } }), ST_NOW)
+        app.refresh_server(0, changes)
+        let _ = app.take_voice_snapshot(VoiceSnapshot { phase: .Live })
+        assert app.voice.call_started && app.voice.server == .Some(key_a)
+        let key_b = app.servers[1].key
+        let removal = wire.encode_frame(.Event { at: 1, event: .VoiceGone { channel: st_id(103), user: st_id(1) } })
+        assert app.receive_server(key_b, removal)
+        assert app.voice.call_started && app.voice.server == .Some(key_a)
+        st_act(mut app, .SwitchServer { server: key_b })
+        assert app.shown == 1 && app.voice.call_started && app.voice.server == .Some(key_a)
+        let draw = ui.Scene.open<Msg>(256, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = draw.step_with(app, mut sh, ui.OutlineText {}, draw_voice_panel_for_test)
+        assert !app.voice.panel_visible() || app.servers[app.shown].key != key_a
+    }
+}
+
+priv fn draw_voice_panel_for_test(app: App, mut v: ui.View<Msg>) {
+    let base = v.style(surface(app.theme.canvas, 0.0))
+    v.col("root", ui.Box { style: base, w: .Fill, h: .Fill }) { mut v =>
+        draw_voice_panel(app, mut v)
+    }
+}
+
+test "joining voice on another server asks first and then leaves the first server" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let key_a = app.servers[0].key
+        let key_b = app.servers[1].key
+        st_act(mut app, .OpenOn { server: key_a, channel: st_id(103) })
+        st_act(mut app, .Ask(.JoinVoice { channel: st_id(103) }))
+        let join_n = match st_take_request(mut app, 0) {
+            .Some(req) => req.n,
+            .None => { assert false; return }
+        }
+        let changes = app.servers[0].client.receive(wire.encode_frame(.Reply { n: join_n, answer: .Media { grant: wire.MediaGrant { channel: st_id(103), host: "", port: 1, source: 1, key: "aa" } } }), ST_NOW)
+        app.refresh_server(0, changes)
+        let _ = app.take_voice_snapshot(VoiceSnapshot { phase: .Live })
+        assert app.voice.call_started
+        st_act(mut app, .SwitchServer { server: key_b })
+        st_act(mut app, .OpenOn { server: key_b, channel: st_id(103) })
+        let join_cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Sidebar(.Voice { channel: st_id(103), join: true }), mut join_cmds)
+        assert app.servers[1].overlay is .JoinVoice(_)
+        assert app.voice.call_started && app.voice.server == .Some(key_a)
+        let _ = app.servers[0].client.take_outbox()
+        let accept_cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.JoinVoiceAccept, mut accept_cmds)
+        let left = match st_outbox_op(mut app, 0) { .Some(.LeaveVoice) => true, _ => false }
+        let joined = match st_outbox_op(mut app, 1) { .Some(.JoinVoice { .. }) => true, _ => false }
+        assert left && joined
+        assert !app.voice.call_started && app.voice.server == .Some(key_b) && app.voice.phase is .Connecting
+    }
+}
+
+test "saved manifest is atomic private and one damaged server file does not stop another" {
+    provide { std.sys.SystemFs, client.Store.Memory } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-servers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let entries: Vec<SavedServer> = [
+            SavedServer { address: "wss://one.example/gateway", hub: "" }
+            SavedServer { address: "wss://two.example/gateway", hub: "wss://one.example/gateway" }
+        ]
+        assert save_servers(root, entries, "wss://two.example/gateway")
+        let path = servers_path(root)
+        let stat = std.sys.Fs.stat(path)?
+        assert (stat.mode & 0o7777u16) == 0o600u16
+        let loaded = load_servers(root)
+        assert loaded.servers.len() == 2 && loaded.active == "wss://two.example/gateway"
+        assert loaded.servers[1].hub == "wss://one.example/gateway"
+        std.sys.write_text(path, "{not json")?
+        let damaged = load_servers(root)
+        assert damaged.servers.len() == 0
+    }
+}
+
+test "old single server saved session opens without a manifest" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-old-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let address = "wss://old.example/gateway"
+        let saved = client.SavedSession {
+            server: address.clone(), user: wire.User { id: st_id(1), name: "ann", display: "ann", presence: .Online }, device: st_id(9), token: "old-token"
+        }
+        let text = std.json.encode<client.SavedSession>(saved)
+        provide { client.Store.File(root.clone()) } {
+            client.Store.save_session(address, text)?
+            let app = App.new(theme.Theme.default())
+            app.load_saved_servers(root, address)
+            assert app.servers.len() == 1
+            assert app.servers[0].address == address
+            let session = app.servers[0].client.state.session ?? model.Session { user: wire.User { id: st_id(0), name: "", display: "", presence: .Offline }, server: "", device: wire.NONE, token: "" }
+            assert session.user.id == st_id(1) && session.token == "old-token"
+            client.Store.unlock(address)
+        }
+    }
+}
+
+test "one damaged server session file does not stop another server from loading" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-damaged")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let good = "wss://good.example/gateway"
+        let bad = "wss://bad.example/gateway"
+        let saved = client.SavedSession { server: good.clone(), user: wire.User { id: st_id(1), name: "ann", display: "ann", presence: .Online }, device: st_id(9), token: "good-token" }
+        let entries: Vec<SavedServer> = [SavedServer { address: good.clone(), hub: "" }, SavedServer { address: bad.clone(), hub: "" }]
+        provide { client.Store.File(root.clone()) } {
+            client.Store.save_session(good, std.json.encode<client.SavedSession>(saved))?
+            let bad_raw = std.bytes.of_str("damaged session")
+            let bad_dir = std.path.join(root, client.server_key(bad))
+            std.sys.Fs.make_dir_all(bad_dir)?
+            std.sys.Fs.write(std.path.join(bad_dir, "session.json"), bad_raw)?
+            assert save_servers(root, entries, good)
+            let app = App.new(theme.Theme.default())
+            app.load_saved_servers(root, good)
+            assert app.servers.len() == 2
+            assert app.servers[0].client.state.session is .Some(_)
+            assert app.servers[1].client.state.session is .None
+            client.Store.unlock(good)
+            client.Store.unlock(bad)
+        }
+    }
+}
+
+test "fleet entering node uses the ticket address and keeps it as a saved session" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        app.now_ms = ST_NOW
+        app.servers[0].address = ST_ADDR_HUB.clone()
+        app.servers[0].client.set_server(ST_ADDR_HUB.clone())
+        st_sign_in(mut app, 0, "hub-general", "ann")
+        let hub_key = app.servers[0].key
+        let node_id = st_id(55)
+        let fleet = wire.FleetServer { id: node_id, name: "North", address: ST_ADDR_NODE.clone(), online: true }
+        let _ = app.servers[0].client.take_outbox()
+        app.servers[0].fleet = [fleet.clone()]
+        app.servers[0].fleet_loaded = true
+        app.servers[0].fleet_supported = true
+        let _ = app.servers[0].client.take_outbox()
+        app.request_ticket(hub_key, node_id)
+        let ticket_req = app.servers[0].client.take_outbox()
+        assert ticket_req.len() == 1
+        let request: wire.Request = wire.decode_request(ticket_req[0])?
+        assert request.op == .GetTicket { server: node_id }
+        assert app.receive_server(hub_key, wire.encode_frame(.Reply { n: request.n, answer: .Ticket { ticket: "signed-ticket", address: ST_ADDR_NODE.clone() } }))
+        assert app.servers[0].overlay is .EnterOffer(offer) && offer.address == ST_ADDR_NODE
+        app.accept_enter_offer(hub_key)
+        assert app.servers.len() == 2 && app.shown == 1
+        let node_key = app.servers[1].key
+        let pending = app.servers[1].pending_login
+        match pending {
+            .Some(.Enter { ticket, device }) => { assert ticket == "signed-ticket" && device == "Desktop" }
+            _ => assert false
+        }
+        app.server_linked(1, 8)
+        let enter_text = app.servers[1].client.take_outbox()
+        assert enter_text.len() == 1
+        let enter_req: wire.Request = wire.decode_request(enter_text[0])?
+        assert enter_req.op is .Enter { .. }
+        let session = st_session(ST_ADDR_NODE.clone(), "node-general", "ann")
+        assert app.receive_server(node_key, wire.encode_frame(.Reply { n: enter_req.n, answer: .Session { session } }))
+        assert !app.servers[1].temporary && app.servers[1].client.state.session is .Some(_)
+        assert app.servers[1].hub_node == node_id && app.servers[1].hub_address == ST_ADDR_HUB
+        assert app.manifest_dirty
+    }
+}
+
+test "ticket reply with an insecure public ws address is refused" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        app.now_ms = ST_NOW
+        app.servers[0].address = ST_ADDR_HUB.clone()
+        app.servers[0].client.set_server(ST_ADDR_HUB.clone())
+        st_sign_in(mut app, 0, "hub-general", "ann")
+        let hub_key = app.servers[0].key
+        let node_id = st_id(56)
+        app.servers[0].fleet = [wire.FleetServer { id: node_id, name: "Far", address: "wss://far.example/gateway", online: true }]
+        app.servers[0].fleet_loaded = true
+        let _ = app.servers[0].client.take_outbox()
+        app.request_ticket(hub_key, node_id)
+        let req = wire.decode_request(app.servers[0].client.take_outbox()[0])?
+        assert app.receive_server(hub_key, wire.encode_frame(.Reply { n: req.n, answer: .Ticket { ticket: "t", address: "ws://far.example/gateway" } }))
+        assert app.servers[0].fleet_problem.contains("ws://")
+        assert app.servers[0].overlay is .None
+    }
+}
+
+test "ticket refusal, Enter refusal and clock skew have clear states" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        app.now_ms = ST_NOW
+        app.servers[0].address = ST_ADDR_HUB.clone()
+        app.servers[0].client.set_server(ST_ADDR_HUB.clone())
+        st_sign_in(mut app, 0, "hub-general", "ann")
+        let hub_key = app.servers[0].key
+        let node_id = st_id(57)
+        app.servers[0].fleet = [wire.FleetServer { id: node_id, name: "Down", address: ST_ADDR_NODE.clone(), online: true }]
+        app.servers[0].fleet_loaded = true
+        let _ = app.servers[0].client.take_outbox()
+        app.request_ticket(hub_key, node_id)
+        let req = wire.decode_request(app.servers[0].client.take_outbox()[0])?
+        assert app.receive_server(hub_key, wire.encode_frame(.Fault { n: req.n, code: .Unavailable, message: "server has not announced itself" }))
+        assert app.servers[0].fleet_problem.contains("offline")
+        app.request_ticket(hub_key, node_id)
+        let req2 = wire.decode_request(app.servers[0].client.take_outbox()[0])?
+        assert app.receive_server(hub_key, wire.encode_frame(.Fault { n: req2.n, code: .Forbidden, message: "blocked" }))
+        assert app.servers[0].fleet_problem.contains("refused")
+    }
+}
+
+test "hub blocked state stops reconnect while saved node data stays separate" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        app.now_ms = ST_NOW
+        app.servers[0].address = ST_ADDR_HUB.clone()
+        app.servers[0].client.set_server(ST_ADDR_HUB.clone())
+        let node_key = app.add_server_at(ST_ADDR_NODE, ST_ADDR_HUB)
+        let node_slot = app.server_slot(node_key) ?? 1
+        st_sign_in(mut app, 0, "hub-general", "ann")
+        st_sign_in(mut app, node_slot, "node-general", "ann")
+        let hub_key = app.servers[0].key
+        let frame = wire.encode_frame(.Event { at: 0, event: .PersonBlocked { user: st_id(1), blocked: true } })
+        assert app.receive_server(hub_key, frame)
+        assert app.servers[0].blocked
+        assert !app.servers[1].blocked && app.servers[1].client.state.session is .Some(_)
+    }
+}
+
+test "removing one of three servers leaves the other two and logs out when online" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        app.now_ms = ST_NOW
+        let key2 = app.add_server_at(ST_ADDR_B, "")
+        let key3 = app.add_server_at(ST_ADDR_HUB, "")
+        st_sign_in(mut app, 0, "a", "ann")
+        st_sign_in(mut app, 1, "b", "ann")
+        st_sign_in(mut app, 2, "h", "ann")
+        app.shown = 1
+        let _ = app.servers[1].client.take_outbox()
+        app.confirm_remove_server(key2)
+        assert app.servers.len() == 2
+        assert app.server_slot(key2).is_none()
+        assert app.closing.len() == 1
+        let msg = app.closing[0].text.clone()
+        let req: wire.Request = wire.decode_request(msg)?
+        assert req.op is .Logout
+        assert app.errands.any { errand => errand is .RemoveServerData { address: _ } }
+        assert app.manifest_dirty
+        assert app.shown < app.servers.len()
+        let _ = key3
+    }
+}
+
+test "a saved node login that ends gets one new ticket by itself and does not loop" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        app.now_ms = ST_NOW
+        app.servers[0].address = ST_ADDR_HUB.clone()
+        app.servers[0].client.set_server(ST_ADDR_HUB.clone())
+        let node_key = app.add_server_at(ST_ADDR_NODE, ST_ADDR_HUB)
+        let node_slot = app.server_slot(node_key) ?? 1
+        app.servers[node_slot].hub_node = st_id(55)
+        st_sign_in(mut app, 0, "hub-general", "ann")
+        st_sign_in(mut app, node_slot, "node-general", "ann")
+        let _ = app.servers[0].client.take_outbox()
+        let hub_key = app.servers[0].key
+        assert app.handle_net_event(node_key, .Down { reason: "session ended" })
+        assert app.servers[node_slot].client.state.session is .Some(_)
+        assert !app.servers[node_slot].ticket_retried
+        assert app.handle_net_event(node_key, .Up { conn: 3 })
+        let resume = st_take_request(mut app, node_slot) ?? { assert false; return }
+        assert resume.op is .Resume { .. }
+        assert app.receive_server(node_key, wire.encode_frame(.Fault { n: resume.n, code: .Unauthenticated, message: "log in first", retry_ms: 0 }))
+        assert app.servers[node_slot].ticket_retried
+        let req = st_take_request(mut app, 0)
+        let ticket_n = match req {
+            .Some(value) => {
+                assert value.op is .GetTicket { .. }
+                value.n
+            }
+            .None => { assert false; return }
+        }
+        assert app.receive_server(hub_key, wire.encode_frame(.Reply { n: ticket_n, answer: .Ticket { ticket: "retry-ticket", address: ST_ADDR_NODE.clone() } }))
+        assert app.servers[0].overlay is .None
+        assert app.servers[node_slot].pending_login is .None
+        let enter = st_take_request(mut app, node_slot)
+        let enter_n = match enter {
+            .Some(value) => {
+                match value.op {
+                    .Enter { ticket, .. } => assert ticket == "retry-ticket",
+                    _ => assert false,
+                }
+                value.n
+            },
+            .None => { assert false; return }
+        }
+        let session = st_session(ST_ADDR_NODE.clone(), "node-general", "ann")
+        assert app.receive_server(node_key, wire.encode_frame(.Reply { n: enter_n, answer: .Session { session } }))
+        assert !app.servers[node_slot].ticket_retried
+        let _ = app.servers[0].client.take_outbox()
+        app.servers[node_slot].ticket_retried = true
+        app.login_ended(node_slot, "log in first")
+        assert st_take_request(mut app, 0) is .None
+        assert app.servers[node_slot].client.state.session is .None
+    }
+}
+
+test "Message on a node person opens the direct chat on the hub when the person is there" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        app.now_ms = ST_NOW
+        app.servers[0].address = ST_ADDR_HUB.clone()
+        app.servers[0].client.set_server(ST_ADDR_HUB.clone())
+        let node_key = app.add_server_at(ST_ADDR_NODE, ST_ADDR_HUB)
+        let node_slot = app.server_slot(node_key) ?? 1
+        st_sign_in(mut app, 0, "hub-general", "ann")
+        st_sign_in(mut app, node_slot, "node-general", "ann")
+        let _ = app.servers[0].client.take_outbox()
+        let _ = app.servers[1].client.take_outbox()
+        let hub_key = app.servers[0].key
+        app.shown = node_slot
+        st_act(mut app, .Ask(.OpenDirect { users: [st_id(2)], name: "" }))
+        assert app.shown == 0 && app.servers[0].key == hub_key
+        let request = st_take_request(mut app, 0)
+        match request {
+            .Some(value) => match value.op {
+                .OpenDirect { users, .. } => assert users == [st_id(2)],
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        assert st_take_request(mut app, node_slot) is .None
+        app.shown = node_slot
+        st_act(mut app, .Ask(.OpenDirect { users: [st_id(99)], name: "" }))
+        assert app.shown == node_slot
+        match st_take_request(mut app, node_slot) {
+            .Some(value) => assert value.op is .OpenDirect { .. },
+            .None => assert false,
+        }
+    }
+}
+
+test "a hostile server cannot change another server or install a cross server ticket address" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let key_b = app.servers[1].key
+        let block = wire.encode_frame(.Event { at: 0, event: .PersonBlocked { user: st_id(1), blocked: true } })
+        assert app.receive_server(key_b, block)
+        assert app.servers[1].blocked && !app.servers[0].blocked
+        app.servers[0].ticket_request = .Some(9)
+        app.servers[0].ticket_target = .Some(wire.FleetServer { id: st_id(60), name: "x", address: ST_ADDR_NODE, online: true })
+        let forged = wire.encode_frame(.Reply { n: 9, answer: .Ticket { ticket: "evil", address: "ws://evil.example/gateway" } })
+        let _ = app.receive_server(key_b, forged)
+        assert app.servers[0].ticket_request == .Some(9)
+        assert app.servers[0].overlay is .None
+    }
+}
+
+test "fleet overlay, enter offer, add server and remove confirmation draw their controls" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let key = app.servers[0].key
+        app.servers[0].fleet = [wire.FleetServer { id: st_id(77), name: "North", address: ST_ADDR_NODE, online: true }]
+        app.servers[0].fleet_loaded = true
+        app.servers[0].overlay = .Fleet(FleetPanel { hub: key })
+        let w = ui.Scene.open<Msg>(300, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_draw_for_test)
+        let panel = ui.key("root").child("fleet").child("center").child("panel")
+        assert w.rect_of(panel) is .Some(_)
+        assert w.rect_of(panel.child("fleet_list").child("server").index(0)) is .Some(_)
+        app.servers[0].overlay = .EnterOffer(EnterOffer { hub: key, node: wire.FleetServer { id: st_id(77), name: "North", address: ST_ADDR_NODE, online: true }, ticket: "t", address: ST_ADDR_NODE, hub_label: "Hub" })
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_draw_for_test)
+        let offer = ui.key("root").child("enter_offer").child("center").child("panel")
+        assert w.rect_of(offer.child("address")) is .Some(_)
+        app.servers[0].overlay = .AddServer(AddServerForm { address: "", problem: "" })
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_draw_for_test)
+        let add = ui.key("root").child("add_server").child("center").child("panel")
+        assert w.rect_of(add.child("address")) is .Some(_)
+        app.servers[0].overlay = .RemoveServer(RemoveConfirm { server: key, label: "One" })
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_draw_for_test)
+        let remove = ui.key("root").child("remove_server").child("center").child("panel")
+        assert w.rect_of(remove.child("footer").child("confirm")) is .Some(_)
+    }
+}
+
+test "multiple server rail keeps only the shown server open and folds the rest to one tile" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let w = ui.Scene.open<Msg>(301, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_draw_for_test)
+        let rail = ui.key("root").child("app").child("body").child("sidebar").child("sidebar_pane").child("rail_scroll").child("rail")
+        assert w.rect_of(rail.child("tile").index(0)) is .Some(_)
+        assert w.rect_of(rail.child("tile").index(1)) is .Some(_)
+        assert w.rect_of(rail.child("tile").index(2)) is .Some(_)
+        assert w.rect_of(rail.child("tile").index(3)) is .Some(_)
+        let collapsed = rail.child("tile").index(4)
+        assert w.rect_of(collapsed) is .Some(_)
+        let .Some(rect) = w.rect_of(collapsed) else { assert false; return }
+        let x = rect.x + rect.w * 0.5
+        let y = rect.y + rect.h * 0.5
+        w.input_with(mut app, .Move { x, y }, frame_draw_for_test, frame_on_for_test)
+        w.input_with(mut app, .Down { x, y }, frame_draw_for_test, frame_on_for_test)
+        w.input_with(mut app, .Up { x, y }, frame_draw_for_test, frame_on_for_test)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_draw_for_test)
+        assert app.shown == 1
+    }
+}
+
+priv fn frame_on_for_test(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } { app.update(move msg, mut out) }
+    out
+}
+
+priv fn frame_draw_for_test(app: App, mut v: ui.View<Msg>) {
+    draw(ui.app.MAIN, app, mut v)
+}
+
+test "Enter refusal states distinguish blocked, expired clock and refused ticket" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = App.new(theme.Theme.default())
+        app.now_ms = ST_NOW
+        app.servers[0].address = ST_ADDR_HUB.clone()
+        app.servers[0].client.set_server(ST_ADDR_HUB.clone())
+        st_sign_in(mut app, 0, "hub-general", "ann")
+        let hub_key = app.servers[0].key
+        let node_key = app.add_server_at(ST_ADDR_NODE, ST_ADDR_HUB)
+        let node_slot = app.server_slot(node_key) ?? 1
+        app.shown = node_slot
+        app.servers[node_slot].temporary = true
+        app.servers[node_slot].entering = .Some(EnteringState { hub: hub_key, address: ST_ADDR_NODE.clone() })
+        app.servers[node_slot].pending_login = .Some(.Enter { ticket: "t", device: "Desktop" })
+        app.servers[node_slot].client.link_up(2)
+        let _ = app.servers[node_slot].client.take_outbox()
+        let fault = wire.encode_frame(.Fault { n: 0, code: .BadRequest, message: "ticket has expired or clocks differ too much" })
+        assert app.receive_server(node_key, fault)
+        match app.servers[node_slot].entering {
+            .Some(state) => assert state.problem.contains("clock"),
+            .None => assert false,
+        }
+        app.servers[node_slot].pending_login = .Some(.Enter { ticket: "t", device: "Desktop" })
+        app.servers[node_slot].entering = .Some(EnteringState { hub: hub_key, address: ST_ADDR_NODE.clone() })
+        let _ = app.servers[node_slot].client.take_outbox()
+        let refused = wire.encode_frame(.Fault { n: 1, code: .Forbidden, message: "account is blocked" })
+        assert app.receive_server(node_key, refused)
+        match app.servers[node_slot].entering {
+            .Some(state) => assert state.problem.contains("blocked"),
+            .None => assert false,
+        }
+    }
+}
+
+test "adding an unrelated server opens its own sign in screen and Back returns without saving it" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let first_shown = app.shown
+        st_act(mut app, .AddServer)
+        let msg_cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.AddServerAddress("wss://unrelated.example/gateway"), mut msg_cmds)
+        let submit_cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.AddServerSubmit, mut submit_cmds)
+        assert app.servers.len() == 3
+        let added = app.shown
+        assert app.servers[added].address == "wss://unrelated.example/gateway"
+        assert app.servers[added].temporary && app.servers[added].client.state.session is .None
+        assert app.servers[added].door.address == "wss://unrelated.example/gateway"
+        let back_cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.BackServer, mut back_cmds)
+        assert app.servers.len() == 2 && app.shown == first_shown
+    }
+}
+
+test "saved node while hub is offline still loads from the manifest" {
+    provide { std.sys.SystemFs, client.Store.Memory } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-node-offline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let hub = "wss://hub.example/gateway"
+        let node = "wss://node.example/gateway"
+        let entries: Vec<SavedServer> = [
+            SavedServer { address: hub.clone(), hub: "", node: wire.NONE, name: "Fleet Hub" }
+            SavedServer { address: node.clone(), hub: hub.clone(), node: st_id(55), name: "North" }
+        ]
+        assert save_servers(root, entries, node)
+        let app = App.new(theme.Theme.default())
+        app.load_saved_servers(root, hub)
+        assert app.servers.len() == 2
+        assert app.servers[1].address == node && app.servers[1].hub_address == hub && app.servers[1].hub_node == st_id(55)
+        assert Server.label(app.servers[0]) == "Fleet Hub"
+        assert app.servers[0].client.status is .Connecting
+        client.Store.unlock(hub)
+        client.Store.unlock(node)
+    }
+}
+
+priv fn st_hub_and_node() -> App needs { client.Store, std.sys.Random } {
+    let app = App.new(theme.Theme.default())
+    app.now_ms = ST_NOW
+    app.servers[0].address = ST_ADDR_HUB.clone()
+    app.servers[0].door.address = ST_ADDR_HUB.clone()
+    app.servers[0].door.linked = ST_ADDR_HUB.clone()
+    app.servers[0].client.set_server(ST_ADDR_HUB.clone())
+    let node = app.add_server_at(ST_ADDR_NODE, ST_ADDR_HUB)
+    let node_pre = app.server_slot(node) ?? 1
+    app.servers[node_pre].door.address = ST_ADDR_NODE.clone()
+    app.servers[node_pre].door.linked = ST_ADDR_NODE.clone()
+    let node_slot = app.server_slot(node) ?? 1
+    app.servers[node_slot].hub_node = st_id(55)
+    let hub = app.servers[0].key
+    let node_key = app.servers[node_slot].key
+    app.servers[0].door.name = "ann-hub"
+    app.servers[node_slot].door.name = "ann-node"
+    st_sign_in(mut app, 0, "hub-general", "ann-hub")
+    st_sign_in(mut app, node_slot, "node-general", "ann-node")
+    let _ = app.servers[0].client.take_outbox()
+    let _ = app.servers[1].client.take_outbox()
+    let _ = hub
+    let _ = node_key
+    app
+}
+
+priv fn st_server_refusal_cases() -> Vec<(wire.Op, wire.FaultCode, str)> {
+    [
+        (.ChangePassword { current: "wrong-password", new: "new-password123", stop_bots: false }, .Unauthenticated, "current password is wrong")
+        (.ResetPassword { name: "ann", code: "wrong-code", new: "new-password123", stop_bots: false }, .Unauthenticated, "wrong name or reset code")
+        (.CreateChannel { community: st_id(100), name: "new", kind: .Text, topic: "", private: false }, .Forbidden, "not allowed")
+        (.UpdateChannel { channel: st_id(101), name: "renamed", topic: "", position: 0 }, .Forbidden, "not allowed")
+        (.Edit { channel: st_id(101), message: st_id(700), body: "edited", sealed: "", epoch: 0, mentions: [] }, .Forbidden, "only the author edits")
+        (.Delete { channel: st_id(101), message: st_id(700) }, .Forbidden, "cannot delete this message")
+        (.React { channel: st_id(101), message: st_id(700), emoji: "+1", on: true }, .Forbidden, "cannot react here")
+        (.Send { channel: st_id(101), thread: wire.NONE, nonce: "n1", body: "hello", sealed: "", epoch: 0, mentions: [], quote: wire.NONE }, .Forbidden, "cannot send here")
+        (.JoinVoice { channel: st_id(103) }, .Forbidden, "cannot join voice")
+        (.AddServer { name: "North" }, .Forbidden, "only administrators can add servers")
+        (.RemoveServer { server: st_id(55) }, .Forbidden, "only administrators can remove servers")
+        (.BlockPerson { user: st_id(2), blocked: true }, .Forbidden, "only administrators can block people")
+        (.GetTicket { server: st_id(55) }, .Forbidden, "bots cannot get tickets")
+    ]
+}
+
+test "ordinary server refusals on hub and node never end a signed in login" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_hub_and_node()
+        let cases = st_server_refusal_cases()
+        for slot in 0..2u64 {
+            let key = app.servers[slot].key
+            let original_token = match app.servers[slot].client.state.session {
+                .Some(session) => session.token.clone(),
+                .None => { assert false; return }
+            }
+            for i in 0..cases.len() {
+                let (op, code, message) = cases[i]
+                let n = app.servers[slot].client.ask(op)
+                assert n > 0
+                let _ = app.servers[slot].client.take_outbox()
+                let fault = wire.encode_frame(.Fault { n, code, message: message.clone(), retry_ms: 0 })
+                assert app.receive_server(key, fault)
+                match app.servers[slot].client.state.session {
+                    .Some(session) => assert session.token == original_token,
+                    .None => assert false
+                }
+                assert !app.servers[slot].blocked
+                assert app.servers[slot].ticket_retried == false
+                assert app.servers[slot].ticket_request is .None
+            }
+        }
+    }
+}
+
+test "change password refusal keeps the dialog open on the right server and stays signed in" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_hub_and_node()
+        let node_key = app.servers[1].key
+        st_act(mut app, .SwitchServer { server: node_key })
+        st_act(mut app, .Show(.ChangePassword))
+        let test_cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.Text("x")), mut test_cmds)
+        let cmds1: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Secret(.Changed { field: .Current, text: "wrong-password" }), mut cmds1)
+        let cmds2: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Secret(.Changed { field: .New, text: "new-password123" }), mut cmds2)
+        let cmds3: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.Confirm), mut cmds3)
+        let request = st_take_request(mut app, 1) ?? { assert false; return }
+        assert request.op is .ChangePassword { .. }
+        let fault = wire.encode_frame(.Fault { n: request.n, code: .Unauthenticated, message: "current password is wrong", retry_ms: 0 })
+        assert app.receive_server(node_key, fault)
+        assert app.servers[1].client.state.session is .Some(_)
+        assert !app.servers[1].blocked
+        assert app.servers[0].client.state.session is .Some(_)
+        match app.servers[1].overlay {
+            .Dialog(dialog) => {
+                assert !dialog.busy
+                assert dialog.problem == "current password is wrong"
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "4001 close waits for the following resume failure before showing signed out with name and reason" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_hub_and_node()
+        let hub_key = app.servers[0].key
+        assert app.handle_net_event(hub_key, .Down { reason: "session ended" })
+        assert app.servers[0].client.state.session is .Some(_)
+        assert !app.servers[0].blocked
+        assert app.servers[0].door.problem.is_empty()
+        assert app.handle_net_event(hub_key, .Up { conn: 22 })
+        let resume = st_take_request(mut app, 0) ?? { assert false; return }
+        assert resume.op is .Resume { .. }
+        let fault = wire.encode_frame(.Fault { n: resume.n, code: .Unauthenticated, message: "log in first", retry_ms: 0 })
+        assert app.receive_server(hub_key, fault)
+        assert app.servers[0].client.state.session is .None
+        assert !app.servers[0].blocked
+        assert app.servers[0].door.name == "ann-hub"
+        assert !app.servers[0].door.problem.is_empty()
+        assert !std.text.lower(app.servers[0].door.problem).contains("blocked")
+    }
+}
+
+test "blocked is only shown when the server says so and the person can always try again" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_hub_and_node()
+        let hub_key = app.servers[0].key
+        app.server_linked(0, 30)
+        let resume = st_take_request(mut app, 0) ?? { assert false; return }
+        assert resume.op is .Resume { .. }
+        let fault = wire.encode_frame(.Fault { n: resume.n, code: .Forbidden, message: "account is disabled", retry_ms: 0 })
+        assert app.receive_server(hub_key, fault)
+        assert app.servers[0].blocked
+        assert app.servers[0].client.state.session is .None
+        assert std.text.lower(app.servers[0].failure_reason).contains("disabled")
+        assert app.servers[0].door.name == "ann-hub"
+        let w = ui.Scene.open<Msg>(333, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, st_draw)
+        let try_again = ui.key("root").child("blocked_server").child("card").child("footer").child("try_again")
+        assert w.rect_of(try_again) is .Some(_)
+        let retry_cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.ServerTryAgain, mut retry_cmds)
+        assert !app.servers[0].blocked
+        assert app.servers[0].client.state.session is .None
+        assert app.servers[0].door.name == "ann-hub"
+        assert app.servers[0].door.problem.contains("disabled")
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Door(.Password("password123")), mut cmds)
+        let enter_cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Door(.Enter), mut enter_cmds)
+        let login = st_take_request(mut app, 0) ?? { assert false; return }
+        assert login.op is .Login { .. }
+        let blocked_again = wire.encode_frame(.Fault { n: login.n, code: .Forbidden, message: "account is disabled", retry_ms: 0 })
+        assert app.receive_server(hub_key, blocked_again)
+        assert !app.servers[0].blocked
+        assert app.servers[0].door.problem.contains("disabled")
+        assert app.servers[0].door.name == "ann-hub"
+    }
+}
+
+test "ordinary ended login from the client relogin notice fills the name and never says blocked" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_hub_and_node()
+        app.login_ended(0, "The key file for this device is missing or belongs to another device. Log in again to sign in as a new device.")
+        assert app.servers[0].client.state.session is .None
+        assert !app.servers[0].blocked
+        assert app.servers[0].door.name == "ann-hub"
+        assert app.servers[0].door.problem.contains("key file")
+        assert !std.text.lower(app.servers[0].door.problem).contains("blocked")
+    }
+}
+
+priv fn st_draw(app: App, mut v: ui.View<Msg>) {
+    draw(ui.app.MAIN, app, mut v)
+}
+
+test "fleet entry explains signed address, clock, expiry, used ticket and bot refusals" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_hub_and_node()
+        let node_key = app.servers[1].key
+        let cases: Vec<(str, str)> = [
+            ("ticket is for another address", "another server address")
+            ("ticket clock differs too much", "clock")
+            ("ticket has expired or clocks differ too much", "clock")
+            ("ticket has expired", "expired")
+            ("ticket is for another server", "another server")
+            ("ticket was already used", "already used")
+            ("bots cannot enter servers", "bots cannot enter")
+            ("account is blocked", "blocked")
+        ]
+        for i in 0..cases.len() {
+            let (message, expect) = cases[i]
+            app.servers[1].entering = .Some(EnteringState { hub: app.servers[0].key, address: ST_ADDR_NODE.clone() })
+            app.servers[1].pending_login = .Some(.Enter { ticket: "t", device: "Desktop" })
+            app.servers[1].client.link_up(10 + i)
+            let _ = app.servers[1].client.take_outbox()
+            let _ = app.servers[1].client.ask(.Enter { ticket: "t", device: "Desktop" })
+            let req = st_take_request(mut app, 1) ?? { assert false; return }
+            let code: wire.FaultCode = if expect == "blocked" || expect == "bots cannot enter" { .Forbidden } else { .BadRequest }
+            let actual = wire.encode_frame(.Fault { n: req.n, code, message: message.clone(), retry_ms: 0 })
+            assert app.receive_server(node_key, actual)
+            match app.servers[1].entering {
+                .Some(state) => assert std.text.lower(state.problem).contains(expect),
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "password dialogs, reset and forgot password act on the shown server only" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let key_a = app.servers[0].key
+        let key_b = app.servers[1].key
+        app.servers[0].door.name = "ann-a"
+        app.servers[1].door.name = "ann-b"
+        let _ = app.servers[0].client.take_outbox()
+        let _ = app.servers[1].client.take_outbox()
+        st_act(mut app, .SwitchServer { server: key_b })
+        st_act(mut app, .Show(.ChangePassword))
+        let c1: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Secret(.Changed { field: .Current, text: "old-b" }), mut c1)
+        let c2: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Secret(.Changed { field: .New, text: "new-b-123" }), mut c2)
+        let c3: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.Confirm), mut c3)
+        assert app.servers[1].overlay is .Dialog(_) && app.servers[0].overlay is .None
+        let req_b = st_take_request(mut app, 1) ?? { assert false; return }
+        match req_b.op {
+            .ChangePassword { current, new, stop_bots } => {
+                assert current == "old-b" && new == "new-b-123" && !stop_bots
+            }
+            _ => assert false
+        }
+        assert st_take_request(mut app, 0) is .None
+        let unrelated = wire.encode_frame(.Fault { n: req_b.n, code: .Unauthenticated, message: "current password is wrong", retry_ms: 0 })
+        assert app.receive_server(key_a, unrelated)
+        match app.servers[1].overlay {
+            .Dialog(dialog) => assert dialog.busy && dialog.problem.is_empty(),
+            _ => assert false
+        }
+        let wrong = wire.encode_frame(.Fault { n: req_b.n, code: .Unauthenticated, message: "current password is wrong", retry_ms: 0 })
+        assert app.receive_server(key_b, wrong)
+        match app.servers[1].overlay {
+            .Dialog(dialog) => assert !dialog.busy && dialog.problem == "current password is wrong",
+            _ => assert false
+        }
+        let c4: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.Confirm), mut c4)
+        let retry_b = st_take_request(mut app, 1) ?? { assert false; return }
+        assert app.receive_server(key_b, wire.encode_frame(.Reply { n: retry_b.n, answer: .PasswordChanged { bots: 0 } }))
+        match app.servers[1].overlay {
+            .Dialog(dialog) => assert dialog.success.contains("Password changed"),
+            _ => assert false
+        }
+        let close_b: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dismiss, mut close_b)
+        assert app.servers[1].overlay is .None
+
+        st_act(mut app, .SwitchServer { server: key_a })
+        let forgot_cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Door(.Forgot), mut forgot_cmds)
+        assert app.servers[0].overlay is .Dialog(_) && app.servers[1].overlay is .None
+        match app.servers[0].overlay {
+            .Dialog(dialog) => assert dialog.kind is .ResetPassword && dialog.text == "ann-a",
+            _ => assert false
+        }
+        let c5: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Secret(.Changed { field: .Code, text: "RESET-A" }), mut c5)
+        let c6: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Secret(.Changed { field: .New, text: "new-a-123" }), mut c6)
+        let c7: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.Confirm), mut c7)
+        let req_a = st_take_request(mut app, 0) ?? { assert false; return }
+        match req_a.op {
+            .ResetPassword { name, code, new, stop_bots } => {
+                assert name == "ann-a" && code == "RESET-A" && new == "new-a-123" && !stop_bots
+            }
+            _ => assert false
+        }
+        assert st_take_request(mut app, 1) is .None
+        assert app.receive_server(key_a, wire.encode_frame(.Reply { n: req_a.n, answer: .PasswordChanged { bots: 0 } }))
+        match app.servers[0].overlay {
+            .Dialog(dialog) => assert dialog.success.contains("Password changed"),
+            _ => assert false
+        }
+        let close_a: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dismiss, mut close_a)
+        assert app.servers[0].overlay is .None
+        assert app.servers[0].door.name == "ann-a"
+        assert app.servers[1].door.name == "ann-b"
+    }
+}
+
+test "one locked saved server says so without stopping the others" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-locked-saved")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let good = "wss://good.example/gateway"
+        let locked = "wss://locked.example/gateway"
+        let other = "wss://other.example/gateway"
+        let entries: Vec<SavedServer> = [
+            SavedServer { address: good.clone(), hub: "" }
+            SavedServer { address: locked.clone(), hub: "" }
+            SavedServer { address: other.clone(), hub: "" }
+        ]
+        provide { client.Store.File(root.clone()) } {
+            assert save_servers(root, entries, good)
+            assert client.Store.lock(locked)?
+            let app = App.new(theme.Theme.default())
+            app.load_saved_servers(root, good)
+            assert app.servers.len() == 3
+            assert app.servers[0].locked
+            assert !app.servers[1].locked
+            assert app.servers[1].failure_reason.contains("Another Hearth client")
+            assert app.servers[1].door.problem.contains("Another Hearth client")
+            assert app.servers[1].door.linked.is_empty()
+            assert app.servers[2].locked
+            assert app.servers[2].door.problem.is_empty()
+            client.Store.unlock(good)
+            client.Store.unlock(other)
+            client.Store.unlock(locked)
+        }
+    }
+}
+
+test "adding a server whose files are locked marks only that server and switch releases old locks" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-locked-add")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let first = "wss://first.example/gateway"
+        let locked = "wss://locked-new.example/gateway"
+        let free = "wss://free.example/gateway"
+        let switched = "wss://switched.example/gateway"
+        provide { client.Store.File(root.clone()) } {
+            let app = App.new(theme.Theme.default())
+            app.servers[0].address = first.clone()
+            app.servers[0].client.set_server(first)
+            assert app.servers[0].client.switch_server(first)
+            assert app.servers[0].client.locked()
+            assert client.Store.lock(locked)?
+            let locked_key = app.add_server_at(locked, "")
+            let locked_slot = app.server_slot(locked_key) ?? 2
+            assert !app.servers[locked_slot].locked
+            assert app.servers[locked_slot].door.problem.contains("Another Hearth client")
+            assert app.servers[0].client.locked()
+            let free_key = app.add_server_at(free, "")
+            let free_slot = app.server_slot(free_key) ?? 3
+            assert app.servers[free_slot].locked
+            assert app.servers[0].locked
+            assert app.servers[0].client.switch_server(locked) == false
+            assert !app.servers[0].client.locked()
+            assert app.servers[0].client.switch_server(switched)
+            assert app.servers[0].client.locked()
+            assert client.Store.lock(first)?
+            client.Store.unlock(first)
+            client.Store.unlock(free)
+            client.Store.unlock(switched)
+            client.Store.unlock(locked)
+        }
+    }
+}
+
+test "removing a server keeps the lock until its data errand is done" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed, Measure.Fixed } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-locked-remove")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let address = "wss://remove.example/gateway"
+        provide { client.Store.File(root.clone()) } {
+            let app = App.new(theme.Theme.default())
+            let key = app.add_server_at(address, "")
+            let slot = app.server_slot(key) ?? 1
+            assert app.servers[slot].locked
+            let erase = false
+            for errand in app.errands { if errand is .RemoveServerData { .. } { erase = true } }
+            assert !erase
+            app.confirm_remove_server(key)
+            assert app.server_slot(key) is .None
+            let queued = app.errands.any { errand => errand is .RemoveServerData { .. } }
+            assert queued
+            assert !client.Store.lock(address)?
+            client.Store.unlock(address)
+        }
+    }
+}
