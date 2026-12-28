@@ -174,11 +174,11 @@ import -window root "$OUT/window-cli.png"
 echo "PASS cli to window sealed dm (screenshot $OUT/window-cli.png)"
 
 kill "$GUI"; sleep 0.6; GUI=""
-TOKEN_BEFORE=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'"$OUT"'/ann/hearth/*/session.json")[0]))["token"])')
+TOKEN_BEFORE=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'"$OUT"'/ann/hearth/*/session.json")[0]))["active"]["token"])')
 start_window
 open_dm
 import -window root "$OUT/window-reopen.png"
-TOKEN_AFTER=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'"$OUT"'/ann/hearth/*/session.json")[0]))["token"])')
+TOKEN_AFTER=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'"$OUT"'/ann/hearth/*/session.json")[0]))["active"]["token"])')
 test "$TOKEN_BEFORE" = "$TOKEN_AFTER"
 run_cli "$OUT/ben" read "$DID" --limit 5 | grep -Fq '"body":"from cli secret"'
 echo "PASS window reopen restored channels, history and dm without login"

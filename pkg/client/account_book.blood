@@ -1,0 +1,285 @@
+namespace client
+
+priv const BOOK_VERSION: u32 = 2
+priv const MAX_PROFILES: u64 = 128
+priv const LEGACY_METHOD: str = "legacy"
+priv const EMPTY_VERIFICATION: str = "{\"version\":1,\"entries\":[]}"
+
+@derive(Eq, std.Json)
+priv struct Profile {
+    name: str
+    hub: str = ""
+    user: wire.Id
+    device: wire.Id
+}
+
+@derive(Eq, std.Json)
+priv struct SessionBook {
+    version: u32 = BOOK_VERSION
+    server: str
+    profiles: Vec<Profile> = []
+    active: Option<SavedSession> = .None
+}
+
+@derive(std.Json)
+priv struct Migration {
+    version: u32 = 1
+    server: str
+    selected: Profile
+    source: Option<KeySlot> = .None
+}
+
+@derive(Copy)
+priv enum BookSource {
+    Absent
+    Legacy
+    Scoped
+}
+
+priv struct BookInput {
+    source: BookSource
+    book: SessionBook
+    legacy_slot: Option<KeySlot> = .None
+    legacy_records: Vec<keyring.Record> = []
+    verification: Option<str> = .None
+    stage: Option<Migration> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoginProblem {
+    UnexpectedAccount
+    UnexpectedDevice
+    MissingKeys
+    Storage
+    InvalidReply
+}
+
+priv fn canonical_account(name: str) -> Option<str> {
+    let clean = name.trim()
+    if clean.len() < 2 || clean.len() > 32 { return .None }
+    for index in 0..clean.len() {
+        let byte = clean.byte(index)
+        let letter = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+        let digit = byte >= '0' && byte <= '9'
+        if !letter && !digit && byte != '_' && byte != '-' && byte != '.' { return .None }
+    }
+    .Some(clean.lower())
+}
+
+priv fn valid_saved_session(server: str, saved: SavedSession) -> bool {
+    saved.server == server && !saved.token.is_empty() && saved.user.id.is_some() && saved.device.is_some()
+        && canonical_account(saved.user.name) == .Some(saved.user.name.clone())
+}
+
+priv fn valid_profile(profile: Profile) -> bool {
+    profile.user.is_some() && profile.device.is_some() && canonical_account(profile.name) == .Some(profile.name.clone())
+        && (profile.hub.is_empty() || profile.hub == LEGACY_METHOD || profile.hub.starts_with("ws://") || profile.hub.starts_with("wss://"))
+}
+
+priv fn valid_book(server: str, book: SessionBook) -> bool {
+    if book.version != BOOK_VERSION || book.server != server || book.profiles.len() > MAX_PROFILES { return false }
+    let ids: Set<wire.Id> = Set.new()
+    let names: Set<str> = Set.new()
+    for profile in book.profiles {
+        if !valid_profile(profile) || !ids.insert(profile.user) { return false }
+        if (profile.hub.is_empty() || profile.hub == LEGACY_METHOD) && !names.insert(profile.name.clone()) { return false }
+    }
+    if book.active is .Some(saved) {
+        if !valid_saved_session(server, saved) { return false }
+        return book.profiles.any({ profile => profile.user == saved.user.id && profile.device == saved.device && profile.name == saved.user.name })
+    }
+    true
+}
+
+priv fn read_session_book(server: str) -> (BookSource, SessionBook) needs { Store } fails { StoreError, LoginProblem } {
+    let .Some(raw) = Store.load_session(server)? else { return (BookSource.Absent, SessionBook { server: server.clone() }) }
+    if raw.len() > SESSION_MAX_BYTES { fail LoginProblem.Storage }
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    if (try cursor.field("version")).is_ok() {
+        let book = std.json.decode<SessionBook>(raw) catch { std.json.Bad { .. } => fail LoginProblem.Storage }
+        if !valid_book(server, book) { fail LoginProblem.Storage }
+        return (BookSource.Scoped, book)
+    }
+    let legacy = std.json.decode<SavedSession>(raw) catch { std.json.Bad { .. } => fail LoginProblem.Storage }
+    if !valid_saved_session(server, legacy) { fail LoginProblem.Storage }
+    let binding = Profile { name: legacy.user.name.clone(), hub: LEGACY_METHOD, user: legacy.user.id, device: legacy.device }
+    (BookSource.Legacy, SessionBook { server: server.clone(), profiles: [binding], active: .Some(legacy) })
+}
+
+priv fn read_migration(server: str) -> Option<Migration> needs { Store } fails { StoreError, LoginProblem } {
+    let .Some(raw) = Store.load_stage(server)? else { return .None }
+    if raw.len() > SESSION_MAX_BYTES { fail LoginProblem.Storage }
+    let stage = std.json.decode<Migration>(raw) catch { std.json.Bad { .. } => fail LoginProblem.Storage }
+    if stage.server != server || stage.version != 1 || !valid_profile(stage.selected) { fail LoginProblem.Storage }
+    if stage.source is .Some(slot) && (slot.server != server || slot.user.is_none() || slot.device.is_none()) {
+        fail LoginProblem.Storage
+    }
+    .Some(stage)
+}
+
+priv fn read_book(server: str) -> BookInput needs { Store, std.sys.Random } fails { StoreError, LoginProblem, keyring.Error } {
+    let (source, book) = read_session_book(server)?
+    if source is .Scoped { return BookInput { source, book } }
+    let stage = read_migration(server)?
+    if stage.is_none() && Store.has_accounts(server)? { fail LoginProblem.Storage }
+    let legacy = KeySlot.legacy(server)
+    let records = match Store.key_file(legacy)? {
+        .Absent => [],
+        .Empty => fail LoginProblem.Storage,
+        .Present => {
+            let found = Store.load_keyring(legacy)?
+            if found.is_empty() { fail LoginProblem.Storage }
+            found
+        },
+    }
+    let legacy_slot: Option<KeySlot> = if records.len() > 0 {
+        let (user, device) = keyring.login_owner(records) ?? fail LoginProblem.Storage
+        if book.active is .Some(active) && (active.user.id != user || active.device != device) { fail LoginProblem.Storage }
+        keyring.validate_existing(user, device, records)?
+        .Some(KeySlot { server: server.clone(), user, device })
+    } else if book.active is .Some(saved) {
+        .Some(KeySlot { server: server.clone(), user: saved.user.id, device: saved.device })
+    } else {
+        .None
+    }
+    let verification = Store.load_verified(AccountSlot.legacy(server))?
+    if verification.is_some() && legacy_slot.is_none() { fail LoginProblem.Storage }
+    if stage is .Some(marker) && marker.source != legacy_slot { fail LoginProblem.Storage }
+    BookInput { source, book, legacy_slot, legacy_records: records, verification, stage }
+}
+
+priv fn same_profile(a: Profile, b: Profile) -> bool {
+    a.user == b.user && a.hub == b.hub && a.name == b.name
+}
+
+priv fn profile_key_slot(server: str, profile: Profile) -> KeySlot {
+    KeySlot { server: server.clone(), user: profile.user, device: profile.device }
+}
+
+priv fn select_profile(input: BookInput, intent: LoginIntent, reply: wire.Session) -> (Profile, Option<Profile>) fails { LoginProblem } {
+    if reply.user.id.is_none() || reply.device.is_none() || reply.token.is_empty() { fail LoginProblem.InvalidReply }
+    let name = canonical_account(reply.user.name) ?? fail LoginProblem.InvalidReply
+    if name != reply.user.name { fail LoginProblem.UnexpectedAccount }
+    let hub: str = match intent {
+        .Password { name: expected, .. } => {
+            if name != expected { fail LoginProblem.UnexpectedAccount }
+            ""
+        },
+        .Fleet { hub, user } => {
+            if user != reply.user.id { fail LoginProblem.UnexpectedAccount }
+            hub.clone()
+        },
+        .Resume { .. } => fail LoginProblem.InvalidReply,
+    }
+    let chosen = Profile { name, hub, user: reply.user.id, device: reply.device }
+    let previous: Option<Profile> = .None
+    for profile in input.book.profiles {
+        let matches = if chosen.hub.is_empty() { (profile.hub.is_empty() || profile.hub == LEGACY_METHOD) && profile.name == chosen.name }
+            else { (profile.hub == chosen.hub && profile.user == chosen.user)
+                || (profile.hub == LEGACY_METHOD && profile.user == chosen.user && profile.name == chosen.name) }
+        if matches {
+            if profile.user != chosen.user || intent is .Password { register: true, .. } { fail LoginProblem.UnexpectedAccount }
+            previous = .Some(profile.clone())
+        } else if profile.user == chosen.user {
+            fail LoginProblem.UnexpectedAccount
+        }
+    }
+    if input.book.profiles.is_empty() && input.legacy_slot is .Some(slot) {
+        if slot.user != chosen.user { fail LoginProblem.UnexpectedAccount }
+        if intent is .Password { register: true, .. } { fail LoginProblem.UnexpectedAccount }
+        previous = .Some(Profile { device: slot.device, ..chosen.clone() })
+    }
+    if input.stage is .Some(stage) && !same_profile(stage.selected, chosen) { fail LoginProblem.UnexpectedAccount }
+    if previous is .Some(old) && old.device == chosen.device { fail LoginProblem.UnexpectedDevice }
+    (chosen, previous)
+}
+
+priv fn normalized_legacy_keys(slot: KeySlot, records: Vec<keyring.Record>) -> Vec<keyring.Record>
+    needs { std.sys.Random } fails { keyring.Error } {
+    provide { keyring.Shelf.Memory } {
+        keyring.Shelf.replace(records)?
+        let _ = keyring.Keyring.open_existing(slot.user, slot.device)?
+        keyring.Shelf.load()?
+    }
+}
+
+priv fn migrate_legacy(input: BookInput, selected: Profile) needs { Store, std.sys.Random } fails { StoreError, LoginProblem, keyring.Error } {
+    if input.source is .Scoped { return }
+    let server = input.book.server
+    let stage = Migration { server: server.clone(), source: input.legacy_slot.clone(), selected: selected.clone() }
+    if input.verification is .Some(raw) && input.legacy_slot is .Some(owner) { validate_verification(raw, owner.user)? }
+    let .Some(slot) = input.legacy_slot else {
+        if input.verification.is_some() { fail LoginProblem.Storage }
+        Store.save_stage(server, .Some(std.json.encode<Migration>(stage)))?
+        return
+    }
+    let account = AccountSlot { server: server.clone(), user: slot.user }
+    let scoped_verification = Store.load_verified(account)?
+    if input.verification is .Some(raw) && scoped_verification is .Some(existing) && existing != raw {
+        let prior = input.stage ?? fail LoginProblem.Storage
+        let retired = profile_key_slot(server, prior.selected)
+        if existing != EMPTY_VERIFICATION || retired.user != slot.user || Store.load_retired_verified(retired)? != .Some(raw.clone()) {
+            fail LoginProblem.Storage
+        }
+        Store.save_verified(account, raw)?
+    }
+    Store.save_stage(server, .Some(std.json.encode<Migration>(stage)))?
+    if input.legacy_records.len() > 0 {
+        let normalized = normalized_legacy_keys(slot, input.legacy_records)?
+        match Store.key_file(slot)? {
+            .Absent => Store.save_keyring(slot, normalized)?,
+            .Present => {
+                let existing = Store.load_keyring(slot)?
+                if existing != normalized {
+                    if existing != input.legacy_records { fail LoginProblem.Storage }
+                    Store.save_keyring(slot, normalized)?
+                }
+            },
+            .Empty => fail LoginProblem.Storage,
+        }
+    }
+    if input.verification is .Some(raw) {
+        if scoped_verification.is_none() { Store.save_verified(account, raw)? }
+    }
+}
+
+@derive(std.Json)
+priv struct LegacyVerificationOwner {
+    version: u32 = 1
+    user: wire.Id = wire.NONE
+    entries: Vec<LegacyComparison>
+}
+
+@derive(std.Json)
+priv struct LegacyComparison {
+    user: wire.Id
+    number: str
+}
+
+priv fn validate_verification(raw: str, owner: wire.Id) fails { LoginProblem } {
+    let file = std.json.decode<LegacyVerificationOwner>(raw) catch { std.json.Bad { .. } => fail LoginProblem.Storage }
+    if file.version != 1 || (file.user.is_some() && file.user != owner) { fail LoginProblem.Storage }
+}
+
+priv fn activate_book(book: SessionBook) needs { Store } fails { StoreError, LoginProblem } {
+    if !valid_book(book.server, book) { fail LoginProblem.Storage }
+    let text = std.json.encode<SessionBook>(book)
+    if text.len() > SESSION_MAX_BYTES { fail LoginProblem.Storage }
+    Store.save_session(book.server, text)?
+}
+
+priv fn forget_active_book(server: str) needs { Store, std.sys.Random } fails { StoreError, LoginProblem, keyring.Error } {
+    let input = read_book(server)?
+    if input.book.active.is_none() { return }
+    if input.source is .Legacy {
+        let owner = input.legacy_slot ?? fail LoginProblem.Storage
+        let profile = input.book.profiles.get_cloned(0) ?? fail LoginProblem.Storage
+        let sealed = read_sealed_book(server, owner.user)?
+        migrate_legacy(input, profile)?
+        write_migrated_sealed(server, sealed)?
+    }
+    let book = input.book.clone()
+    book.active = .None
+    activate_book(book)?
+}

@@ -30,13 +30,6 @@ priv struct DeferredLetter {
     user: wire.Id
 }
 
-priv struct PendingSignIn {
-    n: u64
-    op: wire.Op
-    queued: bool = false
-    sent: bool = false
-}
-
 pub struct Client {
     pub state: model.State
     pub status: Status
@@ -70,16 +63,14 @@ pub struct Client {
     sealed_loaded: bool
     sealed_scan_dirty: bool
     sealed_accounts: Vec<SealedAccount>
-    login_records: Vec<keyring.Record>
-    awaiting_session: bool
+    access: Access
     sealed_retry_at: u64
     keyring_lost: bool
-    saved_token: str
+    resume_hint: Option<SavedSession>
+    fresh_expected: Option<wire.Id>
     server_address: str
-    session_dirty: bool
     forget_session: bool
     publish_in_flight: bool
-    pending_sign_in: Option<PendingSignIn>
 }
 
 pub fn Client.new() -> Client {
@@ -116,16 +107,14 @@ pub fn Client.new() -> Client {
         sealed_loaded: false
         sealed_scan_dirty: true
         sealed_accounts: []
-        login_records: []
-        awaiting_session: false
+        access: .SignedOut
         sealed_retry_at: 0
         keyring_lost: false
-        saved_token: ""
+        resume_hint: .None
+        fresh_expected: .None
         server_address: ""
-        session_dirty: false
         forget_session: false
         publish_in_flight: false
-        pending_sign_in: .None
     }
 }
 
@@ -136,12 +125,31 @@ pub fn Client.new_for_server(address: str) -> Client {
 }
 
 pub fn Client.set_server(mut client: Client, address: str) {
-    if address.is_empty() { return }
+    if address.is_empty() || !client.server_address.is_empty() { return }
     client.server_address = address.clone()
 }
 
 pub fn Client.store_key(client: Client) -> str {
     effective_server(client)
+}
+
+pub fn Client.key_slot(client: Client) -> KeySlot {
+    if client.state.session is .Some(session) {
+        return KeySlot { server: effective_server(client), user: session.user.id, device: session.device }
+    }
+    KeySlot.legacy(effective_server(client))
+}
+
+pub fn Client.account_slot(client: Client) -> AccountSlot {
+    AccountSlot { server: effective_server(client), user: model.connected_id(client.state) }
+}
+
+pub fn Client.cancel_resume(mut client: Client) {
+    client.resume_hint = .None
+}
+
+pub fn Client.saved_account_name(client: Client) -> Option<str> {
+    if client.resume_hint is .Some(saved) { .Some(saved.user.name.clone()) } else { .None }
 }
 
 pub fn device_code(device: wire.Device) -> str {
@@ -188,6 +196,11 @@ priv fn reset_session_state(mut client: Client) {
     client.device_refresh.clear()
     client.publish_in_flight = false
     client.keyring_lost = false
+    client.sealed_retry_at = 0
+    client.device_added_ms = 0
+    client.sealed_loaded = false
+    client.sealed_scan_dirty = true
+    client.sealed_accounts.clear()
 }
 
 pub fn Client.switch_server(mut client: Client, address: str) -> bool needs { Store } {
@@ -196,22 +209,21 @@ pub fn Client.switch_server(mut client: Client, address: str) -> bool needs { St
         Store.unlock(old_key)
         client.lock_held = false
     }
-    client.set_server(address)
+    client.server_address = address.clone()
     reset_session_state(mut client)
     client.lock_held = false
     client.pending_changes.clear()
     client.device_added_ms = 0
-    client.saved_token = ""
-    client.session_dirty = false
+    client.resume_hint = .None
+    client.fresh_expected = .None
     client.forget_session = false
-    client.pending_sign_in = .None
-    client.sealed_loaded = false
-    client.sealed_scan_dirty = true
-    client.sealed_accounts.clear()
-    client.login_records.clear()
-    client.awaiting_session = false
-    client.sealed_retry_at = 0
+    client.access = .SignedOut
+    client.status = .Connecting
+    client.conn = 0
+    client.outbox.clear()
+    let next = client.state.next_request
     client.state = model.State.new()
+    client.state.next_request = next
     if !client.acquire_lock() { return false }
     client.restore()
     true
@@ -237,65 +249,52 @@ pub fn Client.locked(client: Client) -> bool {
 }
 
 pub fn Client.restore(mut client: Client) -> bool needs { Store } {
-    client.sealed_scan_dirty = true
-    load_sealed(mut client)
-    let key: str = effective_server(client)
-    let text: Option<str> = Store.load_session(key) catch { StoreError.Storage => return false }
-    let .Some(raw) = text else { return false }
-    let saved: Option<SavedSession> = try {
-        .Some(std.json.decode<SavedSession>(raw)?)
+    if client.server_address.is_empty() { return false }
+    let result: Result<(BookSource, SessionBook), LoginProblem> = try {
+        .Ok(read_session_book(effective_server(client))?)
     } catch {
-        std.json.Bad { .. } => .None
+        _ => .Err(LoginProblem.Storage)
     }
-    let .Some(item) = saved else { return false }
-    if client.server_address.is_empty() || item.server != client.server_address { return false }
-    client.saved_token = item.token.clone()
-    client.device_added_ms = item.device_added_ms
-    client.state.session = .Some(model.Session {
-        user: item.user
-        server: item.server
-        device: item.device
-        token: item.token
-    })
-    client.state.cursor = 0
-    true
+    let .Ok((_, book)) = result else {
+        client.pending_changes.push(.LoginStopped { message: login_problem_text(.Storage, ""), recovery: .None })
+        return false
+    }
+    client.resume_hint = book.active.clone()
+    book.active.is_some()
 }
 
 pub fn Client.forget_saved_session(mut client: Client) {
     client.forget_session = true
-    client.saved_token = ""
+    client.resume_hint = .None
+    client.fresh_expected = .None
     client.sealed_scan_dirty = true
-    client.state.session = .None
+    client.access = .SignedOut
+    let next = client.state.next_request
+    let hello = client.state.hello.clone()
+    reset_session_state(mut client)
+    client.outbox.clear()
+    client.state = model.State.new()
+    client.state.next_request = next
+    client.state.hello = hello
 }
 
-pub fn Client.persist(mut client: Client) -> bool needs { Store } {
-    let _ = sync_sealed_channels(mut client)
-    let key: str = effective_server(client)
+pub fn Client.persist(mut client: Client) -> bool needs { Store, std.sys.Random } {
+    if client.access is .Stopped(_) { return true }
     if client.forget_session {
-        Store.clear_session(key) catch { StoreError.Storage => {
-            report_keyring_problem(mut client, "Could not forget the saved login. Check disk space and permissions.")
-            return false
-        } }
+        try {
+            forget_active_book(effective_server(client))?
+        } catch {
+            _ => {
+                report_keyring_problem(mut client, "Could not forget the saved login. Check disk space and permissions.")
+                return false
+            },
+        }
         client.forget_session = false
     }
-    if client.session_dirty && client.state.session is .Some(session) {
-        let token: str = if session.token.len() > 0 { session.token.clone() } else { client.saved_token.clone() }
-        let server: str = effective_server(client)
-        let saved = SavedSession {
-            server: server.clone()
-            user: session.user.clone()
-            device: session.device
-            token
-            device_added_ms: client.device_added_ms
-        }
-        let text: str = std.json.encode<SavedSession>(saved)
-        Store.save_session(key, text) catch { StoreError.Storage => {
-            report_keyring_problem(mut client, "Could not save the session or keyring. Check disk space and permissions.")
-            return false
-        } }
-        client.session_dirty = false
+    if client.ready() {
+        let _ = sync_sealed_channels(mut client)
+        flush_acks(mut client)
     }
-    flush_acks(mut client)
     true
 }
 
@@ -305,22 +304,12 @@ priv fn report_keyring_problem(mut client: Client, message: str) {
 
 priv fn kr_open(mut client: Client, user: wire.Id, device: wire.Id) -> Result<bool, keyring.Error> needs { Store, std.sys.Random } {
     if client.keyring is .Some(_) { return Result.Ok(true) }
-    let server: str = effective_server(client)
-    let previous: Vec<keyring.Record> = std.mem.take(mut client.login_records)
-    let outcome: Result<keyring.Keyring, keyring.Error> = try {
-        provide { StoreShelf(server) } {
-            let opened: keyring.Keyring = if previous.len() > 0u64 {
-                keyring.Keyring.open_login(user, device, previous)?
-            } else {
-                keyring.Keyring.open(user, device)?
-            }
-            opened
-        }
-    }
+    let slot = KeySlot { server: effective_server(client), user, device }
+    let outcome: Result<keyring.Keyring, keyring.Error> = try restore_ring(slot)
     match outcome {
         .Ok(value) => {
             client.keyring = .Some(value)
-            client.keyring_revision = Store.keyring_revision(server) catch { StoreError.Storage => 0u64 }
+            client.keyring_revision = Store.keyring_revision(slot) catch { StoreError.Storage => 0u64 }
             Result.Ok(true)
         },
         .Err(error) => Result.Err(error),
@@ -343,43 +332,35 @@ priv fn fail_pending_keyring_ops(mut client: Client) needs { Store, std.sys.Rand
 }
 
 pub fn Client.awaiting_sign_in(client: Client) -> bool {
-    client.pending_sign_in is .Some(_)
+    client.access is .Authenticating(pending) && !(pending.intent is .Resume { .. })
 }
 
 pub fn Client.link_up(mut client: Client, conn: u64) {
+    if client.status == .Online && client.conn == conn { return }
     client.conn = conn
     client.status = .Online
     client.outbox.clear()
-    match client.pending_sign_in {
-        .Some(pending) => if pending.sent {
-            client.pending_sign_in = .None
-        } else {
-            if !client.state.pending_requests.contains(pending.n) {
-                client.state.pending_requests.insert(pending.n, pending.op.clone())
-            }
-            client.outbox.push(wire.encode_request(wire.Request { n: pending.n, op: pending.op.clone() }))
-            client.pending_sign_in = .Some(PendingSignIn {
-                n: pending.n
-                op: pending.op.clone()
-                queued: true
-                sent: false
-            })
-            return
-        },
-        .None => (),
+    if client.access is .Authenticating(pending) && pending.unsent is .Some(op) {
+        client.state.pending_requests.insert(pending.n, op.clone())
+        client.outbox.push(wire.encode_request(wire.Request { n: pending.n, op: op.clone() }))
+        client.access = .Authenticating(PendingLogin { conn, ..pending.clone() })
+        return
     }
-    if model.resume(mut client.state) is .Some(request) { client.queue(request) }
+    client.access = .SignedOut
+    begin_resume(mut client, false)
 }
 
 pub fn Client.link_down(mut client: Client, retry_at_ms: u64) needs { Store, std.sys.Random } {
     client.status = .Waiting { retry_at_ms }
     client.outbox.clear()
-    client.pending_sign_in = .None
+    if !(client.access is .Authenticating(pending) && pending.unsent.is_some() && !(pending.intent is .Resume { .. })) {
+        client.access = .SignedOut
+    }
     fail_pending_keyring_ops(mut client)
     reset_sending_after_loss(mut client)
     client.publish_in_flight = false
     client.requested_users.clear()
-    invalidate_own_confirmation(mut client)
+    invalidate_rosters(mut client)
     client.device_refresh.clear()
     client.requested_people.clear()
     model.disconnected(mut client.state)
@@ -387,16 +368,8 @@ pub fn Client.link_down(mut client: Client, retry_at_ms: u64) needs { Store, std
 
 pub fn Client.take_outbox(mut client: Client) -> Vec<str> {
     let texts: Vec<str> = std.mem.take(mut client.outbox)
-    match client.pending_sign_in {
-        .Some(pending) => if pending.queued {
-            client.pending_sign_in = .Some(PendingSignIn {
-                n: pending.n
-                op: pending.op.clone()
-                queued: false
-                sent: true
-            })
-        },
-        .None => (),
+    if texts.len() > 0 && client.status == .Online && client.access is .Authenticating(pending) {
+        client.access = .Authenticating(PendingLogin { unsent: .None, ..pending.clone() })
     }
     texts
 }
@@ -412,6 +385,7 @@ pub fn Client.is_sealing(client: Client) -> bool {
 
 fn Client.queue(mut client: Client, request: wire.Request) {
     if client.status != .Online { return }
+    if !client.ready() && !signed_out_op(request.op) { return }
     if !outgoing_allowed(client, request.op) {
         client.pending_changes.push(.KeyringProblem { message: "Refused to send unsealed content to an encrypted channel." })
         return
@@ -425,11 +399,20 @@ pub fn Client.leave_group(mut client: Client, channel: wire.Id) -> bool {
     true
 }
 
-priv fn is_sign_in(op: wire.Op) -> bool {
-    op is .Login { .. } || op is .Register { .. }
+priv fn signed_out_op(op: wire.Op) -> bool {
+    op is .Ping || op is .ResetPassword { .. } || op is .StopBots
 }
 
 pub fn Client.ask(mut client: Client, op: wire.Op) -> u64 {
+    match op {
+        .Login { name, .. } | .Register { name, .. } => {
+            let canonical = canonical_account(name) ?? return 0u64
+            return begin_login(mut client, op, .Password { name: canonical, register: op is .Register { .. } })
+        },
+        .Enter { .. } | .Resume { .. } => return 0,
+        _ => (),
+    }
+    if !client.ready() && !signed_out_op(op) { return 0 }
     match op {
         .Send { channel, body, sealed, .. } => {
             match channel_safety(client, channel) {
@@ -473,24 +456,11 @@ pub fn Client.ask(mut client: Client, op: wire.Op) -> u64 {
         _ => (),
     }
     let tracked: bool = op is .ListDevices { .. } || op is .ClaimKeys { .. } || op is .RemoveDevice { .. }
-    let sign_in: bool = is_sign_in(op)
-    if sign_in && client.pending_sign_in is .Some(_) { return 0u64 }
     let request = model.begin(mut client.state, op, "", "")
     if tracked {
         client.pending_keyring_ops.insert(request.n, PendingKeyring { op: op.clone(), channel: .None })
     }
-    if sign_in {
-        let online: bool = client.status is .Online
-        client.pending_sign_in = .Some(PendingSignIn {
-            n: request.n
-            op: op.clone()
-            queued: online
-            sent: false
-        })
-        if online { client.outbox.push(wire.encode_request(request)) }
-    } else {
-        client.queue(request)
-    }
+    client.queue(request)
     request.n
 }
 
@@ -509,6 +479,7 @@ priv fn send_plain_op(mut client: Client, op: wire.Op) -> u64 {
 
 pub fn Client.tick(mut client: Client, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
     client.state.now_ms = now_ms
+    if !client.ready() { return std.mem.take(mut client.pending_changes) }
     let _ = sync_sealed_channels(mut client)
     drive_handovers(mut client, now_ms)
     flush_device_refresh(mut client)
@@ -521,7 +492,7 @@ pub fn Client.tick(mut client: Client, now_ms: u64) -> Vec<model.Change> needs {
 }
 
 priv fn maybe_publish(mut client: Client) needs { Store, std.sys.Random } {
-    if client.keyring is .None || client.publish_in_flight { return }
+    if !client.ready() || client.keyring is .None || client.publish_in_flight { return }
     let should = match client.keyring {
         .Some(kr) => keyring.should_publish(kr),
         .None => false,

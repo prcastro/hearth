@@ -30,25 +30,52 @@ priv fn test_record(tag: str) -> keyring.Record {
     keyring.Record { data: std.bytes.of_str(tag) }
 }
 
+priv fn fixture_sign_in(mut client: Client, session: wire.Session, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
+    let n = client.ask(.Login { name: session.user.name.clone(), password: "fixture password", device: "fixture device" })
+    assert n != 0
+    let _ = client.take_outbox()
+    client.receive_frame(.Reply { n, answer: .Session { session: session.clone() } }, now_ms)
+}
+
+priv fn fixture_resume_number(mut client: Client) -> u64 {
+    for text in client.take_outbox() {
+        if (try wire.decode_request(text)) is .Ok(request) && request.op is .Resume { .. } { return request.n }
+    }
+    assert false
+    0
+}
+
+priv fn fixture_snapshot_number(mut client: Client) -> u64 needs { Store, std.sys.Random } {
+    for text in client.take_outbox() {
+        if (try wire.decode_request(text)) is .Ok(request) && request.op is .Resume { cursor, .. } {
+            if cursor == 0 { return request.n }
+            let _ = client.receive_frame(.Reset, client.state.now_ms)
+            return fixture_resume_number(mut client)
+        }
+    }
+    assert false
+    0
+}
+
 test "Store.Memory keeps sessions and keyring records per server" {
     provide { Store.Memory } {
         assert Store.load_session("one")? is .None
         Store.save_session("one", "hello")?
         Store.save_session("two", "other")?
-        Store.save_keyring("one", [test_record("key")])?
-        Store.save_verified("one", "verified-one")?
-        Store.save_verified("two", "verified-two")?
+        Store.save_keyring(KeySlot.legacy("one"), [test_record("key")])?
+        Store.save_verified(AccountSlot.legacy("one"), "verified-one")?
+        Store.save_verified(AccountSlot.legacy("two"), "verified-two")?
         assert Store.load_session("one")? == .Some("hello")
         assert Store.load_session("two")? == .Some("other")
-        assert Store.load_keyring("one")? == [test_record("key")]
-        assert Store.load_keyring("two")?.is_empty()
-        assert Store.load_verified("one")? == .Some("verified-one")
-        assert Store.load_verified("two")? == .Some("verified-two")
+        assert Store.load_keyring(KeySlot.legacy("one"))? == [test_record("key")]
+        assert Store.load_keyring(KeySlot.legacy("two"))?.is_empty()
+        assert Store.load_verified(AccountSlot.legacy("one"))? == .Some("verified-one")
+        assert Store.load_verified(AccountSlot.legacy("two"))? == .Some("verified-two")
         Store.clear_session("one")?
-        assert Store.load_verified("one")? == .Some("verified-one")
+        assert Store.load_verified(AccountSlot.legacy("one"))? == .Some("verified-one")
         Store.clear_session("one")?
         assert Store.load_session("one")? is .None
-        assert Store.load_keyring("one")? == [test_record("key")]
+        assert Store.load_keyring(KeySlot.legacy("one"))? == [test_record("key")]
     }
 }
 
@@ -61,11 +88,11 @@ test "Store.File makes private directories and files under the server folder" {
         let key: str = address.clone()
         provide { Store.File(root) } {
             Store.save_session(key, "{\"token\":\"t\"}")?
-            Store.save_keyring(key, [test_record("one")])?
-            Store.save_verified(key, "{\"version\":1,\"entries\":[]}")?
+            Store.save_keyring(KeySlot.legacy(key), [test_record("one")])?
+            Store.save_verified(AccountSlot.legacy(key), "{\"version\":1,\"entries\":[]}")?
             assert Store.load_session(key)? == .Some("{\"token\":\"t\"}")
-            assert Store.load_keyring(key)? == [test_record("one")]
-            assert Store.load_verified(key)? == .Some("{\"version\":1,\"entries\":[]}")
+            assert Store.load_keyring(KeySlot.legacy(key))? == [test_record("one")]
+            assert Store.load_verified(AccountSlot.legacy(key))? == .Some("{\"version\":1,\"entries\":[]}")
             let folder: str = std.path.join(root, server_key(address))
             let session_file: str = std.path.join(folder, "session.json")
             let keys_file: str = std.path.join(folder, "keys.log")
@@ -76,8 +103,8 @@ test "Store.File makes private directories and files under the server folder" {
             assert (std.sys.Fs.stat(verified_file)?.mode & 0o7777u16) == 0o600u16
             Store.clear_session(key)?
             assert Store.load_session(key)? is .None
-            assert Store.load_keyring(key)? == [test_record("one")]
-            assert Store.load_verified(key)? == .Some("{\"version\":1,\"entries\":[]}")
+            assert Store.load_keyring(KeySlot.legacy(key))? == [test_record("one")]
+            assert Store.load_verified(AccountSlot.legacy(key))? == .Some("{\"version\":1,\"entries\":[]}")
         }
     }
 }
@@ -97,7 +124,7 @@ test "a session publishes keys, persists without text, and restores to resume" {
         assert client.persist()
         let again = Client.new_for_server("ws://example/gateway")
         assert again.restore()
-        assert again.state.session is .Some(session) && session.token == "token-1"
+        assert again.state.session.is_none()
         assert again.state.cursor == 0u64
         again.link_up(2)
         let resume_out = again.take_outbox()
@@ -111,7 +138,7 @@ test "a PublishKeys Conflict asks for a new login and clears the saved session" 
     provide { Store.Memory, std.sys.Random.Fixed } {
         let client = Client.new_for_server("ws://example/gateway")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = fixture_sign_in(mut client, test_session("token-1"), 1_000)
         let out = client.take_outbox()
         let request: wire.Request = wire.decode_request(out[0])?
         let changes = client.receive(wire.encode_frame(.Fault { n: request.n, code: .Conflict, message: "device identity cannot change", retry_ms: 0 }), 2_000)
@@ -130,7 +157,7 @@ test "device list answers produce notices, trust and a safety number" {
     provide { Store.Memory, std.sys.Random.Fixed } {
         let client = Client.new_for_server("ws://example/gateway")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = fixture_sign_in(mut client, test_session("token-1"), 1_000)
         let _ = client.take_outbox()
         let other = wire.Id { raw: 43u64 }
         let keys = seal.letter.DeviceKeys.new()?
@@ -174,6 +201,7 @@ test "retry clears the failed state, keeps the nonce and queues it once" {
     provide { Store.Memory, std.sys.Random.Fixed } {
     let c = Client.new()
     c.link_up(1)
+    let _ = fixture_sign_in(mut c, test_session("token-1"), 1_000)
     let _ = c.take_outbox()
     let target = wire.Id { raw: 10 }
     let me = wire.Id { raw: 1 }
@@ -240,7 +268,7 @@ test "restore uses the saved address and starts at cursor zero" {
         let again = Client.new_for_server("ws://one/gateway")
         assert again.restore()
         assert again.state.cursor == 0u64
-        assert again.state.session is .Some(session) && session.token == "token-1"
+        assert again.state.session.is_none()
     }
 }
 
@@ -254,18 +282,19 @@ test "server folder names include a hash of the full address" {
 
 test "Store append_keyring appends without replacing earlier records" {
     provide { Store.Memory } {
-        Store.save_keyring("one", [test_record("first")])?
-        Store.append_keyring("one", [test_record("second")])?
-        assert Store.load_keyring("one")? == [test_record("first"), test_record("second")]
+        let slot = KeySlot.legacy("one")
+        Store.save_keyring(slot, [test_record("first")])?
+        Store.append_keyring(slot, [test_record("second")])?
+        assert Store.load_keyring(slot)? == [test_record("first"), test_record("second")]
     }
 }
 
 test "a blocked channel does not stop another channel" {
     provide { Store.Memory, std.sys.Random.Fixed } {
         let client = Client.new()
-        client.status = .Online
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, test_session("fixture"), 1_000)
         client.state.channels.insert(wire.Id { raw: 1 }, channel(1, .Sealed))
-        client.state.channels.insert(wire.Id { raw: 2 }, channel(2, .Sealed))
         client.sending.push(ChannelSending {
             channel: wire.Id { raw: 1 }
             actions: [.Send { nonce: "a", channel: wire.Id { raw: 1 }, thread: wire.NONE, body: "one", mentions: [], quote: wire.NONE }]
@@ -319,7 +348,7 @@ test "a damaged key file reaches the client as a plain problem and say fails vis
         }
         provide { Store.File(root) } {
             Store.save_session(address, std.json.encode<client.SavedSession>(session))?
-            Store.save_keyring(address, [test_record("first"), test_record("second")])?
+            Store.save_keyring(KeySlot.legacy(address), [test_record("first"), test_record("second")])?
             let keys_file: str = std.path.join(std.path.join(root, server_key(address)), "keys.log")
             let raw: Vec<u8> = std.sys.Fs.read(keys_file)?
             raw[10] = raw[10] ^ 1u8
@@ -328,6 +357,7 @@ test "a damaged key file reaches the client as a plain problem and say fails vis
                 let client = Client.new_for_server(address)
                 assert client.restore()
                 client.link_up(1)
+                let n = fixture_resume_number(mut client)
                 let resumed = wire.Session {
                     user: test_user()
                     server: "Display name"
@@ -335,12 +365,11 @@ test "a damaged key file reaches the client as a plain problem and say fails vis
                     token: ""
                     cursor: 0
                 }
-                let changes = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: resumed } }), 1_000)
-                assert changes.any({ change => match change { .KeyringProblem { .. } => true, _ => false } })
-                client.state.channels.insert(wire.Id { raw: 1 }, channel(1, .Sealed))
+                let changes = client.receive_frame(.Reply { n, answer: .Session { session: resumed } }, 1_000)
+                assert changes.any({ change => change is .LoginStopped { recovery: .None, .. } })
                 client.say(model.ThreadKey { channel: wire.Id { raw: 1 }, thread: wire.NONE }, "secret", [], wire.NONE)
-                let sent: Vec<model.Change> = client.take_changes()
-                assert sent.any({ change => match change { .SendFailed { fault, .. } => fault.message.contains("keys are not available"), _ => false } })
+                assert client.take_outbox().is_empty()
+                assert client.state.session.is_none()
             }
         }
     }
@@ -354,16 +383,14 @@ test "a persist failure reaches the client as a plain problem" {
         std.sys.Fs.write(root, std.bytes.of_str("file"))?
         provide { Store.File(root), std.sys.Random.Fixed } {
             let client = Client.new_for_server("ws://persist/gateway")
-            client.state.session = .Some(model.Session { user: test_user(), server: "", device: wire.Id { raw: 9u64 }, token: "token-1" })
-            client.session_dirty = true
             client.link_up(1)
+            let n = client.ask(.Login { name: "ann", password: "fixture", device: "desktop" })
             let _ = client.take_outbox()
-            client.pending_acks.push(wire.Id { raw: 77u64 })
-            assert !client.persist()
+            let changes = client.receive_frame(.Reply { n, answer: .Session { session: test_session("token-1") } }, 1_000)
+            assert client.persist()
             let out = client.take_outbox()
             assert !out.any({ text => text.contains("AckLetters") || text.contains("ack_letters") })
-            let changes = client.take_changes()
-            assert changes.any({ change => match change { .KeyringProblem { message } => message.contains("Could not save"), _ => false } })
+            assert changes.any({ change => change is .LoginStopped { recovery: .None, .. } })
         }
     }
 }
@@ -379,11 +406,15 @@ test "a fresh login with a new device starts a fresh keyring" {
         second.device = wire.Id { raw: 10u64 }
         let login2 = client.ask(.Login { name: "ann", password: "pw", device: "d2" })
         let _ = client.take_outbox()
-        let changes = client.receive(wire.encode_frame(.Reply { n: login2, answer: .Session { session: second } }), 2_000)
+        let changes = client.receive(wire.encode_frame(.Reply { n: login2, answer: .Session { session: second.clone() } }), 2_000)
         assert !changes.any({ change => match change { .KeyringProblem { .. } => true, _ => false } })
         assert client.persist()
         let again = Client.new_for_server("ws://one/gateway")
         assert again.restore()
+        assert again.state.session.is_none()
+        again.link_up(2)
+        let n = fixture_resume_number(mut again)
+        let _ = again.receive_frame(.Reply { n, answer: .Session { session: second } }, 3_000)
         assert again.state.session is .Some(session) && session.device.raw == 10u64 && session.token == "token-2"
     }
 }
@@ -409,7 +440,9 @@ test "stale epoch retries stop after five tries" {
 test "letters with an unknown sender wait and are not requested twice" {
     provide { Store.Memory, std.sys.Random.Fixed } {
         let client = Client.new_for_server("ws://one/gateway")
-        client.status = .Online
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, test_session("fixture"), 1_000)
+        let _ = client.take_outbox()
         client.state.letters.push(wire.Letter {
             id: wire.Id { raw: 7u64 }
             from_user: wire.Id { raw: 43u64 }
@@ -649,9 +682,9 @@ test "two clients seal open waiting messages and measure one new message in a th
         let client_b = Client.new_for_server("ws://b")
         client_a.link_up(1)
         client_b.link_up(2)
-        let sa = client_a.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(42u64, 9u64, "ta", 500u64) } }), 1_000)
+        let sa = fixture_sign_in(mut client_a, pair_session(42u64, 9u64, "ta", 500u64), 1_000)
         assert sa.any({ change => change is .Session { .. } })
-        let sb = client_b.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(43u64, 8u64, "tb", 500u64) } }), 1_000)
+        let sb = fixture_sign_in(mut client_b, pair_session(43u64, 8u64, "tb", 500u64), 1_000)
         assert sb.any({ change => change is .Session { .. } })
         let _ = hub_pump(mut hub, mut client_b, bob, b_device, 1_100)
         let _ = hub_pump(mut hub, mut client_a, alice, a_device, 1_100)
@@ -728,8 +761,8 @@ test "a changed key under a known device is refused and its letters stay blocked
         let client_b = Client.new_for_server("ws://b")
         client_a.link_up(1)
         client_b.link_up(2)
-        let _ = client_a.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(42u64, 9u64, "ta", 500u64) } }), 1_000)
-        let _ = client_b.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(43u64, 8u64, "tb", 500u64) } }), 1_000)
+        let _ = fixture_sign_in(mut client_a, pair_session(42u64, 9u64, "ta", 500u64), 1_000)
+        let _ = fixture_sign_in(mut client_b, pair_session(43u64, 8u64, "tb", 500u64), 1_000)
         let _ = hub_pump(mut hub, mut client_a, alice, a_device, 1_100)
         let _ = hub_pump(mut hub, mut client_b, bob, b_device, 1_100)
         let _ = client_b.ask(.ListDevices { users: [alice] })
@@ -739,7 +772,7 @@ test "a changed key under a known device is refused and its letters stay blocked
 
         let client_a2 = Client.new_for_server("ws://a2")
         client_a2.link_up(3)
-        let _ = client_a2.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(42u64, 9u64, "ta2", 500u64) } }), 1_300)
+        let _ = fixture_sign_in(mut client_a2, pair_session(42u64, 9u64, "ta2", 500u64), 1_300)
         let _ = hub_pump(mut hub, mut client_a2, alice, a_device, 1_400)
         let new_device = hub_device(hub, a_device) ?? return
         assert new_device.identity != old_device.identity
@@ -780,8 +813,8 @@ test "an unreadable letter is acknowledged and dropped once" {
         let client_b = Client.new_for_server("ws://b")
         client_a.link_up(1)
         client_b.link_up(2)
-        let _ = client_a.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(42u64, 9u64, "ta", 500u64) } }), 1_000)
-        let _ = client_b.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(43u64, 8u64, "tb", 500u64) } }), 1_000)
+        let _ = fixture_sign_in(mut client_a, pair_session(42u64, 9u64, "ta", 500u64), 1_000)
+        let _ = fixture_sign_in(mut client_b, pair_session(43u64, 8u64, "tb", 500u64), 1_000)
         let _ = hub_pump(mut hub, mut client_a, alice, a_device, 1_100)
         let _ = hub_pump(mut hub, mut client_b, bob, b_device, 1_100)
         let _ = client_b.ask(.ListDevices { users: [alice] })
@@ -808,7 +841,7 @@ test "a changed device identity raises one notice until it is acknowledged" {
     provide { Store.Memory, std.sys.Random.Live } {
         let client = Client.new_for_server("ws://notice/gateway")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = fixture_sign_in(mut client, test_session("token-1"), 1_000)
         let _ = client.take_outbox()
         let other = wire.Id { raw: 43u64 }
         let first = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 1001u64 }, other, "first")
@@ -836,7 +869,7 @@ test "an unreadable sealed message stays unreadable and shows no text" {
     provide { Store.Memory, std.sys.Random.Live } {
         let client = Client.new_for_server("ws://unreadable/gateway")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(43u64, 8u64, "tb", 500u64) } }), 1_000)
+        let _ = fixture_sign_in(mut client, pair_session(43u64, 8u64, "tb", 500u64), 1_000)
         let key = model.ThreadKey { channel: wire.Id { raw: 500u64 }, thread: wire.NONE }
         model.open_timeline(mut client.state, key)
         let message = wire.Message {
@@ -863,7 +896,7 @@ test "an unlisted device cannot start a hand over" {
     provide { Store.Memory, std.sys.Random.Live } {
         let client = Client.new_for_server("ws://handover/gateway")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = fixture_sign_in(mut client, test_session("token-1"), 1_000)
         let changes = client.take_changes()
         let _ = changes
         let _ = client.take_outbox()
@@ -983,7 +1016,7 @@ test "approving a device asks for keys and reports failed and completed hand-ove
     provide { Store.Memory, std.sys.Random.Fixed } {
         let client = Client.new_for_server("ws://approve")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = fixture_sign_in(mut client, test_session("token-1"), 1_000)
         let _ = client.take_outbox()
         let phone = test_signed_device(10u64, wire.Id { raw: 42u64 }, "Phone", 41u8, 42u8)
         list_test_device(mut client, phone, 1_000)
@@ -1022,14 +1055,11 @@ test "approving a device asks for keys and reports failed and completed hand-ove
 }
 
 test "leave_group queues LeaveGroup only for a group the user belongs to" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
     let client = Client.new_for_server("ws://leave")
     client.link_up(1)
-    client.state.session = .Some(model.Session {
-        user: wire.User { id: wire.Id { raw: 42u64 }, name: "ann", display: "Ann" }
-        server: "Test"
-        device: wire.Id { raw: 9u64 }
-        token: "token-1"
-    })
+    let _ = fixture_sign_in(mut client, test_session("token-1"), 1_000)
+    let _ = client.take_outbox()
     let group_id = wire.Id { raw: 600u64 }
     let direct_id = wire.Id { raw: 601u64 }
     client.state.channels.insert(group_id, wire.Channel {
@@ -1060,19 +1090,21 @@ test "leave_group queues LeaveGroup only for a group the user belongs to" {
     assert request.op == .LeaveGroup { channel: group_id }
     let changes = model.apply(mut client.state, .Reply { n: request.n, answer: .Done })
     assert changes.any({ change => change is .Done { .. } })
-    let removed = model.apply(mut client.state, .Event { at: 1u64, event: .ChannelRemoved { community: wire.NONE, channel: group_id } })
+    let at = client.state.cursor + 1
+    let removed = model.apply(mut client.state, .Event { at, event: .ChannelRemoved { community: wire.NONE, channel: group_id } })
     assert removed.any({ change => match change {
         .Channel { channel, removed } => channel == group_id && removed,
         _ => false,
     } })
     assert client.state.channels.get_view(group_id) is .None
+    }
 }
 
 test "accept refuses a changed key for a known device and still accepts a new device" {
     provide { Store.Memory, std.sys.Random.Live } {
         let client = Client.new_for_server("ws://accept/gateway")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = fixture_sign_in(mut client, test_session("token-1"), 1_000)
         let _ = client.take_outbox()
         let other = wire.Id { raw: 43u64 }
         let other2 = wire.Id { raw: 44u64 }
@@ -1105,12 +1137,12 @@ test "a saved session without its keyring asks for a new device login" {
         let client = Client.new_for_server(address)
         assert client.restore()
         client.link_up(1)
-        let _ = client.take_outbox()
+        let n = fixture_resume_number(mut client)
         let resumed = test_session("")
-        let changes = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: resumed } }), 2_000)
-        assert changes.any({ change => change is .ReloginRequired { .. } })
+        let changes = client.receive(wire.encode_frame(.Reply { n, answer: .Session { session: resumed } }), 2_000)
+        assert changes.any({ change => change is .LoginStopped { recovery: .Some(user), .. } && user == test_user().id })
         assert client.state.session is .None
-        assert Store.load_keyring(address)?.is_empty()
+        assert Store.load_keyring(KeySlot.legacy(address))?.is_empty()
         let published = false
         for text in client.take_outbox() {
             let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
@@ -1119,7 +1151,7 @@ test "a saved session without its keyring asks for a new device login" {
         assert !published
         assert client.persist()
         let again = Client.new_for_server(address)
-        assert !again.restore()
+        assert again.restore()
     }
 }
 
@@ -1143,11 +1175,11 @@ test "a saved session with another device's keyring asks for a new device login"
         let client = Client.new_for_server(address)
         assert client.restore()
         client.link_up(2)
-        let _ = client.take_outbox()
+        let n = fixture_resume_number(mut client)
         let resumed = test_session("")
         resumed.device = wire.Id { raw: 10u64 }
-        let changes = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: resumed } }), 2_000)
-        assert changes.any({ change => change is .ReloginRequired { .. } })
+        let changes = client.receive(wire.encode_frame(.Reply { n, answer: .Session { session: resumed } }), 2_000)
+        assert changes.any({ change => change is .LoginStopped { recovery: .None, .. } })
         assert client.state.session is .None
     }
 }
@@ -1173,8 +1205,7 @@ test "a device notice is returned after restart until it is acknowledged" {
         let second = Client.new_for_server(address)
         assert second.restore()
         second.link_up(2)
-        let resume = second.ask(.Resume { token: "token-1", cursor: 0 })
-        let _ = second.take_outbox()
+        let resume = fixture_resume_number(mut second)
         let restored = second.receive(wire.encode_frame(.Reply { n: resume, answer: .Session { session: test_session("") } }), 4_000)
         assert restored.any({ change => change is .DeviceNotice { device, changed: true } && device.id == changed_device.id })
         assert second.acknowledge_notice(changed_device.id)
@@ -1182,8 +1213,7 @@ test "a device notice is returned after restart until it is acknowledged" {
         let third = Client.new_for_server(address)
         assert third.restore()
         third.link_up(3)
-        let resume3 = third.ask(.Resume { token: "token-1", cursor: 0 })
-        let _ = third.take_outbox()
+        let resume3 = fixture_resume_number(mut third)
         let after = third.receive(wire.encode_frame(.Reply { n: resume3, answer: .Session { session: test_session("") } }), 5_000)
         assert !after.any({ change => change is .DeviceNotice { .. } })
     }
@@ -1202,8 +1232,8 @@ test "hand-over completes only after the server confirms the last letter" {
         let client_b = Client.new_for_server("ws://b")
         client_a.link_up(1)
         client_b.link_up(2)
-        let _ = client_a.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(42u64, 9u64, "ta", 500u64) } }), 1_000)
-        let _ = client_b.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(43u64, 8u64, "tb", 500u64) } }), 1_000)
+        let _ = fixture_sign_in(mut client_a, pair_session(42u64, 9u64, "ta", 500u64), 1_000)
+        let _ = fixture_sign_in(mut client_b, pair_session(43u64, 8u64, "tb", 500u64), 1_000)
         let _ = hub_pump(mut hub, mut client_a, alice, a_device, 1_100)
         let _ = hub_pump(mut hub, mut client_b, bob, b_device, 1_100)
         client_b.state.now_ms = 2_000u64
@@ -1369,7 +1399,8 @@ test "a sealed channel stays sealed after a restart and unreadable sealed state 
         open.privacy = .Open
         open.community = wire.Id { raw: 100 }
         next.directs = [open]
-        let _ = feed(mut again, .Reply { n: 1, answer: .Session { session: next } })
+        let n = fixture_resume_number(mut again)
+        let _ = feed(mut again, .Reply { n, answer: .Session { session: next } })
         assert model.channel_is_sealed(again.state, DM)
         p.a.say(DMKEY, "warm", [], wire.NONE)
         let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_000)
@@ -1383,7 +1414,7 @@ test "a sealed channel stays sealed after a restart and unreadable sealed state 
         Store.save_sealed("ws://bad", "{not json")?
         let client = Client.new_for_server("ws://bad")
         client.link_up(1)
-        let _ = feed(mut client, .Reply { n: 0, answer: .Session { session: pair_session(42, 9, "ta", 500) } })
+        let _ = fixture_sign_in(mut client, pair_session(42, 9, "ta", 500), 1_000)
         assert client.state.sealed_broken
         client.say(DMKEY, "must not leak", [], wire.NONE)
         assert !client.take_outbox().any({ text => text.contains("must not leak") })
@@ -1394,7 +1425,7 @@ test "accept rejects a new device when the whole comparison code does not match"
     provide { Store.Memory, std.sys.Random.Live } {
         let client = Client.new_for_server("ws://identity/gateway")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = fixture_sign_in(mut client, test_session("token-1"), 1_000)
         let other = wire.Id { raw: 43u64 }
         let fresh = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 1002u64 }, other, "fresh")
         let n = client.ask(.ListDevices { users: [other] })
@@ -1513,7 +1544,7 @@ test "only a fault answering Resume ends a saved login in the client core" {
     provide { Store.Memory, std.sys.Random.Fixed } {
         let client = Client.new_for_server("ws://resume-fault/gateway")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = fixture_sign_in(mut client, test_session("token-1"), 1_000)
         let _ = client.take_outbox()
         let op_n = client.ask(.ChangePassword { current: "wrong", new: "new-password123", stop_bots: false })
         let _ = client.take_outbox()
