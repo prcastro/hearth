@@ -2,8 +2,8 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <unistd.h>
 #ifdef __linux__
+#include <unistd.h>
 #include <sys/mman.h>
 #endif
 
@@ -54,5 +54,9 @@ int64_t hearth_emoji_font_memfd(void) {
 
 int32_t hearth_emoji_font_close(int64_t fd) {
     if (fd < 0) return 0;
+#ifdef __linux__
     return close((int)fd) == 0 ? 0 : 1;
+#else
+    return 1;
+#endif
 }

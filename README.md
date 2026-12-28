@@ -15,7 +15,7 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 - **Several servers in one window,** standing alone or linked through a central server
 - **A command line client** for scripts, bots and tests
 
-Not built yet: file sharing, search, game streaming, and apps for macOS, Windows and phones.
+Not built yet: file sharing, search, game streaming, and apps for macOS and phones. A Windows app builds from Linux but has not been tried on a real Windows PC yet; see [WINDOWS.md](docs/WINDOWS.md).
 
 | Voice channel | Quick switcher |
 |---|---|
@@ -80,7 +80,7 @@ The rules sit in the middle and never touch a socket, file or database directly;
 | Path | What it is |
 |---|---|
 | `apps/hearthd` | The server |
-| `apps/hearth` | The Linux desktop app |
+| `apps/hearth` | The desktop app for Linux and, experimentally, Windows |
 | `apps/hearth-cli` | The command line client |
 | `pkg/` | The shared parts: protocol, chat rules, storage, encryption, voice |
 
