@@ -1,0 +1,147 @@
+namespace client
+
+@derive(Eq, std.Json)
+priv struct SealedAccount {
+    user: wire.Id
+    channels: Vec<u64>
+}
+
+@derive(Eq, std.Json)
+priv struct SealedFile {
+    version: u32 = 2
+    user: wire.Id = wire.NONE
+    channels: Vec<u64> = []
+    accounts: Vec<SealedAccount> = []
+}
+
+
+priv fn apply_sealed_account(mut client: Client) {
+    client.state.sealed_forever.clear()
+    let user: wire.Id = match client.state.session {
+        .Some(session) => session.user.id,
+        .None => wire.NONE,
+    }
+    for account in client.sealed_accounts {
+        if account.user == user {
+            for id in account.channels { let _ = client.state.sealed_forever.insert(id) }
+            return
+        }
+    }
+}
+
+priv fn load_sealed(mut client: Client) needs { Store } {
+    if client.sealed_loaded { return }
+    client.sealed_loaded = true
+    let key: str = effective_server(client)
+    let text: Option<str> = Store.load_sealed(key) catch {
+        StoreError.Storage => {
+            client.state.sealed_broken = true
+            report_keyring_problem(mut client, "Could not read the sealed-channel record. Sending is blocked until it can be read.")
+            return
+        }
+    }
+    let .Some(raw) = text else { return }
+    let decoded: Option<SealedFile> = try { .Some(std.json.decode<SealedFile>(raw)?) } catch { std.json.Bad { .. } => .None }
+    match decoded {
+        .Some(file) => {
+            if file.version == 1u32 {
+                let user: wire.Id = match client.state.session {
+                    .Some(session) => session.user.id,
+                    .None => wire.NONE,
+                }
+                client.sealed_accounts.push(SealedAccount { user, channels: file.channels })
+            } else if file.version == 2u32 {
+                client.sealed_accounts = file.accounts
+            } else {
+                client.state.sealed_broken = true
+                report_keyring_problem(mut client, "Could not read the sealed-channel record. Sending is blocked until it can be read.")
+                return
+            }
+            apply_sealed_account(mut client)
+        },
+        .None => {
+            client.state.sealed_broken = true
+            report_keyring_problem(mut client, "Could not read the sealed-channel record. Sending is blocked until it can be read.")
+        },
+    }
+}
+
+priv fn save_sealed(mut client: Client) -> bool needs { Store } {
+    if client.state.sealed_broken { return false }
+    let user: wire.Id = match client.state.session {
+        .Some(session) => session.user.id,
+        .None => wire.NONE,
+    }
+    let ids: Vec<u64> = Vec.new()
+    for id in client.state.sealed_forever.items_view() { ids.push(id) }
+    let accounts: Vec<SealedAccount> = Vec.new()
+    for account in client.sealed_accounts {
+        if account.user != user { accounts.push(account.clone()) }
+    }
+    accounts.push(SealedAccount { user, channels: ids })
+    let file = SealedFile { version: 2u32, accounts: accounts.clone() }
+    let text: str = std.json.encode<SealedFile>(file)
+    let failed: bool = try {
+        Store.save_sealed(effective_server(client), text)?
+        false
+    } catch {
+        StoreError.Storage => true
+    }
+    if failed {
+        client.state.sealed_broken = true
+        report_keyring_problem(mut client, "Could not save the sealed-channel record. Sending is blocked until it can be saved.")
+        return false
+    }
+    client.sealed_accounts = accounts
+    true
+}
+
+priv fn sync_sealed_channels(mut client: Client) -> bool needs { Store } {
+    load_sealed(mut client)
+    if client.state.sealed_broken { return false }
+    apply_sealed_account(mut client)
+    let added = false
+    let channel_ids: Vec<wire.Id> = client.state.channels.keys()
+    for channel in channel_ids {
+        if model.channel_is_sealed(client.state, channel) {
+            if client.state.sealed_forever.insert(channel.raw) { added = true }
+        }
+    }
+    let timeline_keys: Vec<model.ThreadKey> = client.state.timelines.keys()
+    for key in timeline_keys {
+        if client.state.timelines.get_view(key) is .Some(timeline) {
+            for message in timeline.messages {
+                if message.sealed.len() > 0 && message.channel.is_some() {
+                    if client.state.sealed_forever.insert(message.channel.raw) { added = true }
+                }
+            }
+        }
+    }
+    for root in client.state.roots.values_view() {
+        if root.sealed.len() > 0 && root.channel.is_some() {
+            if client.state.sealed_forever.insert(root.channel.raw) { added = true }
+        }
+    }
+    if added { return save_sealed(mut client) }
+    true
+}
+
+priv fn ensure_sealed_synced(mut client: Client) needs { Store } {
+    let _ = sync_sealed_channels(mut client)
+}
+
+priv fn sync_direct_channels(mut client: Client) needs { Store, std.sys.Random } {
+    if client.keyring is .None { return }
+    let ids: Vec<wire.Id> = client.state.channels.keys()
+    for id in ids {
+        let .Some(channel) = client.state.channels.get_cloned(id) else { continue }
+        if !model.channel_is_sealed(client.state, channel.id) && !client.state.sealed_forever.contains(channel.id.raw) { continue }
+        match kr_remember_channel(mut client, channel.clone()) {
+            .Ok(users) => for user in users {
+                client.pending_changes.push(.GroupMemberAdded { channel: channel.id, user })
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
