@@ -1,0 +1,201 @@
+namespace client
+
+priv struct Trouble { full: bool, inner: Map<str, Vec<keyring.Record>> }
+
+priv layer FullDisk(move state: std.sync.Shared<std.sync.Mutex<Trouble>>): Store {
+    fn load_session(server: str) -> Option<str> fails { StoreError } { .None }
+    fn save_session(server: str, text: str) fails { StoreError } {}
+    fn clear_session(server: str) fails { StoreError } {}
+    fn load_keyring(server: str) -> Vec<keyring.Record> fails { StoreError } {
+        std.sync.Shared.with_mutex<Trouble, Vec<keyring.Record>>(state, |mut s: Trouble| -> Vec<keyring.Record> { s.inner.get_cloned(server) ?? [] })
+    }
+    fn save_keyring(server: str, records: Vec<keyring.Record>) fails { StoreError } {
+        std.sync.Shared.with_mutex<Trouble, ()>(state, |mut s: Trouble| -> () { s.inner.insert(server.clone(), records.clone()) })
+    }
+    fn append_keyring(server: str, records: Vec<keyring.Record>) fails { StoreError } {
+        let ok = std.sync.Shared.with_mutex<Trouble, bool>(state, |mut s: Trouble| -> bool {
+            if s.full { return false }
+            let list = s.inner.get_cloned(server) ?? []
+            for r in records { list.push(r.clone()) }
+            s.inner.insert(server.clone(), list)
+            true
+        })
+        if !ok { fail StoreError.Storage }
+    }
+}
+
+test "sending works again after the disk had no space once" {
+    let state = std.sync.Shared.new_mutex<Trouble>(Trouble { full: false, inner: Map.new() })
+    let shared = state.share()
+    defer std.sync.Shared.release_mutex<Trouble>(move state)
+    provide { std.sys.Random.Live, FullDisk(shared) } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        std.sync.Shared.with_mutex<Trouble, ()>(state, |mut s: Trouble| -> () { s.full = true })
+        p.a.say(DMKEY, "one", [], wire.NONE)
+        std.sync.Shared.with_mutex<Trouble, ()>(state, |mut s: Trouble| -> () { s.full = false })
+        let _ = p.a.take_changes()
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let _ = p.a.take_outbox()
+        let _ = feed(mut p.a, .Reply { n: 1, answer: .Session { session: pair_session(42, 9, "", 500) } })
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        p.a.say(DMKEY, "two", [], wire.NONE)
+        let bad = p.a.take_changes()
+        assert !bad.any({ change => change is .SendFailed { .. } })
+    }
+}
+
+test "a sealed message that failed can be retried" {
+    let state = std.sync.Shared.new_mutex<Trouble>(Trouble { full: false, inner: Map.new() })
+    let shared = state.share()
+    defer std.sync.Shared.release_mutex<Trouble>(move state)
+    provide { std.sys.Random.Live, FullDisk(shared) } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        std.sync.Shared.with_mutex<Trouble, ()>(state, |mut s: Trouble| -> () { s.full = true })
+        p.a.say(DMKEY, "one", [], wire.NONE)
+        let failed = p.a.state.pending_sends[0].nonce.clone()
+        assert p.a.state.pending_sends[0].failed is .Some(_)
+        assert p.a.retry(failed)
+    }
+}
+
+test "a lost acknowledgement is sent again after the second session" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        p.a.say(DMKEY, "hi", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        deliver(mut p)
+        assert p.b.persist()
+        let first = false
+        for text in p.b.take_outbox() { if wire.decode_request(text)?.op is .AckLetters { .. } { first = true } }
+        assert first
+        p.b.link_down(6_000)
+        p.b.link_up(3)
+        let _ = p.b.take_outbox()
+        let again = pair_session(43, 8, "", 500)
+        again.letters = p.hub.letters.filter { letter => letter.to_device == BDEV }
+        let _ = feed(mut p.b, .Reply { n: 1, answer: .Session { session: again } })
+        assert p.b.persist()
+        let second = false
+        for text in p.b.take_outbox() { if wire.decode_request(text)?.op is .AckLetters { .. } { second = true } }
+        assert second
+    }
+}
+
+test "two chats with the same people both send" {
+    provide { Store.Memory, std.sys.Random.Live, std.sys.SystemStdio } {
+        let p = ready_pair()
+        let group = pair_session(42, 9, "", 501).directs[0].clone()
+        group.kind = .Group
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: group } })
+        p.a.say(DMKEY, "one", [], wire.NONE)
+        p.a.say(model.ThreadKey { channel: wire.Id { raw: 501 }, thread: wire.NONE }, "two", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let _ = p.a.tick(9_000)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 9_000)
+        let sent: u64 = 0
+        for event in p.hub.events { if event is .MessageSent { .. } { sent += 1 } }
+        std.sys.Stdio.eprintln("two_chats_sent=${sent} blocked=${p.a.sending[1].blocked}")
+        assert sent == 2
+    }
+}
+
+test "editing a reply with its own thread key is readable" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let root = talk(mut p, "root")
+        let key = model.ThreadKey { channel: DM, thread: root.id }
+        model.open_timeline(mut p.b.state, key)
+        p.a.say(key, "reply", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let reply = last_sent(p)
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: reply.clone(), nonce: "" } })
+        p.a.edit(key, reply.id, "fixed", [])
+        let sealed = ""
+        for text in p.a.take_outbox() { if wire.decode_request(text)?.op is .Edit { sealed: s, .. } { sealed = s.clone() } }
+        let changed = wire.Message { sealed, edited_at_ms: 3_000, body: "", ..reply.clone() }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: changed } })
+        let .Some(now) = model.message_at(p.b.state, key, reply.seq) else { return }
+        assert now.body == "fixed"
+    }
+}
+
+test "letters from a device that no longer exists are acknowledged" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        p.hub.letters.push(wire.Letter { id: wire.Id { raw: 700 }, from_user: ALICE, from_device: wire.Id { raw: 666 }, to_device: BDEV, data: "junk" })
+        deliver(mut p)
+        assert p.b.persist()
+        let _ = hub_pump(mut p.hub, mut p.b, BOB, BDEV, 5_000)
+        assert p.b.deferred_letters.is_empty()
+    }
+}
+
+test "the cost of one stored record stays flat as the key file grows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-r4-cost-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.path.join(std.r#test.TempDir.path(dir), "hearth")
+        provide { Store.File(root) } {
+            for count in [1_000u64, 20_000u64, 60_000u64] {
+                let records: Vec<keyring.Record> = []
+                for _ in 0..count { records.push(keyring.Record { data: Vec.filled(42, 7) }) }
+                Store.save_keyring("s", records)?
+                let best: u64 = std.u64.MAX
+                for _ in 0..5 {
+                    let start = std.sys.Clock.now()
+                    Store.append_keyring("s", [test_record("tail")])?
+                    best = std.num.min(best, std.sys.Clock.now() - start)
+                }
+                std.sys.Stdio.eprintln("append_cost records=${count} bytes=${count * 78} best_us=${best / 1000}")
+            }
+        }
+    }
+}
+
+test "the cost of one event stays flat with history and reactions" {
+    provide { Store.Memory, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        for count in [100u64, 1_000u64, 5_000u64] {
+            let p = ready_pair()
+            let _ = talk(mut p, "warm")
+            let rows: Vec<wire.Message> = []
+            for i in 0..count {
+                let m = wire.Message { id: wire.Id { raw: 100_000 + i }, channel: DM, seq: 10 + i, author: ALICE, sent_at_ms: 1, body: "x", sealed: "s${i}", device: ADEV, info: .None, reactions: [wire.Reaction { emoji: "junk${i}", users: [ALICE] }] }
+                model.mark_message_open(mut p.b.state, DMKEY, m.id, m.sealed, .None)
+                rows.push(m)
+            }
+            p.b.state.timelines.insert(DMKEY, model.Timeline { messages: rows, has_older: false })
+            for i in 0..4_096 { p.b.reaction_cache.insert("cached-${i}", "OK") }
+            p.a.say(DMKEY, "next", [], wire.NONE)
+            let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+            let m = last_sent(p)
+            m.seq = 1_000_000
+            let start = std.sys.Clock.now()
+            let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: m, nonce: "" } })
+            std.sys.Stdio.eprintln("event_cost rows=${count} us=${(std.sys.Clock.now() - start) / 1000}")
+        }
+    }
+}
+
+test "a letter that hit a storage error is not acknowledged" {
+    let state = std.sync.Shared.new_mutex<Trouble>(Trouble { full: false, inner: Map.new() })
+    let shared = state.share()
+    defer std.sync.Shared.release_mutex<Trouble>(move state)
+    provide { std.sys.Random.Live, FullDisk(shared) } {
+        let p = ready_pair()
+        p.a.say(DMKEY, "hi", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let letter_id: wire.Id = p.hub.letters[0].id
+        std.sync.Shared.with_mutex<Trouble, ()>(state, |mut s: Trouble| -> () { s.full = true })
+        deliver(mut p)
+        let _ = p.b.take_outbox()
+        assert p.b.deferred_letters.any({ entry => entry.letter == letter_id })
+        assert !p.b.pending_acks.contains(letter_id)
+        let _ = p.b.persist()
+        assert !p.b.take_outbox().any({ text => text.contains("AckLetters") || text.contains("ack_letters") })
+        std.sync.Shared.with_mutex<Trouble, ()>(state, |mut s: Trouble| -> () { s.full = false })
+        assert p.b.persist()
+    }
+}

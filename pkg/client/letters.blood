@@ -40,12 +40,22 @@ priv fn request_devices_for(mut client: Client, user: wire.Id) {
     let _ = send_keyring_op(mut client, .ListDevices { users: [user] }, .None)
 }
 
+priv fn queue_ack(mut client: Client, id: wire.Id) {
+    if !id.is_some() { return }
+    if !client.pending_acks.contains(id) { client.pending_acks.push(id) }
+}
+
 priv fn process_letters(mut client: Client, retry_users: Vec<wire.Id>, retry_all: bool) -> Vec<wire.Id> needs { Store, std.sys.Random } {
     let accepted: Vec<wire.Id> = Vec.new()
     let candidates: Vec<wire.Letter> = Vec.new()
+    let returned: Vec<wire.Id> = Vec.new()
     for letter in client.state.letters {
         if !letter.id.is_some() { continue }
-        if client.processed_letters.contains(letter.id) { continue }
+        if client.processed_letters.contains(letter.id) {
+            queue_ack(mut client, letter.id)
+            returned.push(letter.id)
+            continue
+        }
         match deferred_letter_user(client, letter.id) {
             .Some(user) => {
                 if retry_all || retry_users.contains(user) { candidates.push(letter.clone()) }
@@ -53,33 +63,53 @@ priv fn process_letters(mut client: Client, retry_users: Vec<wire.Id>, retry_all
             .None => candidates.push(letter.clone()),
         }
     }
+    for id in returned {
+        model.forget_letter(mut client.state, id)
+        undefer_letter(mut client, id)
+    }
     for letter in candidates {
-        let .Some(sender) = client.devices.get_cloned(letter.from_device) else {
-            request_devices_for(mut client, letter.from_user)
-            defer_letter(mut client, letter.id, letter.from_user)
-            continue
+        let sender_opt: Option<wire.Device> = match client.devices.get_cloned(letter.from_device) {
+            .Some(device) => Option.Some(device),
+            .None => kr_device_by_id(client, letter.from_device),
         }
-        match kr_receive(mut client, letter, sender) {
-            .Ok(received) => {
-                if received.ack.is_some() {
-                    client.pending_acks.push(received.ack)
-                    mark_letter_processed(mut client, letter.id)
-                    undefer_letter(mut client, letter.id)
-                } else {
-                    defer_letter(mut client, letter.id, letter.from_user)
+        match sender_opt {
+            .Some(sender) => {
+                match kr_receive(mut client, letter, sender) {
+                    .Ok(received) => {
+                        if received.ack.is_some() {
+                            queue_ack(mut client, received.ack)
+                            mark_letter_processed(mut client, letter.id)
+                            undefer_letter(mut client, letter.id)
+                            model.forget_letter(mut client.state, letter.id)
+                        } else {
+                            defer_letter(mut client, letter.id, letter.from_user)
+                        }
+                        for channel in received.channels { keyring.push_unique_id(mut accepted, channel) }
+                    },
+                    .Err(error) => {
+                        if letter_error_is_temporary(error) {
+                            defer_letter(mut client, letter.id, letter.from_user)
+                            if error is .Storage {
+                                report_keyring_problem(mut client, "Could not read an encrypted letter. Check disk space and permissions.")
+                            }
+                        } else {
+                            queue_ack(mut client, letter.id)
+                            mark_letter_processed(mut client, letter.id)
+                            undefer_letter(mut client, letter.id)
+                            model.forget_letter(mut client.state, letter.id)
+                        }
+                    },
                 }
-                for channel in received.channels { push_unique_id(mut accepted, channel) }
             },
-            .Err(error) => {
-                if letter_error_is_temporary(error) {
-                    defer_letter(mut client, letter.id, letter.from_user)
-                    if error is .Storage {
-                        report_keyring_problem(mut client, "Could not read an encrypted letter. Check disk space and permissions.")
-                    }
-                } else {
-                    if letter.id.is_some() { client.pending_acks.push(letter.id) }
+            .None => {
+                if client.listed_users.contains(letter.from_user) {
+                    queue_ack(mut client, letter.id)
                     mark_letter_processed(mut client, letter.id)
                     undefer_letter(mut client, letter.id)
+                    model.forget_letter(mut client.state, letter.id)
+                } else {
+                    request_devices_for(mut client, letter.from_user)
+                    defer_letter(mut client, letter.id, letter.from_user)
                 }
             },
         }
@@ -94,7 +124,7 @@ pub fn Client.accept(mut client: Client, device: wire.Device) -> bool needs { St
     }
     if !accepted { return false }
     let _ = remember_device(mut client, device)
-    let unblocked: Vec<model.Change> = unblock_channels_for_device(mut client, device)
+    let unblocked: Vec<model.Change> = unblock_channels(mut client, .Device(device.id))
     for entry in unblocked { client.pending_changes.push(entry.clone()) }
     let retry_users: Vec<wire.Id> = [device.user]
     let channels: Vec<wire.Id> = process_letters(mut client, retry_users, false)
@@ -102,6 +132,7 @@ pub fn Client.accept(mut client: Client, device: wire.Device) -> bool needs { St
     open_timelines(mut client, keys, true)
     let waiting_keys: Vec<model.ThreadKey> = collect_waiting_keys(client)
     open_timelines(mut client, waiting_keys, true)
+    sync_state_devices(mut client)
     sync_notices(mut client)
     maybe_publish(mut client)
     drive_actions(mut client, client.state.now_ms)

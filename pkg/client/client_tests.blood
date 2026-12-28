@@ -75,7 +75,9 @@ test "a session publishes keys, persists without text, and restores to resume" {
     provide { Store.Memory, std.sys.Random.Fixed } {
         let client = Client.new_for_server("ws://example/gateway")
         client.link_up(1)
-        let changes = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let login = client.ask(.Login { name: "ann", password: "pw", device: "d" })
+        let _ = client.take_outbox()
+        let changes = client.receive(wire.encode_frame(.Reply { n: login, answer: .Session { session: test_session("token-1") } }), 1_000)
         assert changes.any({ change => change is .Session { .. } })
         let out = client.take_outbox()
         assert out.len() == 1u64
@@ -157,17 +159,19 @@ priv fn sample_message(channel: wire.Id, author: wire.Id) -> wire.Message {
 }
 
 test "retry clears the failed state, keeps the nonce and queues it once" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
     let c = Client.new()
     c.link_up(1)
     let _ = c.take_outbox()
-    let channel = wire.Id { raw: 10 }
+    let target = wire.Id { raw: 10 }
     let me = wire.Id { raw: 1 }
+    c.state.channels.insert(target, channel(10, .Open))
     c.state.pending_sends.push(model.PendingSend {
         nonce: "n1"
-        channel
+        channel: target
         thread: wire.NONE
         text: "hello"
-        message: sample_message(channel, me)
+        message: sample_message(target, me)
         failed: .Some(model.FaultInfo { code: wire.FaultCode.Unavailable, message: "offline" })
     })
     assert c.retry("n1")
@@ -181,36 +185,42 @@ test "retry clears the failed state, keeps the nonce and queues it once" {
     assert !c.retry("n1")
     assert c.take_outbox().is_empty()
     assert !c.retry("missing")
+    }
 }
 
 test "retry leaves a pending message that needs sealing alone" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
     let c = Client.new()
     c.link_up(1)
     let _ = c.take_outbox()
-    let channel = wire.Id { raw: 10 }
+    let target = wire.Id { raw: 10 }
+    c.state.channels.insert(target, channel(10, .Open))
     c.state.pending_sends.push(model.PendingSend {
         nonce: "n2"
-        channel
+        channel: target
         thread: wire.NONE
         text: "secret"
-        message: sample_message(channel, wire.Id { raw: 1 })
+        message: sample_message(target, wire.Id { raw: 1 })
         needs_sealing: true
         failed: .Some(model.FaultInfo { code: wire.FaultCode.StaleEpoch, message: "old epoch" })
     })
     assert !c.retry("n2")
     assert c.take_outbox().is_empty()
     assert c.state.pending_sends[0].failed is .Some(_)
+    }
 }
 
 priv fn channel(id: u64, privacy: wire.Privacy) -> wire.Channel {
-    wire.Channel { id: wire.Id { raw: id }, community: wire.NONE, kind: .Direct, name: "", privacy, members: [wire.Id { raw: 42u64 }] }
+    wire.Channel { id: wire.Id { raw: id }, community: wire.NONE, kind: if privacy is .Sealed { .Direct } else { .Text }, name: "", privacy, members: [wire.Id { raw: 42u64 }] }
 }
 
 test "restore uses the saved address and starts at cursor zero" {
     provide { Store.Memory, std.sys.Random.Fixed } {
         let client = Client.new_for_server("ws://one/gateway")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let login = client.ask(.Login { name: "ann", password: "pw", device: "d" })
+        let _ = client.take_outbox()
+        let _ = client.receive(wire.encode_frame(.Reply { n: login, answer: .Session { session: test_session("token-1") } }), 1_000)
         assert client.persist()
         let other = Client.new_for_server("ws://two/gateway")
         assert !other.restore()
@@ -334,7 +344,12 @@ test "a persist failure reaches the client as a plain problem" {
             let client = Client.new_for_server("ws://persist/gateway")
             client.state.session = .Some(model.Session { user: test_user(), server: "", device: wire.Id { raw: 9u64 }, token: "token-1" })
             client.session_dirty = true
+            client.link_up(1)
+            let _ = client.take_outbox()
+            client.pending_acks.push(wire.Id { raw: 77u64 })
             assert !client.persist()
+            let out = client.take_outbox()
+            assert !out.any({ text => text.contains("AckLetters") || text.contains("ack_letters") })
             let changes = client.take_changes()
             assert changes.any({ change => match change { .KeyringProblem { message } => message.contains("Could not save"), _ => false } })
         }
@@ -345,10 +360,14 @@ test "a fresh login with a new device starts a fresh keyring" {
     provide { Store.Memory, std.sys.Random.Fixed } {
         let client = Client.new_for_server("ws://one/gateway")
         client.link_up(1)
-        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let login = client.ask(.Login { name: "ann", password: "pw", device: "d" })
+        let _ = client.take_outbox()
+        let _ = client.receive(wire.encode_frame(.Reply { n: login, answer: .Session { session: test_session("token-1") } }), 1_000)
         let second = test_session("token-2")
         second.device = wire.Id { raw: 10u64 }
-        let changes = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: second } }), 2_000)
+        let login2 = client.ask(.Login { name: "ann", password: "pw", device: "d2" })
+        let _ = client.take_outbox()
+        let changes = client.receive(wire.encode_frame(.Reply { n: login2, answer: .Session { session: second } }), 2_000)
         assert !changes.any({ change => match change { .KeyringProblem { .. } => true, _ => false } })
         assert client.persist()
         let again = Client.new_for_server("ws://one/gateway")
@@ -746,5 +765,92 @@ test "an unreadable letter is acknowledged and dropped once" {
         assert client_b.persist()
         let _ = hub_pump(mut hub, mut client_b, bob, b_device, 1_400)
         assert !hub.letters.any({ letter => letter.id == hostile.id })
+    }
+}
+
+test "a changed device identity raises one notice until it is acknowledged" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let client = Client.new_for_server("ws://notice/gateway")
+        client.link_up(1)
+        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = client.take_outbox()
+        let other = wire.Id { raw: 43u64 }
+        let first = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 1001u64 }, other, "first")
+        let n1 = client.ask(.ListDevices { users: [other] })
+        let _ = client.receive(wire.encode_frame(.Reply { n: n1, answer: .Devices { devices: [first.clone()] } }), 2_000)
+        let changed = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 1001u64 }, other, "changed")
+        let n2 = client.ask(.ListDevices { users: [other] })
+        let got = client.receive(wire.encode_frame(.Reply { n: n2, answer: .Devices { devices: [changed.clone()] } }), 2_010)
+        assert got.any({ change =>
+            match change {
+                .DeviceNotice { device, changed: true } => device.id == changed.id && device.identity == changed.identity,
+                _ => false,
+            }
+        })
+        let again = client.receive(wire.encode_frame(.Reply { n: 999, answer: .Done }), 2_020)
+        assert !again.any({ change => change is .DeviceNotice { .. } })
+        assert client.acknowledge_notices()
+        let n3 = client.ask(.ListDevices { users: [other] })
+        let after_ack = client.receive(wire.encode_frame(.Reply { n: n3, answer: .Devices { devices: [changed.clone()] } }), 2_030)
+        assert !after_ack.any({ change => change is .DeviceNotice { .. } })
+    }
+}
+
+test "an unreadable sealed message stays unreadable and shows no text" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let client = Client.new_for_server("ws://unreadable/gateway")
+        client.link_up(1)
+        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: pair_session(43u64, 8u64, "tb", 500u64) } }), 1_000)
+        let key = model.ThreadKey { channel: wire.Id { raw: 500u64 }, thread: wire.NONE }
+        model.open_timeline(mut client.state, key)
+        let message = wire.Message {
+            id: wire.Id { raw: 900u64 }
+            channel: wire.Id { raw: 500u64 }
+            seq: 1u64
+            author: wire.Id { raw: 42u64 }
+            sent_at_ms: 2_000u64
+            body: "forged"
+            sealed: "AAAA"
+            device: wire.Id { raw: 9u64 }
+            info: .None
+        }
+        let _ = client.receive(wire.encode_frame(.Event { at: 0, event: .MessageSent { message: message.clone(), nonce: "" } }), 2_000)
+        assert model.message_state(client.state, key, message.id) is .Some(model.OpenState.Unreadable)
+        match model.message_at(client.state, key, 1u64) {
+            .Some(row) => assert row.body.is_empty(),
+            .None => assert false,
+        }
+    }
+}
+
+test "a failed hand over reports a problem" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let client = Client.new_for_server("ws://handover/gateway")
+        client.link_up(1)
+        let _ = client.receive(wire.encode_frame(.Reply { n: 0, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let changes = client.take_changes()
+        let _ = changes
+        let _ = client.take_outbox()
+        let bad = wire.KeyBundle {
+            device: wire.Device { id: wire.Id { raw: 50u64 }, user: wire.Id { raw: 42u64 }, identity: "x", agreement: "y", signature: "z" }
+            one_time: .None
+        }
+        assert !client.hand_over(bad)
+        let got = client.take_changes()
+        assert got.any({ change => change is .KeyringProblem { .. } })
+    }
+}
+
+test "a second lock on a server folder is refused and the lock file stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode", "hearth-client-lock-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.path.join(std.r#test.TempDir.path(dir), "hearth")
+        provide { Store.File(root.clone()) } {
+            assert Store.lock("ws://locked/gateway")?
+            assert !Store.lock("ws://locked/gateway")?
+            let folder: str = std.path.join(root, server_key("ws://locked/gateway"))
+            assert std.sys.Fs.exists(std.path.join(folder, "lock"))?
+        }
     }
 }
