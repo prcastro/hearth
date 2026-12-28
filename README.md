@@ -9,6 +9,7 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 ## What works
 
 - **Channels, direct messages and group chats,** with threads, mentions, reactions, quotes, edits and unread marks
+- **Forward and Copy link** in the message’s **…** menu
 - **Rich text:** tables, lists, highlighted code, linked images and video that load only when you click
 - **Image messages:** click the paperclip, choose a PNG or JPEG (up to 8 MiB and 16 megapixels), preview the resized copy and select **Send image**. Community members need **Attach files** permission. Use the paper airplane or Enter to send text.
 - **Voice channels** with automatic speech levels. In voice settings, turn on **Noise suppression** to reduce fans and typing. Use **Hear yourself** to check the result. Suppression adds about 20 ms and starts off.
@@ -25,6 +26,11 @@ Not built yet: general file sharing, search, game streaming, and apps for macOS 
 ![Choosing between two servers linked to one central server](docs/images/fleet.png)
 
 *The first three pictures show sample content; the last one is three real servers on one machine.*
+
+## Share a message
+
+- **Forward** sends a separate copy to another channel or an existing DM or group chat on this server. Choose a destination, check the audience, then select **Forward**. Everyone there can read the copy, even if they can’t see the original. Forwarded copies keep the original formatting and images without sending new mention notifications. You can delete a copy, but you can’t edit it. Later edits and deletions of the original won’t change it.
+- **Copy link** puts a Hearth link on the clipboard. Paste it into a conversation to preview the first link in the draft. When you send it, each reader sees an excerpt only if they can read the original. This works across communities and between servers in the same fleet when the reader is signed in to both with the same account. A link can’t grant access or connect anyone to a server.
 
 ## Small and fast
 

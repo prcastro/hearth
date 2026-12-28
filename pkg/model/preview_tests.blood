@@ -1,0 +1,504 @@
+namespace model
+
+priv fn preview_ref(channel: u64, thread: u64, message: u64) -> MessageRef {
+    MessageRef { channel: id(channel), thread: id(thread), message: id(message) }
+}
+
+priv fn preview_request(mut state: State, target: MessageRef) -> wire.Request {
+    begin(mut state, .GetMessage {
+        channel: target.channel
+        thread: target.thread
+        message: target.message
+    }, "", "")
+}
+
+priv fn preview_answer(
+    mut state: State,
+    target: MessageRef,
+    message: wire.Message,
+    users: Vec<wire.User>,
+) -> Vec<Change> {
+    let request: wire.Request = preview_request(mut state, target)
+    apply(mut state, .Reply {
+        n: request.n
+        answer: .MessageFound { message: message.clone(), users: users.clone() }
+    })
+}
+
+priv fn preview_fault(mut state: State, target: MessageRef, code: wire.FaultCode) -> Vec<Change> {
+    let request: wire.Request = preview_request(mut state, target)
+    apply(mut state, .Fault { n: request.n, code, message: "lookup failed", retry_ms: 0 })
+}
+
+priv fn preview_with_channel(mut state: State, channel: u64, community: u64, kind: wire.ChannelKind) {
+    let channel_id: wire.Id = id(channel)
+    let home: wire.Id = id(community)
+    let record = wire.Channel { id: channel_id, community: home, kind, name: "general" }
+    state.channels.insert(channel_id, record.clone())
+    state.communities.insert(home, wire.Community {
+        id: home
+        name: "hearth"
+        owner: id(1)
+        channels: [record]
+        me: .Some(wire.Member { community: home, user: id(1) })
+    })
+}
+
+priv fn sealed_target_message(channel: u64, message: u64, sealed_text: str) -> wire.Message {
+    let record = make_message(message, channel, 0, 1, 2, "")
+    record.sealed = sealed_text.clone()
+    record.device = id(9)
+    record
+}
+
+test "preview resolves open messages by exact identity without touching timelines or cursors" {
+    let state: State = signed_in()
+    preview_with_channel(mut state, 5, 100, .Text)
+    state.cursor = 7
+    let target: MessageRef = preview_ref(5, 0, 60)
+    assert needs_preview(state, target)
+    let request: wire.Request = preview_request(mut state, target)
+    assert !needs_preview(state, target)
+    let changes: Vec<Change> = apply(mut state, .Reply {
+        n: request.n
+        answer: .MessageFound {
+            message: make_message(60, 5, 0, 1, 2, "hello")
+            users: [make_user(2, "bob")]
+        }
+    })
+    assert changes.contains(Change.Preview { target })
+    assert !needs_preview(state, target)
+    let found = preview(state, target) ?? { assert false; return }
+    assert found.body == "hello" && !found.deleted
+    assert state.cursor == 7u64
+    assert state.timelines.is_empty()
+    assert state.read_marks.marks.is_empty()
+    assert state.users.contains(id(2))
+    let reply_target: MessageRef = preview_ref(5, 60, 61)
+    let reply_request: wire.Request = preview_request(mut state, reply_target)
+    let reply_changes: Vec<Change> = apply(mut state, .Reply {
+        n: reply_request.n
+        answer: .MessageFound { message: make_message(61, 5, 60, 2, 2, "reply") }
+    })
+    assert reply_changes.contains(Change.Preview { target: reply_target })
+    let reply = preview(state, reply_target) ?? { assert false; return }
+    assert reply.body == "reply" && reply.thread == id(60)
+}
+
+test "preview ignores mismatched or unsolicited answers and keeps misses bounded and negative" {
+    let state: State = signed_in()
+    preview_with_channel(mut state, 5, 100, .Text)
+    let target: MessageRef = preview_ref(5, 0, 70)
+    let request: wire.Request = preview_request(mut state, target)
+    let mismatch: Vec<Change> = apply(mut state, .Reply {
+        n: request.n
+        answer: .MessageFound {
+            message: make_message(70, 5, 80, 1, 2, "wrong place")
+            users: [make_user(77, "stranger")]
+        }
+    })
+    assert mismatch == [Change.Preview { target }]
+    assert preview(state, target) is .None
+    assert !needs_preview(state, target)
+    assert !state.users.contains(id(77))
+    let stray: Vec<Change> = apply(mut state, .Reply {
+        n: 999
+        answer: .MessageFound {
+            message: make_message(71, 5, 0, 1, 2, "unsolicited")
+            users: [make_user(78, "other")]
+        }
+    })
+    assert stray.is_empty()
+    assert !state.users.contains(id(78))
+    let deleted: MessageRef = preview_ref(5, 0, 72)
+    let deleted_message = make_message(72, 5, 0, 1, 2, "")
+    deleted_message.deleted = true
+    let deleted_changes: Vec<Change> = preview_answer(mut state, deleted, deleted_message, [])
+    assert deleted_changes == [Change.Preview { target: deleted }]
+    assert preview(state, deleted) is .None
+    assert !needs_preview(state, deleted)
+}
+
+test "all preview lookup faults become unavailable without a generic fault or retry loop" {
+    let state: State = signed_in()
+    preview_with_channel(mut state, 5, 100, .Text)
+    let missing: MessageRef = preview_ref(5, 0, 80)
+    let missing_changes: Vec<Change> = preview_fault(mut state, missing, .NotFound)
+    assert missing_changes == [Change.Preview { target: missing }]
+    assert preview(state, missing) is .None
+    assert !needs_preview(state, missing)
+    let forbidden: MessageRef = preview_ref(5, 0, 81)
+    let forbidden_changes: Vec<Change> = preview_fault(mut state, forbidden, .Forbidden)
+    assert forbidden_changes == [Change.Preview { target: forbidden }]
+    assert preview(state, forbidden) is .None
+    assert !needs_preview(state, forbidden)
+    let transient: MessageRef = preview_ref(5, 0, 82)
+    let transient_changes: Vec<Change> = preview_fault(mut state, transient, .Unavailable)
+    assert transient_changes == [Change.Preview { target: transient }]
+    assert !transient_changes.any({ change => change is .Fault { .. } })
+    assert preview(state, transient) is .None
+    assert !needs_preview(state, transient)
+    disconnected(mut state)
+    assert needs_preview(state, transient)
+}
+
+test "preview memory keeps only the newest 128 entries including negatives" {
+    let state: State = signed_in()
+    preview_with_channel(mut state, 5, 100, .Text)
+    for i in 1..=128u64 {
+        let target: MessageRef = preview_ref(5, 0, 1000u64 + i)
+        let _ = preview_fault(mut state, target, .NotFound)
+    }
+    let oldest: MessageRef = preview_ref(5, 0, 1001u64)
+    let first_retained: MessageRef = preview_ref(5, 0, 1002u64)
+    assert !needs_preview(state, oldest)
+    assert !needs_preview(state, first_retained)
+    let newest: MessageRef = preview_ref(5, 0, 1129u64)
+    let _ = preview_fault(mut state, newest, .NotFound)
+    assert needs_preview(state, oldest)
+    assert preview(state, oldest) is .None
+    assert !needs_preview(state, newest)
+    assert !needs_preview(state, first_retained)
+    assert preview(state, first_retained) is .None
+    for i in 130..=160u64 {
+        let _ = preview_fault(mut state, preview_ref(5, 0, 1000 + i), .NotFound)
+    }
+    assert needs_preview(state, first_retained)
+    assert !needs_preview(state, newest)
+}
+
+test "the formatted excerpt stays with its source version and disappears when access ends" {
+    let state = signed_in()
+    preview_with_channel(mut state, 5, 100, .Text)
+    let target = preview_ref(5, 0, 99)
+    let message = make_message(99, 5, 0, 1, 2, "first")
+    let _ = preview_answer(mut state, target, message, [])
+    prepare_preview(mut state, target, { text => "excerpt: ${text}" })
+    prepare_preview(mut state, target, { _ => "formatted twice" })
+    assert preview_excerpt(state, target) is .Some(text) && text == "excerpt: first"
+    let edited = wire.Message { body: "other", edited_at_ms: 10, ..message }
+    let _ = apply(mut state, .Event { at: 1, event: .MessageChanged { message: edited } })
+    assert preview_excerpt(state, target).is_none()
+    prepare_preview(mut state, target, { text => "excerpt: ${text}" })
+    assert preview_excerpt(state, target) is .Some(text) && text == "excerpt: other"
+    disconnected(mut state)
+    assert preview_excerpt(state, target).is_none()
+}
+
+test "a late lookup cannot bring back a deleted message or supersede an edit" {
+    let state = signed_in()
+    preview_with_channel(mut state, 5, 100, .Text)
+    let target = preview_ref(5, 0, 98)
+    let original = make_message(98, 5, 0, 1, 2, "old text")
+    let lookup = preview_request(mut state, target)
+    let edited = wire.Message { body: "corrected", edited_at_ms: 100, ..original.clone() }
+    let _ = apply(mut state, .Event { at: 1, event: .MessageChanged { message: edited.clone() } })
+    let _ = apply(mut state, .Reply { n: lookup.n, answer: .MessageFound { message: original } })
+    assert preview(state, target).is_none()
+    assert needs_preview(state, target)
+    let second = preview_request(mut state, target)
+    let deleted = wire.Message { body: "", deleted: true, ..edited.clone() }
+    let _ = apply(mut state, .Event { at: 2, event: .MessageChanged { message: deleted } })
+    let _ = apply(mut state, .Reply { n: second.n, answer: .MessageFound { message: edited } })
+    assert preview(state, target).is_none()
+    assert !needs_preview(state, target)
+}
+
+test "changing access retires pending preview lookups as well as cached answers" {
+    let state = signed_in()
+    preview_with_channel(mut state, 5, 100, .Text)
+    let target = preview_ref(5, 0, 98)
+    let original = make_message(98, 5, 0, 1, 2, "private text")
+    let lookup = preview_request(mut state, target)
+    let _ = apply(mut state, .Event { at: 1, event: .MemberRemoved { community: id(100), user: id(1) } })
+    let _ = apply(mut state, .Reply { n: lookup.n, answer: .MessageFound { message: original } })
+    assert preview(state, target).is_none()
+    assert needs_preview(state, target)
+}
+
+test "preview follows live edits and deletes without inserting into timelines" {
+    let state: State = signed_in()
+    preview_with_channel(mut state, 5, 100, .Text)
+    let target: MessageRef = preview_ref(5, 0, 90)
+    let original: wire.Message = make_message(90, 5, 0, 1, 2, "old text")
+    let _ = preview_answer(mut state, target, original, [])
+    let edited: wire.Message = original.clone()
+    edited.body = "new text"
+    edited.edited_at_ms = 50
+    let edit_changes: Vec<Change> = apply(mut state, .Event { at: 1, event: .MessageChanged { message: edited.clone() } })
+    assert edit_changes == [Change.Preview { target }]
+    let changed = preview(state, target) ?? { assert false; return }
+    assert changed.body == "new text" && changed.edited_at_ms == 50u64
+    assert state.timelines.is_empty()
+    let deleted: wire.Message = edited.clone()
+    deleted.deleted = true
+    deleted.body = ""
+    let delete_changes: Vec<Change> = apply(mut state, .Event { at: 2, event: .MessageChanged { message: deleted } })
+    assert delete_changes == [Change.Preview { target }]
+    assert preview(state, target) is .None
+    assert !needs_preview(state, target)
+}
+
+test "access loss, reset and session changes drop preview content" {
+    let state: State = signed_in()
+    preview_with_channel(mut state, 5, 100, .Text)
+    let target: MessageRef = preview_ref(5, 0, 95)
+    let _ = preview_answer(mut state, target, make_message(95, 5, 0, 1, 2, "private text"), [])
+    assert preview(state, target) is .Some(_)
+    let kind_change: Vec<Change> = apply(mut state, .Event {
+        at: 1
+        event: .ChannelSet { channel: wire.Channel { id: id(5), community: id(100), kind: .Voice, name: "general" } }
+    })
+    assert kind_change.any({ change => change is .Preview { .. } })
+    assert preview(state, target) is .None
+    assert needs_preview(state, target)
+
+    let state: State = signed_in()
+    preview_with_channel(mut state, 6, 100, .Text)
+    let target: MessageRef = preview_ref(6, 0, 96)
+    let _ = preview_answer(mut state, target, make_message(96, 6, 0, 1, 2, "private text"), [])
+    let reset_changes: Vec<Change> = apply(mut state, .Reset)
+    assert reset_changes.contains(Change.Reset)
+    assert reset_changes.any({ change => change is .Preview { .. } })
+    assert preview(state, target) is .None
+    assert needs_preview(state, target)
+
+    let state: State = signed_in()
+    preview_with_channel(mut state, 7, 100, .Text)
+    let target: MessageRef = preview_ref(7, 0, 97)
+    let _ = preview_answer(mut state, target, make_message(97, 7, 0, 1, 2, "private text"), [])
+    let session = wire.Session {
+        user: make_user(1, "alice")
+        server: "srv"
+        device: id(9)
+        token: "tok"
+        cursor: 0
+        communities: [wire.Community {
+            id: id(100)
+            name: "hearth"
+            owner: id(1)
+            channels: [wire.Channel { id: id(7), community: id(100), kind: .Text, name: "general" }]
+            me: .Some(wire.Member { community: id(100), user: id(1) })
+        }]
+    }
+    let session_changes: Vec<Change> = apply(mut state, .Reply { n: 999, answer: .Session { session } })
+    assert session_changes.contains(Change.Session { user: id(1) })
+    assert session_changes.any({ change => change is .Preview { .. } })
+    assert preview(state, target) is .None
+    assert needs_preview(state, target)
+}
+
+test "removed channels, communities and removed members drop preview content" {
+    let state: State = signed_in()
+    preview_with_channel(mut state, 10, 100, .Text)
+    let target: MessageRef = preview_ref(10, 0, 101)
+    let _ = preview_answer(mut state, target, make_message(101, 10, 0, 1, 2, "secret"), [])
+    let removed: Vec<Change> = apply(mut state, .Event { at: 1, event: .ChannelRemoved { community: id(100), channel: id(10) } })
+    assert removed.any({ change => change is .Preview { .. } })
+    assert preview(state, target) is .None
+    assert needs_preview(state, target)
+
+    let state: State = signed_in()
+    preview_with_channel(mut state, 11, 100, .Text)
+    let target: MessageRef = preview_ref(11, 0, 102)
+    let _ = preview_answer(mut state, target, make_message(102, 11, 0, 1, 2, "secret"), [])
+    let gone: Vec<Change> = apply(mut state, .Event { at: 1, event: .CommunityRemoved { community: id(100) } })
+    assert gone.any({ change => change is .Preview { .. } })
+    assert preview(state, target) is .None
+    assert needs_preview(state, target)
+
+    let state: State = signed_in()
+    preview_with_channel(mut state, 12, 100, .Text)
+    let target: MessageRef = preview_ref(12, 0, 103)
+    let _ = preview_answer(mut state, target, make_message(103, 12, 0, 1, 2, "secret"), [])
+    let kicked: Vec<Change> = apply(mut state, .Event { at: 1, event: .MemberRemoved { community: id(100), user: id(1) } })
+    assert kicked.any({ change => change is .Preview { .. } })
+    assert preview(state, target) is .None
+    assert needs_preview(state, target)
+}
+
+test "sealed previews open only through authenticated text and restore forwarded from the note" {
+    let state: State = signed_in()
+    let channel: wire.Id = id(20)
+    state.channels.insert(channel, wire.Channel {
+        id: channel
+        community: wire.NONE
+        kind: .Direct
+        name: "bob"
+        privacy: .Sealed
+        members: [id(1), id(2)]
+        epoch: 1
+    })
+    let target: MessageRef = preview_ref(20, 0, 200)
+    let message: wire.Message = sealed_target_message(20, 200, "cipher-one")
+    message.forwarded = true
+    let changes: Vec<Change> = preview_answer(mut state, target, message, [make_user(2, "bob")])
+    assert changes == [Change.Preview { target }]
+    assert preview(state, target) is .None
+    assert !needs_preview(state, target)
+    let work: Vec<PreviewWork> = previews_needing_open(state, false)
+    assert work.len() == 1u64
+    assert work[0].target == target
+    assert work[0].message.forwarded == false
+    assert work[0].message.body == ""
+    assert apply_preview_open(mut state, target, "cipher-one", OpenedText {
+        body: "secret one", sent_at_ms: 50, order_confirmed: true, forwarded: true
+    })
+    let opened = preview(state, target) ?? { assert false; return }
+    assert opened.body == "secret one" && opened.forwarded && opened.sent_at_ms == 50u64
+    assert preview_order_confirmed(state, target)
+    assert flag_order_conflicts(mut state, [target.message]) == [Change.Preview { target }]
+    assert flag_order_conflicts(mut state, [target.message]).is_empty()
+    assert !preview_order_confirmed(state, target)
+    assert previews_needing_open(state, false).is_empty()
+    assert state.message_opens.is_empty() && state.sealed_dirty.is_empty() && state.sealed_times.is_empty()
+    assert state.raw_reactions.is_empty() && state.dirty_reactions.is_empty() && state.reaction_opens.is_empty()
+    let same: wire.Message = message.clone()
+    same.forwarded = false
+    let same_changes: Vec<Change> = apply(mut state, .Event { at: 1, event: .MessageChanged { message: same } })
+    assert same_changes == [Change.Preview { target }]
+    let reopened = preview(state, target) ?? { assert false; return }
+    assert reopened.body == "secret one" && reopened.forwarded
+    assert !preview_order_confirmed(state, target)
+    let edited: wire.Message = message.clone()
+    edited.sealed = "cipher-two"
+    edited.edited_at_ms = 5
+    let edit_changes: Vec<Change> = apply(mut state, .Event { at: 2, event: .MessageChanged { message: edited } })
+    assert edit_changes == [Change.Preview { target }]
+    assert preview(state, target) is .None
+    let again: Vec<PreviewWork> = previews_needing_open(state, false)
+    assert again.len() == 1u64 && again[0].message.sealed == "cipher-two"
+    assert apply_preview_open(mut state, target, "cipher-two", OpenedText {
+        body: "edited secret", sent_at_ms: 60, order_confirmed: true
+    })
+    let final = preview(state, target) ?? { assert false; return }
+    assert final.body == "edited secret" && !final.forwarded
+    assert state.timelines.is_empty()
+    assert state.message_opens.is_empty() && state.sealed_dirty.is_empty() && state.sealed_times.is_empty()
+}
+
+test "sealed timeline rows trust only note forwarded and clear it when locked" {
+    let state: State = signed_in()
+    let channel: wire.Id = id(31)
+    state.channels.insert(channel, wire.Channel {
+        id: channel
+        community: wire.NONE
+        kind: .Direct
+        name: "bob"
+        privacy: .Sealed
+        members: [id(1), id(2)]
+        epoch: 1
+    })
+    let thread_key = key(31, 0)
+    open_timeline(mut state, thread_key)
+    let message: wire.Message = sealed_target_message(31, 310, "cipher-a")
+    message.forwarded = true
+    let _ = apply(mut state, .Event { at: 1, event: .MessageSent { message: message.clone(), nonce: "" } })
+    let locked_row = timeline_messages(state, 31, 0)[0].clone()
+    assert locked_row.body == "" && !locked_row.forwarded
+    let _ = open_message(mut state, thread_key, id(310), "legacy")
+    let legacy_row = timeline_messages(state, 31, 0)[0].clone()
+    assert legacy_row.body == "legacy" && !legacy_row.forwarded
+    assert apply_open_text(mut state, thread_key, id(310), "cipher-a", OpenedText {
+        body: "fresh", sent_at_ms: 70, order_confirmed: true, forwarded: true
+    })
+    let opened = timeline_messages(state, 31, 0)[0].clone()
+    assert opened.body == "fresh" && opened.forwarded
+    let same: wire.Message = message.clone()
+    same.forwarded = false
+    let _ = apply(mut state, .Event { at: 2, event: .MessageChanged { message: same } })
+    let kept = timeline_messages(state, 31, 0)[0].clone()
+    assert kept.body == "fresh" && kept.forwarded
+    let waiting: wire.Message = message.clone()
+    waiting.sealed = "cipher-b"
+    waiting.edited_at_ms = 8
+    let _ = apply(mut state, .Event { at: 3, event: .MessageChanged { message: waiting } })
+    mark_message_open(mut state, thread_key, id(310), "cipher-b", .Some(.Waiting))
+    let locked_again = timeline_messages(state, 31, 0)[0].clone()
+    assert locked_again.body == "" && !locked_again.forwarded
+}
+
+test "a sealed preview that differs from loaded history never changes timeline openings" {
+    let state: State = signed_in()
+    let channel: wire.Id = id(40)
+    state.channels.insert(channel, wire.Channel {
+        id: channel
+        community: wire.NONE
+        kind: .Direct
+        name: "bob"
+        privacy: .Sealed
+        members: [id(1), id(2)]
+        epoch: 1
+    })
+    let thread_key = key(40, 0)
+    open_timeline(mut state, thread_key)
+    let loaded: wire.Message = sealed_target_message(40, 400, "cipher-real")
+    let _ = apply(mut state, .Event { at: 1, event: .MessageSent { message: loaded.clone(), nonce: "" } })
+    assert apply_open_text(mut state, thread_key, id(400), "cipher-real", OpenedText {
+        body: "real body", sent_at_ms: 10, order_confirmed: true, forwarded: true
+    })
+    let locator = MessageLocator { key: thread_key, id: id(400) }
+    let before_open: Option<MessageOpen> = state.message_opens.get_cloned(locator)
+    let before_row = timeline_messages(state, 40, 0)[0].clone()
+    let target: MessageRef = preview_ref(40, 0, 400)
+    let forged: wire.Message = loaded.clone()
+    forged.sealed = "cipher-forged"
+    let changes: Vec<Change> = preview_answer(mut state, target, forged, [])
+    assert changes == [Change.Preview { target }]
+    assert preview(state, target) is .None
+    let after_row = timeline_messages(state, 40, 0)[0].clone()
+    assert after_row == before_row && after_row.body == "real body" && after_row.forwarded
+    let after_open: Option<MessageOpen> = state.message_opens.get_cloned(locator)
+    assert after_open == before_open
+    assert !apply_preview_open(mut state, target, "cipher-forged", OpenedText {
+        body: "forged body", sent_at_ms: 99, order_confirmed: true
+    })
+    let still_row = timeline_messages(state, 40, 0)[0].clone()
+    assert still_row.body == "real body" && still_row.forwarded
+    let still_open: Option<MessageOpen> = state.message_opens.get_cloned(locator)
+    assert still_open == before_open
+}
+
+test "evicting sealed previews leaves no preview-only shared cache entries" {
+    let state: State = signed_in()
+    let channel: wire.Id = id(41)
+    state.channels.insert(channel, wire.Channel {
+        id: channel
+        community: wire.NONE
+        kind: .Direct
+        name: "bob"
+        privacy: .Sealed
+        members: [id(1), id(2)]
+        epoch: 1
+    })
+    for i in 1..=129u64 {
+        let target: MessageRef = preview_ref(41, 0, 4000u64 + i)
+        let message: wire.Message = sealed_target_message(41, 4000u64 + i, "cipher-${i}")
+        message.sent_at_ms = 20
+        let _ = preview_answer(mut state, target, message, [])
+    }
+    assert needs_preview(state, preview_ref(41, 0, 4001))
+    assert !needs_preview(state, preview_ref(41, 0, 4129))
+    assert state.message_opens.is_empty() && state.sealed_dirty.is_empty() && state.sealed_times.is_empty()
+    assert state.raw_reactions.is_empty() && state.dirty_reactions.is_empty() && state.reaction_opens.is_empty()
+    assert state.timelines.is_empty()
+}
+
+test "a channel grant clears cached preview misses and disconnect clears content" {
+    let state: State = signed_in()
+    let target: MessageRef = preview_ref(50, 0, 500)
+    let _ = preview_fault(mut state, target, .NotFound)
+    assert !needs_preview(state, target)
+    assert preview(state, target) is .None
+    let granted: Vec<Change> = apply(mut state, .Event {
+        at: 1
+        event: .ChannelSet { channel: wire.Channel { id: id(50), community: id(100), kind: .Text, name: "new" } }
+    })
+    assert granted.any({ change => change is .Preview { .. } })
+    assert needs_preview(state, target)
+    let _ = preview_answer(mut state, target, make_message(500, 50, 0, 1, 2, "now readable"), [])
+    assert preview(state, target) is .Some(_)
+    disconnected(mut state)
+    assert preview(state, target) is .None
+    assert needs_preview(state, target)
+}

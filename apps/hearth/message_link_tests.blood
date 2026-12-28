@@ -1,0 +1,326 @@
+namespace hearth
+
+priv fn test_link_target() -> wire.Message {
+    let original = mt_message(101, 819, 7, 2, MT_NOW, "The private original")
+    original.thread = mt_id(300)
+    original
+}
+
+priv fn preview_message(app: App, link: MessageLink) -> Option<view wire.Message> from { app } {
+    let slot = preview_server(app, link) ?? return .None
+    model.preview(app.servers[slot].client.state, link.target)
+}
+
+test "links carry only a stable server identity and the original message location" {
+    let local = client.Client.new_for_server("wss://example.test/gateway?login=secret")
+    let original = test_link_target()
+    let text = message_link(local, original)
+    assert text.starts_with("hearth://message/")
+    assert !text.contains("example.test") && !text.contains("secret") && !text.contains("private")
+    assert standalone_message_link("  ${text}\n")
+    let .Some(link) = linked_message(text) else { assert false; return }
+    assert link.target == model.MessageRef { channel: mt_id(101), thread: mt_id(300), message: mt_id(819) }
+    assert link.server.is_none()
+    assert link.host == local.link_origin
+    assert linked_message("See ${text}.") == .Some(link.clone())
+    assert linked_message("✨ (${text}) again") == .Some(link.clone())
+    assert !standalone_message_link("See ${text}.")
+    assert linked_message("```\n${text}\n```").is_none()
+    assert linked_message("```\n${text}\n```\n${text}") == .Some(link)
+    assert linked_message("`${text}`").is_none()
+    assert linked_message("https://external.example/${text}").is_none()
+    let other = client.Client.new_for_server("wss://other.test/gateway")
+    assert message_link(other, original) != text
+    let unsent = wire.Message { id: wire.NONE, ..original }
+    assert message_link(local, unsent).is_empty()
+}
+
+test "property: a copied fleet link round trips each part of its location" {
+    verify.property(.{ seed: 41, trials: 120, name: "message_link_round_trip" }) { mut tape =>
+        let client = mp_temp_client()
+        let hub = vault.token_hash(tape.ascii(16))
+        let server = mt_id(tape.pick(10_000))
+        client.state.fleet = .Some(wire.FleetIdentity { hub: hub.clone(), server, hub_account: true })
+        let original = test_link_target()
+        original.channel = mt_id(tape.uint_span(1, 1_000_000))
+        original.thread = mt_id(tape.pick(1_000))
+        original.id = mt_id(tape.uint_span(1_000, 1_000_000))
+        let target = model.MessageRef { channel: original.channel, thread: original.thread, message: original.id }
+        linked_message(message_link(client, original)) == .Some(MessageLink { host: hub, server, target })
+    }
+}
+
+test "message links reject malformed origins, extra paths and noncanonical IDs" {
+    let local = client.Client.new_for_server("ws://127.0.0.1:1234/gateway")
+    let prefix = "hearth://message/${local.link_origin}/"
+    for path in [
+        "0/101/0", "0/101/0/0", "0/0/0/1", "0/101/7/7", "0/101//8", "0/101/0/003",
+        "0/101/0/+1", "0/101/-1/2", "0/101/0/18446744073709551616", "0/101/0/1/2",
+        "1/101/0/2?secret=abc", "0/101/0/1#fragment", "0/101/0/123xyz", "0/101/0/1.bad",
+        "0/101/0/1⚡", "000/101/0/1", "8/101/2/3/"
+    ] {
+        assert linked_message("${prefix}${path}").is_none()
+    }
+    assert linked_message("${prefix}0/101/0/18446744073709551615").is_some()
+    assert linked_message("hearth://message/bad/0/101/0/1").is_none()
+    assert linked_message("hearth://message/${local.link_origin[0..63]}🧭/0/1/0/1").is_none()
+    assert linked_message("hearth://message/${local.link_origin[0..63]}z/0/1/0/1").is_none()
+}
+
+priv fn link_fleet(mut app: App, hub: str, node: wire.Id) {
+    app.servers[0].client.state.fleet = .Some(wire.FleetIdentity { hub: hub.clone(), server: wire.NONE, hub_account: true })
+    app.servers[1].client.state.fleet = .Some(wire.FleetIdentity { hub: hub.clone(), server: node, hub_account: true })
+}
+
+priv fn take_preview_requests(mut app: App, slot: u64) -> Vec<wire.Request> {
+    let out: Vec<wire.Request> = []
+    for text in app.servers[slot].client.take_outbox() {
+        let request = wire.decode_request(text) catch { std.json.Bad { .. } => continue }
+        if request.op is .GetMessage { .. } { out.push(request) }
+    }
+    out
+}
+
+test "pasting a fleet link queries the source only and sends the reference without the preview" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        link_fleet(mut app, vault.token_hash("hub"), mt_id(55))
+        st_act(mut app, .Open { channel: mt_id(101) })
+        let original = test_link_target()
+        let text = message_link(app.servers[1].client, original)
+        let .Some(link) = linked_message(text) else { assert false; return }
+        assert preview_server(app, link) == .Some(1)
+        en_update(mut app, .Composer { side: .Main, msg: .Paste { text: text.clone() } })
+        app.resolve_message_links()
+        assert take_preview_requests(mut app, 0).is_empty()
+        let requests = take_preview_requests(mut app, 1)
+        assert requests.len() == 1
+        assert requests[0].op == .GetMessage { channel: original.channel, thread: original.thread, message: original.id }
+        let server = app.servers[1].key
+        assert app.receive_server(server, wire.encode_frame(.Reply {
+            n: requests[0].n, answer: .MessageFound { message: original.clone() }
+        }))
+        assert app.shown == 0
+        assert app.servers[1].client.state.timelines.is_empty()
+        let .Some(preview) = preview_message(app, link) else { assert false; return }
+        assert preview_server(app, link) == .Some(1) && preview.body == original.body
+        assert take_preview_requests(mut app, 1).is_empty()
+        let scene = ui.Scene.open<Msg>(2048, 720.0, 480.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, frame_test_draw)
+        let room = ui.key("root").child("app").child("body").child("rooms").child("main")
+        let card = room.child("composer").child("message_preview")
+        let .Some(bounds) = scene.rect_of(card) else { assert false; return }
+        assert bounds.x >= 0.0 && bounds.x + bounds.w <= 720.0 && bounds.y + bounds.h <= 480.0
+        let content = card.child("preview_content")
+        let context = scene.a11y.speak(content.child("preview_meta").child("text"))
+        assert scene.a11y.speak(content.child("preview_excerpt").child("text")).contains("The private original")
+        assert context.contains("#general-b") && !context.contains("#general-a")
+        en_update(mut app, .Composer { side: .Main, msg: .Send })
+        let sent = false
+        for frame in app.servers[0].client.take_outbox() {
+            assert !frame.contains("private original")
+            let request = wire.decode_request(frame)?
+            if request.op is .Send { body, channel, .. } {
+                assert channel == mt_id(101) && body == text
+                sent = true
+            }
+        }
+        assert sent
+        let updated = wire.Message { body: "Updated source", edited_at_ms: MT_NOW + 1, ..original.clone() }
+        assert app.receive_server(server, wire.encode_frame(.Event { at: 1, event: .MessageChanged { message: updated } }))
+        assert preview_message(app, link) is .Some(value) && value.body == "Updated source"
+        assert app.receive_server(server, wire.encode_frame(.Event {
+            at: 2, event: .ChannelRemoved { channel: mt_id(101), community: mt_id(100) }
+        }))
+        assert preview_message(app, link).is_none()
+        assert app.servers[0].client.state.channels.contains(mt_id(101))
+    }
+}
+
+test "links across two nodes require a matching fleet and an accessible signed-in source" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let original = test_link_target()
+        let isolated = message_link(app.servers[1].client, original)
+        let .Some(alone) = linked_message(isolated) else { assert false; return }
+        assert preview_server(app, alone).is_none()
+        st_act(mut app, .Open { channel: mt_id(101) })
+        en_update(mut app, .Composer { side: .Main, msg: .Paste { text: isolated } })
+        assert take_preview_requests(mut app, 0).is_empty()
+        assert take_preview_requests(mut app, 1).is_empty()
+        let hub = vault.token_hash("hub")
+        link_fleet(mut app, hub, mt_id(55))
+        app.servers[0].client.state.fleet = .Some(wire.FleetIdentity { hub, server: mt_id(54), hub_account: true })
+        let .Some(other) = linked_message(message_link(app.servers[1].client, original)) else { assert false; return }
+        assert preview_server(app, other) == .Some(1)
+        let .Some(local) = linked_message(message_link(app.servers[0].client, original)) else { assert false; return }
+        assert preview_server(app, local) == .Some(0)
+        assert other != local
+        app.servers[1].blocked = true
+        assert preview_server(app, other).is_none()
+        app.servers[1].blocked = false
+        app.servers[1].client.state.fleet = .Some(wire.FleetIdentity { hub: vault.token_hash("different"), server: mt_id(55), hub_account: true })
+        assert preview_server(app, other).is_none()
+        app.servers[1].client.state.fleet = .Some(wire.FleetIdentity { hub: other.host.clone(), server: mt_id(55) })
+        assert preview_server(app, other).is_none()
+        app.shown = 1
+        assert preview_server(app, other) == .Some(1)
+        assert preview_server(app, local).is_none()
+        app.shown = 0
+        app.servers[1].client.state.fleet = .Some(wire.FleetIdentity { hub: other.host.clone(), server: mt_id(55), hub_account: true })
+        app.servers[1].client.state.session = .None
+        assert preview_server(app, other).is_none()
+        assert app.servers.len() == 2
+    }
+}
+
+test "a fleet preview never borrows another account's connection or cached content" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        link_fleet(mut app, vault.token_hash("hub"), mt_id(55))
+        st_act(mut app, .Open { channel: mt_id(101) })
+        let original = test_link_target()
+        let text = message_link(app.servers[1].client, original)
+        let .Some(link) = linked_message(text) else { assert false; return }
+        let session = st_session(ST_ADDR_B, "general-b", "ann")
+        session.user = session.users[1].clone()
+        session.fleet = app.servers[1].client.state.fleet.clone()
+        let _ = model.apply(mut app.servers[1].client.state, .Reply { n: 0, answer: .Session { session } })
+        assert can_preview(app.servers[1].client.state, link.target)
+        assert model.connected_id(app.servers[1].client.state) == mt_id(2)
+        en_update(mut app, .Composer { side: .Main, msg: .Paste { text } })
+        assert preview_server(app, link).is_none()
+        assert take_preview_requests(mut app, 1).is_empty()
+        let n = app.servers[1].client.ask(.GetMessage {
+            channel: original.channel, thread: original.thread, message: original.id
+        })
+        let _ = model.apply(mut app.servers[1].client.state, .Reply {
+            n, answer: .MessageFound { message: original }
+        })
+        assert model.preview(app.servers[1].client.state, link.target).is_some()
+        assert preview_message(app, link).is_none()
+    }
+}
+
+test "a source disconnect drops preview text and waits for resume before a fresh lookup" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        link_fleet(mut app, vault.token_hash("hub"), mt_id(55))
+        st_act(mut app, .Open { channel: mt_id(101) })
+        let source = app.servers[1].key
+        let original = test_link_target()
+        let text = message_link(app.servers[1].client, original)
+        let .Some(link) = linked_message(text) else { assert false; return }
+        en_update(mut app, .Composer { side: .Main, msg: .Paste { text } })
+        let requests = take_preview_requests(mut app, 1)
+        assert requests.len() == 1
+        assert app.receive_server(source, wire.encode_frame(.Reply {
+            n: requests[0].n, answer: .MessageFound { message: original.clone() }
+        }))
+        assert preview_message(app, link).is_some()
+        app.servers[1].client.state.cursor = 10
+        app.servers[1].client.link_down(MT_NOW)
+        assert preview_message(app, link).is_none()
+        assert model.preview(app.servers[1].client.state, link.target).is_none()
+        app.server_linked(1, 5)
+        app.resolve_message_links()
+        let .Some(resume) = st_take_request(mut app, 1) else { assert false; return }
+        assert resume.op is .Resume { .. }
+        assert model.needs_preview(app.servers[1].client.state, link.target)
+        assert app.receive_server(source, wire.encode_frame(.Reply { n: resume.n, answer: .Done }))
+        let retried = take_preview_requests(mut app, 1)
+        assert retried.len() == 1 && retried[0].n != requests[0].n
+        assert app.receive_server(source, wire.encode_frame(.Fault {
+            n: retried[0].n, code: .NotFound, message: "no such message"
+        }))
+        assert preview_message(app, link).is_none()
+        assert take_preview_requests(mut app, 1).is_empty()
+    }
+}
+
+test "a visible link retries a temporary fault once after the requested wait" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        link_fleet(mut app, vault.token_hash("hub"), mt_id(55))
+        st_act(mut app, .Open { channel: mt_id(101) })
+        let server = app.servers[1].key
+        let text = message_link(app.servers[1].client, test_link_target())
+        en_update(mut app, .Composer { side: .Main, msg: .Paste { text } })
+        let first = take_preview_requests(mut app, 1)
+        assert first.len() == 1
+        assert app.receive_server(server, wire.encode_frame(.Fault {
+            n: first[0].n, code: .RateLimited, message: "slow down", retry_ms: 8_000
+        }))
+        assert app.needs_tick()
+        app.now_ms += 7_999
+        en_update(mut app, .Tick)
+        assert take_preview_requests(mut app, 1).is_empty()
+        app.now_ms += 1
+        en_update(mut app, .Tick)
+        let second = take_preview_requests(mut app, 1)
+        assert second.len() == 1 && second[0].op == first[0].op
+        assert app.receive_server(server, wire.encode_frame(.Fault {
+            n: second[0].n, code: .Unavailable, message: "offline"
+        }))
+        app.now_ms += 90_000
+        en_update(mut app, .Tick)
+        assert take_preview_requests(mut app, 1).is_empty()
+        let updated = wire.Message { body: "new version", edited_at_ms: app.now_ms, ..test_link_target() }
+        assert app.receive_server(server, wire.encode_frame(.Event { at: 1, event: .MessageChanged { message: updated.clone() } }))
+        let refreshed = take_preview_requests(mut app, 1)
+        assert refreshed.len() == 1 && refreshed[0].op == first[0].op
+        assert app.receive_server(server, wire.encode_frame(.Reply {
+            n: refreshed[0].n, answer: .MessageFound { message: updated }
+        }))
+        let target = model.MessageRef { channel: mt_id(101), thread: mt_id(300), message: mt_id(819) }
+        assert model.preview(app.servers[1].client.state, target) is .Some(found) && found.body == "new version"
+    }
+}
+
+test "a forward to another conversation leaves the reader's unread marker in place" {
+    let screen = mt_screen(mt_state(MT_CHANNEL, mt_messages(3, 1, 100), false), .Main)
+    let key = screen.app.key(.Main)
+    screen.app.servers[0].with_messages(.Main) { mut messages, client =>
+        messages.new_at = .Some(2)
+        messages.changed(.NeedsSealing { nonce: "forward" }, client, key)
+        assert messages.new_at == .Some(2)
+        messages.changed(.SendConfirmed { nonce: "forward", message: mt_id(999) }, client, key)
+    }
+    assert screen.app.servers[0].main.messages.new_at == .Some(2)
+}
+
+test "visible message links share lookups and leave older posts alone until scrolled into view" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let local = client.Client.new_for_server(DEFAULT_ADDRESS)
+        let posts = mt_messages(120, 1, 1000)
+        let target = test_link_target()
+        posts[0].body = message_link(local, target)
+        for i in 110..120 {
+            target.id = mt_id(2000 + (i - 110) / 2)
+            posts[i].body = message_link(local, target)
+        }
+        let screen = mt_screen(mt_state(MT_CHANNEL, posts, true), .Main)
+        screen.app.servers[0].client.status = .Online
+        let main = screen.app.key(.Main)
+        screen.app.servers[0].with_messages(.Main) { mut messages, client =>
+            messages.apply_size(800, 2200, client, main)
+        }
+        screen.app.resolve_message_links()
+        screen.app.resolve_message_links()
+        let first = take_preview_requests(mut screen.app, 0)
+        assert first.len() == MAX_LINK_REQUESTS
+        let key = screen.app.servers[0].key
+        for i in 0..first.len() {
+            assert first[i].op is .GetMessage { message, .. } && message == mt_id(2000 + i)
+            assert screen.app.receive_server(key, wire.encode_frame(.Fault {
+                n: first[i].n, code: .NotFound, message: "no such message"
+            }))
+        }
+        let last = take_preview_requests(mut screen.app, 0)
+        assert last.len() == 1 && last[0].op is .GetMessage { message, .. } && message == mt_id(2004)
+        en_update(mut screen.app, .Messages { side: .Main, msg: .Home })
+        let older = take_preview_requests(mut screen.app, 0)
+        assert older.len() == 1 && older[0].op is .GetMessage { message, .. } && message == mt_id(819)
+    }
+}

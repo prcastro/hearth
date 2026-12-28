@@ -1,0 +1,260 @@
+namespace chat
+
+priv fn share_send(mut world: World, peer: Peer, channel: wire.Id, thread: wire.Id, body: str, nonce: str) -> wire.Message
+    needs { Ports }
+    fails { Problem } {
+    let answer = world.answer(peer, .Send { channel, thread, body: body.clone(), nonce: nonce.clone() })?
+    let .Sent { message } = answer else { fail Problem.Broken { reason: "send did not answer with a message" } }
+    message
+}
+
+priv fn share_channel(mut world: World, peer: Peer, community: wire.Id, name: str) -> wire.Id
+    needs { Ports }
+    fails { Problem } {
+    world.made(peer, .CreateChannel { community, name: name.clone() })?
+}
+
+priv fn share_private(mut world: World, kind: wire.ChannelKind, people: Vec<Peer>, epoch: u64) -> wire.Channel
+    needs { Ports }
+    fails { Problem } {
+    let id = world.engine.new_id()
+    let members: Vec<wire.Id> = []
+    for person in people { members.push(person.user) }
+    let channel = wire.Channel {
+        id,
+        community: wire.NONE,
+        kind,
+        name: if kind is .Direct { "dm" } else { "group" },
+        privacy: .Sealed,
+        members,
+        last_seq: 0,
+        epoch,
+    }
+    store.Spaces.put_channel(channel) catch { e => fail broken(e) }
+    world.engine.directs.insert(id, channel.clone())
+    channel
+}
+
+test "a forward is a fresh top-level copy that keeps the raw body and the label" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let outsider = world.person("outsider")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let source = community.channels[0].id
+        let destination = share_channel(mut world, ann, community.id, "second")?
+        let _ = world.take(ann.conn)
+        let _ = world.take(ben.conn)
+        let mention_body: str = "**bold** <@"
+        std.text.push_u64(mut mention_body, ben.user.raw)
+        mention_body.push("> <@everyone>")
+        let original = share_send(mut world, ann, source, wire.NONE, mention_body, "s1")?
+        world.wait(1_000)?
+        let _ = world.take(ann.conn)
+        let _ = world.take(ben.conn)
+        let _ = world.take(outsider.conn)
+        let answer = world.answer(ben, .Send {
+            channel: destination
+            body: mention_body.clone()
+            nonce: "f1"
+            forwarded: true
+        })?
+        let .Sent { message } = answer else { fail Problem.Broken { reason: "forward failed" } }
+        assert message.id != original.id
+        assert message.channel == destination
+        assert message.thread.is_none()
+        assert message.seq == 1u64
+        assert message.author == ben.user
+        assert message.sent_at_ms == world.clock_ms
+        assert message.body == mention_body
+        assert message.forwarded
+        assert message.mentions.is_empty() && message.quote.is_none()
+        let retry = world.answer(ben, .Send {
+            channel: destination, body: mention_body.clone(), nonce: "f1", forwarded: true
+        })?
+        assert retry == answer
+        assert world.take(outsider.conn).is_empty()
+        let events = world.events(ann.conn)
+        assert events.filter({ event => event is .MessageSent { .. } }).len() == 1
+        assert events.contains(.MessageSent { message: message.clone(), author: world.engine.user_of(ben.user) ?? wire.NO_USER, nonce: "f1" })
+        assert !events.any({ event => match event {
+            .MessageSent { message: got, .. } => got.mentions.contains(ben.user) || got.mentions.contains(community.id),
+            _ => false,
+        } })
+        let ben_marks = world.engine.marks_for(ben.user)?
+        assert !ben_marks.any({ mark => mark.channel == destination && mark.mentions > 0 })
+        let stored = store.Messages.get(destination, message.id)?
+        assert stored == .Some(message.clone())
+        let loaded = Engine.load(Settings { server: "Test" }, wire.NONE, world.clock_ms) catch { e => fail broken(e) }
+        let reloaded = loaded.lookup(ben, destination, wire.NONE, message.id)?
+        let .MessageFound { message: loaded_message, users: loaded_users } = reloaded else { fail Problem.Broken { reason: "reloaded lookup failed" } }
+        assert loaded_message == message
+        assert loaded_users.len() == 1u64 && loaded_users[0].id == ben.user
+    }
+}
+
+test "forwards reject mentions quotes threads and sealed labels and stay uneditable" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let root = share_send(mut world, ann, channel, wire.NONE, "root", "r1")?
+        assert world.refusal(ann, .Send { channel, body: "hi", nonce: "f1", forwarded: true, mentions: [ben.user] })? == .BadRequest
+        assert world.refusal(ann, .Send { channel, body: "hi", nonce: "f2", forwarded: true, quote: root.id })? == .BadRequest
+        assert world.refusal(ann, .Send { channel, thread: root.id, body: "hi", nonce: "f3", forwarded: true })? == .BadRequest
+        let image = "![Image](data:image/png;base64,AAAA)"
+        assert world.refusal(ben, .Send { channel, body: image.clone(), nonce: "f4", forwarded: true })? == .Forbidden
+        let copied = world.answer(ann, .Send { channel, body: image.clone(), nonce: "f5", forwarded: true })?
+        let .Sent { message: forwarded } = copied else { fail Problem.Broken { reason: "forward failed" } }
+        assert forwarded.forwarded && forwarded.body == image
+        assert world.refusal(ann, .Edit { channel, message: forwarded.id, body: "changed" })? == .Forbidden
+        assert world.answer(ann, .Delete { channel, message: forwarded.id })? == .Done
+        let direct = share_private(mut world, .Direct, [ann.clone(), ben.clone()], 1)?
+        assert world.refusal(ann, .Send { channel: direct.id, body: "", sealed: "cipher", epoch: 1, nonce: "f6", forwarded: true })? == .BadRequest
+        let sealed = world.answer(ann, .Send { channel: direct.id, body: "", sealed: "cipher", epoch: 1, nonce: "f7" })?
+        let .Sent { message: hidden } = sealed else { fail Problem.Broken { reason: "sealed send failed" } }
+        assert !hidden.forwarded
+    }
+}
+
+test "message lookup returns one exact authorized row from any channel or thread" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let cara = world.person("cara")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone(), cara.clone()])?
+        let other = world.community([ben.clone(), cara.clone()])?
+        let channel = community.channels[0].id
+        let elsewhere = other.channels[0].id
+        let root = share_send(mut world, ann, channel, wire.NONE, "root", "l1")?
+        let reply = share_send(mut world, ann, channel, root.id, "reply", "l2")?
+        assert world.answer(ben, .React { channel, message: root.id, emoji: "x" })? == .Done
+        let _ = world.take(ann.conn)
+        let _ = world.take(ben.conn)
+        let _ = world.take(cara.conn)
+        let _ = world.take(eve.conn)
+        let marks_before = world.engine.marks_for(cara.user)?
+        let log_before = store.Log.newest()?
+        let answer = world.answer(cara, .GetMessage { channel, message: root.id })?
+        let .MessageFound { message: found, users } = answer else { fail Problem.Broken { reason: "not a found message" } }
+        let stored = store.Messages.get(channel, root.id)?
+        let .Some(expected_root) = stored else { fail Problem.Broken { reason: "missing root" } }
+        assert found == expected_root
+        assert found.id == root.id && found.forwarded == false
+        assert users.len() >= 2u64
+        assert users.any({ user => user.id == ann.user }) && users.any({ user => user.id == ben.user })
+        assert world.refusal(cara, .GetMessage { channel: elsewhere, message: root.id })? == .NotFound
+        let exact_reply = world.answer(ben, .GetMessage { channel, thread: root.id, message: reply.id })?
+        assert exact_reply == .MessageFound { message: reply.clone(), users: [world.engine.user_of(ann.user) ?? wire.NO_USER] }
+        assert world.refusal(ben, .GetMessage { channel, message: reply.id })? == .NotFound
+        assert world.refusal(ben, .GetMessage { channel, thread: root.id, message: root.id })? == .NotFound
+        assert world.refusal(ben, .GetMessage { channel, message: wire.NONE })? == .NotFound
+        assert world.refusal(ben, .GetMessage { channel: wire.NONE, message: root.id })? == .NotFound
+        assert world.refusal(ben, .GetMessage { channel, message: ann.user })? == .NotFound
+        assert world.refusal(eve, .GetMessage { channel, message: root.id })? == .NotFound
+        assert world.events(ann.conn).is_empty() && world.events(ben.conn).is_empty()
+        assert world.events(cara.conn).is_empty() && world.events(eve.conn).is_empty()
+        assert world.engine.marks_for(cara.user)? == marks_before
+        assert store.Log.newest()? == log_before
+    }
+}
+
+test "message lookup follows live access revocations and hides deleted rows" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let message = share_send(mut world, ann, channel, wire.NONE, "secret", "a1")?
+        assert world.answer(ann, .GetMessage { channel, message: message.id })? == .MessageFound { message: message.clone(), users: [world.engine.user_of(ann.user) ?? wire.NO_USER] }
+        let private = world.made(ann, .CreateChannel { community: community.id, name: "locked", private: true })?
+        let hidden = share_send(mut world, ann, private, wire.NONE, "hidden", "a2")?
+        assert world.answer(ann, .GetMessage { channel: private, message: hidden.id })? is .MessageFound { .. }
+        assert world.refusal(ben, .GetMessage { channel: private, message: hidden.id })? == .NotFound
+        assert world.answer(ann, .SetOverwrite { channel: private, overwrite: wire.Overwrite {
+            kind: .Member
+            subject: ben.user
+            allow: wire.Id { raw: access.VIEW }
+            deny: wire.NONE
+        } })? == .Done
+        assert world.answer(ben, .GetMessage { channel: private, message: hidden.id })? is .MessageFound { .. }
+        assert world.answer(ann, .SetOverwrite { channel: private, overwrite: wire.Overwrite {
+            kind: .Member
+            subject: ben.user
+            allow: wire.NONE
+            deny: wire.Id { raw: access.VIEW }
+        } })? == .Done
+        assert world.refusal(ben, .GetMessage { channel: private, message: hidden.id })? == .NotFound
+        assert world.refusal(eve, .GetMessage { channel, message: message.id })? == .NotFound
+        assert world.answer(ann, .Kick { community: community.id, user: ben.user })? == .Done
+        assert world.refusal(ben, .GetMessage { channel, message: message.id })? == .NotFound
+        assert world.answer(ann, .Delete { channel, message: message.id })? == .Done
+        assert world.refusal(ann, .GetMessage { channel, message: message.id })? == .NotFound
+    }
+}
+
+test "message lookup keeps sealed copies opaque and closes when a group is left" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let direct = share_private(mut world, .Direct, [ann.clone(), ben.clone()], 2)?
+        let sent = world.answer(ann, .Send { channel: direct.id, body: "", sealed: "cipher", epoch: 2, nonce: "s1" })?
+        let .Sent { message } = sent else { fail Problem.Broken { reason: "sealed send failed" } }
+        let answer = world.answer(ben, .GetMessage { channel: direct.id, message: message.id })?
+        let .MessageFound { message: found, users } = answer else { fail Problem.Broken { reason: "not found" } }
+        assert found.sealed == "cipher" && found.body.is_empty() && found.forwarded == false
+        assert users.len() == 1u64 && users[0].id == ann.user
+        assert world.refusal(eve, .GetMessage { channel: direct.id, message: message.id })? == .NotFound
+        let group = share_private(mut world, .Group, [ann.clone(), ben.clone(), eve.clone()], 1)?
+        let group_message = world.answer(ann, .Send { channel: group.id, body: "", sealed: "group-cipher", epoch: 1, nonce: "g1" })?
+        let .Sent { message: sealed_group } = group_message else { fail Problem.Broken { reason: "group send failed" } }
+        assert world.answer(eve, .GetMessage { channel: group.id, message: sealed_group.id })? is .MessageFound { .. }
+        assert world.answer(eve, .LeaveGroup { channel: group.id })? == .Done
+        assert world.refusal(eve, .GetMessage { channel: group.id, message: sealed_group.id })? == .NotFound
+    }
+}
+
+test "a bot without view is refused message lookup" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let community = world.community([ann.clone()])?
+        let channel = community.channels[0].id
+        let message = share_send(mut world, ann, channel, wire.NONE, "hello", "b1")?
+        let .Bot { token, .. } = world.answer(ann, .CreateBot { community: community.id, name: "robo", scopes: wire.Id { raw: access.SEND } })? else { assert false; return }
+        let conn = world.open()?
+        let bot = world.engine.peers.get_cloned(conn) ?? ann.clone()
+        let _ = world.answer(bot, .Resume { token })?
+        assert world.refusal(bot, .GetMessage { channel, message: message.id })? == .NotFound
+    }
+}
+
+test "message lookup spends the usual rate limit" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let community = world.community([ann.clone()])?
+        let channel = community.channels[0].id
+        let message = share_send(mut world, ann, channel, wire.NONE, "hello", "r1")?
+        let allowed: u64 = 0
+        for _ in 0..58u64 {
+            match world.ask(ann, .GetMessage { channel, message: message.id })? {
+                .Reply { .. } => allowed += 1
+                _ => ()
+            }
+        }
+        assert allowed == 58u64
+        let blocked = world.ask(ann, .GetMessage { channel, message: message.id })?
+        let .Fault { code, .. } = blocked else { fail Problem.Broken { reason: "expected a rate limit fault" } }
+        assert code == .RateLimited
+    }
+}

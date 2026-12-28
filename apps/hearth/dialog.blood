@@ -8,6 +8,7 @@ const DIALOG_FOOTER_H: f32 = 32.0
 @derive(Copy, Eq, Show)
 pub enum DialogKind {
     Image { key: model.ThreadKey }
+    Forward { source: model.ThreadKey, message: wire.Id }
     NewCommunity
     JoinCommunity
     NewChannel { community: wire.Id }
@@ -73,6 +74,9 @@ pub enum DialogMsg {
     Secret { field: SecretField, text: str }
     SecretFocused(SecretField)
     StopBots
+    ForwardMove { delta: i64 }
+    ForwardChoose
+    ForwardPick { channel: wire.Id }
 }
 
 @derive(Copy, Eq, Show)
@@ -99,6 +103,7 @@ pub struct Dialog {
     priv pending: Option<u64>,
     pub channel: ChannelForm = ChannelForm {},
     pub image: ImageForm = ImageForm {},
+    pub forward: ForwardForm = ForwardForm {},
     pub direct: DirectForm = DirectForm {},
     pub invite: InviteForm = InviteForm {},
     pub roles: RoleForm = RoleForm {},
@@ -123,7 +128,11 @@ pub fn Dialog.opened(mut dialog: Dialog, state: model.State) {
     dialog.confirm = .None
     dialog.members = MemberPicker {}
     dialog.devices.reload = false
+    dialog.forward = ForwardForm {}
     match dialog.kind {
+        .Forward { source, message } => {
+            dialog.forward.unavailable = forward_source(state, source, message).is_none()
+        }
         .Profile => {
             dialog.profile = ProfileForm {}
             let me = model.connected_id(state)
@@ -195,10 +204,24 @@ pub fn Dialog.take_reload_devices(mut dialog: Dialog) -> bool {
 pub fn Dialog.connection_lost(mut dialog: Dialog) {
     let waiting = dialog.busy || dialog.devices.loading || dialog.pending is .Some(_)
     if waiting {
-        dialog.busy = false
         dialog.pending = .None
         dialog.wait = .None
         dialog.confirm = .None
+        if dialog.kind is .Forward { .. } {
+            if dialog.forward.nonce.is_empty() {
+                dialog.busy = false
+                dialog.forward.failed = false
+                dialog.problem = "The connection dropped. Try again."
+            } else {
+                dialog.busy = true
+                dialog.forward.failed = false
+                if !dialog.forward.blocked {
+                    dialog.problem = "The connection dropped. This copy will send when you reconnect; you can close this window."
+                }
+            }
+            return
+        }
+        dialog.busy = false
         dialog.devices.loading = false
         dialog.devices.reload = false
         dialog.problem = "The connection dropped. Try again."
@@ -208,6 +231,7 @@ pub fn Dialog.connection_lost(mut dialog: Dialog) {
 pub fn Dialog.focus_id(kind: DialogKind) -> ui.Id {
     let panel = modal_panel_id("dialog")
     match kind {
+        .Forward { .. } => panel.child("body").child("query")
         .NewCommunity | .JoinCommunity | .NewChannel | .Profile | .Image => panel.child("body").child("text")
         .NewDirect => panel.child("body").child("filter")
         .Members { .. } => panel.child("members").child("filter")
@@ -219,11 +243,12 @@ pub fn Dialog.focus_id(kind: DialogKind) -> ui.Id {
     }
 }
 
-pub fn Dialog.on(mut dialog: Dialog, move msg: DialogMsg, state: model.State) -> Vec<Act> {
+pub fn Dialog.on(mut dialog: Dialog, move msg: DialogMsg, state: model.State, status: client.Status = .Online) -> Vec<Act> {
     if dialog.busy { return [] }
     match move msg {
         .PickImage(path) => if dialog.kind is .Image { pick_image(mut dialog, path) } else { [] }
         .Text(text) => {
+            if dialog.kind is .Forward { .. } { return forward_text(mut dialog, text) }
             if dialog.kind is .Image {
                 dialog.text = text
                 dialog.image.url = ""
@@ -247,7 +272,7 @@ pub fn Dialog.on(mut dialog: Dialog, move msg: DialogMsg, state: model.State) ->
             dialog.confirm = .None
             []
         }
-        .Confirm => dialog_confirm(mut dialog, state),
+        .Confirm => dialog_confirm(mut dialog, state, status),
         .CancelConfirm => {
             dialog.confirm = .None
             dialog.problem = ""
@@ -497,6 +522,12 @@ pub fn Dialog.on(mut dialog: Dialog, move msg: DialogMsg, state: model.State) ->
             dialog.pending = .None
             [.Ask(.StopBots)]
         }
+        .ForwardMove { delta } => {
+            forward_move(mut dialog, delta, state, status)
+            []
+        }
+        .ForwardChoose => forward_pick(mut dialog, wire.NONE, state, status)
+        .ForwardPick { channel } => forward_pick(mut dialog, channel, state, status)
     }
 }
 
@@ -524,11 +555,12 @@ priv fn cap_text(text: str) -> str {
     out
 }
 
-priv fn dialog_confirm(mut dialog: Dialog, state: model.State) -> Vec<Act> {
+priv fn dialog_confirm(mut dialog: Dialog, state: model.State, status: client.Status) -> Vec<Act> {
     dialog.problem = ""
     dialog.confirm = .None
     match dialog.kind {
         .Image { key } => image_confirm(mut dialog, key, state),
+        .Forward { source, message } => forward_confirm(mut dialog, source, message, state, status),
         .NewCommunity => new_community_confirm(mut dialog, state),
         .JoinCommunity => join_confirm(mut dialog, state),
         .NewChannel { community } => channel_confirm(mut dialog, community, state),
@@ -586,6 +618,7 @@ pub fn Dialog.changed(mut dialog: Dialog, change: model.Change, state: model.Sta
             _ => ()
         }
     }
+    if dialog.kind is .Forward { .. } { return forward_changed(mut dialog, change, state) }
     let current = match dialog.pending {
         .Some(request) => request,
         .None => return false
@@ -692,13 +725,15 @@ pub fn Dialog.draw(dialog: Dialog, app: App, mut v: ui.View<Msg>) {
     let title_st = v.style(heading(colors))
     let body_ink = v.style(secondary(colors))
     let title_text = dialog_title(dialog.kind, app.servers[app.shown].client.state)
-    let content_height = dialog_content_height(v.vp().h, !dialog.problem.is_empty())
+    let has_status = !dialog.problem.is_empty() || (dialog.kind is .Forward { .. } && dialog.busy)
+    let content_height = dialog_content_height(v.vp().h, has_status)
     modal(mut v, "dialog", colors, dialog_width(dialog.kind), DIALOG_GAP, .Dismiss) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: DIALOG_HEADER_H }, align: .Center }) { mut v =>
             text_runs(mut v, "title", title_text, title_st)
         }
         match dialog.kind {
             .Image { .. } => image_draw(dialog, app, content_height, mut v),
+            .Forward { source, message } => forward_draw(dialog, app, content_height, source, message, mut v),
             .NewCommunity => new_community_draw(dialog, app, mut v),
             .JoinCommunity => join_draw(dialog, app, mut v),
             .NewChannel { .. } => channel_draw(dialog, app, mut v),
@@ -715,7 +750,12 @@ pub fn Dialog.draw(dialog: Dialog, app: App, mut v: ui.View<Msg>) {
         }
         if !dialog.problem.is_empty() {
             let wrong_st = v.style(error_ink(colors))
-            text_runs(mut v, "problem", dialog.problem, wrong_st)
+            if dialog.kind is .Forward { .. } {
+                text_box_runs(mut v, "problem", dialog.problem, .Fill, .Hug, wrong_st)
+                v.describe_live_polite()
+            } else {
+                text_runs(mut v, "problem", dialog.problem, wrong_st)
+            }
         } else if !dialog.password.success.is_empty() {
             let done_st = v.style(strong_ink(colors.presence_online, theme.TEXT_SIZE_LABEL))
             text_runs(mut v, "success", dialog.password.success, done_st)
@@ -738,6 +778,7 @@ priv fn dialog_content_height(viewport: f32, has_problem: bool) -> f32 {
 priv fn dialog_width(kind: DialogKind) -> f32 {
     match kind {
         .Members { .. } | .Roles { .. } | .Access { .. } => 620.0
+        .Forward { .. } => 560.0
         .NewDirect => 500.0
         .VoiceSettings => 480.0
         _ => 440.0
@@ -747,6 +788,7 @@ priv fn dialog_width(kind: DialogKind) -> f32 {
 priv fn dialog_title(kind: DialogKind, state: model.State) -> str {
     match kind {
         .Image { .. } => "Send an image"
+        .Forward { .. } => "Forward message"
         .NewCommunity => "New community"
         .JoinCommunity => "Join with an invite"
         .NewChannel { .. } => "New channel"
@@ -775,7 +817,10 @@ priv fn dialog_title(kind: DialogKind, state: model.State) -> str {
 
 priv fn draw_footer(dialog: Dialog, app: App, mut v: ui.View<Msg>) {
     let colors = app.theme
-    let close_label: str = if dialog.kind is .NewCommunity || dialog.kind is .JoinCommunity || dialog.kind is .Image
+    let close_label: str = if dialog.kind is .Forward { .. } && (dialog.forward.unavailable || !dialog.forward.nonce.is_empty()) {
+        "Close"
+    } else if dialog.kind is .NewCommunity || dialog.kind is .JoinCommunity || dialog.kind is .Image
+        || dialog.kind is .Forward { .. }
         || dialog.kind is .NewChannel { .. }
         || dialog.kind is .NewDirect || dialog.kind is .Profile || dialog.kind is .VoiceSettings {
         "Cancel"
@@ -791,10 +836,17 @@ priv fn draw_footer(dialog: Dialog, app: App, mut v: ui.View<Msg>) {
     v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: DIALOG_FOOTER_H }, align: .Center, justify: .End, gap: theme.SPACE_8 }) { mut v =>
         action_button(mut v, "close", close_label, .Hug, .Fill, colors, .Secondary, .Dismiss)
         if show_primary(dialog, app) {
-            let label: str = if dialog.busy { dialog_busy_label(dialog.kind) }
+            let label: str = if dialog.kind is .Forward { .. } && dialog.forward.failed { "Try again" }
+                else if dialog.kind is .Forward { .. } && (dialog.forward.blocked || (dialog.busy && !dialog.problem.is_empty())) { "Waiting…" }
+                else if dialog.busy { dialog_busy_label(dialog.kind) }
                 else if dialog.kind is .Image && dialog.image.url.is_empty() { "Open" }
                 else { primary_label(dialog.kind) }
-            action_button(mut v, "confirm", label, .Hug, .Fill, colors, .Primary, .Dialog(.Confirm), !dialog.busy)
+            let can_confirm = !dialog.busy && match dialog.kind {
+                .Forward { source, message } => forward_can_submit(dialog, app.servers[app.shown].client, source, message),
+                _ => true,
+            }
+            if dialog.kind is .Forward { .. } && dialog.forward.failed && !can_confirm { return }
+            action_button(mut v, "confirm", label, .Hug, .Fill, colors, .Primary, .Dialog(.Confirm), can_confirm)
         }
     }
 }
@@ -802,6 +854,7 @@ priv fn draw_footer(dialog: Dialog, app: App, mut v: ui.View<Msg>) {
 priv fn primary_label(kind: DialogKind) -> str {
     match kind {
         .Image { .. } => "Send image"
+        .Forward { .. } => "Forward"
         .NewCommunity => "Create community"
         .JoinCommunity => "Join"
         .NewChannel { .. } => "Create channel"
@@ -820,6 +873,7 @@ priv fn show_primary(dialog: Dialog, app: App) -> bool {
     if !dialog.password.success.is_empty() { return false }
     match dialog.kind {
         .Members { .. } | .Devices { .. } => false,
+        .Forward { .. } => !dialog.forward.unavailable,
         .NewChannel { community } => channel_can_create(app, community),
         .Invite { community } => dialog.invite.code.is_empty() && invite_can_create(app, community),
         .Roles { .. } => roles_can_save(dialog, app),

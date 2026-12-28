@@ -33,8 +33,11 @@ priv fn height_key(row: RowSpec, width: u64, warnings: MessageWarnings) -> u64 {
         | (if row.continuation { 4 } else { 0 })
         | (if row.pending { 8 } else { 0 })
         | (warnings.flags() << 4)
+        | (if row.forwarded { 64 } else { 0 })
+        | (if row.preview.link.is_some() { 128 } else { 0 })
+        | (if row.preview.standalone { 256 } else { 0 })
     let mut_state = row.channel.raw ^ row.key.rotate_left(13) ^ row.version.rotate_left(23)
-        ^ flags.rotate_left(41) ^ width.rotate_left(51)
+        ^ flags.rotate_left(41) ^ width.rotate_left(51) ^ row.preview.key.rotate_left(7)
     let mut_state = mut_state ^ (mut_state >> 33)
     let mixed = mut_state * 0xff51afd7ed558ccd
     let mixed = mixed ^ (mixed >> 33)
@@ -96,6 +99,8 @@ pub struct RowSpec {
     pub quote_body: str
     pub sealed: bool = false
     pub device: wire.Id = wire.NONE
+    pub forwarded: bool = false
+    priv preview: RowPreview = RowPreview {}
     priv height_variant: u64 = 0
 }
 
@@ -131,6 +136,8 @@ pub struct Messages {
 @derive(Copy, Eq, Show)
 pub enum MenuAction {
     Copy
+    CopyLink
+    Forward
     Edit
     Delete
 }
@@ -141,12 +148,19 @@ pub enum MenuFocusTarget {
     Item { row: u64, action: MenuAction }
 }
 
-pub fn menu_action_key(action: MenuAction) -> str {
+priv fn menu_action_labels(action: MenuAction) -> (str, str, str) {
     match action {
-        .Copy => "copy"
-        .Edit => "edit"
-        .Delete => "delete"
+        .Copy => ("copy", "Copy", "Copy message text")
+        .CopyLink => ("copy_link", "Copy link", "Copy link to message")
+        .Forward => ("forward", "Forward", "Forward message")
+        .Edit => ("edit", "Edit", "Edit message")
+        .Delete => ("delete", "Delete", "Delete message")
     }
+}
+
+pub fn menu_action_key(action: MenuAction) -> str {
+    let (key, _, _) = menu_action_labels(action)
+    key
 }
 
 pub fn messages_pane_id(side: Side) -> ui.Id {
@@ -178,6 +192,8 @@ pub struct MessageActions {
     pub react: bool
     pub quote: bool
     pub copy: bool
+    pub copy_link: bool
+    pub forward: bool
     pub edit: bool
     pub delete: bool
 }
@@ -197,19 +213,26 @@ pub fn message_actions(state: model.State, key: model.ThreadKey, message: wire.M
     let has_id = message.id.is_some()
     let own = has_id && message.author == me
     let can_write = bits & (if key.thread.is_none() { access.SEND } else { access.REPLY_IN_THREADS }) != 0
+    let can_link = has_id && !message.deleted && bits & access.VIEW != 0
+    let unlocked = !model.locked(message)
     MessageActions {
-        reply: has_id && bits & access.REPLY_IN_THREADS != 0
-        react: has_id && bits & access.REACT != 0
-        quote: has_id && can_write
-        copy: true
-        edit: own && can_write && wire.image_url(message.body).is_none()
-        delete: has_id && bits & access.VIEW != 0 && (own || bits & access.DELETE_OTHERS != 0)
+        reply: unlocked && has_id && bits & access.REPLY_IN_THREADS != 0
+        react: unlocked && has_id && bits & access.REACT != 0
+        quote: unlocked && has_id && can_write
+        copy: unlocked
+        copy_link: can_link
+        forward: can_link && unlocked
+        edit: unlocked && own && can_write && !message.forwarded && !message.deleted
+            && wire.image_url(message.body).is_none()
+        delete: unlocked && has_id && bits & access.VIEW != 0 && (own || bits & access.DELETE_OTHERS != 0)
     }
 }
 
 pub fn secondary_actions(actions: MessageActions) -> Vec<MenuAction> {
     let items: Vec<MenuAction> = []
     if actions.copy { items.push(.Copy) }
+    if actions.copy_link { items.push(.CopyLink) }
+    if actions.forward { items.push(.Forward) }
     if actions.edit { items.push(.Edit) }
     if actions.delete { items.push(.Delete) }
     items
@@ -238,6 +261,8 @@ pub enum MessagesMsg {
     Thread { root: wire.Id }
     Copy { text: str }
     CopyMessage { id: wire.Id, nonce: str }
+    CopyLink { id: wire.Id }
+    Forward { id: wire.Id }
     Scroll { delta: i64, width: u64, height: u64 }
     PageUp { width: u64, height: u64 }
     PageDown { width: u64, height: u64 }
@@ -357,8 +382,6 @@ pub fn Messages.changed(mut messages: Messages, change: model.Change, client: cl
             }
         }
         .SendConfirmed { .. } | .NeedsSealing { .. } => {
-            messages.new_at = .None
-            messages.new_armed = false
             messages.sync(client)
             messages.ensure_visible(client)
         }
@@ -400,6 +423,20 @@ pub fn Messages.on(
             messages.close_menu()
             let body = message_body(state, key, id, nonce)
             if body.is_empty() { [] } else { [.Copy { text: plain_text(body) }] }
+        }
+        .CopyLink { id } => {
+            messages.close_menu()
+            let .Some(message) = find_message(state, key, id) else { return [] }
+            if !message_actions(state, key, message).copy_link { return [] }
+            messages.focus_message(id, true)
+            [.Copy { text: message_link(client, message) }]
+        }
+        .Forward { id } => {
+            messages.close_menu()
+            let .Some(message) = find_message(state, key, id) else { return [] }
+            if !message_actions(state, key, message).forward { return [] }
+            messages.focus_message(id, true)
+            [.Show(.Forward { source: key, message: message.id })]
         }
         .Link { url } => {
             if safe_url(url) { [.OpenLink { url }] } else { [] }
@@ -458,7 +495,7 @@ pub fn Messages.on(
             []
         }
         .Retry { nonce } => {
-            if nonce.is_empty() { [] } else { [.Retry { nonce }] }
+            if can_retry_message(client, key, nonce) { [.Retry { nonce }] } else { [] }
         }
         .Focus { key: target } => {
             messages.close_menu()
@@ -561,7 +598,7 @@ pub fn Messages.on(
             if messages.restore_row == target { messages.restore_row = 0 }
             []
         }
-        .MenuPick => messages.pick_menu(state, key),
+        .MenuPick => messages.pick_menu(client, key),
         .MenuClose => {
             messages.close_menu()
             []
@@ -696,13 +733,14 @@ priv fn Messages.menu_target(
     for row in messages.rows {
         if row.key != row_key { continue }
         let .Some(message) = resolve_message(state, key, row) else { return .None }
-        if message.deleted || model.locked(message) { return .None }
+        if message.deleted { return .None }
         return .Some((row.clone(), message))
     }
     .None
 }
 
-priv fn Messages.pick_menu(mut messages: Messages, state: model.State, key: model.ThreadKey) -> Vec<Act> {
+priv fn Messages.pick_menu(mut messages: Messages, client: client.Client, key: model.ThreadKey) -> Vec<Act> {
+    let state = client.state
     let .Some((row, message)) = messages.menu_target(state, key, messages.menu_row) else {
         messages.close_menu()
         return []
@@ -725,6 +763,12 @@ priv fn Messages.pick_menu(mut messages: Messages, state: model.State, key: mode
         .Copy => {
             let body = message_body(state, key, message.id, row.nonce)
             if body.is_empty() { [] } else { [.Copy { text: plain_text(body) }] }
+        }
+        .CopyLink => if message.id.is_none() { [] } else {
+            [.Copy { text: message_link(client, message) }]
+        }
+        .Forward => if message.id.is_none() { [] } else {
+            [.Show(.Forward { source: key, message: message.id })]
         }
         .Edit => if message.id.is_none() { [] } else {
             [.Edit { key, message: message.id, body: message.body.clone() }]
@@ -904,10 +948,11 @@ priv fn find_action_row(
     for ix in first..end {
         let row = messages.rows[ix].clone()
         let .Some(message) = resolve_message(state, key, row) else { continue }
-        if message.deleted || model.locked(message) { continue }
+        if message.deleted { continue }
         let row_id = ui.Id.index(ui.Id.child(message_list_id, "message"), row.key)
         let action_id = ui.Id.index(ui.Id.child(ui.Id.index(action_rows_id, row.key), "actions_pos"), row.key)
         let actions = message_actions(state, key, message)
+        if !actions.copy && !actions.copy_link { continue }
         let confirm = message.id.is_some() && messages.confirm_delete == message.id && actions.delete
         if confirm { return .Some(ix) }
         if messages.menu_row == row.key && secondary_actions(actions).len() > 0 { return .Some(ix) }
@@ -1087,11 +1132,30 @@ priv fn pending_for(state: model.State, nonce: str) -> Option<model.PendingSend>
     .None
 }
 
+priv fn can_retry_message(client: client.Client, key: model.ThreadKey, nonce: str) -> bool {
+    if nonce.is_empty() { return false }
+    for pending in client.state.pending_sends {
+        if pending.nonce != nonce { continue }
+        if pending.channel != key.channel || pending.thread != key.thread || pending.failed.is_none() { return false }
+        if !pending.message.forwarded { return true }
+        if !client.can_retry_forward(pending) { return false }
+        let .Some(original) = pending.forward_source else { return false }
+        let source = model.ThreadKey { channel: original.channel, thread: original.thread }
+        let .Some(message) = forward_source(client.state, source, original.message) else { return false }
+        return pending.text == message.body && forward_destination_ready(client.state, client.status, source, message.body, key.channel)
+    }
+    false
+}
+
 priv fn live_row_warnings(row: RowSpec, client: client.Client, key: model.ThreadKey) -> MessageWarnings {
     if !row.sealed { return MessageWarnings {} }
+    message_warnings(client, key, row.message_id, row.device)
+}
+
+priv fn message_warnings(client: client.Client, key: model.ThreadKey, id: wire.Id, device: wire.Id) -> MessageWarnings {
     MessageWarnings {
-        unconfirmed: row.device.is_some() && !client.is_trusted(row.device),
-        order: !model.message_order_confirmed(client.state, key, row.message_id)
+        unconfirmed: device.is_some() && !client.is_trusted(device),
+        order: !model.message_order_confirmed(client.state, key, id)
     }
 }
 
@@ -1104,6 +1168,7 @@ priv fn row_meta(row: RowSpec, state: model.State, width: u64, warnings: Message
         continuation: row.continuation
         failed
         sending: row.pending && !failed
+        preview: if row.preview.standalone { .Standalone } else if row.preview.link.is_some() { .Inline } else { .None }
         warnings
     }
 }
@@ -1245,7 +1310,7 @@ pub fn Messages.refresh(mut messages: Messages, client: client.Client) {
     messages.reconcile_actions(client.state, messages.key)
     messages.sync(client)
     for i in 0..messages.rows.len() {
-        if messages.rows[i].sealed {
+        if messages.rows[i].sealed || messages.rows[i].forwarded || messages.rows[i].preview.link.is_some() {
             messages.ensure_height(i, client, messages.key)
         }
     }
@@ -1342,11 +1407,11 @@ priv fn Messages.measure_row_parsed(mut messages: Messages, client: client.Clien
     messages.ensure_height(index, client, messages.key)
 }
 
-priv fn find_message(state: model.State, key: model.ThreadKey, id: wire.Id) -> Option<wire.Message> {
+priv fn find_message(state: model.State, key: model.ThreadKey, id: wire.Id) -> Option<view wire.Message> from { state } {
     if id.is_none() { return .None }
     if state.timelines.get_view(key) is .Some(tl) {
         for message in tl.messages {
-            if message.id == id { return .Some(message.clone()) }
+            if message.id == id { return .Some(message) }
         }
     }
     .None
@@ -1357,10 +1422,11 @@ priv fn display_name_of(state: model.State, id: wire.Id) -> str {
     "Unknown"
 }
 
-priv fn Messages.focus_message(mut messages: Messages, id: wire.Id) {
+priv fn Messages.focus_message(mut messages: Messages, id: wire.Id, more: bool = false) {
     for row in messages.rows {
         if !row.pending && row.message_id == id {
             messages.active = row.key
+            if more { messages.focus_target = .Some(.More { row: row.key }) }
             return
         }
     }
@@ -1421,10 +1487,10 @@ priv fn token_key_for_message(message: wire.Message) -> TokenKey {
 }
 
 @overflow(wrap)
-priv fn hash_nonce(nonce: str) -> u64 {
+priv fn row_text_hash(text: str) -> u64 {
     let hash: u64 = 14_695_981_039_346_656_037
-    for i in 0..nonce.len() {
-        hash ^= nonce.byte(i).to_u64()
+    for i in 0..text.len() {
+        hash ^= text.byte(i).to_u64()
         hash *= 1_099_511_628_211
     }
     hash
@@ -1438,6 +1504,20 @@ priv fn Messages.key_for(mut messages: Messages, token: TokenKey) -> u64 {
     assigned
 }
 
+@derive(Eq, Show)
+priv struct RowPreview {
+    link: Option<MessageLink> = .None
+    standalone: bool = false
+    key: u64 = 0
+}
+
+priv fn preview_info(message: wire.Message) -> RowPreview {
+    if !message.deleted && !model.locked(message) && first_message_link(message.body) is .Some((link, standalone)) {
+        return RowPreview { link: .Some(link), standalone, key: row_text_hash(message.body) }
+    }
+    RowPreview {}
+}
+
 priv fn Messages.append_tail(mut messages: Messages, client: client.Client, key: model.ThreadKey) -> bool {
     let state = client.state
     if count_pending(state, key) > 0 { return false }
@@ -1448,15 +1528,19 @@ priv fn Messages.append_tail(mut messages: Messages, client: client.Client, key:
     if old_len == 0 || old_len + 1 != total { return false }
     let last = messages.rows[old_len - 1].clone()
     let previous = tl.messages[old_len - 1]
+    let previous_preview = preview_info(previous)
     if last.pending
         || last.message_seq != previous.seq
         || last.message_id != previous.id || last.version != message_version(previous)
-        || last.sealed != !previous.sealed.is_empty() || last.device != previous.device { return false }
+        || last.sealed != !previous.sealed.is_empty() || last.device != previous.device
+        || last.forwarded != previous.forwarded
+        || last.preview != previous_preview { return false }
     let message = tl.messages[old_len]
     if message.seq <= previous.seq { return false }
     let day = day_index_at(message.sent_at_ms, messages.zone_offset)
     let previous_day = day_index_at(previous.sent_at_ms, messages.zone_offset)
     let (quote_author, quote_body) = quote_preview(state, message)
+    let preview = preview_info(message)
     let row = RowSpec {
         key: messages.key_for(token_key_for_message(message))
         channel: key.channel
@@ -1476,6 +1560,8 @@ priv fn Messages.append_tail(mut messages: Messages, client: client.Client, key:
         quote_body
         sealed: !message.sealed.is_empty()
         device: message.device
+        preview
+        forwarded: message.forwarded
     }
     let height = initial_height(messages, mut row, message, client, key)
     let _ = messages.timeline.append(row.key, height)
@@ -1531,6 +1617,7 @@ priv fn Messages.build_desired(mut messages: Messages, state: model.State, key: 
             let token = token_key_for_message(message)
             let row_key = messages.key_for(token)
             let (quote_author, quote_body) = quote_preview(state, message)
+            let preview = preview_info(message)
             out.push(RowSpec {
                 key: row_key
                 channel: key.channel
@@ -1548,6 +1635,8 @@ priv fn Messages.build_desired(mut messages: Messages, state: model.State, key: 
                 quote_body
                 sealed: !message.sealed.is_empty()
                 device: message.device
+                preview
+                forwarded: message.forwarded
             })
             previous_present = true
             previous_author = message.author
@@ -1567,11 +1656,12 @@ priv fn Messages.build_desired(mut messages: Messages, state: model.State, key: 
         let day_changed = first || day != previous_day
         let continuation = !day_changed
             && can_group(previous_author, previous_sent, previous_deleted, previous_day, message, messages.zone_offset)
-        let token = TokenKey { kind: 2, raw: hash_nonce(pending.nonce) }
+        let token = TokenKey { kind: 2, raw: row_text_hash(pending.nonce) }
         let row_key = messages.key_for(token)
         let failed_flag = if pending.failed is .Some(_) { 1u64 } else { 0u64 }
         let version = message_version(message) ^ failed_flag.rotate_left(17)
         let (quote_author, quote_body) = quote_preview(state, message)
+        let preview = preview_info(message)
         out.push(RowSpec {
             key: row_key
             channel: key.channel
@@ -1589,6 +1679,8 @@ priv fn Messages.build_desired(mut messages: Messages, state: model.State, key: 
             quote_body
             sealed: !message.sealed.is_empty()
             device: message.device
+            preview
+            forwarded: message.forwarded
         })
         previous_present = true
         previous_author = message.author
@@ -1730,6 +1822,8 @@ priv fn Messages.update_existing_from(
                 || old.nonce != next.nonce
                 || old.sealed != next.sealed
                 || old.device != next.device
+                || old.forwarded != next.forwarded
+                || old.preview != next.preview
             messages.rows[i] = next
             if changed_flags {
                 messages.measure_row_parsed(client, i)
