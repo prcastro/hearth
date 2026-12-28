@@ -12,7 +12,6 @@ const MENTION_ROWS: u64 = 5
 const MENTION_SCAN: u64 = 48
 const CANDIDATE_LIMIT: u64 = 48
 const MAX_WIDTH_MILLI: u32 = 4_000_000
-const FALLBACK_WIDTH: f32 = 600.0
 
 @derive(Eq, Show)
 pub struct QuoteInfo { pub id: wire.Id, pub author: str, pub excerpt: str }
@@ -37,6 +36,7 @@ pub struct Draft {
     pub preedit: str
     pub note: str
     pub width_milli: u32
+    pub focused: bool
     pub layout: Layout
 }
 
@@ -44,7 +44,9 @@ pub struct Draft {
 pub struct Candidate {
     pub id: wire.Id
     pub name: str
+    pub detail: str
     pub role: bool
+    pub everyone: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -66,6 +68,7 @@ pub enum ComposerMsg {
     Edit { id: wire.Id, body: str }
     CancelMode
     Focus
+    Blur
 }
 
 pub struct Composer {
@@ -91,6 +94,7 @@ fn Draft.new() -> Draft {
         preedit: ""
         note: ""
         width_milli: 0
+        focused: false
         layout: Layout.new()
     }
 }
@@ -111,6 +115,29 @@ pub fn Composer.refresh(mut composer: Composer, state: model.State) needs { Meas
 
 pub fn Composer.activate(mut composer: Composer, key: model.ThreadKey) {
     if composer.drafts.get_view(key) is .None { composer.drafts.insert(key, Draft.new()) }
+}
+
+pub fn Composer.focus(mut composer: Composer, key: model.ThreadKey) {
+    composer.activate(key)
+    let keys: Vec<model.ThreadKey> = composer.drafts.keys()
+    for other in keys {
+        let draft = composer.drafts.remove(other) ?? Draft.new()
+        draft.focused = other == key
+        composer.drafts.insert(other, move draft)
+    }
+}
+
+priv fn Composer.clear_other_focus(mut composer: Composer, key: model.ThreadKey) {
+    let keys: Vec<model.ThreadKey> = composer.drafts.keys()
+    for other in keys {
+        if other != key {
+            if composer.drafts.get_view(other) is .Some(found) && found.focused {
+                let draft = composer.drafts.remove(other) ?? Draft.new()
+                draft.focused = false
+                composer.drafts.insert(other, move draft)
+            }
+        }
+    }
 }
 
 pub fn composer_id(side: Side) -> ui.Id {
@@ -146,14 +173,31 @@ priv fn Draft.sync_layout(mut draft: Draft, state: model.State, mut widths: Widt
     draft.layout.sync(draft.text.text, state, draft.width_milli, BODY_FONT_SIZE, BODY_FONT_FACE, mut widths)
 }
 
-priv fn effective_top(draft: Draft) -> u64 {
-    let total = draft.layout.total
+pub fn caret_visible(app: App, focused: bool) -> bool {
+    focused && app.window_focused && app.overlay is .None
+}
+
+pub fn editor_width(viewport_w: f32, has_thread: bool, side: Side) -> f32 {
+    let narrow = viewport_w < NARROW_W
+    let room_w = if side == .Thread {
+        (if narrow { viewport_w - SIDEBAR_W } else { THREAD_W }) - 1.0
+    } else if narrow {
+        viewport_w - SIDEBAR_W
+    } else {
+        viewport_w - SIDEBAR_W - (if has_thread { THREAD_W } else { 0.0 })
+    }
+    let usable = room_w - 2.0 * AREA_PAD_X - 2.0 * BOX_PAD_X
+    if usable > 64.0 { usable } else { 64.0 }
+}
+
+priv fn effective_top(draft: Draft, layout: Layout) -> u64 {
+    let total = layout.total
     let visible = if total < MAX_VISIBLE_ROWS { total } else { MAX_VISIBLE_ROWS }
     if visible == 0 { return 0 }
     let max_top = if total > visible { total - visible } else { 0 }
     let top = if draft.top < max_top { draft.top } else { max_top }
     if !draft.follow { return top }
-    let (row, _) = draft.layout.caret_row(draft.text.caret)
+    let row = layout.row_index(draft.text.caret)
     adjust_top(top, row, total)
 }
 
@@ -161,7 +205,7 @@ priv fn Draft.follow_caret(mut draft: Draft) {
     if !draft.follow { return }
     let total = draft.layout.total
     if total == 0 { draft.top = 0; return }
-    let (row, _) = draft.layout.caret_row(draft.text.caret)
+    let row = draft.layout.row_index(draft.text.caret)
     draft.top = adjust_top(draft.top, row, total)
 }
 
@@ -176,12 +220,12 @@ priv fn mention_at(text: str, caret: u64) -> Option<u64> {
     let p = caret
     let steps = 0
     while p > 0 && steps < MENTION_SCAN {
-        let prev = editing.prev_scalar(text, p)
+        let prev = editing.prev_cluster(text, p)
         let b = text.byte(prev)
         if b == ' ' || b == '\n' || b == '\t' { return .None }
         if b == '@' {
             if prev == 0 { return .Some(prev) }
-            let before = text.byte(editing.prev_scalar(text, prev))
+            let before = text.byte(editing.prev_cluster(text, prev))
             if before == ' ' || before == '\n' || before == '\t' { return .Some(prev) }
             return .None
         }
@@ -210,8 +254,15 @@ pub fn candidates(state: model.State, key: model.ThreadKey, query: str, now_ms: 
     if channel.kind == .Direct || channel.kind == .Group || channel.community.raw == 0 {
         for member in channel.members {
             if out.len() >= CANDIDATE_LIMIT { break }
-            if state.users.get_view(member) is .Some(user) && name_matches(user.display, folded) {
-                out.push(Candidate { id: member, name: user.display.clone(), role: false })
+            if state.users.get_view(member) is .Some(user) {
+                let handle = user.name
+                if name_matches(user.display, folded) || (!handle.is_empty() && name_matches(handle, folded)) {
+                    out.push(Candidate {
+                        id: member, name: user.display.clone()
+                        detail: if handle.is_empty() { "" } else { "@${handle}" }
+                        role: false, everyone: false
+                    })
+                }
             }
         }
         return out
@@ -219,8 +270,15 @@ pub fn candidates(state: model.State, key: model.ThreadKey, query: str, now_ms: 
     let .Some(community) = state.communities.get_view(channel.community) else { return out }
     for member in community.members {
         if out.len() >= CANDIDATE_LIMIT { break }
-        if state.users.get_view(member.user) is .Some(user) && name_matches(user.display, folded) {
-            out.push(Candidate { id: member.user, name: user.display.clone(), role: false })
+        if state.users.get_view(member.user) is .Some(user) {
+            let handle = user.name
+            if name_matches(user.display, folded) || (!handle.is_empty() && name_matches(handle, folded)) {
+                out.push(Candidate {
+                    id: member.user, name: user.display.clone()
+                    detail: if handle.is_empty() { "" } else { "@${handle}" }
+                    role: false, everyone: false
+                })
+            }
         }
     }
     if out.len() >= CANDIDATE_LIMIT { return out }
@@ -230,9 +288,16 @@ pub fn candidates(state: model.State, key: model.ThreadKey, query: str, now_ms: 
     }
     for role in community.roles {
         if out.len() >= CANDIDATE_LIMIT { break }
-        if role.id == community.id && !can_everyone { continue }
+        let everyone = role.id == community.id
+        if everyone && !can_everyone { continue }
         if name_matches(role.name, folded) {
-            out.push(Candidate { id: role.id, name: role.name.clone(), role: true })
+            out.push(Candidate {
+                id: role.id
+                name: if everyone { "Everyone here" } else { role.name.clone() }
+                detail: if everyone { "" } else { "Role" }
+                role: true
+                everyone
+            })
         }
     }
     out
@@ -385,7 +450,7 @@ priv fn note_typing(mut draft: Draft, key: model.ThreadKey, now_ms: u64, mut act
     }
 }
 
-priv fn Draft.apply_key(mut draft: Draft, state: model.State, key: model.ThreadKey, side: Side, key_in: ui.KeyIn, mods: ui.Mods, now_ms: u64, mut acts: Vec<Act>) {
+priv fn Draft.apply_key(mut draft: Draft, state: model.State, key: model.ThreadKey, side: Side, key_in: ui.KeyIn, mods: ui.Mods, now_ms: u64, mut widths: Widths, mut acts: Vec<Act>) needs { Measure } {
     let cmd = mods.cmd || mods.ctrl
     if draft.mention_open {
         if key_in == .Escape { close_mentions(mut draft); return }
@@ -477,7 +542,7 @@ priv fn Draft.apply_key(mut draft: Draft, state: model.State, key: model.ThreadK
             }
             return
         }
-        let target = draft.layout.vertical_target(draft.text.caret, key_in == .Up)
+        let target = draft.layout.vertical_target(draft.text.caret, key_in == .Up, body_font_key(), BODY_FONT_SIZE, BODY_FONT_FACE, mut widths)
         let _ = draft.text.apply(.MoveTo { offset: target, extend: mods.shift })
         draft.after_caret()
         return
@@ -544,6 +609,8 @@ pub fn Composer.on(mut composer: Composer, move msg: ComposerMsg, state: model.S
         match msg {
             .CancelMode => clear_mode(mut draft)
             .Key { key: key_in, .. } => { if key_in == .Escape { clear_mode(mut draft) } }
+            .Focus => draft.focused = true
+            .Blur => draft.focused = false
             _ => ()
         }
         composer.drafts.insert(key, move draft)
@@ -555,24 +622,31 @@ pub fn Composer.on(mut composer: Composer, move msg: ComposerMsg, state: model.S
         draft.sync_layout(state, mut composer.widths)
     }
     match msg {
-        .Insert { text, .. } => draft.apply_insert(state, key, text, now_ms, mut acts)
+        .Insert { text, .. } => {
+            draft.focused = true
+            draft.apply_insert(state, key, text, now_ms, mut acts)
+        }
         .Paste { text } => draft.apply_insert(state, key, text, now_ms, mut acts)
         .Files => {
             draft.note = "Files aren't supported yet."
             draft.preedit = ""
         }
-        .Key { key: key_in, mods, .. } => draft.apply_key(state, key.clone(), side, key_in, mods, now_ms, mut acts)
+        .Key { key: key_in, mods, .. } => {
+            draft.focused = true
+            draft.apply_key(state, key.clone(), side, key_in, mods, now_ms, mut composer.widths, mut acts)
+        }
         .Pointer { kind, x_milli, y_milli, clicks, extend, .. } => {
             let x = x_milli.to_f32() / 1000.0
             let y = y_milli.to_f32() / 1000.0
             if kind == .Down {
+                draft.focused = true
                 close_mentions(mut draft)
                 draft.dragging = true
                 draft.preedit = ""
-                let top = effective_top(draft)
+                let top = effective_top(draft, draft.layout)
                 draft.top = top
                 draft.follow = true
-                let (offset, _) = draft.layout.pointer(x, y, top)
+                let (offset, _) = draft.layout.pointer(x, y, top, body_font_key(), BODY_FONT_SIZE, BODY_FONT_FACE, mut composer.widths)
                 if clicks >= 3 {
                     let _ = draft.text.apply(.LineAt { offset })
                 } else if clicks == 2 {
@@ -582,8 +656,8 @@ pub fn Composer.on(mut composer: Composer, move msg: ComposerMsg, state: model.S
                 }
             } else if kind == .Move {
                 if draft.dragging {
-                    let top = effective_top(draft)
-                    let (offset, _) = draft.layout.pointer(x, y, top)
+                    let top = effective_top(draft, draft.layout)
+                    let (offset, _) = draft.layout.pointer(x, y, top, body_font_key(), BODY_FONT_SIZE, BODY_FONT_FACE, mut composer.widths)
                     let _ = draft.text.apply(.MoveTo { offset, extend: true })
                 }
             } else if kind == .Up {
@@ -595,7 +669,7 @@ pub fn Composer.on(mut composer: Composer, move msg: ComposerMsg, state: model.S
             let visible = if total < MAX_VISIBLE_ROWS { total } else { MAX_VISIBLE_ROWS }
             let max_top = if total > visible { total - visible } else { 0 }
             let base = if draft.follow {
-                let (row, _) = draft.layout.caret_row(draft.text.caret)
+                let row = draft.layout.row_index(draft.text.caret)
                 adjust_top(draft.top, row, total)
             } else if draft.top > max_top {
                 max_top
@@ -606,7 +680,10 @@ pub fn Composer.on(mut composer: Composer, move msg: ComposerMsg, state: model.S
             draft.top = if moved < 0 { 0 } else if moved > max_top.to_i64() { max_top } else { moved.to_u64() }
             draft.follow = false
         }
-        .Composing { text, .. } => draft.preedit = text
+        .Composing { text, .. } => {
+            draft.focused = true
+            draft.preedit = text
+        }
         .Width { milli } => {
             if milli > 0 && milli != draft.width_milli { draft.width_milli = milli }
         }
@@ -641,10 +718,12 @@ pub fn Composer.on(mut composer: Composer, move msg: ComposerMsg, state: model.S
             draft.preedit = ""
         }
         .CancelMode => clear_mode(mut draft)
-        .Focus => ()
+        .Focus => draft.focused = true
+        .Blur => draft.focused = false
     }
     draft.sync_layout(state, mut composer.widths)
     draft.follow_caret()
+    if draft.focused { composer.clear_other_focus(key) }
     composer.drafts.insert(key, move draft)
     acts
 }
@@ -865,10 +944,10 @@ priv fn draw_mentions(mut v: ui.View<Msg>, app: App, side: Side, draft: view Dra
                 let item = list[i]
                 let on = i == picked
                 let row_st = v.style(row_style(palette, on))
+                let label = if item.everyone { item.name.clone() } else if item.role { "@${item.name}" } else { item.name.clone() }
                 v.row_at("mention", i, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: theme.SPACE_8, align: .Center }) { mut v =>
-                    v.text("name", "@${item.name}", if on { name_on } else { name_off })
-                    v.spacer("grow", .Fill, .Hug)
-                    v.text("kind", if item.role { "Role" } else { "Person" }, tag_style)
+                    v.text("name", label, if on { name_on } else { name_off })
+                    if !item.detail.is_empty() { v.text("kind", item.detail, tag_style) }
                 }
                 let id = item.id
                 v.on_click(.Composer { side, msg: .PickMention { id } })
@@ -878,16 +957,29 @@ priv fn draw_mentions(mut v: ui.View<Msg>, app: App, side: Side, draft: view Dra
 }
 
 priv fn draw_box(mut v: ui.View<Msg>, app: App, side: Side, draft: view Draft) {
+    let has_thread = app.thread.is_some() && app.here.is_some()
+    let computed = editor_width(v.vp().w, has_thread, side)
+    let computed_milli = milli_from_points(computed)
+    let close = draft.layout.width_milli != 0 && std.f32.abs(draft.layout.width - computed) <= 0.51
+    if close {
+        draw_editor(mut v, app, side, draft, draft.layout)
+    } else {
+        let fresh = Layout.new()
+        fresh.sync_view(draft.text.text, app.client.state, computed_milli, mut v)
+        draw_editor(mut v, app, side, draft, fresh)
+    }
+}
+
+priv fn draw_editor(mut v: ui.View<Msg>, app: App, side: Side, draft: view Draft, layout: Layout) {
     let palette = app.theme
-    let layout = draft.layout
     let font = ui.Font.sized(BODY_FONT_SIZE, BODY_FONT_FACE)
     let total = layout.total
     let visible = if total < MAX_VISIBLE_ROWS { total } else { MAX_VISIBLE_ROWS }
     let shown = if visible == 0 { 1 } else { visible }
-    let top = effective_top(draft)
-    let (caret_row_index, caret_x) = layout.caret_row(draft.text.caret)
+    let top = effective_top(draft, layout)
+    let caret_row_index = layout.row_index(draft.text.caret)
     let box_h = shown.to_f32() * ROW_HEIGHT
-    let paint_w = if draft.width_milli > 0 { layout.width } else { FALLBACK_WIDTH }
+    let paint_w = layout.width
     let text_color = color(palette.text)
     let faint_color = color(palette.faint)
     let mention_color = color(palette.link)
@@ -901,6 +993,7 @@ priv fn draw_box(mut v: ui.View<Msg>, app: App, side: Side, draft: view Draft) {
     let preedit = draft.preedit.clone()
     let can_escape = draft.mention_open || draft.quote is .Some || draft.edit is .Some || has_selection
     let mention_open = draft.mention_open
+    let show_caret = caret_visible(app, draft.focused)
     let box_style = v.style(ui.Style {
         bg: .Some(color(palette.raised))
         border: .Some(color(palette.border))
@@ -917,6 +1010,14 @@ priv fn draw_box(mut v: ui.View<Msg>, app: App, side: Side, draft: view Draft) {
                     font
                 })
             }
+            let caret_x: f32 = 0.0
+            if caret_row_index >= top && caret_row_index < top + shown {
+                if layout.place_of_row(caret_row_index) is .Some(place) {
+                    let (li, ri) = place
+                    let row = layout.lines[li].rows[ri]
+                    caret_x = row_x_view(mut v, font, row, draft.text.caret)
+                }
+            }
             for line_ix in 0..shown {
                 let row_index = top + line_ix
                 if row_index >= total { break }
@@ -928,15 +1029,20 @@ priv fn draw_box(mut v: ui.View<Msg>, app: App, side: Side, draft: view Draft) {
                 if has_selection {
                     let covers = sel_lo <= row.start && sel_hi >= row.end && (row.end > row.start || (sel_lo < row.end || sel_lo == row.start && sel_hi > row.end))
                     if covers {
-                        let w = if row.width > 0.0 { row.width } else { 12.0 }
+                        let measured = row_painted_width_view(mut v, font, row)
+                        let w = if measured > 0.0 { measured } else { 12.0 }
                         let _ = v.paint_rect(ui.PaintRect {
                             at: ui.Rect.new(0.0, y + 2.0, w, ROW_HEIGHT - 4.0)
                             fill: selection_color
                             radius: 2.0
                         })
                     } else if sel_hi > row.start && sel_lo < row.end {
-                        let x1 = if sel_lo <= row.start { 0.0 } else { x_at_row(row, sel_lo) }
-                        let x2 = if sel_hi >= row.end { row.width } else { x_at_row(row, sel_hi) }
+                        let x1 = if sel_lo <= row.start { 0.0 } else { row_x_view(mut v, font, row, sel_lo) }
+                        let x2 = if sel_hi >= row.end {
+                            row_painted_width_view(mut v, font, row)
+                        } else {
+                            row_x_view(mut v, font, row, sel_hi)
+                        }
                         if x2 > x1 {
                             let _ = v.paint_rect(ui.PaintRect {
                                 at: ui.Rect.new(x1, y + 2.0, x2 - x1, ROW_HEIGHT - 4.0)
@@ -946,7 +1052,7 @@ priv fn draw_box(mut v: ui.View<Msg>, app: App, side: Side, draft: view Draft) {
                         }
                     }
                 }
-                paint_row(mut v, line, ri, font, y + 2.0, paint_w, text_color, mention_color)
+                paint_row(mut v, line, ri, font, y + 2.0, text_color, mention_color)
             }
             if !preedit.is_empty() {
                 let y = (caret_row_index - top).to_f32() * ROW_HEIGHT
@@ -961,7 +1067,7 @@ priv fn draw_box(mut v: ui.View<Msg>, app: App, side: Side, draft: view Draft) {
                     radius: 0.5
                 })
             }
-            if caret_row_index >= top && caret_row_index < top + shown {
+            if show_caret && caret_row_index >= top && caret_row_index < top + shown {
                 let y = (caret_row_index - top).to_f32() * ROW_HEIGHT
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(caret_x, y + 4.0, 2.5, ROW_HEIGHT - 6.0)
@@ -975,17 +1081,11 @@ priv fn draw_box(mut v: ui.View<Msg>, app: App, side: Side, draft: view Draft) {
     }
 }
 
-priv fn x_at_row(row: Row, offset: u64) -> f32 {
-    let x: f32 = 0.0
-    for cell in row.cells {
-        if offset >= cell.to { x += cell.w } else { break }
-    }
-    x
-}
-
 priv fn composer_input(move event: ui.InputEvent, side: Side, can_escape: bool, mention_open: bool, text_empty: bool) -> ui.Reply<Msg> {
     let width_milli = milli_from_points(event.rect.w)
     match move event.kind {
+        .Focus => .Send(.Composer { side, msg: .Focus }),
+        .Blur => .Send(.Composer { side, msg: .Blur }),
         .Down { button, clicks } => {
             if button != .Left { return .Pass }
             let x_milli = milli_i32(event.x)
