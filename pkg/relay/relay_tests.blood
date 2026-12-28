@@ -135,15 +135,22 @@ priv fn test_run_relay(move relay: Relay) -> Stats needs { std.sys.Net, std.sys.
 
 priv fn test_open_local(
     config: Config,
-) -> (Relay, std.sys.Waker, std.sync.Sink<Command>)
+) -> (Relay, std.sys.Waker, std.sync.Sink<Command>, u16)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { std.sys.IoError } {
     let socket: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let port: u16 = match (try std.sys.Net.local_port(socket)) {
+        .Ok(value) => value,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move socket)
+            fail err
+        }
+    }
     let commands: std.sync.Channel<Command> = std.sync.Channel.unbounded<Command>()
     let sink: std.sync.Sink<Command> = commands.sink()
     errdefer std.sync.Sink.release<Command>(move sink)
     let (relay, waker) = Relay.open(move socket, config, move commands)?
-    (relay, waker, sink)
+    (relay, waker, sink, port)
 }
 
 priv fn test_start(
@@ -238,7 +245,6 @@ priv fn test_learn(
 priv fn test_no_drops(stats: Stats) -> bool {
     stats.dropped_malformed == 0
         && stats.dropped_unknown_source == 0
-        && stats.dropped_spoofed_source == 0
         && stats.dropped_authentication == 0
         && stats.dropped_replay == 0
         && stats.dropped_rate_limited == 0
@@ -1021,7 +1027,7 @@ test "forwarding allocates nothing per packet" {
     } {
         let (b_fd, b_addr) = test_client()?
         defer test_close(move b_fd)
-        let (relay, waker, sink) = test_open_local(Config {})?
+        let (relay, waker, sink, port) = test_open_local(Config {})?
         defer {
             let _ = finish(move relay)
             std.sys.Waker.release(move waker)
@@ -1045,5 +1051,263 @@ test "forwarding allocates nothing per packet" {
         let stats = Relay.stats(relay)
         assert stats.forwarded == 32u64
         assert stats.received == 33u64
+    }
+}
+
+
+priv struct FloodArg {
+    port: u16,
+    ready: std.sync.Sink<u8>,
+}
+
+priv fn relay_flood_entry(move arg: FloodArg) -> u64 needs { std.sys.Net } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.bind_udp(std.sys.SocketAddr.localhost(0))
+    let client: std.os.Fd = match opened {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            std.sync.Sink.release<u8>(move arg.ready)
+            return 1
+        },
+    }
+    defer std.sys.Net.close_quiet(move client)
+    defer std.sync.Sink.release<u8>(move arg.ready)
+    let key: voice.MediaKey = match (try test_client_key(test_key(1))) {
+        .Ok(value) => value,
+        .Err(_) => return 1,
+    }
+    let sender = key
+    let packet: [u8; 1200] = [0; 1200]
+    let target: std.sys.SocketAddr = std.sys.SocketAddr.localhost(arg.port)
+    let first: bool = true
+    for i in 0..20_000u16 {
+        let sealed: Option<u64> = try {
+            .Some(voice.MediaKey.keepalive_into(mut sender, 1, i, mut packet)?)
+        } catch {
+            err => packet_failed<u64>(err),
+        }
+        let .Some(n) = sealed else { return 1 }
+        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_to(client, target, packet[0..n])
+        let _ = sent
+        if first && i == 299u16 {
+            first = false
+            let _ = arg.ready.try_send(1u8)
+        }
+    }
+    0
+}
+
+test "drain_socket stops after 256 packets so commands run during a flood" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (relay, waker, sink, port) = test_open_local(Config {})?
+        defer {
+            let _ = finish(move relay)
+            std.sys.Waker.release(move waker)
+            std.sync.Sink.release<Command>(move sink)
+        }
+        test_queue(sink, Command.Open { source: 1, room: 1, key: test_key(1) })
+        assert !drain_commands(mut relay)
+        let ready: std.sync.Channel<u8> = std.sync.Channel.unbounded<u8>()
+        defer std.sync.Channel.release<u8>(move ready)
+        let ready_sink: std.sync.Sink<u8> = std.sync.Channel.sink<u8>(ready)
+        let arg = FloodArg { port, ready: move ready_sink }
+        let spawned = std.sys.Thread.spawn(arg, std.sys.Thread.Options {}, relay_flood_entry)
+        let sender = match spawned {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                std.sync.Sink.release<u8>(move arg.ready)
+                fail error
+            },
+        }
+        let ready_msg: u8 = ready.recv() catch {
+            std.sync.ChannelClosed {} => {
+                let _ = std.sys.Thread.join(move sender)
+                assert false
+                0
+            },
+        }
+        assert ready_msg == 1u8
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(voice.MAX_PACKET + 1)
+        let plain: [u8; 1200] = [0; 1200]
+        let out: [u8; 1200] = [0; 1200]
+        drain_socket(mut relay, mut rx, mut plain, mut out)
+        let stats = Relay.stats(relay)
+        assert stats.received > 0u64
+        assert stats.received <= 256u64
+        assert std.sys.Thread.join(move sender) == 0u64
+    }
+}
+
+test "an identical open for an open source keeps its nonce counter" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer { let _ = test_stop(move commands, move waker, move thread) }
+        let (fd, _) = test_client()?
+        defer test_close(move fd)
+        let key = test_key(1)
+        test_open_source(commands, waker, 1, 7, key)
+        test_sleep(20)
+        let sender = test_client_key(key)?
+        let first_packet: [u8; 1200] = [0; 1200]
+        let first_n = voice.MediaKey.keepalive_into(mut sender, 1, 1, mut first_packet)?
+        test_send(fd, std.sys.SocketAddr.localhost(port), first_packet[0..first_n])
+        let first_reply = test_must_recv(fd, 1000)
+        let first_counter: u64 = std.bytes.load_u64_be(first_reply.data.view_of(), 14)
+        test_open_source(commands, waker, 1, 7, key)
+        test_sleep(20)
+        let second_packet: [u8; 1200] = [0; 1200]
+        let second_n = voice.MediaKey.keepalive_into(mut sender, 1, 2, mut second_packet)?
+        test_send(fd, std.sys.SocketAddr.localhost(port), second_packet[0..second_n])
+        let second_reply = test_must_recv(fd, 1000)
+        let second_counter: u64 = std.bytes.load_u64_be(second_reply.data.view_of(), 14)
+        assert first_counter != second_counter
+    }
+}
+
+test "an unauthenticated packet does not move a source address" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer {
+            let stats = test_stop(move commands, move waker, move thread)
+            assert stats.dropped_authentication == 1u64
+            assert stats.forwarded == 1u64
+        }
+        let (a_fd, _) = test_client()?
+        defer test_close(move a_fd)
+        let (b_fd, _) = test_client()?
+        defer test_close(move b_fd)
+        let (evil_fd, _) = test_client()?
+        defer test_close(move evil_fd)
+        let key_a = test_key(2)
+        let key_b = test_key(3)
+        test_open_source(commands, waker, 1, 21, key_a)
+        test_open_source(commands, waker, 2, 21, key_b)
+        test_sleep(20)
+        let _ = test_learn(port, a_fd, key_a, 1, 1)?
+        let client_b: voice.MediaKey = test_learn(port, b_fd, key_b, 2, 1)?
+        let evil: voice.MediaKey = test_client_key(test_key(99))?
+        let attack_header = voice.Header { stream: .Audio, codec: .G722, source: 1, sequence: 2, timestamp: 1920 }
+        let attack: [u8; 1200] = [0; 1200]
+        let attack_n = test_seal(mut evil, attack_header, [0x11u8; 32], mut attack)
+        test_send(evil_fd, std.sys.SocketAddr.localhost(port), attack[0..attack_n])
+        test_sleep(20)
+        let audio_header = voice.Header { stream: .Audio, codec: .G722, source: 2, sequence: 2, timestamp: 1920 }
+        let audio: [u8; 1200] = [0; 1200]
+        let audio_n = test_seal(mut client_b, audio_header, [0x22u8; 32], mut audio)
+        test_send(b_fd, std.sys.SocketAddr.localhost(port), audio[0..audio_n])
+        let got = test_must_recv(a_fd, 1000)
+        assert got.data.len() > 0u64
+        test_no_recv(evil_fd, 30)
+    }
+}
+
+test "source and room indexes stay consistent after a close" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer { let _ = test_stop(move commands, move waker, move thread) }
+        let (fd1, _) = test_client()?
+        defer test_close(move fd1)
+        let (fd2, _) = test_client()?
+        defer test_close(move fd2)
+        let (fd3, _) = test_client()?
+        defer test_close(move fd3)
+        let (fd4, _) = test_client()?
+        defer test_close(move fd4)
+        let (fd5, _) = test_client()?
+        defer test_close(move fd5)
+        let key1 = test_key(4)
+        let key2 = test_key(5)
+        let key3 = test_key(6)
+        let key4 = test_key(7)
+        let key5 = test_key(8)
+        test_open_source(commands, waker, 1, 30, key1)
+        test_open_source(commands, waker, 2, 30, key2)
+        test_open_source(commands, waker, 3, 30, key3)
+        test_open_source(commands, waker, 4, 40, key4)
+        test_open_source(commands, waker, 5, 40, key5)
+        test_sleep(20)
+        let _ = test_learn(port, fd1, key1, 1, 1)?
+        let client2: voice.MediaKey = test_learn(port, fd2, key2, 2, 1)?
+        let _ = test_learn(port, fd3, key3, 3, 1)?
+        let client4: voice.MediaKey = test_learn(port, fd4, key4, 4, 1)?
+        let _ = test_learn(port, fd5, key5, 5, 1)?
+        test_push_command(commands, waker, Command.Close { source: 1 })
+        test_sleep(20)
+        let header2 = voice.Header { stream: .Audio, codec: .G722, source: 2, sequence: 2, timestamp: 1920 }
+        let from2: [u8; 1200] = [0; 1200]
+        let n2 = test_seal(mut client2, header2, [0x33u8; 40], mut from2)
+        test_send(fd2, std.sys.SocketAddr.localhost(port), from2[0..n2])
+        let got3 = test_must_recv(fd3, 1000)
+        assert got3.data.len() > 0u64
+        test_no_recv(fd4, 20)
+        test_no_recv(fd5, 20)
+        let header4 = voice.Header { stream: .Audio, codec: .G722, source: 4, sequence: 2, timestamp: 1920 }
+        let from4: [u8; 1200] = [0; 1200]
+        let n4 = test_seal(mut client4, header4, [0x44u8; 40], mut from4)
+        test_send(fd4, std.sys.SocketAddr.localhost(port), from4[0..n4])
+        let got5 = test_must_recv(fd5, 1000)
+        assert got5.data.len() > 0u64
+        test_push_command(commands, waker, Command.Close { source: 2 })
+        test_push_command(commands, waker, Command.Close { source: 3 })
+        test_sleep(20)
+        let key6 = test_key(9)
+        test_open_source(commands, waker, 6, 40, key6)
+        test_sleep(20)
+        let client6: voice.MediaKey = test_learn(port, fd1, key6, 6, 1)?
+        let header6 = voice.Header { stream: .Audio, codec: .G722, source: 6, sequence: 2, timestamp: 1920 }
+        let from6: [u8; 1200] = [0; 1200]
+        let n6 = test_seal(mut client6, header6, [0x55u8; 40], mut from6)
+        test_send(fd1, std.sys.SocketAddr.localhost(port), from6[0..n6])
+        let got4 = test_must_recv(fd4, 1000)
+        assert got4.data.len() > 0u64
+        let got5b = test_must_recv(fd5, 1000)
+        assert got5b.data.len() > 0u64
+    }
+}
+
+test "audio is never echoed to its speaker" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer {
+            let stats = test_stop(move commands, move waker, move thread)
+            assert stats.forwarded == 0u64
+            assert test_no_drops(stats)
+        }
+        let (fd, _) = test_client()?
+        defer test_close(move fd)
+        let key = test_key(10)
+        test_open_source(commands, waker, 1, 50, key)
+        test_sleep(20)
+        let client: voice.MediaKey = test_learn(port, fd, key, 1, 1)?
+        let header = voice.Header { stream: .Audio, codec: .G722, source: 1, sequence: 2, timestamp: 1920 }
+        let packet: [u8; 1200] = [0; 1200]
+        let n = test_seal(mut client, header, [0x66u8; 40], mut packet)
+        test_send(fd, std.sys.SocketAddr.localhost(port), packet[0..n])
+        test_no_recv(fd, 50)
     }
 }

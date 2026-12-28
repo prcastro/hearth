@@ -1,0 +1,708 @@
+namespace hearth
+
+pub const MAX_VISIBLE_ROWS: u64 = 10
+pub const ROW_HEIGHT: f32 = 24.0
+pub const BODY_FONT_SIZE: f32 = theme.TEXT_SIZE_BODY
+pub const BODY_FONT_FACE: u8 = ui.FACE_REGULAR
+const UNBOUNDED_WIDTH: f32 = 1_000_000.0
+const CHAR_CACHE_LIMIT: u64 = 4096
+const TEXT_CACHE_LIMIT: u64 = 256
+const MENTION_TOKEN_BYTES: u64 = 24
+const TOKEN_LIMIT: u64 = 64
+
+pub service Measure {
+    fn width(text: str, size_pt: f32, face: u8) -> f32
+}
+
+pub layer Measure.Window(slot: std.sync.Shared<std.sync.Mutex<u64>>): Measure needs { ui.WindowHost } {
+    fn width(text: str, size_pt: f32, face: u8) -> f32 {
+        if text.is_empty() { return 0.0 }
+        let host = std.sync.Shared.with_mutex<u64, u64>(slot, |mut value: u64| -> u64 { value })
+        if host == 0 { return 0.0 }
+        let bytes = std.bytes.of_str(text)
+        let empty: Vec<u8> = []
+        ui.WindowHost.measure_text(host, bytes.view_of(), size_pt, face.to_u64(), empty.view_of())
+    }
+}
+
+pub layer Measure.Fixed: Measure {
+    fn width(text: str, size_pt: f32, face: u8) -> f32 {
+        let _ = face
+        let count: u64 = 0
+        let at: u64 = 0
+        while at < text.len() {
+            at += std.text.decode_char(text, at).len
+            count += 1
+        }
+        count.to_f32() * (size_pt * 0.5)
+    }
+}
+
+struct FontWidths {
+    chars: Map<u64, f32>
+    texts: Map<str, f32>
+}
+
+pub struct GlyphWidths {
+    fonts: Map<u64, FontWidths>
+    pub misses: u64
+}
+
+pub fn GlyphWidths.new() -> GlyphWidths { GlyphWidths { fonts: Map.new(), misses: 0 } }
+
+pub fn GlyphWidths.clear(mut widths: GlyphWidths) {
+    widths.fonts.clear()
+    widths.misses = 0
+}
+
+priv fn font_key(size_pt: f32, face: u8) -> u64 {
+    (std.f32.to_bits(size_pt).to_u64() << 8) | face.to_u64()
+}
+
+pub fn body_font_key() -> u64 { font_key(BODY_FONT_SIZE, BODY_FONT_FACE) }
+
+priv fn GlyphWidths.char_width(mut widths: GlyphWidths, key: u64, size_pt: f32, face: u8, c: u32) -> f32 needs { Measure } {
+    let font = widths.fonts.remove(key) ?? FontWidths { chars: Map.new(), texts: Map.new() }
+    if font.chars.get_cloned(c.to_u64()) is .Some(found) {
+        widths.fonts.insert(key, font)
+        return found
+    }
+    let measured = Measure.width(std.text.from_scalar(c), size_pt, face)
+    widths.misses += 1
+    if font.chars.len() < CHAR_CACHE_LIMIT { font.chars.insert(c.to_u64(), measured) }
+    widths.fonts.insert(key, font)
+    measured
+}
+
+priv fn GlyphWidths.text_width(mut widths: GlyphWidths, key: u64, size_pt: f32, face: u8, text: str) -> f32 needs { Measure } {
+    if text.is_empty() { return 0.0 }
+    let font = widths.fonts.remove(key) ?? FontWidths { chars: Map.new(), texts: Map.new() }
+    if font.texts.get_cloned(text) is .Some(found) {
+        widths.fonts.insert(key, font)
+        return found
+    }
+    let measured = Measure.width(text, size_pt, face)
+    widths.misses += 1
+    if font.texts.len() >= TEXT_CACHE_LIMIT { font.texts.clear() }
+    font.texts.insert(text.clone(), measured)
+    widths.fonts.insert(key, font)
+    measured
+}
+
+pub struct Cell {
+    pub at: u64
+    pub to: u64
+    pub text: str
+    pub w: f32
+    pub mention: bool
+    pub space: bool
+}
+
+pub struct Run {
+    pub start: u64
+    pub end: u64
+    pub text: str
+    pub mention: bool
+}
+
+pub struct Row {
+    pub start: u64
+    pub end: u64
+    pub cells: Vec<Cell>
+    pub runs: Vec<Run>
+    pub width: f32
+    pub hard: bool
+}
+
+pub struct LineLayout {
+    pub start: u64
+    pub end: u64
+    pub hard: bool
+    pub rows: Vec<Row>
+}
+
+pub struct Layout {
+    pub lines: Vec<LineLayout>
+    pub row_offsets: Vec<u64>
+    pub total: u64
+    pub width_milli: u32
+    pub width: f32
+    font_key: u64
+    font_size: f32
+    face: u8
+    names_key: u64
+    text: str
+    pub rebuilt: u64
+}
+
+struct NameEntry {
+    id: u64
+    name: str
+}
+
+@derive(Copy)
+struct LineRange {
+    start: u64
+    end: u64
+    hard: bool
+}
+
+fn empty_row() -> Row {
+    Row { start: 0, end: 0, cells: [], runs: [], width: 0.0, hard: false }
+}
+
+fn empty_line() -> LineLayout {
+    LineLayout { start: 0, end: 0, hard: false, rows: [] }
+}
+
+pub fn Layout.new() -> Layout {
+    let rows: Vec<Row> = [Row { start: 0, end: 0, cells: [], runs: [], width: 0.0, hard: false }]
+    let lines: Vec<LineLayout> = [LineLayout { start: 0, end: 0, hard: false, rows }]
+    let offsets: Vec<u64> = [0, 1]
+    Layout {
+        lines, row_offsets: offsets, total: 1, width_milli: 0, width: UNBOUNDED_WIDTH
+        font_key: 0, font_size: BODY_FONT_SIZE, face: BODY_FONT_FACE, names_key: 0, text: "", rebuilt: 0
+    }
+}
+
+pub fn Layout.invalidate(mut layout: Layout) {
+    layout.width_milli = std.u32.MAX
+}
+
+priv fn name_for(state: model.State, id: u64) -> Option<str> {
+    if id == 0 { return .None }
+    let wid = wire.Id { raw: id }
+    if state.users.get_view(wid) is .Some(user) { return .Some(user.display.clone()) }
+    for community in state.communities.values() {
+        for role in community.roles {
+            if role.id.raw == id { return .Some(role.name.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn gather_names(text: str, state: model.State) -> (Vec<NameEntry>, u64) {
+    let names: Vec<NameEntry> = []
+    let hash: u64 = std.hash.FNV_BASIS
+    let at = 0
+    while at < text.len() && names.len() < TOKEN_LIMIT {
+        if text.byte(at) == '<' && at + 2 < text.len() && text.byte(at + 1) == '@' {
+            let limit = if at + MENTION_TOKEN_BYTES < text.len() { at + MENTION_TOKEN_BYTES } else { text.len() }
+            let p = at + 2
+            let digits: u64 = 0
+            while p < limit && digits < 20 {
+                let b = text.byte(p)
+                if b < '0' || b > '9' { break }
+                p += 1
+                digits += 1
+            }
+            if digits > 0 && p < text.len() && text.byte(p) == '>' {
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(text[at + 2..p])?) } catch {
+                    std.Overflow { .. } => .None
+                    std.Malformed { .. } => .None
+                }
+                if parsed is .Some(raw) {
+                    let known: bool = for entry in names { if entry.id == raw { break true } } else { false }
+                    if !known && name_for(state, raw) is .Some(name) {
+                        hash = std.hash.mix64(hash ^ std.hash.fnv1a_from(std.hash.FNV_BASIS, text[at..p + 1]))
+                        hash = std.hash.mix64(hash ^ std.hash.fnv1a_from(std.hash.FNV_BASIS, name))
+                        names.push(NameEntry { id: raw, name })
+                    }
+                    at = p + 1
+                    continue
+                }
+            }
+        }
+        at += 1
+    }
+    (names, hash)
+}
+
+priv fn find_name(names: [NameEntry], id: u64) -> Option<str> {
+    for entry in names {
+        if entry.id == id { return .Some(entry.name.clone()) }
+    }
+    .None
+}
+
+priv fn line_ranges(text: str) -> Vec<LineRange> {
+    let out: Vec<LineRange> = []
+    let start = 0
+    let at = 0
+    while at < text.len() {
+        if text.byte(at) == '\n' {
+            out.push(LineRange { start, end: at, hard: true })
+            start = at + 1
+        }
+        at += 1
+    }
+    out.push(LineRange { start, end: text.len(), hard: false })
+    out
+}
+
+priv fn same_line_text(old: str, old_line: LineLayout, text: str, range: LineRange) -> bool {
+    if old_line.hard != range.hard { return false }
+    let old_len = old_line.end - old_line.start
+    let new_len = range.end - range.start
+    if old_len != new_len { return false }
+    let i = 0
+    while i < new_len {
+        if old.byte(old_line.start + i) != text.byte(range.start + i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn mention_token(names: [NameEntry], text: str, at: u64, le: u64) -> Option<(u64, str)> {
+    if !(text.byte(at) == '<' && at + 2 < le && text.byte(at + 1) == '@') { return .None }
+    let limit = if at + MENTION_TOKEN_BYTES < le { at + MENTION_TOKEN_BYTES } else { le }
+    let p = at + 2
+    let digits: u64 = 0
+    let end = p
+    while end < limit && digits < 20 {
+        let b = text.byte(end)
+        if b < '0' || b > '9' { break }
+        end += 1
+        digits += 1
+    }
+    if digits == 0 || end >= le || text.byte(end) != '>' { return .None }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(text[at + 2..end])?) } catch {
+        std.Overflow { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = parsed else { return .None }
+    let .Some(name) = find_name(names, raw) else { return .None }
+    .Some((end + 1, "@${name}"))
+}
+
+priv fn make_row(cells: Vec<Cell>, start: u64, end: u64, hard: bool) -> Row {
+    let width: f32 = 0.0
+    let runs: Vec<Run> = []
+    let run_start: u64 = 0
+    let run_text: str = ""
+    let run_mention = false
+    for i in 0..cells.len() {
+        let cell = cells[i]
+        width += cell.w
+        if i == 0 {
+            run_mention = cell.mention
+        } else if cell.mention != run_mention {
+            runs.push(Run { start: run_start, end: i, text: run_text.clone(), mention: run_mention })
+            run_start = i
+            run_text = ""
+            run_mention = cell.mention
+        }
+        run_text = "${run_text}${cell.text}"
+    }
+    if !run_text.is_empty() {
+        runs.push(Run { start: run_start, end: cells.len(), text: run_text, mention: run_mention })
+    }
+    Row { start, end, cells: cells.clone(), runs, width, hard }
+}
+
+priv fn wrap_cells(cells: Vec<Cell>, ls: u64, le: u64, hard: bool, max_w: f32) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let total = cells.len()
+    if total == 0 {
+        rows.push(Row { start: ls, end: le, cells: [], runs: [], width: 0.0, hard })
+        return rows
+    }
+    let start = 0
+    let width: f32 = 0.0
+    let i = 0
+    while i < total {
+        if i > start && width + cells[i].w > max_w {
+            let brk: Option<u64> = .None
+            let j = i
+            while j > start {
+                j -= 1
+                if cells[j].space { brk = .Some(j); break }
+            }
+            let stop = if brk is .Some(index) { index + 1 } else { i }
+            let piece: Vec<Cell> = []
+            for k in start..stop { piece.push(cells[k].clone()) }
+            rows.push(make_row(piece, cells[start].at, cells[stop - 1].to, false))
+            start = stop
+            width = 0.0
+            for k in start..i { width += cells[k].w }
+            continue
+        }
+        width += cells[i].w
+        i += 1
+    }
+    let piece: Vec<Cell> = []
+    for k in start..total { piece.push(cells[k].clone()) }
+    rows.push(make_row(piece, cells[start].at, cells[total - 1].to, hard))
+    rows
+}
+
+priv fn build_line(text: str, range: LineRange, names: [NameEntry], key: u64, size_pt: f32, face: u8, max_w: f32, mut widths: GlyphWidths) -> LineLayout needs { Measure } {
+    let cells: Vec<Cell> = []
+    let bytes: [u8] = text
+    let i = range.start
+    while i < range.end {
+        if mention_token(names, text, i, range.end) is .Some(found) {
+            let (next, shown) = found
+            let w = widths.text_width(key, size_pt, face, shown)
+            cells.push(Cell { at: i, to: next, text: shown, w, mention: true, space: false })
+            i = next
+            continue
+        }
+        let next = ui.next_utf8_cluster(bytes, i, range.end)
+        let piece = text[i..next].clone()
+        let decoded = std.text.decode_char(text, i)
+        let w: f32 = if decoded.len == next - i {
+            widths.char_width(key, size_pt, face, decoded.c)
+        } else {
+            widths.text_width(key, size_pt, face, piece)
+        }
+        cells.push(Cell { at: i, to: next, text: piece, w, mention: false, space: decoded.c == ' ' })
+        i = next
+    }
+    let rows = wrap_cells(cells, range.start, range.end, range.hard, max_w)
+    LineLayout { start: range.start, end: range.end, hard: range.hard, rows }
+}
+
+priv fn mention_token_view<Msg>(names: [NameEntry], text: str, at: u64, le: u64, mut v: ui.View<Msg>, font: ui.Font) -> Option<(u64, str, f32)> {
+    let .Some((next, shown)) = mention_token(names, text, at, le) else { return .None }
+    let w = v.measure_text(shown, font)
+    .Some((next, shown, w))
+}
+
+priv fn build_line_view<Msg>(text: str, range: LineRange, names: [NameEntry], max_w: f32, mut v: ui.View<Msg>, font: ui.Font) -> LineLayout {
+    let cells: Vec<Cell> = []
+    let bytes: [u8] = text
+    let i = range.start
+    while i < range.end {
+        if mention_token_view(names, text, i, range.end, mut v, font) is .Some(found) {
+            let (next, shown, w) = found
+            cells.push(Cell { at: i, to: next, text: shown, w, mention: true, space: false })
+            i = next
+            continue
+        }
+        let next = ui.next_utf8_cluster(bytes, i, range.end)
+        let piece = text[i..next].clone()
+        let decoded = std.text.decode_char(text, i)
+        let w = v.measure_text(piece, font)
+        cells.push(Cell { at: i, to: next, text: piece, w, mention: false, space: decoded.c == ' ' })
+        i = next
+    }
+    let rows = wrap_cells(cells, range.start, range.end, range.hard, max_w)
+    LineLayout { start: range.start, end: range.end, hard: range.hard, rows }
+}
+
+priv fn shift_line(mut line: LineLayout, old_start: u64, new_start: u64) {
+    if old_start == new_start { return }
+    let forward = new_start > old_start
+    let delta = if forward { new_start - old_start } else { old_start - new_start }
+    if forward {
+        line.start += delta
+        line.end += delta
+        for row in mut line.rows {
+            row.start += delta
+            row.end += delta
+            for cell in mut row.cells {
+                cell.at += delta
+                cell.to += delta
+            }
+        }
+    } else {
+        line.start -= delta
+        line.end -= delta
+        for row in mut line.rows {
+            row.start -= delta
+            row.end -= delta
+            for cell in mut row.cells {
+                cell.at -= delta
+                cell.to -= delta
+            }
+        }
+    }
+}
+
+priv fn take_line(mut lines: Vec<LineLayout>, index: u64) -> LineLayout {
+    std.mem.replace(mut lines[index], empty_line())
+}
+
+priv fn width_from_milli(width_milli: u32) -> f32 {
+    if width_milli > 0 && width_milli != std.u32.MAX { width_milli.to_f32() / 1000.0 } else { UNBOUNDED_WIDTH }
+}
+
+priv fn store_lines(mut layout: Layout, text: str, width_milli: u32, key: u64, size_pt: f32, face: u8, names_key: u64, move new_lines: Vec<LineLayout>, rebuilt: u64) {
+    layout.lines = move new_lines
+    let count = layout.lines.len()
+    let offsets: Vec<u64> = Vec.with_capacity(count + 1)
+    let total: u64 = 0
+    for line in layout.lines {
+        offsets.push(total)
+        total += line.rows.len()
+    }
+    offsets.push(total)
+    layout.row_offsets = move offsets
+    layout.total = total
+    layout.width_milli = width_milli
+    layout.width = width_from_milli(width_milli)
+    layout.font_key = key
+    layout.font_size = size_pt
+    layout.face = face
+    layout.names_key = names_key
+    layout.text = text.clone()
+    layout.rebuilt = rebuilt
+}
+
+pub fn Layout.sync(mut layout: Layout, text: str, state: model.State, width_milli: u32, size_pt: f32, face: u8, mut widths: GlyphWidths) needs { Measure } {
+    let key = font_key(size_pt, face)
+    let (names, names_key) = gather_names(text, state)
+    let new_width = width_from_milli(width_milli)
+    let same_text = layout.text == text
+    if same_text && layout.width_milli == width_milli && layout.font_key == key && layout.names_key == names_key {
+        layout.rebuilt = 0
+        return
+    }
+    let full = layout.font_key != key || layout.width_milli != width_milli || layout.names_key != names_key
+    let ranges = line_ranges(text)
+    let old_count = layout.lines.len()
+    let new_count = ranges.len()
+    let old_text = layout.text
+    let prefix = 0
+    let suffix = 0
+    if !full {
+        while prefix < old_count && prefix < new_count {
+            let line = layout.lines[prefix]
+            if same_line_text(old_text, line, text, ranges[prefix]) { prefix += 1 } else { break }
+        }
+        while suffix + prefix < old_count && suffix + prefix < new_count {
+            let oi = old_count - 1 - suffix
+            let ni = new_count - 1 - suffix
+            let line = layout.lines[oi]
+            if same_line_text(old_text, line, text, ranges[ni]) { suffix += 1 } else { break }
+        }
+    }
+    let rebuilt = new_count - prefix - suffix
+    let new_lines: Vec<LineLayout> = Vec.with_capacity(new_count)
+    for i in 0..prefix {
+        new_lines.push(take_line(mut layout.lines, i))
+    }
+    for i in prefix..new_count - suffix {
+        new_lines.push(build_line(text, ranges[i], names, key, size_pt, face, new_width, mut widths))
+    }
+    for k in 0..suffix {
+        let oi = old_count - suffix + k
+        let ni = new_count - suffix + k
+        let line = take_line(mut layout.lines, oi)
+        let old_start = line.start
+        shift_line(mut line, old_start, ranges[ni].start)
+        new_lines.push(line)
+    }
+    store_lines(mut layout, text, width_milli, key, size_pt, face, names_key, move new_lines, rebuilt)
+}
+
+pub fn Layout.sync_view<Msg>(mut layout: Layout, text: str, state: model.State, width_milli: u32, mut v: ui.View<Msg>) {
+    let key = font_key(BODY_FONT_SIZE, BODY_FONT_FACE)
+    let (names, names_key) = gather_names(text, state)
+    let new_width = width_from_milli(width_milli)
+    let ranges = line_ranges(text)
+    let new_lines: Vec<LineLayout> = Vec.with_capacity(ranges.len())
+    let font = ui.Font.sized(BODY_FONT_SIZE, BODY_FONT_FACE)
+    for range in ranges {
+        new_lines.push(build_line_view(text, range, names, new_width, mut v, font))
+    }
+    let count = new_lines.len()
+    store_lines(mut layout, text, width_milli, key, BODY_FONT_SIZE, BODY_FONT_FACE, names_key, move new_lines, count)
+}
+
+pub fn Layout.place_of_row(layout: Layout, index: u64) -> Option<(u64, u64)> {
+    if index >= layout.total || layout.row_offsets.len() < 2 { return .None }
+    let hi: u64 = layout.row_offsets.len() - 1
+    let lo: u64 = 0
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if layout.row_offsets[mid] <= index { lo = mid } else { hi = mid }
+    }
+    .Some((lo, index - layout.row_offsets[lo]))
+}
+
+priv fn card_row(layout: Layout, index: u64) -> Row {
+    if layout.place_of_row(index) is .Some(place) {
+        let (li, ri) = place
+        return layout.lines[li].rows[ri].clone()
+    }
+    empty_row()
+}
+
+pub fn Layout.row_index(layout: Layout, caret: u64) -> u64 {
+    if layout.total == 0 || layout.lines.is_empty() { return 0 }
+    let safe = if caret > layout.text.len() { layout.text.len() } else { caret }
+    let lo: u64 = 0
+    let hi: u64 = layout.lines.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if layout.lines[mid].start <= safe { lo = mid } else { hi = mid }
+    }
+    let li = lo
+    let base = layout.row_offsets[li]
+    let line = layout.lines[li]
+    let ri: u64 = 0
+    let found = false
+    for i in 0..line.rows.len() {
+        let row = line.rows[i]
+        if safe >= row.start && safe <= row.end {
+            ri = i
+            found = true
+        }
+    }
+    if !found && line.rows.len() > 0 { ri = line.rows.len() - 1 }
+    base + ri
+}
+
+pub fn Layout.row_of_byte(layout: Layout, offset: u64) -> u64 {
+    layout.row_index(offset)
+}
+
+priv fn boundary_index(row: Row, offset: u64) -> u64 {
+    let i: u64 = 0
+    for cell in row.cells {
+        if cell.to <= offset { i += 1 }
+    }
+    i
+}
+
+priv fn display_offset_in_run(row: Row, run: Run, boundary: u64) -> u64 {
+    let at: u64 = 0
+    let end = if boundary < run.end { boundary } else { run.end }
+    let k = run.start
+    while k < end {
+        at += row.cells[k].text.len
+        k += 1
+    }
+    at
+}
+
+pub fn row_x_view<Msg>(mut v: ui.View<Msg>, font: ui.Font, row: Row, offset: u64) -> f32 {
+    let boundary = boundary_index(row, offset)
+    if boundary == 0 { return 0.0 }
+    let x: f32 = 0.0
+    for run in row.runs {
+        if boundary >= run.end {
+            x += v.measure_text(run.text, font)
+        } else {
+            let at = display_offset_in_run(row, run, boundary)
+            if at > 0 { x += v.measure_text(run.text[0..at].clone(), font) }
+            return x
+        }
+    }
+    x
+}
+
+pub fn row_painted_width_view<Msg>(mut v: ui.View<Msg>, font: ui.Font, row: Row) -> f32 {
+    let x: f32 = 0.0
+    for run in row.runs { x += v.measure_text(run.text, font) }
+    x
+}
+
+pub fn row_x_measure(row: Row, offset: u64, key: u64, size_pt: f32, face: u8, mut widths: GlyphWidths) -> f32 needs { Measure } {
+    let boundary = boundary_index(row, offset)
+    if boundary == 0 { return 0.0 }
+    let x: f32 = 0.0
+    for run in row.runs {
+        if boundary >= run.end {
+            x += widths.text_width(key, size_pt, face, run.text)
+        } else {
+            let at = display_offset_in_run(row, run, boundary)
+            if at > 0 { x += widths.text_width(key, size_pt, face, run.text[0..at].clone()) }
+            return x
+        }
+    }
+    x
+}
+
+priv fn run_prefix_width(row: Row, run: Run, count: u64, key: u64, size_pt: f32, face: u8, mut widths: GlyphWidths) -> f32 needs { Measure } {
+    let at = display_offset_in_run(row, run, run.start + count)
+    if at == 0 { return 0.0 }
+    widths.text_width(key, size_pt, face, run.text[0..at].clone())
+}
+
+priv fn offset_for_x_measure(row: Row, x: f32, key: u64, size_pt: f32, face: u8, mut widths: GlyphWidths) -> u64 needs { Measure } {
+    if x <= 0.0 { return row.start }
+    let run_x: f32 = 0.0
+    for run in row.runs {
+        let run_w = widths.text_width(key, size_pt, face, run.text)
+        if x > run_x + run_w {
+            run_x += run_w
+            continue
+        }
+        if x <= run_x { return row.cells[run.start].at }
+        let count = run.end - run.start
+        let lo: u64 = 0
+        let hi: u64 = count
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            let w = run_prefix_width(row, run, mid, key, size_pt, face, mut widths)
+            if run_x + w <= x { lo = mid } else { hi = mid - 1 }
+        }
+        let chosen_lo = lo
+        let chosen = chosen_lo
+        if chosen_lo < count {
+            let w_lo = run_prefix_width(row, run, chosen_lo, key, size_pt, face, mut widths)
+            let w_hi = run_prefix_width(row, run, chosen_lo + 1, key, size_pt, face, mut widths)
+            if x - (run_x + w_lo) > (run_x + w_hi) - x { chosen = chosen_lo + 1 }
+        }
+        if chosen == 0 { return row.cells[run.start].at }
+        let idx = run.start + chosen - 1
+        return row.cells[idx].to
+    }
+    row.end
+}
+
+pub fn Layout.pointer(layout: Layout, x: f32, y: f32, top: u64, key: u64, size_pt: f32, face: u8, mut widths: GlyphWidths) -> (u64, u64) needs { Measure } {
+    if layout.total == 0 { return (0, 0) }
+    let visible = if layout.total < MAX_VISIBLE_ROWS { layout.total } else { MAX_VISIBLE_ROWS }
+    let local_raw = (y / ROW_HEIGHT).to_i64()
+    let local: i64 = if local_raw < 0 { 0 } else if local_raw >= visible.to_i64() { visible.to_i64() - 1 } else { local_raw }
+    let row_index = top + local.to_u64()
+    let idx = if row_index >= layout.total { layout.total - 1 } else { row_index }
+    let row = card_row(layout, idx)
+    let offset = offset_for_x_measure(row, x, key, size_pt, face, mut widths)
+    (offset, idx)
+}
+
+pub fn Layout.vertical_target(layout: Layout, caret: u64, up: bool, key: u64, size_pt: f32, face: u8, mut widths: GlyphWidths) -> u64 needs { Measure } {
+    if layout.total == 0 { return caret }
+    let row_index = layout.row_index(caret)
+    let current = card_row(layout, row_index)
+    let x = row_x_measure(current, caret, key, size_pt, face, mut widths)
+    if up {
+        if row_index == 0 { return layout.lines[0].start }
+        let target = card_row(layout, row_index - 1)
+        return offset_for_x_measure(target, x, key, size_pt, face, mut widths)
+    }
+    if row_index + 1 >= layout.total { return current.end }
+    let target = card_row(layout, row_index + 1)
+    offset_for_x_measure(target, x, key, size_pt, face, mut widths)
+}
+
+pub fn adjust_top(top: u64, row: u64, rows: u64) -> u64 {
+    let visible = if rows < MAX_VISIBLE_ROWS { rows } else { MAX_VISIBLE_ROWS }
+    let max_top = if rows > visible { rows - visible } else { 0 }
+    let at = top
+    if row < at { at = row }
+    if row >= at + visible { at = row + 1 - visible }
+    if at > max_top { at = max_top }
+    at
+}
+
+pub fn paint_row<Msg>(mut v: ui.View<Msg>, line: LineLayout, row_index: u64, font: ui.Font, y: f32, text_color: ui.Color, mention_color: ui.Color) {
+    if row_index >= line.rows.len() { return }
+    let row = line.rows[row_index]
+    let x: f32 = 0.0
+    for run in row.runs {
+        if run.text.is_empty() { continue }
+        let w = v.measure_text(run.text, font)
+        let _ = v.paint_text(run.text, ui.PaintText {
+            at: ui.Rect.new(x, y, w + 8.0, ROW_HEIGHT)
+            color: if run.mention { mention_color } else { text_color }
+            font
+        })
+        x += w
+    }
+}

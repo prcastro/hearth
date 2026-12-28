@@ -1,39 +1,1118 @@
 /// The messages of one conversation: scrolling, drawing and what can be done with a message.
 namespace hearth
 
-pub struct Messages { pub hovered: wire.Id }
+pub const OVERSCAN_SCREENS: u64 = 1
+pub const MAX_PENDING_ROWS: u64 = 64
+pub const HISTORY_LIMIT: u32 = 50
 
-@derive(Eq, Show)
-pub enum MessagesMsg { Thread { root: wire.Id }, Copy { text: str } }
+@derive(Copy, Eq, Hash)
+priv struct TokenKey {
+    kind: u8
+    raw: u64
+}
 
-pub fn Messages.new() -> Messages { Messages { hovered: wire.NONE } }
+pub const HEIGHT_TABLE_SIZE: u64 = 4_096
+pub const HEIGHT_PROBES: u64 = 64
 
-/// Shows another conversation from its newest or first unread message.
-pub fn Messages.open(mut messages: Messages, _state: model.State, _key: model.ThreadKey) { messages.hovered = wire.NONE }
+pub struct HeightTable {
+    keys: Vec<std.sync.Atomic<u64>>
+    vals: Vec<std.sync.Atomic<u64>>
+}
 
-pub fn Messages.changed(mut _messages: Messages, _change: model.Change, _state: model.State, _key: model.ThreadKey) {}
-
-pub fn Messages.on(mut _messages: Messages, move msg: MessagesMsg, _state: model.State, key: model.ThreadKey) -> Vec<Act> {
-    match msg {
-        .Thread { root } => [.OpenThread { channel: key.channel, root }]
-        .Copy { text } => [.Copy { text }]
+pub fn HeightTable.new() -> HeightTable {
+    HeightTable {
+        keys: std.Vec.zeroed_atomic_u64(HEIGHT_TABLE_SIZE)
+        vals: std.Vec.zeroed_atomic_u64(HEIGHT_TABLE_SIZE)
     }
 }
 
-pub fn Messages.draw(_messages: Messages, app: App, side: Side, mut v: ui.View<Msg>) {
-    let who = v.style(ink(app.theme.muted, theme.TEXT_SIZE_METADATA))
-    let body = v.style(ink(app.theme.text, theme.TEXT_SIZE_BODY))
+@overflow(wrap)
+priv fn height_key(row: RowSpec, width: u64) -> u64 {
+    let mut_state = row.channel.raw ^ row.key.rotate_left(17) ^ row.version.rotate_left(31) ^ width.rotate_left(47)
+    let mut_state = mut_state ^ (mut_state >> 33)
+    let mixed = mut_state * 0xff51afd7ed558ccd
+    let mixed = mixed ^ (mixed >> 33)
+    let mixed = mixed * 0xc4ceb9fe1a85ec53
+    let key = mixed ^ (mixed >> 33)
+    if key == 0 { 1 } else { key }
+}
+
+pub fn HeightTable.store(table: HeightTable, row: RowSpec, width: u64, height: u64) {
+    let key = height_key(row, width)
+    let slot = key & (HEIGHT_TABLE_SIZE - 1)
+    let probe = 0u64
+    while probe < HEIGHT_PROBES {
+        let current = std.sync.Atomic.load(table.keys[slot], std.sync.Ordering.Relaxed)
+        if current == key || current == 0 {
+            std.sync.Atomic.store(table.vals[slot], height, std.sync.Ordering.Relaxed)
+            if current == 0 { std.sync.Atomic.store(table.keys[slot], key, std.sync.Ordering.Release) }
+            return
+        }
+        slot = (slot + 1) & (HEIGHT_TABLE_SIZE - 1)
+        probe += 1
+    }
+}
+
+pub fn HeightTable.lookup(table: HeightTable, row: RowSpec, width: u64) -> Option<u64> {
+    let key = height_key(row, width)
+    let slot = key & (HEIGHT_TABLE_SIZE - 1)
+    let probe = 0u64
+    while probe < HEIGHT_PROBES {
+        let current = std.sync.Atomic.load(table.keys[slot], std.sync.Ordering.Relaxed)
+        if current == key {
+            return .Some(std.sync.Atomic.load(table.vals[slot], std.sync.Ordering.Acquire))
+        }
+        if current == 0 { return .None }
+        slot = (slot + 1) & (HEIGHT_TABLE_SIZE - 1)
+        probe += 1
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct RowSpec {
+    pub key: u64
+    pub channel: wire.Id
+    pub message_seq: u64
+    pub message_id: wire.Id
+    pub pending: bool
+    pub nonce: str
+    pub show_day: bool
+    pub show_new: bool
+    pub continuation: bool
+    pub sent_at_ms: u64
+    pub author: wire.Id
+    pub version: u64
+}
+
+pub struct Messages {
+    pub hovered: wire.Id
+    active: u64
+    key: model.ThreadKey
+    has_key: bool
+    timeline: timeline.Timeline
+    rows: Vec<RowSpec>
+    cache: Cache
+    tokens: Map<TokenKey, u64>
+    next_key: u64
+    width: u64
+    viewport: u64
+    older_pending: bool
+    requested_before: u64
+    mark_sent: u64
+    window_active: bool
+    new_at: Option<u64>
+    new_armed: bool
+    metrics: Metrics
+    confirm_delete: wire.Id
+    pub zone_offset: i64
+}
+
+@derive(Eq, Show)
+pub enum MessagesMsg {
+    Thread { root: wire.Id }
+    Copy { text: str }
+    CopyMessage { id: wire.Id, nonce: str }
+    Scroll { delta: i64, width: u64, height: u64 }
+    PageUp { width: u64, height: u64 }
+    PageDown { width: u64, height: u64 }
+    Home
+    End
+    JumpLatest
+    JumpUnread
+    Focus { key: u64 }
+    Link { url: str }
+    Media { url: str }
+    React { id: wire.Id, emoji: str }
+    Quote { id: wire.Id }
+    Edit { id: wire.Id }
+    Delete { id: wire.Id }
+    ConfirmDelete { id: wire.Id }
+    CancelDelete
+    Retry { nonce: str }
+    ReadCheck
+}
+
+pub fn Messages.new() -> Messages {
+    Messages {
+        hovered: wire.NONE
+        active: 0
+        key: model.ThreadKey { channel: wire.NONE, thread: wire.NONE }
+        has_key: false
+        timeline: timeline.Timeline.new(1, 0)
+        rows: []
+        cache: Cache.new()
+        tokens: Map.new()
+        next_key: 1
+        width: 0
+        viewport: 0
+        older_pending: false
+        requested_before: 0
+        mark_sent: 0
+        window_active: true
+        new_at: .None
+        new_armed: false
+        metrics: Metrics.empty()
+        confirm_delete: wire.NONE
+        zone_offset: 0
+    }
+}
+
+/// Shows another conversation from its newest or first unread message.
+pub fn Messages.open(mut messages: Messages, state: model.State, key: model.ThreadKey) {
+    messages.hovered = wire.NONE
+    messages.active = 0
+    messages.key = key
+    messages.has_key = true
+    messages.timeline = timeline.Timeline.new(std.num.max(messages.width, 1), messages.viewport)
+    messages.rows = []
+    messages.cache.clear()
+    messages.tokens.clear()
+    messages.next_key = 1
+    messages.older_pending = false
+    messages.requested_before = 0
+    messages.mark_sent = 0
+    messages.new_at = first_unread_seq(state, key)
+    let loaded = state.timelines.get_view(key) is .Some(tl) && tl.messages.len() > 0
+    messages.new_armed = !loaded
+    messages.confirm_delete = wire.NONE
+    messages.sync(state)
+    messages.ensure_visible(state)
+}
+
+pub fn Messages.changed(mut messages: Messages, change: model.Change, state: model.State, key: model.ThreadKey) {
+    if !messages.has_key || key != messages.key { return }
+    match change {
+        .Timeline { key: changed } => {
+            if changed == key {
+                if messages.new_armed {
+                    if state.timelines.get_view(key) is .Some(tl) && tl.messages.len() > 0 {
+                        messages.new_at = first_unread_seq(state, key)
+                        messages.new_armed = false
+                    }
+                }
+                messages.older_pending = false
+                messages.sync(state)
+                messages.ensure_visible(state)
+            }
+        }
+        .Read { key: changed } => {
+            if changed == key {
+                messages.sync(state)
+                messages.ensure_visible(state)
+            }
+        }
+        .SendFailed { channel, thread, .. } => {
+            if channel == key.channel && thread == key.thread {
+                messages.sync(state)
+                messages.ensure_visible(state)
+            }
+        }
+        .SendConfirmed { .. } | .NeedsSealing { .. } => {
+            messages.new_at = .None
+            messages.new_armed = false
+            messages.sync(state)
+            messages.ensure_visible(state)
+        }
+        .Fault { .. } => {
+            messages.older_pending = false
+            messages.requested_before = 0
+            messages.sync(state)
+            messages.ensure_visible(state)
+        }
+        .Reset => {
+            messages.older_pending = false
+            messages.requested_before = 0
+            messages.sync(state)
+            messages.ensure_visible(state)
+        }
+        _ => ()
+    }
+}
+
+pub fn Messages.on(mut messages: Messages, move msg: MessagesMsg, state: model.State, key: model.ThreadKey) -> Vec<Act> {
+    if !messages.has_key || key != messages.key {
+        if msg is .ReadCheck { return [] }
+        messages.open(state, key)
+    }
+    match msg {
+        .Thread { root } => {
+            if root.is_none() { [] } else { [.OpenThread { channel: key.channel, root }] }
+        }
+        .Copy { text } => [.Copy { text }]
+        .CopyMessage { id, nonce } => {
+            let body = message_body(state, key, id, nonce)
+            if body.is_empty() { [] } else { [.Copy { text: plain_text(body) }] }
+        }
+        .Link { url } => {
+            if safe_url(url) { [.OpenLink { url }] } else { [] }
+        }
+        .Media { url } => {
+            if safe_url(url) { [.Load { url }] } else { [] }
+        }
+        .React { id, emoji } => react_act(state, key, id, emoji),
+        .Quote { id } => {
+            let .Some(message) = find_message(state, key, id) else { return [] }
+            let author = display_name_of(state, message.author)
+            [.Quote { key, message: id, author, body: message.body.clone() }]
+        }
+        .Edit { id } => {
+            let .Some(message) = find_message(state, key, id) else { return [] }
+            [.Edit { key, message: id, body: message.body.clone() }]
+        }
+        .Delete { id } => {
+            if id.is_none() { [] } else {
+                messages.focus_message(id)
+                messages.confirm_delete = id
+                []
+            }
+        }
+        .ConfirmDelete { id } => {
+            if id.is_none() || messages.confirm_delete != id { [] } else {
+                messages.confirm_delete = wire.NONE
+                [.Ask(.Delete { channel: key.channel, message: id })]
+            }
+        }
+        .CancelDelete => {
+            messages.confirm_delete = wire.NONE
+            []
+        }
+        .Retry { nonce } => {
+            if nonce.is_empty() { [] } else { [.Retry { nonce }] }
+        }
+        .Focus { key: target } => {
+            messages.active = target
+            []
+        }
+        .Scroll { delta, width, height } => {
+            messages.apply_size(width, height, state, key)
+            messages.timeline.scroll_by(delta)
+            messages.after_scroll(state, key)
+        }
+        .PageUp { width, height } => {
+            messages.apply_size(width, height, state, key)
+            let page = std.num.min(messages.viewport, 1_000_000).to_i64()
+            messages.timeline.scroll_by(0 - page)
+            messages.after_scroll(state, key)
+        }
+        .PageDown { width, height } => {
+            messages.apply_size(width, height, state, key)
+            let page = std.num.min(messages.viewport, 1_000_000).to_i64()
+            messages.timeline.scroll_by(page)
+            messages.after_scroll(state, key)
+        }
+        .Home => {
+            if messages.rows.len() > 0 {
+                let first = messages.rows[0].clone()
+                let _ = messages.timeline.scroll_to_key(first.key)
+            } else {
+                messages.timeline.scroll_by(std.i64.MIN)
+            }
+            messages.after_scroll(state, key)
+        }
+        .End | .JumpLatest => {
+            messages.timeline.jump_to_end()
+            messages.after_scroll(state, key)
+        }
+        .JumpUnread => {
+            messages.jump_unread()
+            messages.ensure_visible(state)
+            messages.mark_read_if_end(state, key, [])
+        }
+        .ReadCheck => messages.mark_read_if_end(state, key, [])
+    }
+}
+
+pub fn Messages.draw(messages: Messages, app: App, side: Side, mut v: ui.View<Msg>) {
+    let colors = app.theme
     let state = app.client.state
     let key = app.key(side)
-    v.scroll("messages", ui.Box { h: .Fill, gap: theme.SPACE_8 }) { mut v =>
-        if state.timelines.get_view(key) is .Some(timeline) {
-            for message in timeline.messages {
-                let author = if state.users.get_view(message.author) is .Some(user) { user.display } else { "?" }
-                v.col_at("message", message.id.raw, ui.Box {}) { mut v =>
-                    v.text("author", author, who)
-                    v.text("body", message.body, body)
+    let view_w = v.width()
+    let view_h = v.height()
+    let pane_w = if messages.width > 0 { messages.width } else { pane_width(view_w, app, side) }
+    let pane_h = if messages.viewport > 0 { messages.viewport } else { clamp_dim((view_h - TITLE_H - 48.0).to_u64(), 120, 4000) }
+    let root_style = v.style(ui.Style { bg: .Some(color(colors.canvas)) })
+    let root_box = ui.Box { style: root_style, w: .Fill, h: .Fill }
+    v.col("messages_root", root_box) { mut v =>
+        if !messages.has_key {
+            draw_messages_loading(app, mut v)
+        } else if messages.rows.len() == 0 {
+            if state.timelines.get_view(key) is .None {
+                draw_messages_loading(app, mut v)
+            } else {
+                draw_messages_empty(app, mut v)
+            }
+        } else {
+            let pinned = messages.timeline.pinned()
+            let layout_h = if pinned { pane_h } else { std.num.max(pane_h.saturating_sub(36), 120) }
+            let layout_w = pane_w
+            let (first, end, top) = visible_window(messages, app, state, key, layout_w, layout_h, mut v)
+            let at = ui.ListAt {
+                first
+                end
+                anchor: first
+                top
+                sticky: Option<ui.Sticky>.None
+                count: messages.rows.len()
+            }
+            let list_style = v.style(ui.Style { clip_children: true })
+            v.list("message_list", ui.Box { style: list_style, w: .Fill, h: .Fill }, at) { mut v =>
+                for ix in first..end {
+                    let row = messages.rows[ix].clone()
+                    let message = resolve_message(state, key, row)
+                    let .Some(message) = message else { continue }
+                    let meta = row_meta(row, state, layout_w)
+                    let height = draw_height(messages, app, row, message, meta, mut v)
+                    app.heights.store(row, layout_w, height.to_u64())
+                    let parsed = messages.cache.get(row.key)
+                    let active = messages.active == row.key
+                    let confirm = message.id.is_some() && messages.confirm_delete == message.id
+                    draw_row(app, side, row, message, parsed, meta, height, layout_w, active, confirm, mut v)
+                }
+            }
+            if !pinned {
+                let jump_style = v.style(ghost(colors))
+                let jump_box = ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center }
+                v.row("jump_row", jump_box) { mut v =>
+                    v.button_styled("jump_latest", "Jump to latest", jump_style, .Messages { side, msg: .JumpLatest })
                 }
             }
         }
     }
+    if side is .Main {
+        v.key(.Char { ch: 'j' }, ui.Mods { cmd: true }, .Messages { side, msg: .JumpUnread })
+    }
+    v.on_input({ move event => messages_input(move event, side) })
+}
+
+priv fn messages_input(move event: ui.InputEvent, side: Side) -> ui.Reply<Msg> {
+    let width = clamp_dim(event.rect.w.to_u64(), 260, 4000)
+    let height = clamp_dim(event.rect.h.to_u64(), 80, 4000)
+    match event.kind {
+        .Wheel { dy, .. } => {
+            let delta = wheel_delta(dy)
+            if delta == 0 { return .Pass }
+            .Send(.Messages { side, msg: .Scroll { delta, width, height } })
+        }
+        .Key { key, .. } => match key {
+            .PageUp => .Send(.Messages { side, msg: .PageUp { width, height } }),
+            .PageDown => .Send(.Messages { side, msg: .PageDown { width, height } }),
+            .Home => .Send(.Messages { side, msg: .Home }),
+            .End => .Send(.Messages { side, msg: .End }),
+            _ => .Pass,
+        },
+        _ => .Pass,
+    }
+}
+
+priv fn wheel_delta(dy: f32) -> i64 {
+    if !std.f32.is_finite(dy) || dy == 0.0 { return 0 }
+    let rounded = std.f32.round(dy).to_i64()
+    if rounded != 0 { return rounded }
+    if dy > 0.0 { 1 } else { -1 }
+}
+
+priv fn clamp_dim(value: u64, low: u64, high: u64) -> u64 {
+    std.num.clamp(value, low, high)
+}
+
+priv fn safe_url(url: str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+priv fn pane_width(view_w: f32, app: App, side: Side) -> u64 {
+    let total = std.num.max(view_w.to_u64(), 320)
+    let sidebar = SIDEBAR_W.to_u64()
+    let thread = THREAD_W.to_u64()
+    let narrow = view_w < NARROW_W
+    if side is .Thread {
+        if narrow { std.num.max(total.saturating_sub(sidebar), 160) } else { thread }
+    } else {
+        let side_pane = if app.thread.is_some() && !narrow { thread } else { 0u64 }
+        std.num.max(total.saturating_sub(sidebar + side_pane), 160)
+    }
+}
+
+priv fn draw_messages_loading(app: App, mut v: ui.View<Msg>) {
+    let title = v.style(face(app.theme.muted, theme.TEXT_SIZE_BODY, ui.FACE_REGULAR))
+    let box = ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }
+    v.col("loading", box) { mut v =>
+        v.text("label", "Loading messages", title)
+    }
+}
+
+priv fn draw_messages_empty(app: App, mut v: ui.View<Msg>) {
+    let title = v.style(face(app.theme.text, theme.TEXT_SIZE_BODY, ui.FACE_MEDIUM))
+    let hint = v.style(face(app.theme.muted, theme.TEXT_SIZE_LABEL, ui.FACE_REGULAR))
+    let box = ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: theme.SPACE_4 }
+    v.col("empty", box) { mut v =>
+        v.text("title", "No messages yet", title)
+        v.text("hint", "Say hello to start the conversation", hint)
+    }
+}
+
+priv fn visible_window(messages: Messages, app: App, state: model.State, key: model.ThreadKey, width: u64, height: u64, mut v: ui.View<Msg>) -> (u64, u64, f32) {
+    let total_rows = messages.rows.len()
+    if messages.timeline.pinned() {
+        let overscan = height.saturating_mul(OVERSCAN_SCREENS)
+        let target = height + overscan
+        let sum = 0.0
+        let first = total_rows
+        while first > 0 {
+            let row = messages.rows[first - 1].clone()
+            let message = resolve_message(state, key, row)
+            if message is .Some(value) {
+                let meta = row_meta(row, state, width)
+                sum += draw_height(messages, app, row, value, meta, mut v)
+            } else {
+                sum += 60.0
+            }
+            first -= 1
+            if sum >= target.to_f32() { break }
+        }
+        let top = if sum <= height.to_f32() { 0.0 } else { height.to_f32() - sum }
+        return (first, total_rows, top)
+    }
+    let anchor = messages.timeline.anchor()
+    let viewport = std.num.max(height, 1)
+    let vis = messages.timeline.visible(viewport)
+    let .Some(anchor_index) = find_anchor_row(messages, anchor, vis.first, vis.end) else {
+        return (std.num.min(vis.first, total_rows), std.num.max(std.num.min(vis.end, total_rows), 0), vis.offset.to_f32())
+    }
+    let offset = match anchor {
+        .Row { offset: value, .. } => value
+        .End => 0i64
+    }
+    let overscan = height.saturating_mul(OVERSCAN_SCREENS)
+    let target = (height + overscan).to_f32()
+    let before = 0.0
+    let first = anchor_index
+    while first > 0 && before < target {
+        first -= 1
+        let row = messages.rows[first].clone()
+        if resolve_message(state, key, row) is .Some(value) {
+            let meta = row_meta(row, state, width)
+            before += draw_height(messages, app, row, value, meta, mut v)
+        } else {
+            before += 60.0
+        }
+    }
+    let after = 0.0
+    let end = anchor_index
+    while end < total_rows && after < target {
+        let row = messages.rows[end].clone()
+        if resolve_message(state, key, row) is .Some(value) {
+            let meta = row_meta(row, state, width)
+            after += draw_height(messages, app, row, value, meta, mut v)
+        } else {
+            after += 60.0
+        }
+        end += 1
+    }
+    let top = 0.0 - offset.to_f32() - before
+    (first, end, top)
+}
+
+priv fn find_anchor_row(messages: Messages, anchor: timeline.Anchor, from: u64, to: u64) -> Option<u64> {
+    let .Row { key, .. } = anchor else { return .None }
+    let end = std.num.min(to, messages.rows.len())
+    for i in from..end {
+        if messages.rows[i].key == key { return .Some(i) }
+    }
+    for i in 0..messages.rows.len() {
+        if messages.rows[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn resolve_message(state: model.State, key: model.ThreadKey, row: RowSpec) -> Option<wire.Message> {
+    if row.pending {
+        let .Some(pending) = pending_for(state, row.nonce) else { return .None }
+        return .Some(pending.message.clone())
+    }
+    model.message_at(state, key, row.message_seq)
+}
+
+priv fn pending_for(state: model.State, nonce: str) -> Option<model.PendingSend> {
+    for pending in state.pending_sends {
+        if pending.nonce == nonce { return .Some(pending.clone()) }
+    }
+    .None
+}
+
+priv fn row_meta(row: RowSpec, state: model.State, width: u64) -> RowMeta {
+    let failed = row.pending && pending_failed(state, row.nonce)
+    RowMeta {
+        width
+        show_day: row.show_day
+        show_new: row.show_new
+        continuation: row.continuation
+        failed
+        sending: row.pending && !failed
+    }
+}
+
+priv fn pending_failed(state: model.State, nonce: str) -> bool {
+    for pending in state.pending_sends {
+        if pending.nonce == nonce {
+            return pending.failed is .Some(_)
+        }
+    }
+    false
+}
+
+priv fn draw_height(messages: Messages, app: App, row: RowSpec, message: wire.Message, meta: RowMeta, mut v: ui.View<Msg>) -> f32 {
+    if app.heights.lookup(row, meta.width) is .Some(cached) {
+        return cached.to_f32()
+    }
+    if messages.cache.get(row.key) is .Some(parsed) && parsed.version == row.version {
+        return row_height_view(message, parsed, meta, app.widths, mut v).to_f32()
+    }
+    estimated_row_height(message, meta, messages.metrics).to_f32()
+}
+
+priv fn measure_exact(messages: Messages, message: wire.Message, meta: RowMeta) -> u64 {
+    estimated_row_height(message, meta, messages.metrics)
+}
+
+pub fn Messages.adopt_heights(mut messages: Messages, heights: HeightTable) {
+    if !messages.has_key || messages.width == 0 || messages.rows.len() == 0 { return }
+    let viewport = std.num.max(messages.viewport, 1)
+    let overscan = std.num.max(viewport, 60)
+    let vis = messages.timeline.visible(viewport + overscan)
+    let first = std.num.min(vis.first, messages.rows.len())
+    let end = std.num.max(std.num.min(vis.end, messages.rows.len()), first)
+    for i in first..end {
+        let row = messages.rows[i].clone()
+        if heights.lookup(row, messages.width) is .Some(height) {
+            if messages.timeline.row(row.key) is .Some(current) && current.height != height {
+                let _ = messages.timeline.measure(row.key, height)
+            }
+        }
+    }
+}
+
+pub fn Messages.apply_size(mut messages: Messages, width: u64, height: u64, state: model.State, key: model.ThreadKey) {
+    let next_width = clamp_dim(width, 260, 4000)
+    let next_height = clamp_dim(height, 80, 4000)
+    let width_changed = next_width != messages.width
+    messages.width = next_width
+    messages.viewport = next_height
+    messages.timeline.resize(next_width, next_height)
+    if width_changed {
+        messages.relayout_all(state, key)
+    }
+}
+
+priv fn Messages.relayout_all(mut messages: Messages, state: model.State, key: model.ThreadKey) {
+    let n = messages.rows.len()
+    for i in 0..n {
+        let row = messages.rows[i].clone()
+        let .Some(message) = resolve_message(state, key, row) else { continue }
+        let meta = row_meta(row, state, messages.width)
+        let height = measure_exact(messages, message, meta)
+        let _ = messages.timeline.measure(row.key, height)
+    }
+}
+
+pub fn Messages.set_active(mut messages: Messages, active: bool) {
+    messages.window_active = active
+}
+
+pub fn Messages.connection_lost(mut messages: Messages) {
+    messages.older_pending = false
+    messages.requested_before = 0
+}
+
+pub fn Messages.clear_new(mut messages: Messages, state: model.State) {
+    if messages.new_at is .None && !messages.new_armed { return }
+    messages.new_at = .None
+    messages.new_armed = false
+    messages.sync(state)
+    messages.ensure_visible(state)
+}
+
+pub fn Messages.leave(mut messages: Messages) {
+    messages.new_at = .None
+    messages.new_armed = false
+    messages.confirm_delete = wire.NONE
+    messages.has_key = false
+    messages.rows = []
+    messages.older_pending = false
+    messages.requested_before = 0
+}
+
+pub fn Messages.refresh(mut messages: Messages, state: model.State) {
+    if !messages.has_key { return }
+    messages.sync(state)
+    messages.ensure_visible(state)
+}
+
+pub fn Messages.after_scroll(mut messages: Messages, state: model.State, key: model.ThreadKey) -> Vec<Act> {
+    messages.ensure_visible(state)
+    let acts: Vec<Act> = []
+    if messages.timeline.needs_older() && !messages.older_pending {
+        if state.timelines.get_view(key) is .Some(tl) && tl.has_older {
+            let oldest = oldest_seq(messages, state, key)
+            if oldest > 0 && oldest != messages.requested_before {
+                messages.older_pending = true
+                messages.requested_before = oldest
+                acts.push(.Ask(.History {
+                    channel: key.channel
+                    thread: key.thread
+                    before: oldest
+                    after: 0
+                    limit: HISTORY_LIMIT
+                }))
+            }
+        }
+    }
+    messages.mark_read_if_end(state, key, move acts)
+}
+
+priv fn oldest_seq(messages: Messages, state: model.State, key: model.ThreadKey) -> u64 {
+    for row in messages.rows {
+        if !row.pending && row.message_seq > 0 { return row.message_seq }
+    }
+    if state.timelines.get_view(key) is .Some(tl) {
+        for message in tl.messages {
+            if message.seq > 0 { return message.seq }
+        }
+    }
+    0
+}
+
+priv fn Messages.mark_read_if_end(mut messages: Messages, state: model.State, key: model.ThreadKey, move acts: Vec<Act>) -> Vec<Act> {
+    if messages.rows.len() == 0 { return acts }
+    if !messages.window_active { return acts }
+    if !messages.timeline.pinned() { return acts }
+    let .Some(tl) = state.timelines.get_view(key) else { return acts }
+    let latest = 0u64
+    for message in tl.messages {
+        if message.seq > latest { latest = message.seq }
+    }
+    if latest == 0 { return acts }
+    let read = if state.read_marks.get_view(key) is .Some(mark) { mark.seq } else { 0u64 }
+    if latest > read && latest > messages.mark_sent {
+        messages.mark_sent = latest
+        acts.push(.Ask(.MarkRead { channel: key.channel, thread: key.thread, seq: latest }))
+    }
+    acts
+}
+
+priv fn Messages.jump_unread(mut messages: Messages) {
+    for row in messages.rows {
+        if row.show_new {
+            let _ = messages.timeline.scroll_to_key(row.key)
+            return
+        }
+    }
+    messages.timeline.jump_to_end()
+}
+
+priv fn Messages.ensure_visible(mut messages: Messages, state: model.State) {
+    let n = messages.rows.len()
+    if n == 0 { return }
+    let viewport = std.num.max(messages.viewport, 1)
+    let overscan = std.num.max(viewport, 60)
+    let vis = messages.timeline.visible(viewport + overscan)
+    let first = std.num.min(vis.first, n)
+    let end = std.num.max(std.num.min(vis.end, n), first)
+    for i in first..end {
+        messages.measure_row_parsed(state, i)
+    }
+    if messages.timeline.pinned() {
+        let count = std.num.min(end, 24)
+        let start = end - count
+        for i in start..end {
+            messages.measure_row_parsed(state, i)
+        }
+    }
+}
+
+priv fn Messages.measure_row_parsed(mut messages: Messages, state: model.State, index: u64) {
+    if index >= messages.rows.len() { return }
+    let row = messages.rows[index].clone()
+    let .Some(message) = resolve_message(state, messages.key, row) else { return }
+    let _ = messages.cache.ensure(row.key, message)
+    let meta = row_meta(row, state, messages.width)
+    let height = estimated_row_height(message, meta, messages.metrics)
+    let changed = match messages.timeline.row(row.key) {
+        .Some(value) => value.height != height,
+        .None => false
+    }
+    if changed {
+        let _ = messages.timeline.measure(row.key, height)
+    }
+}
+
+priv fn find_message(state: model.State, key: model.ThreadKey, id: wire.Id) -> Option<wire.Message> {
+    if id.is_none() { return .None }
+    if state.timelines.get_view(key) is .Some(tl) {
+        for message in tl.messages {
+            if message.id == id { return .Some(message.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn display_name_of(state: model.State, id: wire.Id) -> str {
+    if state.users.get_view(id) is .Some(user) { return user.display.clone() }
+    "Unknown"
+}
+
+priv fn Messages.focus_message(mut messages: Messages, id: wire.Id) {
+    for row in messages.rows {
+        if !row.pending && row.message_id == id {
+            messages.active = row.key
+            return
+        }
+    }
+}
+
+priv fn message_body(state: model.State, key: model.ThreadKey, id: wire.Id, nonce: str) -> str {
+    if !nonce.is_empty() {
+        if pending_for(state, nonce) is .Some(pending) { return pending.text }
+    }
+    if id.is_none() { return "" }
+    if state.timelines.get_view(key) is .Some(tl) {
+        for message in tl.messages {
+            if message.id == id { return message.body.clone() }
+        }
+    }
+    ""
+}
+
+priv fn react_act(state: model.State, key: model.ThreadKey, id: wire.Id, emoji: str) -> Vec<Act> {
+    if id.is_none() || emoji.is_empty() { return [] }
+    let me = model.connected_id(state)
+    let mine = found_reaction(state, key, id, me, emoji)
+    [.Ask(.React { channel: key.channel, message: id, emoji: emoji.clone(), on: !mine })]
+}
+
+priv fn found_reaction(state: model.State, key: model.ThreadKey, id: wire.Id, me: wire.Id, emoji: str) -> bool {
+    if state.timelines.get_view(key) is .Some(tl) {
+        for message in tl.messages {
+            if message.id == id {
+                for reaction in message.reactions {
+                    if reaction.emoji == emoji && reaction.users.contains(me) { return true }
+                }
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn token_key_for_message(message: wire.Message) -> TokenKey {
+    let raw = if message.id.is_some() { message.id.raw } else { message.seq }
+    TokenKey { kind: 1, raw }
+}
+
+@overflow(wrap)
+priv fn hash_nonce(nonce: str) -> u64 {
+    let hash: u64 = 14_695_981_039_346_656_037
+    for i in 0..nonce.len() {
+        hash ^= nonce.byte(i).to_u64()
+        hash *= 1_099_511_628_211
+    }
+    hash
+}
+
+priv fn Messages.key_for(mut messages: Messages, token: TokenKey) -> u64 {
+    if messages.tokens.lookup(token) is .Some(existing) { return existing }
+    let assigned = messages.next_key
+    messages.next_key += 1
+    messages.tokens.insert(token, assigned)
+    assigned
+}
+
+priv fn Messages.append_tail(mut messages: Messages, state: model.State, key: model.ThreadKey) -> bool {
+    if count_pending(state, key) > 0 { return false }
+    let .Some(tl) = state.timelines.get_view(key) else { return false }
+    let total = tl.messages.len()
+    if total == 0 || total > timeline.MAX_ROWS { return false }
+    let old_len = messages.rows.len()
+    if old_len == 0 || old_len + 1 != total { return false }
+    let last = messages.rows[old_len - 1].clone()
+    let previous = tl.messages[old_len - 1]
+    if last.pending || last.message_seq != previous.seq || last.message_id != previous.id || last.version != message_version(previous) { return false }
+    let message = tl.messages[old_len]
+    if message.seq <= previous.seq { return false }
+    let day = day_index_at(message.sent_at_ms, messages.zone_offset)
+    let previous_day = day_index_at(previous.sent_at_ms, messages.zone_offset)
+    let row = RowSpec {
+        key: messages.key_for(token_key_for_message(message))
+        channel: key.channel
+        message_seq: message.seq
+        message_id: message.id
+        pending: false
+        nonce: ""
+        show_day: day != previous_day
+        show_new: messages.new_at is .Some(seq) && seq == message.seq
+        continuation: day == previous_day && can_group(previous.author, previous.sent_at_ms, previous.deleted, previous_day, message, messages.zone_offset)
+        sent_at_ms: message.sent_at_ms
+        author: message.author
+        version: message_version(message)
+    }
+    let meta = row_meta(row, state, messages.width)
+    let height = measure_exact(messages, message, meta)
+    let _ = messages.timeline.append(row.key, height)
+    messages.rows.push(row)
+    true
+}
+
+priv fn Messages.build_desired(mut messages: Messages, state: model.State, key: model.ThreadKey) -> Vec<RowSpec> {
+    let out: Vec<RowSpec> = []
+    let unread = messages.new_at
+    let pending_count = count_pending(state, key)
+    let keep_pending = std.num.min(pending_count, MAX_PENDING_ROWS)
+    let message_total = if state.timelines.get_view(key) is .Some(tl) { tl.messages.len() } else { 0 }
+    let max_messages = timeline.MAX_ROWS.saturating_sub(keep_pending)
+    let start = if message_total > max_messages { message_total - max_messages } else { 0 }
+    let previous_present = false
+    let previous_author = wire.NONE
+    let previous_sent = 0u64
+    let previous_deleted = false
+    let previous_day = 0u64
+    if message_total > start {
+        let .Some(tl) = state.timelines.get_view(key) else { return out }
+        for message in tl.messages.view_of()[start..] {
+            let day = day_index_at(message.sent_at_ms, messages.zone_offset)
+            let first = !previous_present
+            let day_changed = first || day != previous_day
+            let continuation = !day_changed && can_group(previous_author, previous_sent, previous_deleted, previous_day, message, messages.zone_offset)
+            let show_new = unread is .Some(seq) && seq == message.seq
+            let token = token_key_for_message(message)
+            let row_key = messages.key_for(token)
+            out.push(RowSpec {
+                key: row_key
+                channel: key.channel
+                message_seq: message.seq
+                message_id: message.id
+                pending: false
+                nonce: ""
+                show_day: day_changed
+                show_new
+                continuation
+                sent_at_ms: message.sent_at_ms
+                author: message.author
+                version: message_version(message)
+            })
+            previous_present = true
+            previous_author = message.author
+            previous_sent = message.sent_at_ms
+            previous_deleted = message.deleted
+            previous_day = day
+        }
+    }
+    let kept = 0u64
+    for pending in state.pending_sends {
+        if pending.channel != key.channel || pending.thread != key.thread { continue }
+        if kept >= keep_pending { break }
+        kept += 1
+        let message = pending.message.clone()
+        let day = day_index_at(message.sent_at_ms, messages.zone_offset)
+        let first = !previous_present
+        let day_changed = first || day != previous_day
+        let continuation = !day_changed && can_group(previous_author, previous_sent, previous_deleted, previous_day, message, messages.zone_offset)
+        let token = TokenKey { kind: 2, raw: hash_nonce(pending.nonce) }
+        let row_key = messages.key_for(token)
+        let failed_flag = if pending.failed is .Some(_) { 1u64 } else { 0u64 }
+        let version = message_version(message) ^ failed_flag.rotate_left(17)
+        out.push(RowSpec {
+            key: row_key
+            channel: key.channel
+            message_seq: 0
+            message_id: wire.NONE
+            pending: true
+            nonce: pending.nonce.clone()
+            show_day: day_changed
+            show_new: false
+            continuation
+            sent_at_ms: message.sent_at_ms
+            author: message.author
+            version
+        })
+        previous_present = true
+        previous_author = message.author
+        previous_sent = message.sent_at_ms
+        previous_deleted = false
+        previous_day = day
+    }
+    out
+}
+
+priv fn can_group(previous_author: wire.Id, previous_sent: u64, previous_deleted: bool, previous_day: u64, current: wire.Message, offset: i64) -> bool {
+    if previous_deleted || current.deleted { return false }
+    if previous_author != current.author { return false }
+    if day_index_at(current.sent_at_ms, offset) != previous_day { return false }
+    if current.sent_at_ms < previous_sent { return false }
+    current.sent_at_ms - previous_sent <= GROUP_WINDOW_MS
+}
+
+priv fn count_pending(state: model.State, key: model.ThreadKey) -> u64 {
+    let count = 0u64
+    for pending in state.pending_sends {
+        if pending.channel == key.channel && pending.thread == key.thread { count += 1 }
+    }
+    count
+}
+
+priv fn Messages.sync(mut messages: Messages, state: model.State) {
+    let key = messages.key
+    if messages.append_tail(state, key) { return }
+    let desired = messages.build_desired(state, key)
+    let old_len = messages.rows.len()
+    let new_len = desired.len()
+    if old_len == 0 && new_len == 0 {
+        messages.rows = desired
+        return
+    }
+    if old_len == 0 {
+        messages.full_rebuild(desired, state, key)
+        return
+    }
+    let prefix = 0u64
+    while prefix < old_len && prefix < new_len && messages.rows[prefix].key == desired[prefix].key {
+        prefix += 1
+    }
+    let suffix = 0u64
+    while suffix < old_len - prefix && suffix < new_len - prefix
+        && messages.rows[old_len - 1 - suffix].key == desired[new_len - 1 - suffix].key
+    {
+        suffix += 1
+    }
+    if prefix == old_len && prefix == new_len {
+        messages.update_existing(desired.view_of(), state, 0, new_len)
+        return
+    }
+    if prefix == old_len && new_len > old_len {
+        messages.update_existing(desired.view_of(), state, 0, old_len)
+        messages.append_range(desired.view_of(), old_len, new_len, state, key)
+        return
+    }
+    if suffix == old_len && new_len > old_len {
+        let added = new_len - old_len
+        messages.prepend_range(desired.view_of(), 0, added, state, key)
+        messages.update_existing_from(desired.view_of(), state, added, new_len)
+        return
+    }
+    if prefix >= old_len.saturating_sub(1) && prefix >= new_len.saturating_sub(1) && new_len >= prefix {
+        if old_len > prefix {
+            let drop_count = old_len - prefix
+            let _ = messages.timeline.drop(.End, drop_count)
+            messages.rows = messages.rows.slice(0, prefix)
+        }
+        messages.update_existing_from(desired.view_of(), state, 0, prefix)
+        messages.append_range(desired.view_of(), prefix, new_len, state, key)
+        return
+    }
+    if new_len >= old_len && old_len > 0 {
+        let first_key = desired[0].key
+        let drop_prefix = std.u64.MAX
+        for i in 1..old_len {
+            if messages.rows[i].key == first_key {
+                drop_prefix = i
+                break
+            }
+        }
+        if drop_prefix < old_len && old_len - drop_prefix <= new_len {
+            let overlap = old_len - drop_prefix
+            let matches = for i in 0..overlap {
+                if messages.rows[drop_prefix + i].key != desired[i].key { break false }
+            } else {
+                true
+            }
+            if matches {
+                for i in 0..drop_prefix {
+                    messages.cache.forget(messages.rows[i].key)
+                }
+                let _ = messages.timeline.drop(.Start, drop_prefix)
+                messages.rows = messages.rows.slice(drop_prefix, old_len)
+                messages.update_existing_from(desired.view_of(), state, 0, overlap)
+                messages.append_range(desired.view_of(), overlap, new_len, state, key)
+                return
+            }
+        }
+    }
+    messages.full_rebuild(desired, state, key)
+}
+
+priv fn Messages.update_existing(mut messages: Messages, desired: [RowSpec], state: model.State, from: u64, to: u64) {
+    messages.update_existing_from(desired, state, from, to)
+}
+
+priv fn Messages.update_existing_from(mut messages: Messages, desired: [RowSpec], state: model.State, from: u64, to: u64) {
+    let end = std.num.min(to, std.num.min(messages.rows.len(), desired.len()))
+    for i in from..end {
+        let old = messages.rows[i].clone()
+        let next = desired[i].clone()
+        if old != next {
+            let changed_flags = old.show_day != next.show_day
+                || old.show_new != next.show_new
+                || old.continuation != next.continuation
+                || old.version != next.version
+                || old.pending != next.pending
+                || old.message_id != next.message_id
+                || old.message_seq != next.message_seq
+                || old.nonce != next.nonce
+            messages.rows[i] = next
+            if changed_flags {
+                messages.measure_row_parsed(state, i)
+            }
+        }
+    }
+}
+
+priv fn Messages.append_range(mut messages: Messages, desired: [RowSpec], from: u64, to: u64, state: model.State, key: model.ThreadKey) {
+    let limit = std.num.min(to, desired.len())
+    for i in from..limit {
+        let row = desired[i].clone()
+        let .Some(message) = resolve_message(state, key, row) else { continue }
+        let meta = row_meta(row, state, messages.width)
+        let height = measure_exact(messages, message, meta)
+        let _ = messages.timeline.append(row.key, height)
+        messages.rows.push(row)
+    }
+}
+
+priv fn Messages.prepend_range(mut messages: Messages, desired: [RowSpec], from: u64, to: u64, state: model.State, key: model.ThreadKey) {
+    let new_rows: Vec<timeline.NewRow> = []
+    let specs: Vec<RowSpec> = []
+    let limit = std.num.min(to, desired.len())
+    for i in from..limit {
+        let row = desired[i].clone()
+        let .Some(message) = resolve_message(state, key, row) else { continue }
+        let meta = row_meta(row, state, messages.width)
+        let height = measure_exact(messages, message, meta)
+        new_rows.push(timeline.NewRow { key: row.key, height })
+        specs.push(row)
+    }
+    if new_rows.len() == 0 { return }
+    let _ = messages.timeline.prepend_page(new_rows.view_of())
+    let combined: Vec<RowSpec> = Vec.with_capacity(specs.len() + messages.rows.len())
+    for row in move specs { combined.push(row) }
+    for row in messages.rows { combined.push(row.clone()) }
+    messages.rows = combined
+}
+
+priv fn Messages.full_rebuild(mut messages: Messages, desired: Vec<RowSpec>, state: model.State, key: model.ThreadKey) {
+    let old_anchor = messages.timeline.anchor()
+    let new_timeline = timeline.Timeline.new(messages.width, messages.viewport)
+    let new_rows: Vec<RowSpec> = Vec.with_capacity(desired.len())
+    for row in desired {
+        let .Some(message) = resolve_message(state, key, row) else { continue }
+        let meta = row_meta(row, state, messages.width)
+        let height = measure_exact(messages, message, meta)
+        let _ = new_timeline.append(row.key, height)
+        new_rows.push(row.clone())
+    }
+    if old_anchor is timeline.Anchor.Row { key: anchor_key, offset } {
+        if new_timeline.scroll_to_key(anchor_key).is_ok() {
+            new_timeline.scroll_by(offset)
+        }
+    }
+    messages.timeline = new_timeline
+    messages.rows = new_rows
 }

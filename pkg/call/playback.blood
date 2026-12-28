@@ -108,8 +108,9 @@ priv fn slot_for_source(
 
 priv fn release_playback_job(move job: PlaybackJob) {
     let PlaybackJob {
-        control, key: _, incoming: _, host: _, port: _, loopback: _, playback: _, backend: _, api: _,
+        control, key, incoming: _, host: _, port: _, loopback: _, playback: _, backend: _, api: _,
     } = move job
+    wipe_key(mut key)
     std.sync.Shared.release_mutex<Control>(move control)
 }
 
@@ -125,172 +126,144 @@ priv fn playback_entry(move job: PlaybackJob) -> bool needs {
         .File => provide { sound.File } { playback_session(job) },
         .Alsa => provide { sound.Null } { playback_session(job) },
     }
+    let control = job.control
+    wipe_key(mut job.key)
+    finish_thread(control, false)
     release_playback_job(move job)
     ok
 }
 
-@derive(Copy, Eq)
-priv enum SetupError {
-    UnknownHost,
-    NoSocket,
-}
-
-priv fn resolve_destination(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
-    if host == "localhost" {
-        return .Some(std.sys.SocketAddr.localhost(port))
-    }
+priv fn parse_ip_destination(host: str, port: u16) -> Option<std.sys.SocketAddr> {
     let parsed: Option<std.sys.IpAddr> = try {
         .Some(std.sys.IpAddr.parse(host)?)
     } catch {
         std.Malformed { .. } => .None
     }
     match parsed {
-        .Some(.V4(ip)) => return .Some(std.sys.SocketAddr.v4(ip, port)),
-        .Some(.V6(ip)) => return .Some(std.sys.SocketAddr.v6(ip, port)),
-        .None => {},
-    }
-    let resolved: Result<Vec<str>, std.sys.DnsError> = try std.sys.Dns.resolve(host)
-    match resolved {
-        .Err(_) => .None,
-        .Ok(addrs) => {
-            for i in 0..addrs.len() {
-                let address: Option<std.sys.IpAddr> = try {
-                    .Some(std.sys.IpAddr.parse(addrs[i])?)
-                } catch {
-                    std.Malformed { .. } => .None
-                }
-                match address {
-                    .Some(.V4(ip)) => return .Some(std.sys.SocketAddr.v4(ip, port)),
-                    .Some(.V6(ip)) => return .Some(std.sys.SocketAddr.v6(ip, port)),
-                    .None => {},
-                }
-            }
-            .None
-        },
+        .Some(.V4(ip)) => .Some(std.sys.SocketAddr.v4(ip, port)),
+        .Some(.V6(ip)) => .Some(std.sys.SocketAddr.v6(ip, port)),
+        .None => .None,
     }
 }
 
-priv fn bind_media_socket(addr: std.sys.SocketAddr) -> Result<std.os.Fd, SetupError> needs { std.sys.Net } {
+priv fn resolve_destination(host: str, port: u16, round: u64) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    let direct = parse_ip_destination(host, port)
+    if direct is .Some(_) {
+        return direct
+    }
+    let resolved: Result<Vec<str>, std.sys.DnsError> = try std.sys.Dns.resolve(host)
+    let .Ok(addrs) = resolved else {
+        return .None
+    }
+    let candidates: Vec<std.sys.SocketAddr> = Vec.with_capacity(addrs.len())
+    for address_text in addrs {
+        let parsed = parse_ip_destination(address_text, port)
+        if parsed is .Some(_) {
+            let .Some(address) = parsed else { continue }
+            candidates.push(address)
+        }
+    }
+    if candidates.is_empty() {
+        return .None
+    }
+    let index = round % candidates.len()
+    if index < candidates.len() {
+        return .Some(candidates[index])
+    }
+    .None
+}
+
+priv fn bind_media_socket(addr: std.sys.SocketAddr) -> Option<std.os.Fd> needs { std.sys.Net } {
     let bound: Result<std.os.Fd, std.sys.IoError> = try std.sys.bind_udp(addr)
     let .Ok(socket) = bound else {
-        return .Err(.NoSocket)
+        return .None
     }
     let nonblock: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(socket, true)
     if nonblock is .Err(_) {
         std.sys.Net.close_quiet(move socket)
-        return .Err(.NoSocket)
+        return .None
     }
-    .Ok(socket)
+    .Some(socket)
 }
 
-priv fn setup_socket(job: PlaybackJob) -> Result<(std.os.Fd, std.sys.SocketAddr), SetupError> needs { std.sys.Net, std.sys.Dns } {
+priv fn bind_family_socket(destination: std.sys.SocketAddr) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let bind_addr = match destination.family() {
+        .V4 => std.sys.SocketAddr.unspecified(0),
+        .V6 => std.sys.SocketAddr.unspecified_v6(0),
+    }
+    bind_media_socket(bind_addr)
+}
+
+priv fn sleep_or_stop(control: std.sync.Shared<std.sync.Mutex<Control>>, target_ns: u64) -> bool needs { std.sys.Clock } {
+    let running = true
+    while running {
+        let flags = read_flags(control)
+        if flags.stopped {
+            return true
+        }
+        let now = std.sys.Clock.now()
+        if now >= target_ns {
+            return false
+        }
+        let remain = target_ns - now
+        let step = if remain > 20_000_000 { 20_000_000 } else { remain }
+        std.sys.Clock.sleep(std.time.nanos(step))
+    }
+    false
+}
+
+priv fn setup_initial_socket(
+    job: PlaybackJob,
+    mut resolve_round: u64,
+) -> Result<(i32, u64), bool> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let control = job.control
     if job.loopback {
-        let result = bind_media_socket(std.sys.SocketAddr.localhost(0))
-        let .Ok(socket) = result else {
-            return .Err(.NoSocket)
+        let socket_option = bind_media_socket(std.sys.SocketAddr.localhost(0))
+        let .Some(socket) = socket_option else {
+            mark_failed(control, "no socket")
+            return .Err(false)
         }
         let port_result: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(socket)
         let .Ok(port) = port_result else {
             std.sys.Net.close_quiet(move socket)
-            return .Err(.NoSocket)
+            mark_failed(control, "no socket")
+            return .Err(false)
         }
-        return .Ok((socket, std.sys.SocketAddr.localhost(port)))
+        let raw = std.os.into_raw(move socket)
+        let destination = std.sys.SocketAddr.localhost(port)
+        set_socket(control, raw, destination)
+        mark_live(control)
+        return .Ok((raw, resolve_round))
     }
-    let destination = resolve_destination(job.host, job.port)
-    let .Some(addr) = destination else {
-        return .Err(.UnknownHost)
-    }
-    let bind_addr = match addr.family() {
-        .V4 => std.sys.SocketAddr.unspecified(0),
-        .V6 => std.sys.SocketAddr.unspecified_v6(0),
-    }
-    let result = bind_media_socket(bind_addr)
-    let .Ok(socket) = result else {
-        return .Err(.NoSocket)
-    }
-    .Ok((socket, addr))
-}
-
-priv fn playback_open_device(
-    job: PlaybackJob,
-    mut alsa_device: Option<sound.AlsaDevice>,
-) -> (bool, bool, Option<sound.AlsaDevice>) needs { sound.Device, sound.AlsaDyn } {
-    if job.backend is .Alsa {
-        let api_option = job.api
-        match api_option {
-            .Some(api) => {
-                let name = if job.playback.len() == 0 { ALSA_DEFAULT_DEVICE } else { job.playback.clone() }
-                let result: Result<sound.AlsaDevice, sound.Error> = try sound.AlsaDevice.open(api, name, false)
-                match result {
-                    .Ok(device) => {
-                        alsa_device = .Some(device)
-                        return (true, false, alsa_device)
-                    },
-                    .Err(_) => return (false, true, .None),
+    loop {
+        let flags = read_flags(control)
+        if flags.stopped {
+            return .Err(true)
+        }
+        let resolved = resolve_destination(job.host, job.port, resolve_round)
+        resolve_round += 1
+        match resolved {
+            .Some(destination) => {
+                let socket_option = bind_family_socket(destination)
+                let .Some(socket) = socket_option else {
+                    mark_failed(control, "no socket")
+                    return .Err(false)
+                }
+                let raw = std.os.into_raw(move socket)
+                set_socket(control, raw, destination)
+                return .Ok((raw, resolve_round))
+            },
+            .None => {
+                let deadline = std.sys.Clock.now() + RETRY_NS
+                let stopped = sleep_or_stop(control, deadline)
+                if stopped {
+                    return .Err(true)
                 }
             },
-            .None => return (false, true, .None),
         }
-    }
-    if job.backend is .File && job.playback.len() == 0 {
-        return (false, true, .None)
-    }
-    let config = if job.backend is .Null {
-        sound.Config {}
-    } else {
-        sound.Config { capture: "", playback: job.playback.clone() }
-    }
-    let result: Result<(), sound.Error> = try sound.Device.open(config)
-    match result {
-        .Ok(_) => (true, false, .None),
-        .Err(_) => (false, true, .None),
-    }
-}
-
-priv fn playback_write_device(
-    job: PlaybackJob,
-    mut alsa_device: Option<sound.AlsaDevice>,
-    mixed: [i16],
-) -> (bool, Option<sound.AlsaDevice>, bool) needs { sound.Device, sound.AlsaDyn } {
-    if job.backend is .Alsa {
-        let device_option = alsa_device
-        match device_option {
-            .Some(device) => {
-                let result: Result<(), sound.Error> = try sound.AlsaDevice.write(device, mixed)
-                match result {
-                    .Ok(_) => (true, alsa_device, false),
-                    .Err(_) => {
-                        sound.AlsaDevice.close(device)
-                        alsa_device = .None
-                        (false, .None, true)
-                    },
-                }
-            },
-            .None => (false, .None, true),
-        }
-    } else {
-        let result: Result<(), sound.Error> = try sound.Device.write(mixed)
-        match result {
-            .Ok(_) => (true, .None, false),
-            .Err(_) => {
-                sound.Device.close()
-                (false, .None, true)
-            },
-        }
-    }
-}
-
-priv fn playback_close_device(job: PlaybackJob, alsa_device: Option<sound.AlsaDevice>, opened: bool) needs { sound.Device, sound.AlsaDyn } {
-    if !opened {
-        return
-    }
-    if job.backend is .Alsa {
-        match alsa_device {
-            .Some(device) => sound.AlsaDevice.close(device),
-            .None => (),
-        }
-    } else {
-        sound.Device.close()
     }
 }
 
@@ -369,50 +342,22 @@ priv fn playback_session(job: PlaybackJob) -> bool needs {
     std.sys.Clock,
 } {
     let control = job.control
-    let setup = setup_socket(job)
-    match move setup {
-        .Ok(pair) => {
-            let (socket, destination) = pair
-            playback_session_link(job, move socket, destination)
-        },
-        .Err(.UnknownHost) => {
-            mark_failed(control, "unknown host")
-            false
-        },
-        .Err(.NoSocket) => {
-            mark_failed(control, "no socket")
-            false
-        },
+    let initial_round: u64 = 0
+    let setup = setup_initial_socket(job, mut initial_round)
+    let outcome = match move setup {
+        .Ok(pair) => pair,
+        .Err(stopped) => return stopped,
     }
-}
-
-priv fn playback_session_link(
-    job: PlaybackJob,
-    move socket: std.os.Fd,
-    destination: std.sys.SocketAddr,
-) -> bool needs {
-    sound.Device,
-    sound.AlsaDyn,
-    std.sys.Net,
-    std.sys.Clock,
-} {
-    let control = job.control
-    let socket_raw = socket.borrow().raw_fd()
-    set_socket(control, socket_raw, destination)
-    if job.loopback {
-        mark_live(control)
-    }
-    let start_at = wait_start(control)
-    wait_until(start_at)
+    let (socket_raw, resolve_round) = outcome
     let key_result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.new(job.key, job.incoming)
     let media_key = match key_result {
         .Ok(key) => key,
         .Err(_) => {
             mark_failed(control, "bad key")
-            std.sys.Net.close_quiet(move socket)
             return false
         },
     }
+    let port = new_port(job.backend, job.playback, false, job.api)
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(voice.MAX_PACKET)
     let replay = voice.ReplayWindow.new()
     let plain: [u8; 160] = [0; 160]
@@ -422,32 +367,40 @@ priv fn playback_session_link(
         slots.push(RemoteSlot.new())
     }
     let sources: [u32; 25] = [0; 25]
-    let alsa_device: Option<sound.AlsaDevice> = .None
-    let opened = false
-    let missing = false
-    let retry_at: u64 = 0
+    let start_at = wait_start(control)
+    wait_until(start_at)
     let answer_deadline = std.sys.Clock.now() + ANSWER_TIMEOUT_NS
+    let last_valid_ns = std.sys.Clock.now()
+    let ever_live = false
+    let unanswered_reported = false
+    let next_resolve_ns = answer_deadline
     loop {
         let flags = read_flags(control)
         if flags.stopped {
             break
         }
         let now_ns = std.sys.Clock.now()
-        if is_connecting(control) && now_ns >= answer_deadline {
-            mark_failed(control, "no answer from the relay")
-            break
+        if is_live(control) && now_ns >= last_valid_ns && now_ns - last_valid_ns >= 12_000_000_000 {
+            mark_connecting(control)
+            next_resolve_ns = now_ns
         }
-        if !opened && now_ns >= retry_at {
-            let opened_now = playback_open_device(job, mut alsa_device)
-            let (next_opened, next_missing, next_device) = opened_now
-            opened = next_opened
-            missing = next_missing
-            alsa_device = next_device
-            if !opened {
-                retry_at = if job.backend is .File && job.playback.len() == 0 { std.u64.MAX } else { now_ns + RETRY_NS }
+        if !is_live(control) {
+            if !ever_live && !unanswered_reported && now_ns >= answer_deadline {
+                report_unanswered(control)
+                unanswered_reported = true
+            }
+            if now_ns >= next_resolve_ns && !job.loopback {
+                let resolved = resolve_destination(job.host, job.port, resolve_round)
+                resolve_round += 1
+                match resolved {
+                    .Some(address) => set_destination(control, address),
+                    .None => {},
+                }
+                next_resolve_ns = now_ns + RETRY_NS
             }
         }
-        let delta = PlayDelta { missing }
+        port_retry(mut port, now_ns)
+        let delta = PlayDelta { missing: port.missing }
         let draining = true
         while draining {
             rx.clear()
@@ -467,6 +420,9 @@ priv fn playback_session_link(
                     match open_result {
                         .Err(_) => { delta.bad_packets += 1 },
                         .Ok(opened_packet) => {
+                            last_valid_ns = std.sys.Clock.now()
+                            ever_live = true
+                            unanswered_reported = false
                             mark_live(control)
                             if opened_packet.header.is_keepalive() {
                                 delta.received_keepalives += 1
@@ -504,25 +460,18 @@ priv fn playback_session_link(
         delta.played_frames = result.played
         delta.concealed_frames = result.concealed
         delta.audible = result.audible
-        if opened {
-            let write_out = playback_write_device(job, mut alsa_device, mixed)
-            let (next_opened, next_device, next_missing) = write_out
-            opened = next_opened
-            alsa_device = next_device
-            if opened {
+        if port.opened {
+            if port_write(mut port, mixed, now_ns) {
                 delta.output_frames = 1
             } else {
-                missing = next_missing
-                retry_at = now_ns + RETRY_NS
                 delta.playback_errors += 1
             }
         } else {
             std.sys.Clock.sleep(std.time.millis(20))
         }
-        delta.missing = missing
-        publish_playback(control, now_ms, delta, sources, true)
+        delta.missing = port.missing
+        publish_playback(control, now_ms, delta, sources)
     }
-    playback_close_device(job, alsa_device, opened)
-    std.sys.Net.close_quiet(move socket)
+    port_close(mut port)
     true
 }

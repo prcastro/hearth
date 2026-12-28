@@ -1,0 +1,121 @@
+namespace client
+
+priv fn collect_timeline_keys(client: Client, channels: Vec<wire.Id>) -> Vec<model.ThreadKey> {
+    let keys: Vec<model.ThreadKey> = Vec.new()
+    if channels.len() == 0 { return keys }
+    let all: Vec<model.ThreadKey> = client.state.timelines.keys()
+    for key in all {
+        if channels.contains(key.channel) { push_unique_key(mut keys, key) }
+    }
+    keys
+}
+
+priv fn collect_waiting_keys(client: Client) -> Vec<model.ThreadKey> {
+    let keys: Vec<model.ThreadKey> = Vec.new()
+    let all: Vec<model.ThreadKey> = client.state.timelines.keys()
+    for key in all {
+        if client.state.timelines.get_view(key) is .Some(timeline) {
+            let waiting: bool = timeline.messages.any({ message =>
+                message.sealed.len() > 0 && !message.deleted && model.message_state(client.state, key, message.id) is .Some(model.OpenState.Waiting)
+            })
+            if waiting { push_unique_key(mut keys, key) }
+        }
+    }
+    keys
+}
+
+priv fn cached_reaction(client: Client, sealed: str) -> Option<str> {
+    for entry in client.reaction_cache {
+        if entry.sealed == sealed { return .Some(entry.plain.clone()) }
+        if entry.plain == sealed { return .Some(entry.plain.clone()) }
+    }
+    .None
+}
+
+priv fn remember_reaction(mut client: Client, sealed: str, plain: str) {
+    if client.reaction_cache.len() >= 4096 { client.reaction_cache.drop_front(1) }
+    client.reaction_cache.push(ReactionCache { sealed: sealed.clone(), plain: plain.clone() })
+}
+
+priv fn open_timelines(mut client: Client, keys: Vec<model.ThreadKey>, retry_waiting: bool) needs { Store, std.sys.Random } {
+    for key in keys {
+        let changed: bool = false
+        let messages: Vec<wire.Message> = model.messages_needing_open(client.state, key, retry_waiting)
+        if messages.len() > 0 {
+            match kr_open_all(mut client, messages) {
+                .Ok(openings) => {
+                    for i in 0..messages.len() {
+                        if i >= openings.len() { break }
+                        let message: wire.Message = messages[i].clone()
+                        let previous: Option<model.OpenState> = model.message_state(client.state, key, message.id)
+                        match openings[i] {
+                            .Text { note, .. } => {
+                                if message.body != note.body {
+                                    if model.open_message(mut client.state, key, message.id, note.body) { changed = true }
+                                }
+                                model.mark_message_open(mut client.state, key, message.id, message.sealed, .None)
+                                if previous is .Some(_) { changed = true }
+                            },
+                            .Waiting => {
+                                model.mark_message_open(mut client.state, key, message.id, message.sealed, .Some(.Waiting))
+                                if !(previous is .Some(.Waiting)) { changed = true }
+                                if client.devices.get_view(message.device) is .None {
+                                    request_devices_for(mut client, message.author)
+                                }
+                            },
+                            .Invalid { .. } => {
+                                model.mark_message_open(mut client.state, key, message.id, message.sealed, .Some(.Unreadable))
+                                if !(previous is .Some(.Unreadable)) { changed = true }
+                            },
+                        }
+                    }
+                },
+                .Err(error) => {
+                    if letter_error_is_temporary(error) {
+                        report_keyring_problem(mut client, "Could not open sealed messages. Check the keyring and disk space.")
+                    }
+                },
+            }
+        }
+        let sealed_channel: bool = match client.state.channels.get_view(key.channel) {
+            .Some(channel) => channel.privacy is .Sealed,
+            .None => false,
+        }
+        if sealed_channel {
+            let entries: Vec<(wire.Id, Vec<wire.Reaction>)> = model.messages_with_reactions(client.state, key)
+            for entry in entries {
+                let message_id: wire.Id = entry.0
+                let reactions: Vec<wire.Reaction> = entry.1.clone()
+                let message: Option<wire.Message> = .None
+                for i in 0..reactions.len() {
+                    let reaction: wire.Reaction = reactions[i].clone()
+                    if reaction.users.is_empty() { continue }
+                    if cached_reaction(client, reaction.emoji) is .Some(plain) {
+                        if reaction.emoji != plain {
+                            if model.set_reaction_emoji(mut client.state, key, message_id, i, plain) { changed = true }
+                        }
+                        continue
+                    }
+                    if message is .None {
+                        match client.state.timelines.get_view(key) {
+                            .Some(timeline) => {
+                                for item in timeline.messages {
+                                    if item.id == message_id { message = .Some(item.clone()); break }
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    let .Some(row) = message else { continue }
+                    if kr_open_reaction(mut client, row, reaction.users[0], reaction.emoji) is .Some(text) {
+                        remember_reaction(mut client, reaction.emoji, text)
+                        if reaction.emoji != text {
+                            if model.set_reaction_emoji(mut client.state, key, message_id, i, text) { changed = true }
+                        }
+                    }
+                }
+            }
+        }
+        if changed { client.pending_changes.push(.Timeline { key }) }
+    }
+}

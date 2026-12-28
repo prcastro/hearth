@@ -1,0 +1,443 @@
+namespace client
+
+@derive(Eq, Show)
+priv enum SealedAction {
+    Send { nonce: str, channel: wire.Id, thread: wire.Id, body: str, mentions: Vec<wire.Id>, quote: wire.Id }
+    Edit { channel: wire.Id, thread: wire.Id, message: wire.Id, body: str, mentions: Vec<wire.Id> }
+    React { channel: wire.Id, thread: wire.Id, message: wire.Id, emoji: str, on: bool }
+}
+
+@derive(Eq, Show)
+priv struct ChannelSending {
+    channel: wire.Id
+    actions: Vec<SealedAction>
+    waiting_keyring: bool = false
+    op_ns: Vec<u64> = []
+    waiting_send: bool = false
+    request_n: Option<u64> = .None
+    blocked: bool = false
+    blocked_devices: Vec<wire.Device> = []
+    stale_tries: u64 = 0
+}
+
+priv fn channel_index(client: Client, channel: wire.Id) -> Option<u64> {
+    client.sending.find_index { entry => entry.channel == channel }
+}
+
+priv fn ensure_channel_index(mut client: Client, channel: wire.Id) -> u64 {
+    match channel_index(client, channel) {
+        .Some(index) => index,
+        .None => {
+            client.sending.push(ChannelSending { channel, actions: [] })
+            client.sending.len() - 1
+        },
+    }
+}
+
+priv fn action_channel(action: SealedAction) -> wire.Id {
+    match action {
+        .Send { channel, .. } | .Edit { channel, .. } | .React { channel, .. } => channel,
+    }
+}
+
+priv fn action_thread(action: SealedAction) -> wire.Id {
+    match action {
+        .Send { thread, .. } | .Edit { thread, .. } | .React { thread, .. } => thread,
+    }
+}
+
+priv fn action_nonce(action: SealedAction) -> str {
+    match action {
+        .Send { nonce, .. } => nonce.clone(),
+        _ => "",
+    }
+}
+
+priv fn reset_channel_flags(mut client: Client, index: u64) {
+    if index >= client.sending.len() { return }
+    client.sending[index].waiting_keyring = false
+    client.sending[index].op_ns.clear()
+    client.sending[index].waiting_send = false
+    client.sending[index].request_n = .None
+    client.sending[index].blocked = false
+    client.sending[index].blocked_devices.clear()
+    client.sending[index].stale_tries = 0
+}
+
+priv fn pop_channel_action(mut client: Client, index: u64) {
+    if index >= client.sending.len() { return }
+    if client.sending[index].actions.len() > 0 {
+        let _ = client.sending[index].actions.try_remove(0)
+    }
+    reset_channel_flags(mut client, index)
+}
+
+pub fn Client.retry(mut client: Client, nonce: str) -> bool {
+    let .Some(request) = model.retry(mut client.state, nonce) else { return false }
+    client.queue(request)
+    true
+}
+
+priv fn report_send_failure(
+    mut client: Client,
+    channel: wire.Id,
+    thread: wire.Id,
+    nonce: str,
+    message: str,
+    mark_pending: bool,
+) {
+    let fault = model.FaultInfo { code: .Internal, message: message.clone(), retry_ms: 0 }
+    if mark_pending { let _ = model.fail_pending_send(mut client.state, nonce, fault) }
+    client.pending_changes.push(.SendFailed { channel, thread, nonce: nonce.clone(), fault })
+}
+
+pub fn Client.say(mut client: Client, key: model.ThreadKey, body: str, mentions: Vec<wire.Id>, quote: wire.Id) needs { Store, std.sys.Random } {
+    let sealed_channel: bool = match client.state.channels.get_view(key.channel) {
+        .Some(channel) => channel.privacy is .Sealed,
+        .None => false,
+    }
+    let nonce: str = vault.new_token() catch {
+        vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => {
+            report_send_failure(mut client, key.channel, key.thread, "", "Could not generate a random message nonce.", false)
+            return
+        }
+    }
+    if !sealed_channel {
+        let op: wire.Op = .Send { channel: key.channel, thread: key.thread, nonce: nonce.clone(), body: body.clone(), mentions: mentions.clone(), quote }
+        let request = model.begin(mut client.state, op, nonce, body)
+        client.queue(request)
+        return
+    }
+    if client.keyring is .None {
+        model.queue_sealed_send(mut client.state, key.channel, key.thread, nonce, body, mentions, quote)
+        report_send_failure(mut client, key.channel, key.thread, nonce, "Encryption keys are not available for this device.", true)
+        return
+    }
+    model.queue_sealed_send(mut client.state, key.channel, key.thread, nonce, body, mentions, quote)
+    let index: u64 = ensure_channel_index(mut client, key.channel)
+    client.sending[index].actions.push(.Send {
+        nonce
+        channel: key.channel
+        thread: key.thread
+        body: body.clone()
+        mentions: mentions.clone()
+        quote
+    })
+    drive_actions(mut client, client.state.now_ms)
+}
+
+pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, body: str, mentions: Vec<wire.Id>) needs { Store, std.sys.Random } {
+    let sealed_channel: bool = match client.state.channels.get_view(key.channel) {
+        .Some(channel) => channel.privacy is .Sealed,
+        .None => false,
+    }
+    if !sealed_channel {
+        let op: wire.Op = .Edit { channel: key.channel, message, body: body.clone(), mentions: mentions.clone() }
+        let request = model.begin(mut client.state, op, "", "")
+        client.queue(request)
+        return
+    }
+    if client.keyring is .None {
+        report_send_failure(mut client, key.channel, key.thread, "", "Encryption keys are not available for this device.", false)
+        return
+    }
+    let index: u64 = ensure_channel_index(mut client, key.channel)
+    client.sending[index].actions.push(.Edit {
+        channel: key.channel
+        thread: key.thread
+        message
+        body: body.clone()
+        mentions: mentions.clone()
+    })
+    drive_actions(mut client, client.state.now_ms)
+}
+
+pub fn Client.react(mut client: Client, key: model.ThreadKey, message: wire.Id, emoji: str, on: bool) needs { Store, std.sys.Random } {
+    let sealed_channel: bool = match client.state.channels.get_view(key.channel) {
+        .Some(channel) => channel.privacy is .Sealed,
+        .None => false,
+    }
+    if !sealed_channel {
+        let op: wire.Op = .React { channel: key.channel, message, emoji: emoji.clone(), on }
+        let request = model.begin(mut client.state, op, "", "")
+        client.queue(request)
+        return
+    }
+    if client.keyring is .None {
+        report_send_failure(mut client, key.channel, key.thread, "", "Encryption keys are not available for this device.", false)
+        return
+    }
+    let index: u64 = ensure_channel_index(mut client, key.channel)
+    client.sending[index].actions.push(.React {
+        channel: key.channel
+        thread: key.thread
+        message
+        emoji: emoji.clone()
+        on
+    })
+    drive_actions(mut client, client.state.now_ms)
+}
+
+priv fn drive_actions(mut client: Client, now_ms: u64) needs { Store, std.sys.Random } {
+    let count: u64 = client.sending.len()
+    for index in 0..count {
+        drive_channel(mut client, now_ms, index)
+    }
+}
+
+priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store, std.sys.Random } {
+    if index >= client.sending.len() { return }
+    if client.status != .Online { return }
+    let active: bool = client.sending[index].actions.len() > 0
+    if !active || client.sending[index].waiting_keyring || client.sending[index].waiting_send
+        || client.sending[index].request_n is .Some(_) || client.sending[index].blocked
+    {
+        return
+    }
+    let action: SealedAction = client.sending[index].actions[0].clone()
+    let channel_id: wire.Id = action_channel(action)
+    let .Some(channel) = client.state.channels.get_cloned(channel_id) else {
+        pop_channel_action(mut client, index)
+        return
+    }
+    if client.keyring is .None {
+        let nonce: str = action_nonce(action)
+        report_send_failure(mut client, channel_id, action_thread(action), nonce, "Encryption keys are not available for this device.", nonce.len() > 0)
+        pop_channel_action(mut client, index)
+        return
+    }
+    let outcome: Result<keyring.Sealing, keyring.Error> = match action {
+        .Send { thread, body, mentions, quote, .. } => kr_seal(
+            mut client,
+            channel,
+            thread,
+            wire.NONE,
+            .Message,
+            keyring.Note { body: body.clone(), mentions: mentions.clone(), quote },
+            now_ms,
+        ),
+        .Edit { thread, message, body, mentions, .. } => kr_seal(
+            mut client,
+            channel,
+            thread,
+            message,
+            .Edit,
+            keyring.Note { body: body.clone(), mentions: mentions.clone(), quote: wire.NONE },
+            now_ms,
+        ),
+        .React { thread, message, emoji, .. } => kr_seal_reaction(mut client, channel, thread, message, emoji, now_ms),
+    }
+    match outcome {
+        .Ok(keyring.Sealing.Ready { sealed, epoch }) => {
+            match action {
+                .Send { nonce, channel: target_channel, thread, body, mentions, quote } => {
+                    let op: wire.Op = .Send { channel: target_channel, thread, nonce: nonce.clone(), body: "", sealed: sealed.clone(), epoch, mentions: mentions.clone(), quote }
+                    let request = model.begin(mut client.state, op, nonce, body)
+                    client.queue(request)
+                    client.sending[index].waiting_send = true
+                },
+                .Edit { channel: target_channel, thread, message, body, mentions } => {
+                    let op: wire.Op = .Edit { channel: target_channel, message, body: "", sealed: sealed.clone(), epoch, mentions: mentions.clone() }
+                    let request = model.begin(mut client.state, op, "", "")
+                    client.queue(request)
+                    client.sending[index].request_n = .Some(request.n)
+                },
+                .React { channel: target_channel, message, emoji, on } => {
+                    let op: wire.Op = .React { channel: target_channel, message, emoji: sealed.clone(), on }
+                    let request = model.begin(mut client.state, op, "", "")
+                    client.queue(request)
+                    client.sending[index].request_n = .Some(request.n)
+                },
+            }
+        },
+        .Ok(keyring.Sealing.Needs { ops }) => {
+            client.sending[index].waiting_keyring = true
+            let wait_ns: Vec<u64> = Vec.new()
+            for op in ops {
+                let n: u64 = send_keyring_op(mut client, op, .Some(channel_id))
+                wait_ns.push(n)
+            }
+            client.sending[index].op_ns = wait_ns
+        },
+        .Ok(keyring.Sealing.Blocked { devices }) => {
+            client.sending[index].blocked = true
+            client.sending[index].blocked_devices = devices.clone()
+            client.pending_changes.push(.Blocked {
+                channel: channel_id
+                thread: action_thread(action)
+                nonce: action_nonce(action)
+                devices
+            })
+        },
+        .Err(error) => {
+            let nonce: str = action_nonce(action)
+            let message: str = "Could not encrypt the message: ${std.text.show(error)}."
+            report_send_failure(mut client, channel_id, action_thread(action), nonce, message, nonce.len() > 0)
+            pop_channel_action(mut client, index)
+        },
+    }
+}
+
+priv fn release_channel_op(mut client: Client, channel: wire.Id, n: u64) {
+    match channel_index(client, channel) {
+        .Some(index) => {
+            if client.sending[index].op_ns.len() == 0 { return }
+            let remaining: Vec<u64> = Vec.new()
+            for waiting in client.sending[index].op_ns {
+                if waiting != n { remaining.push(waiting) }
+            }
+            client.sending[index].op_ns = remaining
+            if client.sending[index].op_ns.len() == 0 { client.sending[index].waiting_keyring = false }
+        },
+        .None => (),
+    }
+}
+
+priv fn complete_request_action(mut client: Client, n: u64) {
+    for index in 0..client.sending.len() {
+        if client.sending[index].request_n is .Some(request) && request == n {
+            pop_channel_action(mut client, index)
+            return
+        }
+    }
+}
+
+priv fn complete_action_by_nonce(mut client: Client, nonce: str) {
+    for index in 0..client.sending.len() {
+        if client.sending[index].actions.len() == 0 { continue }
+        if action_nonce(client.sending[index].actions[0]) == nonce {
+            pop_channel_action(mut client, index)
+            return
+        }
+    }
+}
+
+priv fn action_request_n_is(client: Client, n: u64) -> bool {
+    for channel in client.sending {
+        if channel.request_n is .Some(request) && request == n { return true }
+    }
+    false
+}
+
+priv fn handle_stale_epoch(mut client: Client, nonce: str) -> Option<model.Change> {
+    for index in 0..client.sending.len() {
+        if client.sending[index].actions.len() == 0 { continue }
+        if action_nonce(client.sending[index].actions[0]) != nonce { continue }
+        client.sending[index].waiting_send = false
+        client.sending[index].request_n = .None
+        client.sending[index].stale_tries += 1
+        if client.sending[index].stale_tries >= 5 {
+            let action = client.sending[index].actions[0].clone()
+            let channel = action_channel(action)
+            let thread = action_thread(action)
+            let fault = model.FaultInfo {
+                code: .StaleEpoch
+                message: "The channel changed too many times while sealing. Try again."
+                retry_ms: 0
+            }
+            let _ = model.fail_pending_send(mut client.state, nonce, fault)
+            pop_channel_action(mut client, index)
+            return .Some(.SendFailed { channel, thread, nonce: nonce.clone(), fault })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn handle_action_fault(mut client: Client, n: u64, fault: model.FaultInfo) -> Option<model.Change> {
+    for index in 0..client.sending.len() {
+        if client.sending[index].request_n is .Some(request) && request == n {
+            let action = client.sending[index].actions[0].clone()
+            client.sending[index].request_n = .None
+            if fault.code is .StaleEpoch {
+                client.sending[index].stale_tries += 1
+                if client.sending[index].stale_tries >= 5 {
+                    let channel = action_channel(action)
+                    let thread = action_thread(action)
+                    let nonce = action_nonce(action)
+                    let visible = model.FaultInfo {
+                        code: .StaleEpoch
+                        message: "The channel changed too many times while sealing. Try again."
+                        retry_ms: 0
+                    }
+                    pop_channel_action(mut client, index)
+                    return .Some(.SendFailed { channel, thread, nonce, fault: visible })
+                }
+                return .None
+            }
+            pop_channel_action(mut client, index)
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn reset_sending_after_loss(mut client: Client) {
+    for index in 0..client.sending.len() {
+        client.sending[index].waiting_keyring = false
+        client.sending[index].op_ns.clear()
+        client.sending[index].request_n = .None
+        if client.sending[index].waiting_send && client.sending[index].actions.len() > 0 {
+            if client.sending[index].actions[0] is .Send { nonce, .. } {
+                let _ = model.restart_sealed_send(mut client.state, nonce.clone())
+            }
+        }
+        client.sending[index].waiting_send = false
+    }
+}
+
+priv fn unblock_channels_for_user(mut client: Client, user: wire.Id) -> Vec<model.Change> {
+    let changes: Vec<model.Change> = Vec.new()
+    for index in 0..client.sending.len() {
+        if !client.sending[index].blocked { continue }
+        let matches: bool = client.sending[index].blocked_devices.any({ device => device.user == user })
+        if !matches { continue }
+        let nonce: str = if client.sending[index].actions.len() > 0 { action_nonce(client.sending[index].actions[0]) } else { "" }
+        client.sending[index].blocked = false
+        client.sending[index].blocked_devices.clear()
+        changes.push(.Unblocked { nonce })
+    }
+    changes
+}
+
+priv fn unblock_channel(mut client: Client, channel: wire.Id) -> Vec<model.Change> {
+    let changes: Vec<model.Change> = Vec.new()
+    match channel_index(client, channel) {
+        .Some(index) => {
+            if client.sending[index].blocked {
+                let nonce: str = if client.sending[index].actions.len() > 0 { action_nonce(client.sending[index].actions[0]) } else { "" }
+                client.sending[index].blocked = false
+                client.sending[index].blocked_devices.clear()
+                changes.push(.Unblocked { nonce })
+            }
+        },
+        .None => (),
+    }
+    changes
+}
+
+priv fn unblock_channels_for_device(mut client: Client, device: wire.Device) -> Vec<model.Change> {
+    let changes: Vec<model.Change> = Vec.new()
+    for index in 0..client.sending.len() {
+        if !client.sending[index].blocked { continue }
+        let matches: bool = client.sending[index].blocked_devices.any({ item => item.id == device.id })
+        if !matches { continue }
+        let nonce: str = if client.sending[index].actions.len() > 0 { action_nonce(client.sending[index].actions[0]) } else { "" }
+        client.sending[index].blocked = false
+        client.sending[index].blocked_devices.clear()
+        changes.push(.Unblocked { nonce })
+    }
+    changes
+}
+
+pub fn Client.hand_over(mut client: Client, bundle: wire.KeyBundle) -> bool needs { Store, std.sys.Random } {
+    match kr_hand_over(mut client, bundle) {
+        .Ok(ops) => {
+            for op in ops {
+                let _ = send_keyring_op(mut client, op, .None)
+            }
+            true
+        },
+        .Err(_) => false,
+    }
+}
