@@ -40,7 +40,7 @@ Sharing requires **Speak** permission. Only the picture is shared; the microphon
 | | |
 |---|---|
 | Server program | 7.7 MB |
-| Desktop app, with its emoji font, Twemoji artwork, Opus, RNNoise and libvpx | 15.5 MB |
+| Desktop app, with its emoji font, Twemoji artwork, Opus, RNNoise and libvpx | 15.6 MB |
 | Server memory, 1,000 people connected | 23 MB |
 | Server memory, 10,000 people connected | 111 MB |
 | Delivery to 10,000 people at 20 messages a second | half within about 9 ms, 99% within about 15 to 27 ms |
