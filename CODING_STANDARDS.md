@@ -25,7 +25,7 @@ Implement conversation behaviour once. Pass `Side` to select the pane and `model
 
 Incoming frames follow a separate path through [events.blood](apps/hearth/events.blood). Resolve the server by key and use `model.Change` to refresh the affected panes.
 
-To show a channel, thread, community or server, call `App.open` or `App.show_server` in [navigation.blood](apps/hearth/navigation.blood). Do not set `here`, `thread` or `shown` yourself. Choose `.Follow` when the person just asked, `.FollowIfFree` for the answer to an earlier request and `.Stay` otherwise.
+To show a channel, thread, community or server, call `App.open` in [navigation.blood](apps/hearth/navigation.blood). Say why: `.Choose` when the person picked this conversation, `.Browse` when they are looking around in the sidebar, `.Answer` when the server replied to an earlier request and `.Background` when nobody asked. Only `navigation.blood` sets `here` and `thread`. Three other places set `shown`: loading saved servers at startup, keeping the index right when a server is removed, and the short swap in `events.blood` around device checks. To put the keyboard in a message box, call `App.type_in`. Do not remember which box had it; `App.return_focus` works that out from what is on screen.
 
 ### Reuse the control that owns the interaction
 
