@@ -1,0 +1,291 @@
+namespace hearth
+
+pub const PHOTO_SLOT_LIMIT: u64 = 64
+pub const PHOTO_CACHE_ENTRIES: u64 = 256
+pub const PHOTO_CACHE_BYTES: u64 = 8 * 1024 * 1024
+pub const PHOTO_REQUESTS: u64 = 4
+const PHOTO_SHOWN_LIMIT: u64 = 256
+const PHOTO_SHOWN_WORDS: u64 = 5
+const PHOTO_RETRY_MIN_MS: u64 = 1_000
+const PHOTO_RETRY_MAX_MS: u64 = 60_000
+
+enum PhotoState {
+    Loading { server: ServerKey }
+    Decoding
+    Ready { image: ui.ImageId, picture: MediaPicture }
+    Refused { servers: Vec<ServerKey> }
+    Broken
+}
+
+priv struct PhotoEntry {
+    state: PhotoState
+    shown: u64
+}
+
+priv struct ShownPhoto {
+    server: ServerKey
+    hash: str
+}
+
+pub struct PhotoCache {
+    priv entries: Map<str, PhotoEntry>
+    priv pass: u64
+    priv retry_at_ms: Map<ServerKey, u64>
+    priv settled_frame: u64
+    priv shown: Vec<std.sync.Atomic<u64>>
+    priv shown_len: std.sync.Atomic<u64>
+    priv frame: std.sync.Atomic<u64>
+}
+
+pub fn PhotoCache.new() -> PhotoCache {
+    PhotoCache {
+        entries: Map.new()
+        pass: 1
+        retry_at_ms: Map.new()
+        settled_frame: 0
+        shown: std.Vec.zeroed_atomic_u64(PHOTO_SHOWN_LIMIT * PHOTO_SHOWN_WORDS)
+        shown_len: std.sync.Atomic.new<u64>(0u64)
+        frame: std.sync.Atomic.new<u64>(0u64)
+    }
+}
+
+priv fn hash_word(hash: str, word: u64) -> u64 {
+    let value: u64 = 0
+    for i in word * 16..word * 16 + 16 {
+        let c = hash.byte(i)
+        let digit: u8 = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        value = (value << 4) | digit.to_u64()
+    }
+    value
+}
+
+priv fn push_hash_word(mut hash: str, value: u64) {
+    let digits = "0123456789abcdef"
+    for i in 0..16u64 {
+        let at = (value >> (60 - i * 4)) & 15
+        hash.push(digits[at..at + 1])
+    }
+}
+
+pub fn PhotoCache.begin_frame(cache: PhotoCache) {
+    std.sync.Atomic.store(cache.shown_len, 0u64, .Relaxed)
+    let _ = std.sync.Atomic.fetch_add(cache.frame, 1u64, .Relaxed)
+}
+
+pub fn PhotoCache.mark_shown(cache: PhotoCache, server: ServerKey, hash: str) {
+    let words: [u64; 5] = [server.value(), hash_word(hash, 0), hash_word(hash, 1), hash_word(hash, 2), hash_word(hash, 3)]
+    let len = std.sync.Atomic.load(cache.shown_len, .Relaxed)
+    for i in 0..len {
+        let same = for w in 0..PHOTO_SHOWN_WORDS {
+            if std.sync.Atomic.load(cache.shown[i * PHOTO_SHOWN_WORDS + w], .Relaxed) != words[w] { break false }
+        } else { true }
+        if same { return }
+    }
+    if len >= PHOTO_SHOWN_LIMIT { return }
+    for w in 0..PHOTO_SHOWN_WORDS {
+        std.sync.Atomic.store(cache.shown[len * PHOTO_SHOWN_WORDS + w], words[w], .Relaxed)
+    }
+    std.sync.Atomic.store(cache.shown_len, len + 1, .Relaxed)
+}
+
+priv fn PhotoCache.shown_photos(cache: PhotoCache) -> Vec<ShownPhoto> {
+    let photos: Vec<ShownPhoto> = []
+    for i in 0..std.sync.Atomic.load(cache.shown_len, .Relaxed) {
+        let at = i * PHOTO_SHOWN_WORDS
+        let hash = ""
+        for w in 1..PHOTO_SHOWN_WORDS { push_hash_word(mut hash, std.sync.Atomic.load(cache.shown[at + w], .Relaxed)) }
+        photos.push(ShownPhoto { server: ServerKey.from_raw(std.sync.Atomic.load(cache.shown[at], .Relaxed)), hash })
+    }
+    photos
+}
+
+pub fn PhotoCache.drew(mut cache: PhotoCache) -> bool {
+    let frame = std.sync.Atomic.load(cache.frame, .Relaxed)
+    let drew = frame != cache.settled_frame
+    cache.settled_frame = frame
+    drew
+}
+
+pub fn PhotoCache.decoding(cache: PhotoCache) -> bool {
+    cache.entries.values_view().any({ entry => entry.state is .Decoding })
+}
+
+pub fn PhotoCache.waiting(cache: PhotoCache, now_ms: u64) -> bool {
+    cache.retry_at_ms.values_view().any({ at => at > now_ms })
+}
+
+pub fn PhotoCache.image(cache: PhotoCache, hash: str) -> Option<ui.ImageId> {
+    if cache.entries.get_view(hash) is .Some(entry) && entry.state is .Ready { image, .. } && !image.is_none() {
+        .Some(image)
+    } else {
+        .None
+    }
+}
+
+fn PhotoCache.set(mut cache: PhotoCache, hash: str, move state: PhotoState) {
+    cache.entries.insert(hash.clone(), PhotoEntry { state: move state, shown: cache.pass })
+}
+
+priv fn PhotoCache.can_ask(cache: PhotoCache, photo: ShownPhoto, now_ms: u64) -> bool {
+    if (cache.retry_at_ms.get(photo.server) ?? 0) > now_ms { return false }
+    if cache.entries.get_view(photo.hash) is .Some(entry) {
+        let open = entry.state is .Refused { servers } && !servers.contains(photo.server)
+        if !open { return false }
+    }
+    let loading: u64 = 0
+    for entry in cache.entries.values_view() {
+        if entry.state is .Loading { server } && server == photo.server { loading += 1 }
+    }
+    loading < PHOTO_REQUESTS
+}
+
+priv fn PhotoCache.refuse(mut cache: PhotoCache, server: ServerKey, hash: str) {
+    let servers: Vec<ServerKey> = [server]
+    cache.set(hash, .Refused { servers })
+}
+
+pub fn PhotoCache.forget(mut cache: PhotoCache, server: ServerKey) {
+    let _ = cache.retry_at_ms.remove(server)
+    cache.entries.retain({ _, entry => match entry.state {
+        .Loading { server: from } => from != server,
+        .Refused { servers } => !servers.contains(server),
+        _ => true,
+    } })
+}
+
+pub fn PhotoCache.forget_refused(mut cache: PhotoCache, server: ServerKey) {
+    cache.entries.retain({ _, entry => !(entry.state is .Refused { servers } && servers.contains(server)) })
+}
+
+pub fn PhotoCache.failed(mut cache: PhotoCache, server: ServerKey, hash: str, fault: model.FaultInfo, now_ms: u64) {
+    let waiting = cache.entries.get_view(hash) is .Some(entry) && entry.state is .Loading { server: from } && from == server
+    if !waiting { return }
+    if fault.code is .RateLimited {
+        let _ = cache.entries.remove(hash)
+        cache.retry_at_ms.insert(server, now_ms + std.num.clamp<u64>(fault.retry_ms, PHOTO_RETRY_MIN_MS, PHOTO_RETRY_MAX_MS))
+    } else {
+        cache.refuse(server, hash)
+    }
+}
+
+pub fn PhotoCache.broken(mut cache: PhotoCache, hash: str) { cache.set(hash, .Broken) }
+
+priv fn PhotoCache.oldest(cache: PhotoCache, images_only: bool) -> Option<str> {
+    let oldest: Option<str> = .None
+    let stamp = cache.pass
+    cache.entries.for_each { hash, entry =>
+        let usable = match entry.state {
+            .Loading { .. } | .Decoding => false,
+            .Ready { image, .. } => !images_only || !image.is_none(),
+            _ => !images_only,
+        }
+        if usable && entry.shown < stamp {
+            stamp = entry.shown
+            oldest = .Some(hash.clone())
+        }
+    }
+    oldest
+}
+
+priv fn PhotoCache.over_limit(cache: PhotoCache) -> bool {
+    let bytes: u64 = 0
+    for entry in cache.entries.values_view() {
+        if entry.state is .Ready { picture, .. } { bytes += picture.rgba.len() }
+    }
+    cache.entries.len() > PHOTO_CACHE_ENTRIES || bytes > PHOTO_CACHE_BYTES
+}
+
+pub fn PhotoCache.complete(mut cache: PhotoCache, hash: str, move picture: MediaPicture) -> Vec<ui.ImageId> {
+    cache.set(hash, .Ready { image: ui.ImageId.none(), picture: move picture })
+    let released: Vec<ui.ImageId> = []
+    while cache.over_limit() {
+        let .Some(victim) = cache.oldest(false) else { break }
+        if cache.image(victim) is .Some(image) { released.push(image) }
+        let _ = cache.entries.remove(victim)
+    }
+    released
+}
+
+priv fn PhotoCache.set_image(mut cache: PhotoCache, hash: str, id: ui.ImageId) {
+    let _ = cache.entries.modify(hash, { mut entry: PhotoEntry =>
+        if entry.state is .Ready { picture, .. } {
+            entry.state = .Ready { image: id, picture: picture.clone() }
+        }
+    })
+}
+
+priv fn PhotoCache.window_images(cache: PhotoCache) -> u64 {
+    let count: u64 = 0
+    for entry in cache.entries.values_view() {
+        if entry.state is .Ready { image, .. } && !image.is_none() { count += 1 }
+    }
+    count
+}
+
+priv fn PhotoCache.place(mut cache: PhotoCache, handle: u64, hash: str) -> bool needs { ui.WindowHost } {
+    if handle == 0 { return false }
+    if cache.window_images() >= PHOTO_SLOT_LIMIT {
+        let .Some(victim) = cache.oldest(true) else { return false }
+        if cache.image(victim) is .Some(image) { release_evicted(handle, [image]) }
+        cache.set_image(victim, ui.ImageId.none())
+    }
+    let raw: u64 = if cache.entries.get_view(hash) is .Some(entry) && entry.state is .Ready { picture, .. } {
+        ui.WindowHost.image(handle, 0u64, picture.rgba.view_of(), picture.width.to_u64(), picture.height.to_u64())
+    } else { 0 }
+    if raw == 0 { return false }
+    cache.set_image(hash, ui.ImageId { raw: raw.to_u32() })
+    true
+}
+
+priv fn PhotoCache.needs_window(cache: PhotoCache, hash: str) -> bool {
+    cache.entries.get_view(hash) is .Some(entry) && entry.state is .Ready { image, .. } && image.is_none()
+}
+
+pub fn server_photo(app: App, server: ServerKey, hash: str) -> Option<ui.ImageId> {
+    if !wire.is_image_hash(hash) { return .None }
+    app.photos.mark_shown(server, hash)
+    app.photos.image(hash)
+}
+
+pub fn photo_view(app: App, hash: str) -> Option<ui.ImageId> {
+    server_photo(app, app.servers[app.shown].key, hash)
+}
+
+pub fn App.load_shown_photos(mut app: App, handle: u64) -> bool needs { ui.WindowHost } {
+    app.photos.pass += 1
+    let pass = app.photos.pass
+    let shown = app.photos.shown_photos()
+    for photo in shown {
+        let _ = app.photos.entries.modify(photo.hash, { mut entry: PhotoEntry => entry.shown = pass })
+    }
+    let changed = false
+    for photo in shown {
+        if app.photos.needs_window(photo.hash) {
+            if app.photos.place(handle, photo.hash) { changed = true }
+        } else if app.photos.can_ask(photo, app.now_ms) {
+            let .Some(slot) = app.server_slot(photo.server) else { continue }
+            let n = app.servers[slot].client.ask(.GetImage { hash: photo.hash.clone() })
+            if n > 0 { app.photos.set(photo.hash, .Loading { server: photo.server }) }
+        }
+    }
+    changed
+}
+
+priv fn checked_photo(hash: str, data: str) -> Option<Vec<u8>> {
+    if data.len() > wire.MAX_IMAGE_DATA_CHARS { return .None }
+    let bytes = std.enc.base64_decode_vec_with(data, .Standard, .Strict) catch { std.Malformed { .. } => return .None }
+    if wire.image_kind(bytes.view_of()) is .None { return .None }
+    if vault.hex_encode(vault.sha256(bytes.view_of())) != hash { return .None }
+    .Some(bytes)
+}
+
+pub fn App.accept_photo(mut app: App, server: ServerKey, hash: str, data: str) {
+    let waiting = app.photos.entries.get_view(hash) is .Some(entry) && entry.state is .Loading { server: from } && from == server
+    if !waiting { return }
+    let .Some(bytes) = checked_photo(hash, data) else {
+        app.photos.refuse(server, hash)
+        return
+    }
+    app.photos.set(hash, .Decoding)
+    app.errands.push(.DecodePhoto { hash: hash.clone(), bytes })
+}

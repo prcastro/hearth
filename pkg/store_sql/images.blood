@@ -1,0 +1,176 @@
+namespace store_sql
+
+priv fn image_kind_text(kind: wire.ImageKind) -> str {
+    match kind {
+        .Png => "Png",
+        .Jpeg => "Jpeg",
+    }
+}
+
+priv fn image_kind_from(text: str) -> wire.ImageKind fails { store.Error } {
+    if text == "Png" { return .Png }
+    if text == "Jpeg" { return .Jpeg }
+    fail store.Error.Broken { reason: "image kind" }
+}
+
+priv fn image_ref_kind_text(kind: store.ImageRefKind) -> str {
+    match kind {
+        .Avatar => "Avatar",
+        .CommunityPhoto => "CommunityPhoto",
+        .Reaction => "Reaction",
+    }
+}
+
+priv fn image_ref_kind_from(text: str) -> store.ImageRefKind fails { store.Error } {
+    if text == "Avatar" { return .Avatar }
+    if text == "CommunityPhoto" { return .CommunityPhoto }
+    if text == "Reaction" { return .Reaction }
+    fail store.Error.Broken { reason: "image ref kind" }
+}
+
+@derive(sql.Row)
+priv struct ImageRow {
+    priv hash: str,
+    priv bytes: Vec<u8>,
+    priv kind: str,
+    priv width: i64,
+    priv height: i64,
+    priv uploader_id: i64,
+    priv created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct ImageRefRow {
+    priv kind: str,
+    priv owner_id: i64,
+    priv community_id: i64,
+}
+
+priv fn image_from_row(move row: ImageRow) -> store.StoredImage fails { store.Error } {
+    store.StoredImage {
+        hash: row.hash,
+        bytes: row.bytes,
+        kind: image_kind_from(row.kind)?,
+        width: row.width.to_u32(),
+        height: row.height.to_u32(),
+        uploader: from_sql_id(row.uploader_id),
+        created_at_ms: from_sql_u64(row.created_at_ms),
+    }
+}
+
+pub layer store.Images.Sql: store.Images needs { sql.Db } {
+    fn put(image: store.StoredImage) -> bool fails { store.Error } {
+        let kind = image_kind_text(image.kind)
+        let width = image.width.to_i64()
+        let height = image.height.to_i64()
+        let size = image.bytes.len().to_i64()
+        let uploader_id = to_sql_id(image.uploader)
+        let created_at_ms = to_sql_bounded(image.created_at_ms)
+        let bytes = image.bytes.clone()
+        let hash = image.hash.clone()
+        let changed = sql"""
+            INSERT OR IGNORE INTO images(hash, bytes, kind, width, height, size, uploader_id, created_at_ms)
+            VALUES($hash, $bytes, $kind, $width, $height, $size, $uploader_id, $created_at_ms)
+            """.exec() catch { e => fail sql_error(e) }
+        changed > 0i64
+    }
+
+    fn get(hash: str) -> Option<store.StoredImage> fails { store.Error } {
+        let row = sql"""
+            SELECT hash, bytes, kind, width, height, uploader_id, created_at_ms
+            FROM images
+            WHERE hash = $hash
+            """.query_opt<ImageRow>() catch { e => fail sql_error(e) }
+        let .Some(found) = row else { return .None }
+        .Some(image_from_row(move found)?)
+    }
+
+    fn has(hash: str) -> bool fails { store.Error } {
+        let count = sql"SELECT count(*) FROM images WHERE hash = $hash".scalar<i64>() catch { e => fail sql_error(e) }
+        count > 0i64
+    }
+
+    fn note_upload(hash: str, user: wire.Id, now_ms: u64) fails { store.Error } {
+        let user_id = to_sql_id(user)
+        let created_at_ms = to_sql_bounded(now_ms)
+        let _ = sql"""
+            INSERT INTO image_uploads(hash, user_id, created_at_ms)
+            VALUES($hash, $user_id, $created_at_ms)
+            ON CONFLICT(hash, user_id) DO UPDATE SET created_at_ms = excluded.created_at_ms
+            """.exec() catch { e => fail sql_error(e) }
+    }
+
+    fn uploaded_by(hash: str, user: wire.Id) -> bool fails { store.Error } {
+        let user_id = to_sql_id(user)
+        let count = sql"SELECT count(*) FROM image_uploads WHERE hash = $hash AND user_id = $user_id".scalar<i64>() catch { e => fail sql_error(e) }
+        count > 0i64
+    }
+
+    fn add_ref(hash: str, kind: store.ImageRefKind, owner: wire.Id, community: wire.Id) fails { store.Error } {
+        let ref_kind = image_ref_kind_text(kind)
+        let owner_id = to_sql_id(owner)
+        let community_id = to_sql_id(community)
+        let _ = sql"""
+            INSERT INTO image_refs(hash, kind, owner_id, community_id)
+            VALUES($hash, $ref_kind, $owner_id, $community_id)
+            ON CONFLICT(hash, kind, owner_id) DO UPDATE SET
+                community_id = excluded.community_id
+            """.exec() catch { e => fail sql_error(e) }
+    }
+
+    fn drop_ref(hash: str, kind: store.ImageRefKind, owner: wire.Id) fails { store.Error } {
+        let ref_kind = image_ref_kind_text(kind)
+        let owner_id = to_sql_id(owner)
+        let _ = sql"""
+            DELETE FROM image_refs
+            WHERE hash = $hash AND kind = $ref_kind AND owner_id = $owner_id
+            """.exec() catch { e => fail sql_error(e) }
+    }
+
+    fn refs(hash: str) -> Vec<store.ImageRef> fails { store.Error } {
+        let rows: Vec<ImageRefRow> = sql"""
+            SELECT kind, owner_id, community_id
+            FROM image_refs
+            WHERE hash = $hash
+            ORDER BY kind, owner_id
+            """.query_as<ImageRefRow>() catch { e => fail sql_error(e) }
+        let out: Vec<store.ImageRef> = Vec.with_capacity<store.ImageRef>(rows.len())
+        for row in rows {
+            out.push(store.ImageRef {
+                kind: image_ref_kind_from(row.kind)?
+                owner: from_sql_id(row.owner_id)
+                community: from_sql_id(row.community_id)
+            })
+        }
+        out
+    }
+
+    fn bytes_by(uploader: wire.Id) -> u64 fails { store.Error } {
+        let uploader_id = to_sql_id(uploader)
+        let least = store.IMAGE_MIN_CHARGE.to_i64()
+        let total = sql"""
+            SELECT COALESCE(sum(max(size, $least)), 0)
+            FROM images INDEXED BY images_uploader
+            WHERE uploader_id = $uploader_id
+            """.scalar<i64>() catch { e => fail sql_error(e) }
+        total.to_u64()
+    }
+
+    fn total_bytes() -> u64 fails { store.Error } {
+        let least = store.IMAGE_MIN_CHARGE.to_i64()
+        let total = sql"SELECT COALESCE(sum(max(size, $least)), 0) FROM images INDEXED BY images_uploader".scalar<i64>() catch { e => fail sql_error(e) }
+        total.to_u64()
+    }
+
+    fn prune_unreferenced(cutoff_ms: u64) -> u64 fails { store.Error } {
+        let cutoff = to_sql_bounded(cutoff_ms)
+        let _ = sql"DELETE FROM image_uploads WHERE created_at_ms <= $cutoff".exec() catch { e => fail sql_error(e) }
+        let removed = sql"""
+            DELETE FROM images
+            WHERE created_at_ms <= $cutoff
+              AND NOT EXISTS (SELECT 1 FROM image_refs WHERE image_refs.hash = images.hash)
+              AND NOT EXISTS (SELECT 1 FROM image_uploads WHERE image_uploads.hash = images.hash)
+            """.exec() catch { e => fail sql_error(e) }
+        removed.to_u64()
+    }
+}

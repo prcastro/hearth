@@ -1,0 +1,109 @@
+namespace chat
+
+const IMAGE_STORE_MAX_BYTES: u64 = 64 * 1024 * 1024
+const IMAGE_USER_MAX_BYTES: u64 = 4 * 1024 * 1024
+const IMAGE_CLEANUP_GRACE_MS: u64 = 3_600_000
+const IMAGE_READ_BURST: u64 = 120
+const IMAGE_READS_PER_MIN: u64 = 600
+
+priv fn image_not_found() -> Problem {
+    refuse(.NotFound, "no such image")
+}
+
+priv fn validate_image_bytes(bytes: [u8]) -> (wire.ImageKind, u32, u32) fails { Problem } {
+    let .Some(kind) = wire.image_kind(bytes) else {
+        fail refuse(.BadRequest, "image must be a valid PNG or JPEG")
+    }
+    let caps = image.Caps { max_pixels: wire.MAX_IMAGE_PIXELS, max_chunks: wire.MAX_IMAGE_CHUNKS }
+    let header: image.Header = try {
+        image.inspect(bytes, caps)?
+    } catch {
+        err => match err {
+            image.Error.Malformed | image.Error.Unsupported => fail refuse(.BadRequest, "image must be a valid PNG or JPEG"),
+            image.Error.PixelLimit { .. } => fail refuse(.TooLarge, "image is too large"),
+        }
+    }
+    if header.w > wire.MAX_IMAGE_SIDE || header.h > wire.MAX_IMAGE_SIDE {
+        fail refuse(.TooLarge, "image is larger than 256 by 256")
+    }
+    (kind, header.w, header.h)
+}
+
+fn Engine.put_image(mut engine: Engine, peer: Peer, data: str) -> wire.Answer
+    needs { store.Images }
+    fails { Problem } {
+    if data.len() > wire.MAX_IMAGE_DATA_CHARS { fail refuse(.TooLarge, "image is too large") }
+    if data.is_empty() { fail refuse(.BadRequest, "image is not valid") }
+    let decoded: Result<Vec<u8>, std.Malformed> = try {
+        Result.Ok(std.enc.base64_decode_vec_with(data, .Standard, .Strict)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let .Ok(bytes) = decoded else { fail refuse(.BadRequest, "image is not valid base64") }
+    if bytes.len() == 0u64 { fail refuse(.BadRequest, "image is not valid") }
+    if bytes.len() > wire.MAX_IMAGE_BYTES { fail refuse(.TooLarge, "image is too large") }
+    let (kind, width, height) = validate_image_bytes(bytes.view_of())?
+    let hash = vault.hex_encode(vault.sha256(bytes.view_of()))
+    let known = store.Images.has(hash) catch { e => fail broken(e) }
+    if known {
+        store.Images.note_upload(hash, peer.user, engine.now_ms) catch { e => fail broken(e) }
+        return .ImageSaved { hash }
+    }
+    let add_bytes: u64 = std.num.max(bytes.len(), store.IMAGE_MIN_CHARGE)
+    let total = store.Images.total_bytes() catch { e => fail broken(e) }
+    if total.saturating_add(add_bytes) > IMAGE_STORE_MAX_BYTES {
+        fail refuse(.Conflict, "image storage is full")
+    }
+    let by_user = store.Images.bytes_by(peer.user) catch { e => fail broken(e) }
+    if by_user.saturating_add(add_bytes) > IMAGE_USER_MAX_BYTES {
+        fail refuse(.Conflict, "you have reached your image limit")
+    }
+    let stored = store.StoredImage {
+        hash: hash.clone()
+        bytes
+        kind
+        width
+        height
+        uploader: peer.user
+        created_at_ms: engine.now_ms
+    }
+    let _ = store.Images.put(stored) catch { e => fail broken(e) }
+    store.Images.note_upload(hash, peer.user, engine.now_ms) catch { e => fail broken(e) }
+    .ImageSaved { hash }
+}
+
+fn Engine.image_visible_to(engine: Engine, hash: str, peer: Peer) -> bool
+    needs { store.Images }
+    fails { Problem } {
+    let uploaded = store.Images.uploaded_by(hash, peer.user) catch { e => fail broken(e) }
+    if uploaded { return true }
+    let refs = store.Images.refs(hash) catch { e => fail broken(e) }
+    refs.any({ ref => match ref.kind {
+        .Avatar => engine.may_know(peer.user, ref.owner),
+        .CommunityPhoto => engine.is_member_community(ref.owner, peer.user),
+        .Reaction => engine.is_member_community(ref.community, peer.user),
+    } })
+}
+
+fn Engine.get_image(engine: Engine, peer: Peer, hash: str) -> wire.Answer
+    needs { store.Images }
+    fails { Problem } {
+    if !wire.is_image_hash(hash) { fail refuse(.BadRequest, "invalid image") }
+    if !engine.image_visible_to(hash, peer)? { fail image_not_found() }
+    let stored = store.Images.get(hash) catch { e => fail broken(e) }
+    let .Some(image) = stored else { fail image_not_found() }
+    .Image { hash: hash.clone(), data: std.enc.base64_str(image.bytes.view_of(), .Standard) }
+}
+
+fn Engine.replace_image(
+    engine: Engine, peer: Peer, old: str, next: str, kind: store.ImageRefKind, owner: wire.Id, community: wire.Id = wire.NONE,
+) needs { store.Images } fails { Problem } {
+    if old == next { return }
+    if !next.is_empty() {
+        if !wire.is_image_hash(next) { fail refuse(.BadRequest, "invalid image") }
+        let stored = store.Images.has(next) catch { e => fail broken(e) }
+        if !stored || !engine.image_visible_to(next, peer)? { fail image_not_found() }
+        store.Images.add_ref(next, kind, owner, community) catch { e => fail broken(e) }
+    }
+    if !old.is_empty() { store.Images.drop_ref(old, kind, owner) catch { e => fail broken(e) } }
+}
