@@ -150,7 +150,7 @@ static int hearth_video_packet_valid(const uint8_t *packet, uint64_t length, int
     return 1;
 }
 
-uint64_t hearth_video_encoder(void)
+static uint64_t hearth_video_encoder_for(int camera)
 {
     HearthVideoEncoder *encoder = (HearthVideoEncoder *)calloc(1u, sizeof(*encoder));
     if (encoder == NULL) return 0u;
@@ -185,8 +185,8 @@ uint64_t hearth_video_encoder(void)
         return 0u;
     }
     if (vpx_codec_control(&encoder->codec, VP8E_SET_CPUUSED, 8) != VPX_CODEC_OK ||
-        vpx_codec_control(&encoder->codec, VP8E_SET_SCREEN_CONTENT_MODE, 1u) != VPX_CODEC_OK ||
-        vpx_codec_control(&encoder->codec, VP8E_SET_SHARPNESS, 5u) != VPX_CODEC_OK ||
+        vpx_codec_control(&encoder->codec, VP8E_SET_SCREEN_CONTENT_MODE, camera ? 0u : 1u) != VPX_CODEC_OK ||
+        vpx_codec_control(&encoder->codec, VP8E_SET_SHARPNESS, camera ? 3u : 5u) != VPX_CODEC_OK ||
         vpx_codec_control(&encoder->codec, VP8E_SET_STATIC_THRESHOLD, 0u) != VPX_CODEC_OK ||
         vpx_codec_control(&encoder->codec, VP8E_SET_NOISE_SENSITIVITY, 0u) != VPX_CODEC_OK ||
         vpx_codec_control(&encoder->codec, VP8E_SET_ENABLEAUTOALTREF, 0u) != VPX_CODEC_OK ||
@@ -204,6 +204,16 @@ uint64_t hearth_video_encoder(void)
         free(encoder);
     }
     return handle;
+}
+
+uint64_t hearth_video_encoder(void)
+{
+    return hearth_video_encoder_for(0);
+}
+
+uint64_t hearth_video_encoder_camera(void)
+{
+    return hearth_video_encoder_for(1);
 }
 
 uint64_t hearth_video_encode(uint64_t handle, const uint8_t *rgba, uint64_t rgba_len, int32_t force_keyframe, uint8_t *out, uint64_t out_len)

@@ -1,18 +1,22 @@
 namespace call
 
-priv const VIDEO_MAX_TRACKS: u64 = wire.MAX_SCREENS
-priv const VIDEO_MAX_OUTBOX: u64 = 4
+priv const VIDEO_MAX_TRACKS: u64 = wire.MAX_VIDEOS
+priv const VIDEO_MAX_OUTBOX: u64 = 2
 priv const VIDEO_MAX_INBOX: u64 = 8
-priv const VIDEO_SEND_PER_TICK: u64 = 6
+priv const VIDEO_SEND_PER_TICK: u64 = 12
 priv const VIDEO_FRAME_NS: u64 = 66_666_666
 priv const VIDEO_KEYFRAME_NS: u64 = 1_000_000_000
 priv const VIDEO_FAILURE_LIMIT: u32 = 15
 priv const VIDEO_WAIT_NS: u64 = 5_000_000
 
 @derive(Copy, Eq, Show)
+pub enum VideoKind { Screen, Camera }
+
+@derive(Copy, Eq, Show)
 pub struct VideoTrack {
     pub source: u32 = 0,
     pub screen: u32 = 0,
+    pub kind: VideoKind = .Screen,
 }
 
 pub struct VideoFrame {
@@ -25,6 +29,7 @@ priv struct LocalShare {
     screen: u32 = 0,
     id: u64 = 0,
     generation: u64 = 0,
+    kind: VideoKind = .Screen,
 }
 
 @derive(Copy)
@@ -37,6 +42,7 @@ priv struct WatchList {
 priv struct EncodedFrame {
     generation: u64 = 0,
     screen: u32 = 0,
+    kind: VideoKind = .Screen,
     frame_number: u32 = 0,
     data: Vec<u8> = [],
 }
@@ -52,8 +58,15 @@ priv struct VideoState {
     connection_epoch: u64 = 0,
     generation: u64 = 0,
     share: Option<LocalShare> = .None,
+    camera_share: Option<LocalShare> = .None,
     failed_screen: u32 = 0,
-    outbox: Vec<EncodedFrame> = [],
+    failed_camera: u32 = 0,
+    preview_id: u64 = 0,
+    preview_failed: u64 = 0,
+    camera_test_mode: i32 = 0,
+    outbox_screen: Vec<EncodedFrame> = [],
+    outbox_camera: Vec<EncodedFrame> = [],
+    outbox_next: VideoKind = .Screen,
     inbox: Vec<DecodeItem> = [],
     watch: WatchList = WatchList {},
     pending: Vec<VideoFrame> = [],
@@ -73,10 +86,11 @@ priv struct TrackDecoder {
     expected_frame: u32 = 0,
 }
 
-priv struct VideoWorker {
+priv struct CaptureSlot {
     active_gen: u64 = 0,
-    screen: u32 = 0,
-    screen_handle: u64 = 0,
+    publication: u32 = 0,
+    open_id: u64 = 0,
+    capture_handle: u64 = 0,
     encoder_handle: u64 = 0,
     frame_number: u32 = 1,
     next_frame_ns: u64 = 0,
@@ -84,6 +98,12 @@ priv struct VideoWorker {
     encode_failures: u32 = 0,
     need_keyframe: bool = true,
     capture_buf: Vec<u8> = [],
+}
+
+priv struct VideoWorker {
+    screen: CaptureSlot = CaptureSlot {},
+    camera: CaptureSlot = CaptureSlot {},
+    preview_id: u64 = 0,
     encode_buf: Vec<u8> = [],
     watch_version: u64 = 0,
     decoders: Vec<TrackDecoder> = [],
@@ -104,16 +124,39 @@ priv fn video_state_new(source: u32) -> std.sync.Shared<std.sync.Mutex<VideoStat
     std.sync.Shared.new_mutex<VideoState>(VideoState { own_source: source })
 }
 
+priv fn video_kind_tag(kind: VideoKind) -> u8 {
+    match kind {
+        .Screen => 0u8
+        .Camera => 1u8
+    }
+}
+
 priv fn video_track_less(a: VideoTrack, b: VideoTrack) -> bool {
     if a.source != b.source {
         return a.source < b.source
     }
-    a.screen < b.screen
+    if a.screen != b.screen {
+        return a.screen < b.screen
+    }
+    video_kind_tag(a.kind) < video_kind_tag(b.kind)
+}
+
+priv fn video_same_stream(a: VideoTrack, b: VideoTrack) -> bool {
+    a.source == b.source && a.screen == b.screen
 }
 
 priv fn video_watch_has(watch: WatchList, track: VideoTrack) -> bool {
     for i in 0..watch.count {
         if watch.tracks[i] == track {
+            return true
+        }
+    }
+    false
+}
+
+priv fn video_watch_has_stream(watch: WatchList, track: VideoTrack) -> bool {
+    for i in 0..watch.count {
+        if video_same_stream(watch.tracks[i], track) {
             return true
         }
     }
@@ -135,7 +178,31 @@ priv fn video_generation(state: std.sync.Shared<std.sync.Mutex<VideoState>>) -> 
 priv fn video_share_snapshot(
     state: std.sync.Shared<std.sync.Mutex<VideoState>>,
 ) -> (u64, Option<LocalShare>) {
-    std.sync.Shared.with_mutex(state, |s| (s.generation, s.share))
+    std.sync.Shared.with_mutex(state, |s| {
+        let version = match s.share {
+            .Some(req) => req.generation
+            .None => s.generation
+        }
+        (version, s.share)
+    })
+}
+
+priv fn video_camera_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+) -> (u64, Option<LocalShare>) {
+    std.sync.Shared.with_mutex(state, |s| {
+        let version = match s.camera_share {
+            .Some(req) => req.generation
+            .None => s.generation
+        }
+        (version, s.camera_share)
+    })
+}
+
+priv fn video_preview_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+) -> (u64, i32) {
+    std.sync.Shared.with_mutex(state, |s| (s.preview_id, s.camera_test_mode))
 }
 
 priv fn video_put_pending_locked(mut s: VideoState, track: VideoTrack, move rgba: Vec<u8>) {
@@ -151,16 +218,62 @@ priv fn video_put_pending_locked(mut s: VideoState, track: VideoTrack, move rgba
     s.pending.push(VideoFrame { track, rgba: move rgba })
 }
 
-priv fn VideoState.clear_share(mut s: VideoState) {
-    let own = s.own_source
-    s.share = .None
-    s.generation += 1
-    s.outbox.clear()
-    s.pending.retain({ item => item.track.source != own })
+priv fn VideoState.share_for(s: VideoState, kind: VideoKind) -> Option<LocalShare> {
+    match kind {
+        .Screen => s.share
+        .Camera => s.camera_share
+    }
 }
 
-priv fn VideoState.sharing(s: VideoState, generation: u64, screen: u32) -> bool {
-    s.share is .Some(req) && req.generation == generation && req.screen == screen
+priv fn VideoState.set_share_for(mut s: VideoState, kind: VideoKind, value: Option<LocalShare>) {
+    match kind {
+        .Screen => { s.share = value }
+        .Camera => { s.camera_share = value }
+    }
+}
+
+priv fn VideoState.sharing(s: VideoState, generation: u64, screen: u32, kind: VideoKind) -> bool {
+    match s.share_for(kind) {
+        .Some(req) => req.generation == generation && req.screen == screen && req.kind == kind
+        .None => false,
+    }
+}
+
+priv fn video_state_sharing(s: VideoState, generation: u64, screen: u32, kind: VideoKind) -> bool {
+    s.sharing(generation, screen, kind)
+}
+
+priv fn VideoState.clear_share_kind(mut s: VideoState, kind: VideoKind) {
+    let own = s.own_source
+    s.set_share_for(kind, .None)
+    s.generation += 1
+    match kind {
+        .Screen => s.outbox_screen.clear()
+        .Camera => s.outbox_camera.clear()
+    }
+    s.pending.retain({ item => item.track.source != own || item.track.kind != kind })
+}
+
+priv fn video_set_share_kind(
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    kind: VideoKind,
+    publication: u32,
+    id: u64,
+    connection_epoch: u64 = 0,
+) {
+    std.sync.Shared.with_mutex(state, |mut s| {
+        if publication != 0 && connection_epoch != s.connection_epoch { return }
+        let current = s.share_for(kind)
+        if current is .Some(req) && req.screen == publication && req.id == id && req.kind == kind { return }
+        s.clear_share_kind(kind)
+        if publication != 0 && id != 0 {
+            s.set_share_for(kind, .Some(LocalShare { screen: publication, id, generation: s.generation, kind }))
+            match kind {
+                .Screen => { s.failed_screen = 0 }
+                .Camera => { s.failed_camera = 0 }
+            }
+        }
+    })
 }
 
 priv fn video_set_share(
@@ -169,21 +282,62 @@ priv fn video_set_share(
     id: u64,
     connection_epoch: u64 = 0,
 ) {
+    video_set_share_kind(state, .Screen, screen, id, connection_epoch)
+}
+
+priv fn video_set_camera_share(
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    camera: u32,
+    id: u64,
+    connection_epoch: u64 = 0,
+) {
+    video_set_share_kind(state, .Camera, camera, id, connection_epoch)
+}
+
+priv fn video_set_preview(
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    id: u64,
+    connection_epoch: u64,
+    camera_test_mode: i32 = 0,
+) {
     std.sync.Shared.with_mutex(state, |mut s| {
-        if screen != 0 && connection_epoch != s.connection_epoch { return }
-        if s.share is .Some(req) && req.screen == screen && req.id == id { return }
-        s.clear_share()
-        if screen != 0 && id != 0 {
-            s.share = .Some(LocalShare { screen, id, generation: s.generation })
-            s.failed_screen = 0
+        if id != 0 && connection_epoch != s.connection_epoch { return }
+        if s.preview_id == id {
+            return
         }
+        s.preview_id = id
+        s.preview_failed = 0
+        if camera_test_mode != 0 { s.camera_test_mode = camera_test_mode }
+        let own = s.own_source
+        s.pending.retain({ item => !(item.track.source == own && item.track.kind is .Camera && item.track.screen == 0) })
+    })
+}
+
+priv fn video_fail_preview(state: std.sync.Shared<std.sync.Mutex<VideoState>>, id: u64) {
+    std.sync.Shared.with_mutex(state, |mut s| {
+        if s.preview_id != id { return }
+        s.preview_id = 0
+        s.preview_failed = id
+        let own = s.own_source
+        s.pending.retain({ item => !(item.track.source == own && item.track.kind is .Camera && item.track.screen == 0) })
+    })
+}
+
+priv fn video_take_preview_failure(state: std.sync.Shared<std.sync.Mutex<VideoState>>) -> u64 {
+    std.sync.Shared.with_mutex(state, |mut s| {
+        let value = s.preview_failed
+        s.preview_failed = 0
+        value
     })
 }
 
 priv fn video_disconnected(state: std.sync.Shared<std.sync.Mutex<VideoState>>) {
     std.sync.Shared.with_mutex(state, |mut s| {
         s.connection_epoch += 1
-        s.clear_share()
+        s.clear_share_kind(.Screen)
+        s.clear_share_kind(.Camera)
+        s.preview_id = 0
+        s.preview_failed = 0
     })
 }
 
@@ -227,7 +381,10 @@ priv fn video_set_watch(
 
 priv fn video_stop(state: std.sync.Shared<std.sync.Mutex<VideoState>>) {
     std.sync.Shared.with_mutex(state, |mut s| {
-        s.clear_share()
+        s.clear_share_kind(.Screen)
+        s.clear_share_kind(.Camera)
+        s.preview_id = 0
+        s.preview_failed = 0
         s.watch = WatchList { version: s.watch.version + 1 }
         s.inbox.clear()
         s.pending.clear()
@@ -251,8 +408,25 @@ priv fn video_failed(state: std.sync.Shared<std.sync.Mutex<VideoState>>) -> u32 
     std.sync.Shared.with_mutex(state, |s| s.failed_screen)
 }
 
+priv fn video_camera_failed(state: std.sync.Shared<std.sync.Mutex<VideoState>>) -> u32 {
+    std.sync.Shared.with_mutex(state, |s| s.failed_camera)
+}
+
 priv fn video_done(state: std.sync.Shared<std.sync.Mutex<VideoState>>) -> bool {
     std.sync.Shared.with_mutex(state, |s| s.done)
+}
+
+priv fn video_store_local_pending_kind(
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    generation: u64,
+    track: VideoTrack,
+    move rgba: Vec<u8>,
+) {
+    std.sync.Shared.with_mutex(state, |mut s| {
+        if s.sharing(generation, track.screen, track.kind) {
+            video_put_pending_locked(mut s, track, move rgba)
+        }
+    })
 }
 
 priv fn video_store_local_pending(
@@ -261,10 +435,17 @@ priv fn video_store_local_pending(
     track: VideoTrack,
     move rgba: Vec<u8>,
 ) {
+    video_store_local_pending_kind(state, generation, VideoTrack { kind: .Screen, ..track }, move rgba)
+}
+
+priv fn video_store_preview_pending(
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    own_source: u32,
+    move rgba: Vec<u8>,
+) {
     std.sync.Shared.with_mutex(state, |mut s| {
-        if s.sharing(generation, track.screen) {
-            video_put_pending_locked(mut s, track, move rgba)
-        }
+        if s.preview_id == 0 { return }
+        video_put_pending_locked(mut s, VideoTrack { source: own_source, screen: 0, kind: .Camera }, move rgba)
     })
 }
 
@@ -299,18 +480,58 @@ priv fn video_enqueue_out(
     move frame: EncodedFrame,
 ) {
     std.sync.Shared.with_mutex(state, |mut s| {
-        if !s.sharing(frame.generation, frame.screen) { return }
-        if s.outbox.len() >= VIDEO_MAX_OUTBOX {
-            s.outbox.drop_front(1)
+        if !s.sharing(frame.generation, frame.screen, frame.kind) { return }
+        match frame.kind {
+            .Screen => {
+                if s.outbox_screen.len() >= VIDEO_MAX_OUTBOX { s.outbox_screen.drop_front(1) }
+                s.outbox_screen.push(move frame)
+            }
+            .Camera => {
+                if s.outbox_camera.len() >= VIDEO_MAX_OUTBOX { s.outbox_camera.drop_front(1) }
+                s.outbox_camera.push(move frame)
+            }
         }
-        s.outbox.push(move frame)
     })
 }
 
 priv fn video_take_outbox_frame(
     state: std.sync.Shared<std.sync.Mutex<VideoState>>,
 ) -> Option<EncodedFrame> {
-    std.sync.Shared.with_mutex(state, |mut s| s.outbox.try_remove(0))
+    std.sync.Shared.with_mutex(state, |mut s| -> Option<EncodedFrame> {
+        let first = s.outbox_next
+        let second = match first {
+            .Screen => VideoKind.Camera
+            .Camera => VideoKind.Screen
+        }
+        match first {
+            .Screen => if !s.outbox_screen.is_empty() {
+                s.outbox_next = second
+                return s.outbox_screen.try_remove(0)
+            },
+            .Camera => if !s.outbox_camera.is_empty() {
+                s.outbox_next = second
+                return s.outbox_camera.try_remove(0)
+            },
+        }
+        match second {
+            .Screen => if !s.outbox_screen.is_empty() {
+                s.outbox_next = first
+                return s.outbox_screen.try_remove(0)
+            },
+            .Camera => if !s.outbox_camera.is_empty() {
+                s.outbox_next = first
+                return s.outbox_camera.try_remove(0)
+            },
+        }
+        .None
+    })
+}
+
+priv fn video_frame_current(
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    frame: EncodedFrame,
+) -> bool {
+    std.sync.Shared.with_mutex(state, |s| s.sharing(frame.generation, frame.screen, frame.kind))
 }
 
 priv fn video_push_inbox(
@@ -329,17 +550,40 @@ priv fn video_push_inbox(
     })
 }
 
+priv fn video_fail_local_kind(
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    generation: u64,
+    screen: u32,
+    kind: VideoKind,
+) {
+    std.sync.Shared.with_mutex(state, |mut s| {
+        if s.sharing(generation, screen, kind) {
+            s.clear_share_kind(kind)
+            match kind {
+                .Screen => { s.failed_screen = screen }
+                .Camera => {
+                    s.failed_camera = screen
+                    s.preview_id = 0
+                }
+            }
+        }
+    })
+}
+
 priv fn video_fail_local(
     state: std.sync.Shared<std.sync.Mutex<VideoState>>,
     generation: u64,
     screen: u32,
 ) {
-    std.sync.Shared.with_mutex(state, |mut s| {
-        if s.sharing(generation, screen) {
-            s.clear_share()
-            s.failed_screen = screen
-        }
-    })
+    video_fail_local_kind(state, generation, screen, .Screen)
+}
+
+priv fn video_fail_camera_local(
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    generation: u64,
+    camera: u32,
+) {
+    video_fail_local_kind(state, generation, camera, .Camera)
 }
 
 priv fn video_worker_finish(state: std.sync.Shared<std.sync.Mutex<VideoState>>) {
@@ -390,10 +634,11 @@ priv fn video_recv_push(
     state: std.sync.Shared<std.sync.Mutex<VideoState>>,
 ) {
     for i in 0..recv.slots.len() {
-        if recv.slots[i].used && recv.slots[i].track == track {
+        if recv.slots[i].used && video_same_stream(recv.slots[i].track, track) {
+            let announced = recv.slots[i].track
             let complete = recv.slots[i].buffer.push(header, payload)
             match complete {
-                .Some(frame) => video_push_inbox(state, track, header.timestamp, move frame),
+                .Some(frame) => video_push_inbox(state, announced, header.timestamp, move frame),
                 .None => (),
             }
             return
@@ -410,22 +655,43 @@ priv fn video_decoder_index(decoders: [TrackDecoder], track: VideoTrack) -> Opti
     .None
 }
 
-priv fn video_cleanup_capture(mut w: VideoWorker) needs { NativeScreen, NativeVideo } {
-    if w.screen_handle != 0 {
-        NativeScreen.close(w.screen_handle)
+priv fn video_cleanup_screen(mut w: VideoWorker) needs { NativeScreen, NativeVideo } {
+    if w.screen.capture_handle != 0 {
+        NativeScreen.close(w.screen.capture_handle)
     }
-    if w.encoder_handle != 0 {
-        NativeVideo.free_encoder(w.encoder_handle)
+    if w.screen.encoder_handle != 0 {
+        NativeVideo.free_encoder(w.screen.encoder_handle)
     }
-    w.screen_handle = 0
-    w.encoder_handle = 0
-    w.active_gen = 0
-    w.screen = 0
-    w.frame_number = 1
-    w.next_frame_ns = 0
-    w.encode_failures = 0
-    w.need_keyframe = true
-    w.capture_buf = []
+    w.screen = CaptureSlot {}
+}
+
+priv fn video_cleanup_camera_encoder(mut w: VideoWorker) needs { NativeVideo } {
+    if w.camera.encoder_handle != 0 {
+        NativeVideo.free_encoder(w.camera.encoder_handle)
+    }
+    w.camera.encoder_handle = 0
+    w.camera.active_gen = 0
+    w.camera.publication = 0
+    w.camera.frame_number = 1
+    w.camera.next_frame_ns = 0
+    w.camera.next_keyframe_ns = 0
+    w.camera.encode_failures = 0
+    w.camera.need_keyframe = true
+    w.camera.capture_buf = []
+}
+
+priv fn video_cleanup_camera(mut w: VideoWorker) needs { NativeCamera, NativeVideo } {
+    video_cleanup_camera_encoder(mut w)
+    if w.camera.capture_handle != 0 {
+        NativeCamera.close(w.camera.capture_handle)
+    }
+    w.camera = CaptureSlot {}
+    w.preview_id = 0
+}
+
+priv fn video_cleanup_capture(mut w: VideoWorker) needs { NativeScreen, NativeCamera, NativeVideo } {
+    video_cleanup_screen(mut w)
+    video_cleanup_camera(mut w)
 }
 
 priv fn video_cleanup_decoders(mut w: VideoWorker) needs { NativeVideo } {
@@ -510,14 +776,14 @@ priv fn video_process_inbox(
     }
 }
 
-priv fn video_sync_capture(
+priv fn video_sync_screen(
     mut w: VideoWorker,
     state: std.sync.Shared<std.sync.Mutex<VideoState>>,
     now_ns: u64,
 ) needs { NativeScreen, NativeVideo } {
     let (generation, request) = video_share_snapshot(state)
-    if w.active_gen == generation { return }
-    if w.active_gen != 0 { video_cleanup_capture(mut w) }
+    if w.screen.active_gen == generation { return }
+    if w.screen.active_gen != 0 || w.screen.capture_handle != 0 { video_cleanup_screen(mut w) }
     let .Some(req) = request else { return }
     let screen_handle = NativeScreen.open(req.id)
     if screen_handle == 0 {
@@ -530,12 +796,110 @@ priv fn video_sync_capture(
         video_fail_local(state, generation, req.screen)
         return
     }
-    w.active_gen = generation
-    w.screen = req.screen
-    w.screen_handle = screen_handle
-    w.encoder_handle = encoder_handle
-    w.next_frame_ns = now_ns
-    w.next_keyframe_ns = now_ns + VIDEO_KEYFRAME_NS
+    w.screen.active_gen = generation
+    w.screen.publication = req.screen
+    w.screen.open_id = req.id
+    w.screen.capture_handle = screen_handle
+    w.screen.encoder_handle = encoder_handle
+    w.screen.frame_number = 1
+    w.screen.next_frame_ns = now_ns
+    w.screen.next_keyframe_ns = now_ns + VIDEO_KEYFRAME_NS
+    w.screen.encode_failures = 0
+    w.screen.need_keyframe = true
+    w.screen.capture_buf = []
+}
+
+priv fn video_sync_camera(
+    mut w: VideoWorker,
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    now_ns: u64,
+) needs { NativeCamera, NativeVideo } {
+    let (generation, request) = video_camera_snapshot(state)
+    let (preview_id, mode) = video_preview_snapshot(state)
+    let .Some(req) = request else {
+        let had_encoder = w.camera.encoder_handle != 0 || w.camera.active_gen != 0
+        if had_encoder {
+            video_cleanup_camera_encoder(mut w)
+            if preview_id != w.camera.open_id || preview_id == 0 {
+                if w.camera.capture_handle != 0 { NativeCamera.close(w.camera.capture_handle) }
+                w.camera.open_id = 0
+                w.camera.capture_handle = 0
+                w.camera.capture_buf = []
+                w.camera.next_frame_ns = 0
+            }
+        }
+        if preview_id == 0 {
+            if w.camera.capture_handle != 0 { NativeCamera.close(w.camera.capture_handle) }
+            w.camera = CaptureSlot {}
+            w.preview_id = 0
+            return
+        }
+        if w.camera.capture_handle == 0 || w.camera.open_id != preview_id {
+            if w.camera.capture_handle != 0 { NativeCamera.close(w.camera.capture_handle) }
+            w.camera.open_id = 0
+            w.camera.capture_handle = 0
+            w.camera.capture_buf = []
+            let handle = NativeCamera.open(preview_id, mode)
+            if handle == 0 {
+                video_fail_preview(state, preview_id)
+                return
+            }
+            w.camera.open_id = preview_id
+            w.camera.capture_handle = handle
+            w.camera.next_frame_ns = now_ns
+            w.camera.capture_buf = []
+        }
+        w.preview_id = preview_id
+        return
+    };
+    if w.camera.active_gen == generation {
+        w.preview_id = preview_id
+        return
+    }
+    if w.camera.open_id != req.id {
+        if w.camera.capture_handle != 0 { NativeCamera.close(w.camera.capture_handle) }
+        w.camera.capture_handle = 0
+        w.camera.open_id = 0
+        w.camera.capture_buf = []
+    }
+    if w.camera.capture_handle == 0 {
+        let handle = NativeCamera.open(req.id, mode)
+        if handle == 0 {
+            video_fail_camera_local(state, generation, req.screen)
+            return
+        }
+        w.camera.open_id = req.id
+        w.camera.capture_handle = handle
+        w.camera.capture_buf = []
+    }
+    if w.camera.active_gen != generation {
+        if w.camera.encoder_handle != 0 { NativeVideo.free_encoder(w.camera.encoder_handle) }
+        let encoder_handle = NativeVideo.camera_encoder()
+        if encoder_handle == 0 {
+            NativeCamera.close(w.camera.capture_handle)
+            w.camera = CaptureSlot {}
+            video_fail_camera_local(state, generation, req.screen)
+            return
+        }
+        w.camera.active_gen = generation
+        w.camera.publication = req.screen
+        w.camera.encoder_handle = encoder_handle
+        w.camera.frame_number = 1
+        w.camera.next_frame_ns = now_ns
+        w.camera.next_keyframe_ns = now_ns + VIDEO_KEYFRAME_NS
+        w.camera.encode_failures = 0
+        w.camera.need_keyframe = true
+    }
+    w.preview_id = preview_id
+}
+
+priv fn video_sync_capture(
+    mut w: VideoWorker,
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    now_ns: u64,
+) needs { NativeScreen, NativeCamera, NativeVideo } {
+    video_sync_screen(mut w, state, now_ns)
+    video_sync_camera(mut w, state, now_ns)
 }
 
 priv fn video_encode_frame(
@@ -545,41 +909,77 @@ priv fn video_encode_frame(
     now_ns: u64,
     move buf: Vec<u8>,
 ) needs { NativeVideo } {
-    let force_key = w.need_keyframe || now_ns >= w.next_keyframe_ns
+    let force_key = w.screen.need_keyframe || now_ns >= w.screen.next_keyframe_ns
     let force_flag: i32 = if force_key { 1 } else { 0 }
-    let written = NativeVideo.encode(w.encoder_handle, buf.view_of(), force_flag, mut w.encode_buf.view_of_mut())
+    let written = NativeVideo.encode(w.screen.encoder_handle, buf.view_of(), force_flag, mut w.encode_buf.view_of_mut())
     if written == 0 || written > voice.MAX_VIDEO_BYTES {
-        w.need_keyframe = true
-        w.capture_buf = move buf
-        w.encode_failures += 1
-        if w.encode_failures >= VIDEO_FAILURE_LIMIT {
-            video_fail_local(state, w.active_gen, w.screen)
+        w.screen.need_keyframe = true
+        w.screen.capture_buf = move buf
+        w.screen.encode_failures += 1
+        if w.screen.encode_failures >= VIDEO_FAILURE_LIMIT {
+            video_fail_local(state, w.screen.active_gen, w.screen.publication)
         }
         return
     }
-    w.encode_failures = 0
+    w.screen.encode_failures = 0
     if force_key {
-        w.need_keyframe = false
-        w.next_keyframe_ns = now_ns + VIDEO_KEYFRAME_NS
+        w.screen.need_keyframe = false
+        w.screen.next_keyframe_ns = now_ns + VIDEO_KEYFRAME_NS
     }
     video_enqueue_out(state, EncodedFrame {
-        generation: w.active_gen,
-        screen: w.screen,
-        frame_number: w.frame_number,
+        generation: w.screen.active_gen,
+        screen: w.screen.publication,
+        kind: .Screen,
+        frame_number: w.screen.frame_number,
         data: std.slice.to_vec(w.encode_buf.view_of()[0..written]),
     })
-    w.frame_number = video_next_frame_number(w.frame_number)
-    video_store_local_pending(state, w.active_gen, track, move buf)
+    w.screen.frame_number = video_next_frame_number(w.screen.frame_number)
+    video_store_local_pending_kind(state, w.screen.active_gen, track, move buf)
 }
 
-priv fn video_capture_tick(
+priv fn video_encode_camera_frame(
+    mut w: VideoWorker,
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    track: VideoTrack,
+    now_ns: u64,
+    move buf: Vec<u8>,
+) needs { NativeVideo } {
+    let force_key = w.camera.need_keyframe || now_ns >= w.camera.next_keyframe_ns
+    let force_flag: i32 = if force_key { 1 } else { 0 }
+    let written = NativeVideo.encode(w.camera.encoder_handle, buf.view_of(), force_flag, mut w.encode_buf.view_of_mut())
+    if written == 0 || written > voice.MAX_VIDEO_BYTES {
+        w.camera.need_keyframe = true
+        w.camera.capture_buf = move buf
+        w.camera.encode_failures += 1
+        if w.camera.encode_failures >= VIDEO_FAILURE_LIMIT {
+            video_fail_camera_local(state, w.camera.active_gen, w.camera.publication)
+        }
+        return
+    }
+    w.camera.encode_failures = 0
+    if force_key {
+        w.camera.need_keyframe = false
+        w.camera.next_keyframe_ns = now_ns + VIDEO_KEYFRAME_NS
+    }
+    video_enqueue_out(state, EncodedFrame {
+        generation: w.camera.active_gen,
+        screen: w.camera.publication,
+        kind: .Camera,
+        frame_number: w.camera.frame_number,
+        data: std.slice.to_vec(w.encode_buf.view_of()[0..written]),
+    })
+    w.camera.frame_number = video_next_frame_number(w.camera.frame_number)
+    video_store_local_pending_kind(state, w.camera.active_gen, track, move buf)
+}
+
+priv fn video_capture_tick_screen(
     mut w: VideoWorker,
     state: std.sync.Shared<std.sync.Mutex<VideoState>>,
     own_source: u32,
     now_ns: u64,
 ) needs { NativeScreen, NativeVideo } {
-    let track = VideoTrack { source: own_source, screen: w.screen }
-    let buf = std.mem.take(mut w.capture_buf)
+    let track = VideoTrack { source: own_source, screen: w.screen.publication, kind: .Screen }
+    let buf = std.mem.take(mut w.screen.capture_buf)
     let shown = false
     if buf.is_empty() {
         if video_take_local_pending(state, track) is .Some(existing) {
@@ -587,24 +987,66 @@ priv fn video_capture_tick(
             shown = true
         } else { buf = Vec.zeroed_u8(VIDEO_RGBA) }
     }
-    let grabbed = NativeScreen.grab(w.screen_handle, mut buf.view_of_mut())
+    let grabbed = NativeScreen.grab(w.screen.capture_handle, mut buf.view_of_mut())
     if grabbed == 1 {
         video_encode_frame(mut w, state, track, now_ns, move buf)
     } else if grabbed == -1 {
         if shown {
-            video_store_local_pending(state, w.active_gen, track, move buf)
+            video_store_local_pending_kind(state, w.screen.active_gen, track, move buf)
         } else {
-            w.capture_buf = move buf
+            w.screen.capture_buf = move buf
         }
     } else {
-        video_fail_local(state, w.active_gen, w.screen)
+        video_fail_local(state, w.screen.active_gen, w.screen.publication)
     }
-    if w.active_gen != 0 {
-        let target = w.next_frame_ns + VIDEO_FRAME_NS
+    if w.screen.active_gen != 0 {
+        let target = w.screen.next_frame_ns + VIDEO_FRAME_NS
         if target <= now_ns {
-            w.next_frame_ns = now_ns + VIDEO_FRAME_NS
+            w.screen.next_frame_ns = now_ns + VIDEO_FRAME_NS
         } else {
-            w.next_frame_ns = target
+            w.screen.next_frame_ns = target
+        }
+    }
+}
+
+priv fn video_capture_tick_camera(
+    mut w: VideoWorker,
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    own_source: u32,
+    now_ns: u64,
+) needs { NativeCamera, NativeVideo } {
+    let preview_only = w.camera.active_gen == 0
+    let track = if preview_only {
+        VideoTrack { source: own_source, screen: 0, kind: .Camera }
+    } else {
+        VideoTrack { source: own_source, screen: w.camera.publication, kind: .Camera }
+    }
+    let buf = std.mem.take(mut w.camera.capture_buf)
+    let buf = if buf.is_empty() { Vec.zeroed_u8(VIDEO_RGBA) } else { buf }
+    let grabbed = NativeCamera.grab(w.camera.capture_handle, mut buf.view_of_mut())
+    if grabbed == 1 {
+        if preview_only {
+            video_store_preview_pending(state, own_source, move buf)
+        } else {
+            video_encode_camera_frame(mut w, state, track, now_ns, move buf)
+        }
+    } else if grabbed == -1 {
+        if !preview_only {
+            w.camera.capture_buf = move buf
+        }
+    } else {
+        if preview_only {
+            video_fail_preview(state, w.camera.open_id)
+        } else {
+            video_fail_camera_local(state, w.camera.active_gen, w.camera.publication)
+        }
+    }
+    if w.camera.capture_handle != 0 {
+        let target = w.camera.next_frame_ns + VIDEO_FRAME_NS
+        if target <= now_ns {
+            w.camera.next_frame_ns = now_ns + VIDEO_FRAME_NS
+        } else {
+            w.camera.next_frame_ns = target
         }
     }
 }
@@ -612,6 +1054,7 @@ priv fn video_capture_tick(
 priv fn video_session(job: VideoJob) -> bool needs {
     std.sys.Clock,
     NativeScreen,
+    NativeCamera,
     NativeVideo,
 } {
     let state = job.state
@@ -628,8 +1071,11 @@ priv fn video_session(job: VideoJob) -> bool needs {
         video_sync_decoders(mut w, state)
         let now_ns = std.sys.Clock.now()
         video_sync_capture(mut w, state, now_ns)
-        if w.active_gen != 0 && now_ns >= w.next_frame_ns {
-            video_capture_tick(mut w, state, own_source, now_ns)
+        if w.screen.active_gen != 0 && now_ns >= w.screen.next_frame_ns {
+            video_capture_tick_screen(mut w, state, own_source, now_ns)
+        }
+        if w.camera.capture_handle != 0 && now_ns >= w.camera.next_frame_ns {
+            video_capture_tick_camera(mut w, state, own_source, now_ns)
         }
         video_process_inbox(mut w, state)
         let stopped_after = std.sync.Shared.with_mutex(job.control, |c| c.stopped || c.state is .Failed { .. })
@@ -638,11 +1084,13 @@ priv fn video_session(job: VideoJob) -> bool needs {
         }
         let after_ns = std.sys.Clock.now()
         let wait_ns = VIDEO_WAIT_NS
-        if w.active_gen != 0 && w.next_frame_ns > after_ns {
-            let until = w.next_frame_ns - after_ns
-            if until < wait_ns {
-                wait_ns = until
-            }
+        if w.screen.active_gen != 0 {
+            let remain = if w.screen.next_frame_ns > after_ns { w.screen.next_frame_ns - after_ns } else { 0 }
+            if remain < wait_ns { wait_ns = remain }
+        }
+        if w.camera.capture_handle != 0 {
+            let remain = if w.camera.next_frame_ns > after_ns { w.camera.next_frame_ns - after_ns } else { 0 }
+            if remain < wait_ns { wait_ns = remain }
         }
         if wait_ns > 0 {
             std.sys.Clock.sleep(std.time.nanos(wait_ns))
@@ -663,6 +1111,7 @@ priv fn release_video_job(move job: VideoJob) {
 priv fn video_worker_entry(move job: VideoJob) -> bool needs {
     std.sys.Clock,
     NativeScreen,
+    NativeCamera,
     NativeVideo,
 } {
     let ok = video_session(job)
@@ -674,6 +1123,7 @@ pub fn Call.enable_video(mut call: Call) -> bool needs {
     std.sys.Threads,
     std.sys.Clock,
     NativeScreen,
+    NativeCamera,
     NativeVideo,
 } {
     if call.video_thread is .Some(_) {
@@ -733,6 +1183,27 @@ pub fn Call.share_screen(call: Call, screen: u32, id: u64, connection_epoch: u64
     }
 }
 
+pub fn Call.share_camera(call: Call, camera: u32, id: u64, connection_epoch: u64) {
+    match call.video {
+        .Some(state) => video_set_camera_share(state, camera, id, connection_epoch),
+        .None => (),
+    }
+}
+
+pub fn Call.preview_camera(call: Call, id: u64, connection_epoch: u64) {
+    match call.video {
+        .Some(state) => video_set_preview(state, id, connection_epoch),
+        .None => (),
+    }
+}
+
+pub fn Call.stop_camera_preview(call: Call) {
+    match call.video {
+        .Some(state) => video_set_preview(state, 0, 0),
+        .None => (),
+    }
+}
+
 pub fn Call.watch_screens(call: Call, tracks: Vec<VideoTrack>) {
     match call.video {
         .Some(state) => video_set_watch(state, tracks),
@@ -750,6 +1221,20 @@ pub fn Call.take_video(call: Call) -> Vec<VideoFrame> {
 pub fn Call.screen_failed(call: Call) -> u32 {
     match call.video {
         .Some(state) => video_failed(state),
+        .None => 0,
+    }
+}
+
+pub fn Call.camera_failed(call: Call) -> u32 {
+    match call.video {
+        .Some(state) => video_camera_failed(state),
+        .None => 0,
+    }
+}
+
+pub fn Call.take_camera_preview_failure(call: Call) -> u64 {
+    match call.video {
+        .Some(state) => video_take_preview_failure(state),
         .None => 0,
     }
 }

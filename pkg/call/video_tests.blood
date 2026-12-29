@@ -151,13 +151,13 @@ test "outbox keeps the newest bounded frames and drops stale generations" {
         .Some(value) => value,
         .None => { assert false; EncodedFrame {} },
     }
-    assert one.frame_number == 3
+    assert one.frame_number == 5
     let second = video_take_outbox_frame(state)
     let two = match second {
         .Some(value) => value,
         .None => { assert false; EncodedFrame {} },
     }
-    assert two.frame_number == 4
+    assert two.frame_number == 6
     video_enqueue_out(state, EncodedFrame {
         generation,
         screen: 5,
@@ -301,6 +301,7 @@ test "mic video sender paces six fragments per tick and reconstructs the frame" 
             let plain: [u8; 1162] = [0; 1162]
             let assembled = voice.VideoBuffer {}
             let first_count: u64 = 0
+            let first_complete: Option<Vec<u8>> = .None
             mic_video_tick(
                 mut media_key,
                 control_ref,
@@ -330,12 +331,15 @@ test "mic video sender paces six fragments per tick and reconstructs the frame" 
                         let opened_payload = plain[0..opened.len]
                         assert voice.video_screen(opened.header, opened_payload) == 5
                         let complete = assembled.push(opened.header, opened_payload)
-                        assert complete is .None
+                        match complete {
+                            .Some(frame) => { first_complete = .Some(frame) },
+                            .None => (),
+                        }
                         first_count += 1
                     },
                 }
             }
-            assert first_count == 6
+            assert first_count == 11
             mic_video_tick(
                 mut media_key,
                 control_ref,
@@ -346,7 +350,6 @@ test "mic video sender paces six fragments per tick and reconstructs the frame" 
                 mut payload,
             )
             let second_count: u64 = 0
-            let completed: Option<Vec<u8>> = .None
             let draining2 = true
             while draining2 {
                 rx.clear()
@@ -354,26 +357,11 @@ test "mic video sender paces six fragments per tick and reconstructs the frame" 
                     .Err(err) => {
                         if err.kind is std.sys.IoKind.WouldBlock { draining2 = false }
                     },
-                    .Ok(_) => {
-                        let opened_result: Result<voice.Opened, voice.PacketError> = try receiver_key.open_into(
-                            rx.view_of(),
-                            mut replay,
-                            mut plain,
-                        )
-                        let .Ok(opened) = opened_result else { assert false; continue }
-                        let opened_payload = plain[0..opened.len]
-                        assert voice.video_screen(opened.header, opened_payload) == 5
-                        let complete = assembled.push(opened.header, opened_payload)
-                        match complete {
-                            .Some(frame) => { completed = .Some(frame) },
-                            .None => (),
-                        }
-                        second_count += 1
-                    },
+                    .Ok(_) => { second_count += 1 },
                 }
             }
-            assert second_count == 5
-            let frame_bytes: Vec<u8> = match completed {
+            assert second_count == 0
+            let frame_bytes: Vec<u8> = match first_complete {
                 .Some(frame) => frame,
                 .None => { assert false; [] },
             }
@@ -440,7 +428,7 @@ test "canceling a share stops queued video before the next tick" {
                     .Ok(_) => { sent_before += 1 },
                 }
             }
-            assert sent_before == 6
+            assert sent_before == 12
             video_set_share(state, 0, 0)
             mic_video_tick(
                 mut media_key,
@@ -558,15 +546,27 @@ test "repeated encode failures stop the publication without displaying an unsent
         let state = video_state_new(7)
         video_set_share(state, 5, 99)
         let track = VideoTrack { source: 7, screen: 5 }
-        let w = VideoWorker { active_gen: video_generation(state), screen: 5, encoder_handle: NativeVideo.encoder() }
-        assert w.encoder_handle != 0
-        defer NativeVideo.free_encoder(w.encoder_handle)
+        let encoder = NativeVideo.encoder()
+        assert encoder != 0
+        defer NativeVideo.free_encoder(encoder)
+        let w = VideoWorker {
+            screen: CaptureSlot {
+                active_gen: video_generation(state),
+                publication: 5,
+                encoder_handle: encoder,
+                frame_number: 1,
+                next_frame_ns: 0,
+                next_keyframe_ns: 0,
+                encode_failures: 0,
+                need_keyframe: true,
+            },
+        }
         let pixels = Vec.zeroed_u8(VIDEO_RGBA)
         for _ in 0..VIDEO_FAILURE_LIMIT {
             assert video_failed(state) == 0
             video_encode_frame(mut w, state, track, 0, move pixels)
-            pixels = std.mem.take(mut w.capture_buf)
-            assert w.need_keyframe && video_take_frames(state).is_empty()
+            pixels = std.mem.take(mut w.screen.capture_buf)
+            assert w.screen.need_keyframe && video_take_frames(state).is_empty()
         }
         assert video_failed(state) == 5 && video_share_snapshot(state).1.is_none()
         assert video_take_outbox_frame(state).is_none()
@@ -576,7 +576,7 @@ test "repeated encode failures stop the publication without displaying an unsent
 
 test "capture failure reports the screen and leaves voice running" {
     provide { std.Unsafe } {
-        provide { TestEnv, NativeScreen, NativeVideo } {
+        provide { TestEnv, NativeScreen, NativeCamera, NativeVideo } {
             let call = Loopback.start(Config { backend: .Null })
             assert call.enable_video()
             call.share_screen(1, 9_223_372_036_854_775_808u64, call.screen_epoch())
@@ -642,6 +642,332 @@ test "remote decoding requires a keyframe after resume and after a gap" {
             assert resumed.len() == 1 && resumed[0].track == track
             video_cleanup_decoders(mut w)
             std.sync.Shared.release_mutex<VideoState>(move state)
+        }
+    }
+}
+
+test "screen and camera shares have independent generations, outbox queues and failures" {
+    let state = video_state_new(7)
+    video_set_share(state, 5, 99)
+    let screen_gen = video_share_snapshot(state).0
+    video_set_camera_share(state, 6, 100)
+    let camera_gen = video_camera_snapshot(state).0
+    assert screen_gen != camera_gen && video_share_snapshot(state).0 == screen_gen
+    let (_, camera_req) = video_camera_snapshot(state)
+    assert camera_req is .Some(req) && req.screen == 6 && req.id == 100 && req.kind is .Camera
+    assert video_generation(state) == camera_gen
+    video_enqueue_out(state, EncodedFrame { generation: screen_gen, screen: 5, kind: .Screen, frame_number: 1, data: vt_frame(8) })
+    video_enqueue_out(state, EncodedFrame { generation: camera_gen, screen: 6, kind: .Camera, frame_number: 1, data: vt_frame(8) })
+    let first = video_take_outbox_frame(state)
+    assert first is .Some(frame) && frame.kind is .Screen
+    let second = video_take_outbox_frame(state)
+    assert second is .Some(frame) && frame.kind is .Camera
+    video_set_share(state, 0, 0)
+    assert video_share_snapshot(state).1.is_none()
+    assert video_camera_snapshot(state).0 == camera_gen
+    let still_camera = video_camera_snapshot(state).1
+    assert still_camera is .Some(req) && req.screen == 6
+    video_enqueue_out(state, EncodedFrame { generation: camera_gen, screen: 6, kind: .Camera, frame_number: 2, data: vt_frame(8) })
+    assert video_take_outbox_frame(state) is .Some(frame) && frame.frame_number == 2
+    video_set_share(state, 7, 102)
+    assert video_camera_snapshot(state).0 == camera_gen
+    assert video_camera_snapshot(state).1 is .Some(req) && req.screen == 6
+    video_set_camera_share(state, 0, 0)
+    assert video_camera_snapshot(state).1.is_none()
+    video_fail_local(state, screen_gen, 5)
+    video_set_camera_share(state, 8, 101)
+    let failed_gen = video_generation(state)
+    video_fail_camera_local(state, failed_gen, 8)
+    assert video_camera_failed(state) == 8 && video_failed(state) == 0
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "camera preview keeps a local picture without an encoder or publication" {
+    let state = video_state_new(7)
+    let preview_track = VideoTrack { source: 7, screen: 0, kind: .Camera }
+    video_set_preview(state, 42, 0, 1)
+    assert video_preview_snapshot(state) == (42, 1)
+    video_store_preview_pending(state, 7, move vt_frame(3_686_400))
+    let frames = video_take_frames(state)
+    assert frames.len() == 1 && frames[0].track == preview_track && frames[0].rgba.len() == 3_686_400
+    assert video_share_snapshot(state).1.is_none() && video_camera_snapshot(state).1.is_none()
+    assert video_take_outbox_frame(state) is .None
+    video_set_preview(state, 0, 0)
+    video_store_preview_pending(state, 7, move vt_frame(64))
+    assert video_take_frames(state).is_empty()
+    video_fail_preview(state, 42)
+    assert video_take_preview_failure(state) == 0
+    video_set_preview(state, 43, 0)
+    video_fail_preview(state, 43)
+    assert video_preview_snapshot(state).0 == 0
+    assert video_take_preview_failure(state) == 43
+    assert video_take_preview_failure(state) == 0
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "a media interruption clears both video shares and preview and rejects old epochs" {
+    let state = video_state_new(7)
+    video_set_share(state, 5, 99)
+    video_set_camera_share(state, 6, 100)
+    video_set_preview(state, 42, 0)
+    video_disconnected(state)
+    assert video_share_snapshot(state).1.is_none() && video_camera_snapshot(state).1.is_none()
+    assert video_preview_snapshot(state).0 == 0
+    video_set_preview(state, 42, 0)
+    assert video_preview_snapshot(state).0 == 0
+    video_set_camera_share(state, 6, 100, 0)
+    assert video_camera_snapshot(state).1.is_none()
+    video_set_preview(state, 42, 1)
+    assert video_preview_snapshot(state).0 == 42
+    video_set_camera_share(state, 6, 100, 1)
+    assert video_camera_snapshot(state).1 is .Some(req) && req.screen == 6
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "the watch list accepts a screen and camera from the same source" {
+    let state = video_state_new(7)
+    let screen_track = VideoTrack { source: 8, screen: 1, kind: .Screen }
+    let camera_track = VideoTrack { source: 8, screen: 2, kind: .Camera }
+    video_set_watch(state, [camera_track, screen_track])
+    let watch = video_watch_snapshot(state)
+    assert watch.count == 2
+    assert watch.tracks[0] == screen_track && watch.tracks[1] == camera_track
+    let recv = video_recv_new()
+    video_recv_sync(mut recv, state)
+    let data = vt_frame(3_000)
+    let payload: [u8; 1162] = [0; 1162]
+    let parts = voice.video_parts(data.len())
+    for index in 0..parts {
+        let payload_len = voice.video_part(2, data.view_of(), index.to_u16(), mut payload)
+        let header = voice.Header {
+            version: voice.VERSION,
+            stream: .Video,
+            codec: .Vp8,
+            source: 8,
+            sequence: index.to_u16(),
+            timestamp: 1,
+            flags: 0,
+        }
+        let packet_track = VideoTrack { source: 8, screen: 2 }
+        video_recv_push(mut recv, packet_track, header, payload[0..payload_len], state)
+    }
+    let items = std.sync.Shared.with_mutex(state, |mut s| -> Vec<DecodeItem> {
+        std.mem.replace<Vec<DecodeItem>>(mut s.inbox, [])
+    })
+    assert items.len() == 1 && items[0].track == camera_track
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "outbox serves screen and camera frames in turn" {
+    let state = video_state_new(7)
+    video_set_share(state, 5, 10)
+    let screen_gen = video_generation(state)
+    video_set_camera_share(state, 6, 11)
+    let camera_gen = video_generation(state)
+    for number in 1..=2u32 {
+        video_enqueue_out(state, EncodedFrame { generation: screen_gen, screen: 5, kind: .Screen, frame_number: number, data: vt_frame(8) })
+        video_enqueue_out(state, EncodedFrame { generation: camera_gen, screen: 6, kind: .Camera, frame_number: number, data: vt_frame(8) })
+    }
+    let a = video_take_outbox_frame(state)
+    let b = video_take_outbox_frame(state)
+    let c = video_take_outbox_frame(state)
+    let d = video_take_outbox_frame(state)
+    assert a is .Some(f) && f.kind is .Screen && f.frame_number == 1
+    assert b is .Some(f) && f.kind is .Camera && f.frame_number == 1
+    assert c is .Some(f) && f.kind is .Screen && f.frame_number == 2
+    assert d is .Some(f) && f.kind is .Camera && f.frame_number == 2
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "synthetic camera preview and publication open and release the device" {
+    provide { std.Unsafe } {
+        provide { TestEnv, NativeScreen, NativeCamera, NativeVideo } {
+            let call = loopback_start_mode(Config { backend: .Null }, -1, 1)
+            assert call.enable_video()
+            assert NativeCamera.active() == 0
+            let epoch = call.screen_epoch()
+            call.preview_camera(TEST_CAMERA_ID, epoch)
+            let deadline = std.sys.Clock.now() + 1_500_000_000
+            while NativeCamera.active() != 1 && std.sys.Clock.now() < deadline {
+                vt_sleep_ms(5)
+            }
+            assert NativeCamera.active() == 1
+            let preview_deadline = std.sys.Clock.now() + 1_500_000_000
+            let saw_preview = false
+            while !saw_preview && std.sys.Clock.now() < preview_deadline {
+                for frame in call.take_video() {
+                    if frame.track.source == 1 && frame.track.kind is .Camera && frame.track.screen == 0 {
+                        saw_preview = true
+                    }
+                }
+                if !saw_preview { vt_sleep_ms(10) }
+            }
+            assert saw_preview
+            call.stop_camera_preview()
+            let close_deadline = std.sys.Clock.now() + 1_500_000_000
+            while NativeCamera.active() != 0 && std.sys.Clock.now() < close_deadline {
+                vt_sleep_ms(5)
+            }
+            assert NativeCamera.active() == 0
+
+            call.share_camera(3, TEST_CAMERA_ID, call.screen_epoch())
+            let share_deadline = std.sys.Clock.now() + 1_500_000_000
+            while NativeCamera.active() != 1 && std.sys.Clock.now() < share_deadline {
+                vt_sleep_ms(5)
+            }
+            assert NativeCamera.active() == 1
+            call.share_camera(0, 0, call.screen_epoch())
+            let released = std.sys.Clock.now() + 1_500_000_000
+            while NativeCamera.active() != 0 && std.sys.Clock.now() < released {
+                vt_sleep_ms(5)
+            }
+            assert NativeCamera.active() == 0
+
+            let old_epoch = call.screen_epoch()
+            call.share_camera(5, TEST_CAMERA_ID, old_epoch)
+            let dip = std.sys.Clock.now() + 1_500_000_000
+            while NativeCamera.active() != 1 && std.sys.Clock.now() < dip {
+                vt_sleep_ms(5)
+            }
+            assert NativeCamera.active() == 1
+            match call.video {
+                .Some(state) => video_disconnected(state),
+                .None => assert false,
+            }
+            let reconnect_close = std.sys.Clock.now() + 1_500_000_000
+            while NativeCamera.active() != 0 && std.sys.Clock.now() < reconnect_close {
+                vt_sleep_ms(5)
+            }
+            assert NativeCamera.active() == 0
+            assert call.screen_epoch() != old_epoch
+            call.share_camera(6, TEST_CAMERA_ID, old_epoch)
+            vt_sleep_ms(60)
+            assert NativeCamera.active() == 0
+            call.share_camera(6, TEST_CAMERA_ID, call.screen_epoch())
+            let reshared = std.sys.Clock.now() + 1_500_000_000
+            while NativeCamera.active() != 1 && std.sys.Clock.now() < reshared {
+                vt_sleep_ms(5)
+            }
+            assert NativeCamera.active() == 1
+            call.share_camera(0, 0, call.screen_epoch())
+            let closed_again = std.sys.Clock.now() + 1_500_000_000
+            while NativeCamera.active() != 0 && std.sys.Clock.now() < closed_again {
+                vt_sleep_ms(5)
+            }
+            assert NativeCamera.active() == 0
+
+            call.preview_camera(TEST_CAMERA_ID, call.screen_epoch())
+            let reopened = std.sys.Clock.now() + 1_500_000_000
+            while NativeCamera.active() != 1 && std.sys.Clock.now() < reopened {
+                vt_sleep_ms(5)
+            }
+            assert NativeCamera.active() == 1
+            call.stop()
+            let stopped = std.sys.Clock.now() + 1_500_000_000
+            while NativeCamera.active() != 0 && std.sys.Clock.now() < stopped {
+                vt_sleep_ms(5)
+            }
+            assert NativeCamera.active() == 0
+            t_stop(call)
+        }
+    }
+}
+
+test "a camera publication is dropped when a client only watches screens" {
+    let state = video_state_new(7)
+    let screen_track = VideoTrack { source: 8, screen: 1, kind: .Screen }
+    video_set_watch(state, [screen_track])
+    let recv = video_recv_new()
+    video_recv_sync(mut recv, state)
+    let data = vt_frame(3_000)
+    let payload: [u8; 1162] = [0; 1162]
+    let parts = voice.video_parts(data.len())
+    for index in 0..parts {
+        let payload_len = voice.video_part(9, data.view_of(), index.to_u16(), mut payload)
+        let header = voice.Header {
+            version: voice.VERSION,
+            stream: .Video,
+            codec: .Vp8,
+            source: 8,
+            sequence: index.to_u16(),
+            timestamp: 1,
+            flags: 0,
+        }
+        let camera_packet = VideoTrack { source: 8, screen: 9 }
+        video_recv_push(mut recv, camera_packet, header, payload[0..payload_len], state)
+    }
+    let items = std.sync.Shared.with_mutex(state, |mut s| -> Vec<DecodeItem> {
+        std.mem.replace<Vec<DecodeItem>>(mut s.inbox, [])
+    })
+    assert items.is_empty()
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "mic video sender sends both screen and camera frames after independent share changes" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let recv_socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move recv_socket)
+            std.sys.Net.set_nonblocking(recv_socket, true)?
+            let recv_port: u16 = std.sys.Net.local_port(recv_socket)?
+            let recv_raw = recv_socket.borrow().raw_fd()
+            let send_socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move send_socket)
+            std.sys.Net.set_nonblocking(send_socket, true)?
+            let send_raw = send_socket.borrow().raw_fd()
+            let control = Control {
+                own_source: 7,
+                socket_raw: send_raw,
+                destination: .Some(std.sys.SocketAddr.localhost(recv_port)),
+                socket_ready: true,
+                mic_done: true,
+                playback_done: true,
+                stats: Stats { running: true },
+            }
+            let key = vt_key(6)
+            let media_key = voice.MediaKey.new(key, .ClientToServer)?
+            let receiver_key = voice.MediaKey.receiver(key, .ServerToClient)?
+            let control_ref = std.sync.Shared.new_mutex<Control>(control)
+            let state = video_state_new(7)
+            video_set_camera_share(state, 6, 124)
+            let camera_gen = video_camera_snapshot(state).0
+            video_set_share(state, 5, 123)
+            let screen_gen = video_share_snapshot(state).0
+            assert camera_gen < screen_gen
+            video_enqueue_out(state, EncodedFrame { generation: screen_gen, screen: 5, kind: .Screen, frame_number: 1, data: vt_frame(20) })
+            video_enqueue_out(state, EncodedFrame { generation: camera_gen, screen: 6, kind: .Camera, frame_number: 1, data: vt_frame(20) })
+            let replay = voice.ReplayWindow.new()
+            let sender = MicVideo {}
+            let packet: [u8; 1200] = [0; 1200]
+            let payload: [u8; 1162] = [0; 1162]
+            let rx = std.bytes.Bytes.with_capacity(voice.MAX_PACKET)
+            let plain: [u8; 1162] = [0; 1162]
+            mic_video_tick(mut media_key, control_ref, state, 7, mut sender, mut packet, mut payload)
+            let seen_screen = false
+            let seen_camera = false
+            let count: u64 = 0
+            let draining = true
+            while draining {
+                rx.clear()
+                match recv_datagram(recv_raw, mut rx, voice.MAX_PACKET) {
+                    .Err(err) => { if err.kind is std.sys.IoKind.WouldBlock { draining = false } },
+                    .Ok(_) => {
+                        let opened_result: Result<voice.Opened, voice.PacketError> = try receiver_key.open_into(
+                            rx.view_of(),
+                            mut replay,
+                            mut plain,
+                        )
+                        let .Ok(opened) = opened_result else { assert false; continue }
+                        let screen = voice.video_screen(opened.header, plain[0..opened.len])
+                        if screen == 5 { seen_screen = true }
+                        if screen == 6 { seen_camera = true }
+                        count += 1
+                    },
+                }
+            }
+            assert count == 2 && seen_screen && seen_camera
+            std.sync.Shared.release_mutex<VideoState>(move state)
+            std.sync.Shared.release_mutex<Control>(move control_ref)
         }
     }
 }

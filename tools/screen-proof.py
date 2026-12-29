@@ -92,7 +92,7 @@ def hear(start, end, frequency):
 
 
 def choose(display, who):
-    click(display, 850, 95)
+    click(display, 656, 95)
     shot(display, f"{who}-picker")
     click(display, 465, 318)
     shot(display, f"{who}-selected")
@@ -105,13 +105,13 @@ def check_motion(first, samples, pixels, source):
     assert changed > len(pixels) * .25, source
 
 
-def tile_row(display, name, titles):
+def tile_row(display, name, titles, shift=0):
     hues = {"Aurora": 186, "Sunset": 15, "Forest": 120, "Twilight": 275, "Sky": 227}
     shot(display, name)
     tiles = []
     step = 772 // len(titles)
     for i, title in enumerate(titles):
-        pixels = sp.check_output(["convert", out / f"{name}.png", "-crop", f"158x86+{329+step*i}+177",
+        pixels = sp.check_output(["convert", out / f"{name}.png", "-crop", f"158x86+{329+step*i}+{177 + shift}",
                                   "-resize", "79x43!", "-depth", "8", "rgb:-"])
         rgb = [sum(pixels[c::3]) / (79 * 43 * 255) for c in range(3)]
         hue, saturation, value = colorsys.rgb_to_hsv(*rgb)
@@ -124,7 +124,7 @@ def tile_row(display, name, titles):
 def prove_four():
     eve = displays[-1]
     for display in displays[:-1]:
-        click(display, 850, 95)
+        click(display, 656, 95)
         click(display, 465, 318)
         click(display, 700, 552)
     time.sleep(2)
@@ -133,19 +133,19 @@ def prove_four():
     click(eve, 1007, 94)
     time.sleep(2.2)
     titles = ["Aurora", "Sunset", "Forest", "Twilight"]
-    first = tile_row(eve, "late-viewer", titles)
+    first = tile_row(eve, "late-viewer", titles, 34)
     start = playback.stat().st_size
     samples = []
     for i in range(4):
         time.sleep(.6)
-        samples.append(tile_row(eve, f"four-{i}", titles))
+        samples.append(tile_row(eve, f"four-{i}", titles, 34))
     end = playback.stat().st_size
     for i, title in enumerate(titles):
         check_motion(first[i], [s[i] for s in samples], range(0, len(first[i]), 3), title)
     for tone in (440, 880, 660, 330):
         hear(start, end, tone)
-    click(eve, 850, 95)
-    tile_row(eve, "limit-reached", titles)
+    click(eve, 656, 95)
+    tile_row(eve, "limit-reached", titles, 34)
     click(ann, 1007, 18)
     time.sleep(1)
     tile_row(eve, "three", titles[1:])

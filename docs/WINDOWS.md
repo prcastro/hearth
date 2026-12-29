@@ -16,6 +16,8 @@ Playing video links inside the app needs ffmpeg and has not been tried on Window
 
 In a voice channel, **Share screen** uses GDI to share the primary display or a chosen region. A region includes any window or notification that appears there. Individual window capture is unavailable on Windows. This capture path has been cross-compiled only.
 
+**Turn on camera** uses Media Foundation (`MFEnumDeviceSources`, `IMFSourceReader` with `MFVideoFormat_RGB32`) and opens the device only for the preview or a confirmed live camera. It needs camera access for desktop apps in Settings, under Privacy & security, Camera; when Windows denies access, Hearth shows a camera start problem instead of a picture. The camera path has been cross-compiled and linked, but has not been run on a real Windows PC or camera. The synthetic test camera is limited to test builds and never appears in release packages.
+
 Choosing an image uses the Windows common item dialog, owned by the Hearth window and run on a worker thread so the app keeps running. This path has been cross-compiled only.
 
 ## Build it
