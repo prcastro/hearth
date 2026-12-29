@@ -11,7 +11,7 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 - **Channels, direct messages and group chats,** with threads, mentions, reactions, quotes, edits and unread marks
 - **Forward and Copy link** in the message’s **…** menu
 - **Rich text:** tables, lists, highlighted code, linked images and video that load only when you click
-- **Image messages:** click the plus button, choose a PNG or JPEG (up to 8 MiB and 16 megapixels), preview the resized copy and select **Send image**. Community members need **Attach files** permission. Use the paper airplane or Enter to send text.
+- **Image messages:** click the plus button and choose a PNG or JPEG (up to 8 MiB and 16 megapixels), or copy an image and press **Ctrl+V** in the message box. Preview the resized copy and select **Send image**. If the clipboard also holds text, the text is pasted. On Wayland, pasting an image depends on the desktop sharing it with X11 apps. Community members need **Attach files** permission. Use the paper airplane or Enter to send text.
 - **Voice channels** with automatic speech levels. Right-click someone in a call to change their volume for you. Click the gear at the bottom of the sidebar and choose **Voice settings**. Turn on **Noise suppression** to reduce fan and keyboard noise. Use **Hear yourself** to check the result. Suppression adds about 20 ms and starts off.
 - **Screen sharing.** Join a voice channel, click **Share screen**, choose a source and confirm. Everyone in the call sees up to four live screens together. Click a screen to enlarge it. **Stop sharing** keeps you in the call. Leaving or losing the connection ends the share. Microphone mute leaves it running.
 - **Roles and permissions,** per community and per channel
