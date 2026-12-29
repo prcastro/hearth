@@ -25,3 +25,14 @@ Linux arm64, eight build jobs on a shared host. The desktop links Opus and RNNoi
 | hearth-cli | 3167808 | 17.370 | 1.072 |
 | hearth-demo | 5315368 | 26.296 | 2.586 |
 | hearthd | 7660744 | 43.879 | 27.870 |
+
+## 2026-12-29 - commit `1349966777b00a03bef1eb4b03e47a09ee62a2f4`
+
+Linux arm64, eight build jobs on a shared host. The desktop links Opus, RNNoise and libvpx statically and uses the system wgpu library. Timings exclude fetching dependencies and compiling the three native libraries.
+
+| App | Stripped bytes | Cold build (s) | Rebuild (s) |
+|---|---:|---:|---:|
+| hearth | 10602960 | 29.392 | 1.577 |
+| hearth-cli | 3208032 | 16.005 | 0.772 |
+| hearth-demo | 5480936 | 19.710 | 1.178 |
+| hearthd | 7680472 | 31.468 | 1.591 |
