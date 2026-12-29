@@ -64,7 +64,7 @@ Keep drawing proportional to the visible rows plus overscan. Use [pkg/timeline](
 3. Draw it in `draw_part` in [message_row.blood](apps/hearth/message_row.blood), using the height it is given.
 4. Add the row to `pt_cases` in [message_parts_tests.blood](apps/hearth/message_parts_tests.blood). That test compares the counted height with the drawn one.
 
-A part whose height depends on wrapped text shares its wrapping between counting and drawing, as [message_warnings.blood](apps/hearth/message_warnings.blood) does. `message_version` identifies the text for the parse cache; `layout_id` identifies the row's height. Keep them separate. Scrolling and refreshing must retain the measured height while `layout_id` is unchanged.
+A part whose height depends on wrapped text shares its wrapping between counting and drawing, as [message_warnings.blood](apps/hearth/message_warnings.blood) does. Build the row's current description and identity from the resolved message, not cached row fields, so a stale row cannot draw deleted or locked content. Measure a drawn text row from the same document it draws; never store an estimate as a measured height. `message_version` identifies the text for the parse cache; `layout_id` identifies the row's height, including the stable message identity and every part. Keep them separate. Scrolling and refreshing must retain the measured height while `layout_id` is unchanged.
 
 ## Package boundaries
 
