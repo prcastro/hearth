@@ -28,10 +28,6 @@ priv struct OutgoingQueue {
     actions: Vec<OutgoingAction> = []
     head: HeadState = .Preparing {}
     not_before_ms: u64 = 0
-    refresh_until_ms: u64 = 0
-    refresh_last_ms: u64 = 0
-    refresh_tries: u64 = 0
-    refresh_users: Vec<wire.Id> = []
     deferred_ops: Vec<wire.Op> = []
     sealed_order: Option<u64> = .None
     stale_tries: u64 = 0
@@ -76,9 +72,7 @@ priv enum EncryptionProblem {
 
 priv const MAX_KEY_ROUNDS: u64 = 8
 priv const MAX_POST_RECEIPTS: u64 = 512
-priv const MAX_TRACKED_LOOKUPS: u64 = 512
-priv const DEVICE_REFRESH_BURST_MS: u64 = 60_000
-priv const MAX_DEVICE_REFRESH_TRIES: u64 = 32
+priv const MAX_RETIRED_LOOKUPS: u64 = 4_096
 
 @derive(Copy)
 priv struct SentSource {
@@ -133,54 +127,31 @@ priv fn set_head(mut client: Client, index: u64, head: HeadState) {
 
 priv fn hold_head(mut client: Client, index: u64) -> bool {
     if !(client.outgoing.queues[index].actions[0].work is .Send { forwarded: false, .. }) { return false }
+    client.outgoing.queues[index].deferred_ops.clear()
     set_head(mut client, index, .Held)
     true
-}
-
-priv fn clear_refresh_wait(mut client: Client, index: u64) {
-    client.outgoing.queues[index].refresh_until_ms = 0
-    client.outgoing.queues[index].refresh_tries = 0
-    client.outgoing.queues[index].refresh_last_ms = 0
-    client.outgoing.queues[index].refresh_users.clear()
 }
 
 priv fn reset_head(mut client: Client, index: u64) {
     set_head(mut client, index, .Preparing {})
     client.outgoing.queues[index].deferred_ops.clear()
-    clear_refresh_wait(mut client, index)
     client.outgoing.queues[index].sealed_order = .None
     client.outgoing.queues[index].stale_tries = 0
 }
 
-priv fn lookup_slots_used(client: Client) -> u64 {
-    let used = client.outgoing.retired_lookups.len()
-    for pending in client.pending_keyring_ops.values_view() {
-        if pending.op is .ListDevices { .. } || pending.op is .ClaimKeys { .. } { used += 1 }
-    }
-    used
-}
-
-priv fn lookup_capacity_free(client: Client, additional: u64) -> bool {
-    lookup_slots_used(client).saturating_add(additional) <= MAX_TRACKED_LOOKUPS
-}
-
 priv fn retire_lookup(mut client: Client, n: u64, channel: Option<wire.Id>) {
+    if !client.outgoing.retired_lookups.contains(n) && client.outgoing.retired_lookups.len() >= MAX_RETIRED_LOOKUPS {
+        let oldest: u64 = {
+            let keys = client.outgoing.retired_lookups.keys_view()
+            if keys.len() > 0 { keys[0] } else { 0u64 }
+        }
+        let _ = client.outgoing.retired_lookups.shift_remove(oldest)
+    }
     client.outgoing.retired_lookups.insert(n, RetiredLookup { channel })
 }
 
 priv fn take_retired_lookup(mut client: Client, n: u64) -> Option<RetiredLookup> {
-    client.outgoing.retired_lookups.remove(n)
-}
-
-priv fn clear_refresh_wait_for(mut client: Client, user: wire.Id) {
-    for index in 0..client.outgoing.queues.len() {
-        let waiting: bool = client.outgoing.queues[index].refresh_users.contains(user)
-        if !waiting { continue }
-        client.outgoing.queues[index].refresh_users.retain({ entry => entry != user })
-        if client.outgoing.queues[index].refresh_users.is_empty() {
-            client.outgoing.queues[index].refresh_until_ms = 0
-        }
-    }
+    client.outgoing.retired_lookups.shift_remove(n)
 }
 
 priv fn retire_action_number(mut client: Client, n: u64) {
@@ -432,7 +403,6 @@ pub fn Client.retry(mut client: Client, nonce: str) -> bool {
             } else {
                 let .Some(index) = head_index(client, nonce) else { return false }
                 if client.outgoing.queues[index].head != .Held { return false }
-                clear_refresh_wait(mut client, index)
                 set_head(mut client, index, .Preparing {})
             }
             return model.restart_sealed_send(mut client.state, nonce)
@@ -450,17 +420,26 @@ pub fn Client.is_sealing(client: Client) -> bool {
 pub fn Client.retry_scheduled(client: Client, channel: wire.Id) -> bool {
     let .Some(index) = queue_index(client, channel) else { return false }
     let queue: view OutgoingQueue = client.outgoing.queues[index]
-    queue.head is .Preparing { .. } && queue.not_before_ms != 0
+    if !(queue.head is .Preparing { .. }) || queue.not_before_ms <= client.state.now_ms { return false }
+    let device_due: u64 = match client.state.channels.get_view(channel) {
+        .Some(found) => pending_list_wait(client, found.members.view_of(), client.state.now_ms) ?? 0u64,
+        .None => 0u64,
+    }
+    queue.not_before_ms >= device_due
 }
 
-pub fn Client.action_wait_ms(client: Client, channel: wire.Id) -> Option<u64> {
+pub fn Client.action_wait_until_ms(client: Client, channel: wire.Id) -> Option<u64> {
     let .Some(index) = queue_index(client, channel) else { return .None }
     let queue: view OutgoingQueue = client.outgoing.queues[index]
+    let .Preparing { .. } = queue.head else { return .None }
     let now = client.state.now_ms
-    let server = if queue.not_before_ms > now { queue.not_before_ms - now } else { 0u64 }
-    let refresh = if queue.refresh_until_ms > now { queue.refresh_until_ms - now } else { 0u64 }
-    let wait = std.num.max(server, refresh)
-    if wait == 0 { .None } else { .Some(wait) }
+    let due_server: u64 = if queue.not_before_ms > now { queue.not_before_ms } else { 0u64 }
+    let due_users: u64 = match client.state.channels.get_view(channel) {
+        .Some(found) => pending_list_wait(client, found.members.view_of(), now) ?? 0u64,
+        .None => 0u64,
+    }
+    let due = std.num.max(due_server, due_users)
+    if due > now { .Some(due) } else { .None }
 }
 
 priv fn outgoing_needs_tick(client: Client) -> bool {
@@ -539,8 +518,7 @@ priv fn open_posts(client: Client, channel: wire.Id) -> Vec<u64> {
 priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: Vec<u64>) needs { Store, std.sys.Random } {
     if client.status != .Online || client.outgoing.queues[index].actions.is_empty() { return }
     let .Preparing { requests, rounds } = client.outgoing.queues[index].head else { return }
-    if !requests.is_empty() || now_ms < client.outgoing.queues[index].not_before_ms
-        || now_ms < client.outgoing.queues[index].refresh_until_ms { return }
+    if !requests.is_empty() || now_ms < client.outgoing.queues[index].not_before_ms { return }
     let channel_id = client.outgoing.queues[index].channel
     let open = open_posts(client, channel_id)
     if !open.is_empty() {
@@ -548,11 +526,9 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: 
         return
     }
     client.outgoing.queues[index].not_before_ms = 0
-    client.outgoing.queues[index].refresh_until_ms = 0
-    client.outgoing.queues[index].refresh_users.clear()
     let deferred = std.mem.take(mut client.outgoing.queues[index].deferred_ops)
     if !deferred.is_empty() {
-        if !lookup_capacity_free(client, deferred.len()) {
+        if ops_wait_until(client, deferred.view_of(), now_ms) is .Some(_) {
             client.outgoing.queues[index].deferred_ops = deferred
             return
         }
@@ -637,8 +613,10 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: 
                 fail_encryption(mut client, index, .Server, "Could not get the encryption keys from the server.")
                 return
             }
-            let lookups: u64 = ops.filter({ op => op is .ListDevices { .. } || op is .ClaimKeys { .. } }).len()
-            if !lookup_capacity_free(client, lookups) { return }
+            if ops_wait_until(client, ops.view_of(), now_ms) is .Some(_) {
+                for op in ops { let _ = kr_failed(mut client, op); }
+                return
+            }
             let numbers: Vec<u64> = []
             for op in ops { numbers.push(send_keyring_op(mut client, op, .Outgoing { channel: channel_id })) }
             set_head(mut client, index, .Preparing { requests: numbers, rounds: rounds + 1 })
@@ -699,7 +677,6 @@ priv fn unblock_channels(mut client: Client, target: BlockMatch) {
         if !matches { continue }
         let change = model.Change.Unblocked { channel: queue.channel, nonce: action.nonce.clone() }
         client.pending_changes.push(change)
-        clear_refresh_wait(mut client, index)
         set_head(mut client, index, .Preparing {})
     }
 }
@@ -726,7 +703,11 @@ priv fn settle_key_request(mut client: Client, n: u64, outcome: KeyOutcome) {
     let .Preparing { requests, rounds } = client.outgoing.queues[index].head else { return }
     let left = requests.filter { waiting => waiting != n }
     match outcome {
-        .Learned | .Refused | .Superseded => set_head(mut client, index, .Preparing { requests: left, rounds }),
+        .Learned | .Refused => set_head(mut client, index, .Preparing { requests: left, rounds }),
+        .Superseded => {
+            let kept = if left.is_empty() { rounds.saturating_sub(1) } else { rounds }
+            set_head(mut client, index, .Preparing { requests: left, rounds: kept })
+        },
         .Unsaved => fail_encryption(mut client, index, .Storage, "Could not save the encryption keys on this device."),
         .Unlisted => block_head(mut client, index, [], []),
     }
