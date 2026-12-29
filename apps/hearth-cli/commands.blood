@@ -301,6 +301,9 @@ priv fn wait_history_share(mut conn: Conn, target: wire.Id)
     needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
     let observed_deadline: Option<u64> = .None
     let monotonic_deadline = now_ns()
+    let waiting_since_ns: Option<u64> = .None
+    let seen_remaining: Option<u64> = .None
+    let announced: bool = false
     loop {
         for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
         for change in conn.changes {
@@ -310,6 +313,13 @@ priv fn wait_history_share(mut conn: Conn, target: wire.Id)
                 _ => (),
             }
         }
+        let remaining = conn.client.handover_remaining(target)
+        if handover_progressed(seen_remaining, remaining) {
+            waiting_since_ns = .None
+        }
+        if remaining is .Some(current) {
+            seen_remaining = .Some(current)
+        }
         let .Some(wall_deadline) = conn.client.handover_deadline(target) else {
             fail Failure.runtime("History couldn’t be sent. Try again.")
         }
@@ -317,7 +327,17 @@ priv fn wait_history_share(mut conn: Conn, target: wire.Id)
         let now = now_ns()
         if observed_deadline != .Some(wall_deadline) {
             observed_deadline = .Some(wall_deadline)
-            monotonic_deadline = sat_add_ms(now, wall_deadline.saturating_sub(wall_ms()))
+            if conn.client.handover_limited_ms(target) is .Some(retry_ms) {
+                let wait_ms: u64 = std.num.max(1u64, retry_ms)
+                let .Wait { waiting_since_ns: next_since, deadline_ns: next_deadline } = wait_within_window(waiting_since_ns, now, wait_ms, monotonic_deadline) else {
+                    fail rate_limit_failure(wait_ms)
+                }
+                waiting_since_ns = .Some(next_since)
+                monotonic_deadline = next_deadline
+                announced = rate_limit_notice(announced)
+            } else {
+                monotonic_deadline = sat_add_ms(now, wall_deadline.saturating_sub(wall_ms()))
+            }
         }
         if now >= monotonic_deadline { fail Failure.runtime("History couldn’t be sent. Try again.") }
         let _ = pump(mut conn, clamp_pump((monotonic_deadline - now) / 1_000_000))?
@@ -449,6 +469,8 @@ priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str) -> Option<
     needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { Failure } {
     let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
+    let waiting_since_ns: Option<u64> = .None
+    let announced: bool = false
     loop {
         for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
         show_notices(mut conn)
@@ -461,10 +483,14 @@ priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str) -> Option<
                 },
                 .ActionDone { channel, nonce: done } if channel == key.channel && done == nonce => return .None,
                 .RetryScheduled { channel, nonce: waiting, due_ms } if channel == key.channel && waiting == nonce => {
-                    let remaining = due_ms.saturating_sub(wall_ms())
-                    let extended = sat_add_ms(now_ns(), remaining.saturating_add(IO_TIMEOUT_MS))
-                    deadline = std.num.max(deadline, extended)
-                    std.sys.Stdio.eprintln("The server asked us to wait. We’ll try again automatically.")
+                    let remaining: u64 = due_ms.saturating_sub(wall_ms())
+                    let wait_ms: u64 = std.num.max(1u64, remaining)
+                    let .Wait { waiting_since_ns: next_since, deadline_ns: next_deadline } = wait_within_window(waiting_since_ns, now_ns(), wait_ms, deadline) else {
+                        fail rate_limit_failure(wait_ms)
+                    }
+                    waiting_since_ns = .Some(next_since)
+                    deadline = next_deadline
+                    announced = rate_limit_notice(announced)
                 },
                 .SendFailed { channel, nonce: failed, fault, .. } if channel == key.channel && failed == nonce =>
                     fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
@@ -473,6 +499,20 @@ priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str) -> Option<
                 .ReloginRequired { message } => fail Failure.runtime(message.clone()),
                 .Reset => fail Failure.runtime("the server reset the session"),
                 _ => (),
+            }
+        }
+        if conn.client.action_wait_ms(key.channel) is .Some(remaining_ms) {
+            let wait_ms: u64 = std.num.max(1u64, remaining_ms)
+            let server_wait: bool = conn.client.retry_scheduled(key.channel)
+            let .Wait { waiting_since_ns: next_since, deadline_ns: next_deadline } = wait_within_window(waiting_since_ns, now_ns(), wait_ms, deadline) else {
+                if server_wait { fail rate_limit_failure(wait_ms) } else { fail device_wait_failure(wait_ms) }
+            }
+            waiting_since_ns = .Some(next_since)
+            deadline = next_deadline
+            if server_wait {
+                announced = rate_limit_notice(announced)
+            } else {
+                announced = device_wait_notice(announced)
             }
         }
         if conn.down is .Some(reason) {

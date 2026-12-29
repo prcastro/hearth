@@ -777,3 +777,373 @@ test "wrong answers to every key request of a chat end after a limited number of
         }
     }
 }
+
+test "a split key request respects the chat's rate limit wait" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let lists = say_to_wide_group(mut p)?
+        assert lists.len() == 2 && lists.all({ request => request.op is .ListDevices { .. } })
+        let _ = p.a.receive_frame(.Fault { n: lists[0].n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        let _ = p.a.receive_frame(.Fault { n: lists[1].n, code: .TooLarge, message: "large" }, 10_000)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(10_999)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(11_000)
+        let sent = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        assert sent.len() == 2 && sent.all({ request => request.op is .ListDevices { .. } })
+    }
+}
+
+test "a rate limit for a replaced key request pauses the chat" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let first = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(old) = first.find({ request => request.op is .ListDevices { .. } }) else { assert false; return }
+        let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, 10_000)
+        let second = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(next) = second.find({ request => request.op is .ListDevices { .. } }) else { assert false; return }
+        let _ = p.a.receive_frame(.Fault { n: old.n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, next.op)
+        let _ = p.a.receive_frame(.Reply { n: next.n, answer }, 10_000)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(11_000)
+        assert !p.a.take_outbox().is_empty()
+        assert p.a.state.pending_sends.any({ pending => pending.nonce == nonce })
+    }
+}
+
+test "repeated device change reports do not make one message ask for keys without limit" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let asked: u64 = 0
+        let sent = false
+        for _ in 0..60u64 {
+            for text in p.a.take_outbox() {
+                let request = wire.decode_request(text)?
+                if request.op is .Send { .. } {
+                    sent = true
+                    continue
+                }
+                if request.op is .ListDevices { .. } {
+                    asked += 1
+                    let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, 3_000)
+                }
+                let answer = hub_handle(mut p.hub, ALICE, ADEV, request.op)
+                let _ = p.a.receive_frame(.Reply { n: request.n, answer }, 3_000)
+            }
+        }
+        assert asked <= 4 && !sent && p.a.take_outbox().is_empty()
+        let delivered = false
+        let now: u64 = 3_000
+        for _ in 0..8u64 {
+            now += 60_000
+            let _ = p.a.tick(now)
+            let traffic = exchange(mut p, now)?
+            if traffic.changes.any({ change => change is .SendConfirmed { nonce: done, .. } && done == nonce }) { delivered = true }
+            if delivered { break }
+        }
+        assert delivered && !p.a.is_sealing()
+    }
+}
+
+test "a refused key publication waits longer after each failure and resets after success" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://a")
+        c.link_up(1)
+        let _ = fixture_sign_in(mut c, pair_session(42, 9, "ta", 500), 1_000)
+        let first = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(publication) = first.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: publication.n, code: .Internal, message: "no", retry_ms: 0 }, 1_000)
+        let sent: u64 = 1
+        for _ in 0..60u64 {
+            for text in c.take_outbox() {
+                let request = wire.decode_request(text)?
+                if request.op is .PublishKeys { .. } {
+                    sent += 1
+                    let _ = c.receive_frame(.Fault { n: request.n, code: .Internal, message: "no", retry_ms: 0 }, 1_000)
+                }
+            }
+            let _ = c.tick(1_000)
+        }
+        assert sent == 1 && c.take_outbox().is_empty()
+        let _ = c.tick(1_999)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(2_000)
+        let second = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(retry) = second.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: retry.n, code: .Internal, message: "no", retry_ms: 0 }, 2_000)
+        let _ = c.tick(3_999)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(4_000)
+        let third = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(again) = third.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Reply { n: again.n, answer: .Done }, 4_000)
+        assert c.publish_failures == 0 && c.publish_due_ms == 0
+        let _ = c.tick(5_000)
+        assert c.take_outbox().is_empty()
+    }
+}
+
+test "a refused key publication respects a longer server wait and caps its own backoff" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://a")
+        c.link_up(1)
+        let _ = fixture_sign_in(mut c, pair_session(42, 9, "ta", 500), 1_000)
+        let first = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(publication) = first.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: publication.n, code: .RateLimited, message: "wait", retry_ms: 5_000 }, 1_000)
+        let _ = c.tick(5_999)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(6_000)
+        let second = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(limited) = second.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: limited.n, code: .RateLimited, message: "wait", retry_ms: 10 }, 6_000)
+        let _ = c.tick(7_999)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(8_000)
+        let third = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(huge) = third.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: huge.n, code: .RateLimited, message: "wait", retry_ms: std.u64.MAX }, 8_000)
+        let _ = c.tick(2_000_000_000)
+        assert c.take_outbox().is_empty()
+        assert c.publish_due_ms == std.u64.MAX
+        let _ = c.tick(std.u64.MAX - 1)
+        assert c.take_outbox().is_empty()
+    }
+}
+
+test "a reconnect keeps the deadline of a refused key publication" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://a")
+        c.link_up(1)
+        let _ = fixture_sign_in(mut c, pair_session(42, 9, "ta", 500), 1_000)
+        let first = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(publication) = first.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: publication.n, code: .Internal, message: "no", retry_ms: 0 }, 1_000)
+        let _ = c.tick(1_000)
+        assert c.take_outbox().is_empty()
+        c.link_down(1_100)
+        c.link_up(2)
+        let resume = fixture_snapshot_number(mut c)
+        let _ = c.receive_frame(.Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } }, 1_100)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(1_999)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(2_000)
+        let again = c.take_outbox().map { text => wire.decode_request(text)? }
+        assert again.any({ request => request.op is .PublishKeys { .. } })
+    }
+}
+
+test "a publication lost with the connection is retried once on reconnect" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://a")
+        c.link_up(1)
+        let _ = fixture_sign_in(mut c, pair_session(42, 9, "ta", 500), 1_000)
+        let first = c.take_outbox().map { text => wire.decode_request(text)? }
+        assert first.any({ request => request.op is .PublishKeys { .. } })
+        c.link_down(1_100)
+        c.link_up(2)
+        let resume = fixture_snapshot_number(mut c)
+        let _ = c.receive_frame(.Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } }, 1_100)
+        let again = c.take_outbox().map { text => wire.decode_request(text)? }
+        assert again.any({ request => request.op is .PublishKeys { .. } })
+    }
+}
+
+test "the key publication backoff grows to the cap" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://a")
+        c.link_up(1)
+        let _ = fixture_sign_in(mut c, pair_session(42, 9, "ta", 500), 1_000)
+        let first = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(publication) = first.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let now = 1_000u64
+        let _ = c.receive_frame(.Fault { n: publication.n, code: .Internal, message: "no", retry_ms: 0 }, now)
+        for expected in [1_000u64, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+            assert c.publish_due_ms == now + expected
+            let _ = c.tick(now + expected - 1)
+            assert c.take_outbox().is_empty()
+            now += expected
+            let _ = c.tick(now)
+            let out = c.take_outbox().map { text => wire.decode_request(text)? }
+            let .Some(retry) = out.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+            let _ = c.receive_frame(.Fault { n: retry.n, code: .Internal, message: "no", retry_ms: 0 }, now)
+        }
+    }
+}
+
+test "repeated device changes before each claim still bound one message's requests" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let lists: u64 = 0
+        let claims: u64 = 0
+        let sent = false
+        for _ in 0..60u64 {
+            for text in p.a.take_outbox() {
+                let request = wire.decode_request(text)?
+                if request.op is .Send { .. } {
+                    sent = true
+                    continue
+                }
+                if request.op is .ClaimKeys { .. } {
+                    claims += 1
+                    let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, 3_000)
+                } else if request.op is .ListDevices { .. } {
+                    lists += 1
+                }
+                let answer = hub_handle(mut p.hub, ALICE, ADEV, request.op)
+                let _ = p.a.receive_frame(.Reply { n: request.n, answer }, 3_000)
+            }
+        }
+        assert lists <= 4 && claims <= 4 && !sent && p.a.take_outbox().is_empty()
+        let delivered = false
+        let now: u64 = 3_000
+        for _ in 0..8u64 {
+            now += 60_000
+            let _ = p.a.tick(now)
+            let traffic = exchange(mut p, now)?
+            if traffic.changes.any({ change => change is .SendConfirmed { nonce: done, .. } && done == nonce }) { delivered = true }
+            if delivered { break }
+        }
+        assert delivered && !p.a.is_sealing()
+    }
+}
+
+test "an answered replaced lookup is forgotten after its first answer" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let first = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(old) = first.find({ request => request.op is .ListDevices { .. } }) else { assert false; return }
+        let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, 3_000)
+        let second = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(next) = second.find({ request => request.op is .ListDevices { .. } }) else { assert false; return }
+        let stale = hub_handle(mut p.hub, ALICE, ADEV, old.op)
+        let _ = p.a.receive_frame(.Reply { n: old.n, answer: stale }, 3_000)
+        let _ = p.a.receive_frame(.Fault { n: old.n, code: .RateLimited, message: "late", retry_ms: std.u64.MAX }, 3_000)
+        let fresh = hub_handle(mut p.hub, ALICE, ADEV, next.op)
+        let _ = p.a.receive_frame(.Reply { n: next.n, answer: fresh }, 3_000)
+        assert !p.a.take_outbox().is_empty() && p.a.action_wait_ms(DM) is .None
+        assert p.a.state.pending_sends.any({ pending => pending.nonce == nonce })
+    }
+}
+
+test "an unanswered replaced lookup keeps its owner until its first answer" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let carol = wire.Id { raw: 44 }
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let first = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(old) = first.find({ request => request.op is .ListDevices { .. } }) else { assert false; return }
+        let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, 3_000)
+        let now = 3_000u64
+        for _ in 0..520u64 {
+            now += 61_000
+            let n = p.a.ask(.ListDevices { users: [carol] })
+            let _ = p.a.take_outbox()
+            let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: carol } }, now)
+            let _ = p.a.receive_frame(.Reply { n, answer: .Devices { devices: [] } }, now)
+        }
+        let _ = p.a.receive_frame(.Fault { n: old.n, code: .RateLimited, message: "wait", retry_ms: 5_000 }, now)
+        assert p.a.retry_scheduled(DM) && p.a.action_wait_ms(DM) == .Some(5_000)
+        assert p.a.state.pending_sends.any({ pending => pending.nonce == nonce })
+    }
+}
+
+test "action_wait_ms reports server and device waits separately" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        assert p.a.action_wait_ms(DM) is .None
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let first = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        assert first.any({ request => request.op is .ListDevices { .. } })
+        let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, 3_000)
+        assert p.a.action_wait_ms(DM) is .None
+        let second = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(replaced) = second.find({ request => request.op is .ListDevices { .. } }) else { assert false; return }
+        let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, 3_000)
+        assert p.a.action_wait_ms(DM) == .Some(1_000)
+        let bdev = hub_device(p.hub, BDEV) ?? { assert false; return }
+        let n = p.a.ask(.ListDevices { users: [BOB] })
+        let _ = p.a.take_outbox()
+        let _ = p.a.receive_frame(.Reply { n, answer: .Devices { devices: [bdev.clone()] } }, 3_000)
+        assert p.a.action_wait_ms(DM) is .None
+        let _ = p.a.receive_frame(.Fault { n: replaced.n, code: .RateLimited, message: "wait", retry_ms: 5_000 }, 3_000)
+        assert p.a.action_wait_ms(DM) == .Some(5_000) && p.a.retry_scheduled(DM)
+        let n2 = p.a.ask(.ListDevices { users: [BOB] })
+        let _ = p.a.take_outbox()
+        let _ = p.a.receive_frame(.Reply { n: n2, answer: .Devices { devices: [bdev] } }, 3_000)
+        assert p.a.action_wait_ms(DM) == .Some(5_000)
+        let _ = p.a.tick(8_000)
+        assert p.a.action_wait_ms(DM) is .None
+        assert p.a.state.pending_sends.any({ pending => pending.nonce == nonce })
+    }
+}
+
+test "split key requests waiting together are all sent and confirmed" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let members: Vec<wire.Id> = [ALICE]
+        for raw in 100..122u64 {
+            let user = wire.Id { raw }
+            members.push(user)
+            let keys = seal.letter.DeviceKeys.new()?
+            let device = keys.public(wire.Id { raw: raw + 1_000 }, user, "Member")
+            hub_put_device(mut p.hub, device)
+            p.hub.otks.insert(wire.Id { raw: raw + 1_000 }, keys.one_time_keys())
+        }
+        let channel = wire.Channel { id: GROUP, kind: .Group, members, ..dm_channel(1) }
+        let key = model.ThreadKey { channel: GROUP, thread: wire.NONE }
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel } })
+        let _ = p.a.take_outbox()
+        let .Some(nonce) = p.a.enqueue_message(key, "hello all", [], wire.NONE) else { assert false; return }
+        let lists = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        assert lists.len() == 3 && lists.all({ request => request.op is .ListDevices { .. } })
+        let _ = p.a.receive_frame(.Fault { n: lists[0].n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        let _ = p.a.receive_frame(.Fault { n: lists[1].n, code: .TooLarge, message: "large" }, 10_000)
+        let _ = p.a.receive_frame(.Fault { n: lists[2].n, code: .TooLarge, message: "large" }, 10_000)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(11_000)
+        let parts = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        assert parts.len() == 4 && parts.all({ request => request.op is .ListDevices { .. } })
+        let delivered = false
+        let now = 11_000u64
+        for _ in 0..8u64 {
+            for part in parts {
+                if !p.a.pending_keyring_ops.contains(part.n) { continue }
+                let answer = hub_handle(mut p.hub, ALICE, ADEV, part.op)
+                let _ = p.a.receive_frame(.Reply { n: part.n, answer }, now)
+            }
+            let traffic = exchange(mut p, now)?
+            if traffic.changes.any({ change => change is .SendConfirmed { nonce: done, .. } && done == nonce }) { delivered = true }
+            if delivered { break }
+        }
+        assert delivered && !p.a.is_sealing()
+    }
+}
+
+
+test "replacing many lookups does not forget the first unanswered owner" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let first = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(old) = first.find({ request => request.op is .ListDevices { .. } }) else { assert false; return }
+        for index in 0..512u64 {
+            let channel = wire.Id { raw: 2_000 + index }
+            let group = wire.Channel { id: channel, kind: .Group, members: [ALICE, BOB], ..dm_channel(1) }
+            let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: group } })
+            let _ = p.a.enqueue_message(model.ThreadKey { channel, thread: wire.NONE }, "one", [], wire.NONE)
+        }
+        let _ = p.a.take_outbox()
+        let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, 3_000)
+        assert p.a.outgoing.retired_lookups.len() <= MAX_TRACKED_LOOKUPS
+        let _ = p.a.receive_frame(.Fault { n: old.n, code: .RateLimited, message: "wait", retry_ms: 5_000 }, 3_000)
+        assert p.a.retry_scheduled(DM) && p.a.action_wait_ms(DM) == .Some(5_000)
+        assert p.a.state.pending_sends.any({ pending => pending.nonce == nonce })
+    }
+}
