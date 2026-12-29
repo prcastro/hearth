@@ -141,51 +141,33 @@ priv fn flush_device_refresh(mut client: Client) {
     }
 }
 
-priv const MAX_DEVICE_CHANGE_USERS: u64 = 4_096
-priv const MAX_DEVICE_CHANGE_TRIES: u64 = 32
-
-priv fn note_device_change(mut client: Client, user: wire.Id) -> u64 {
-    let tries = match client.device_change_tries.get_cloned(user) {
-        .Some(seen) => seen,
-        .None => {
-            if client.device_change_tries.len() >= MAX_DEVICE_CHANGE_USERS { return 1u64 }
-            0u64
-        },
-    }
-    let next = std.num.min(tries.saturating_add(1), MAX_DEVICE_CHANGE_TRIES)
-    client.device_change_tries.insert(user, next)
-    next
-}
-
-priv fn hold_device_chats(mut client: Client, user: wire.Id, due_ms: u64) {
-    if due_ms <= client.state.now_ms { return }
-    for index in 0..client.outgoing.queues.len() {
-        if client.outgoing.queues[index].actions.is_empty() { continue }
-        let channel = client.outgoing.queues[index].channel
-        let member = match client.state.channels.get_view(channel) {
-            .Some(found) => found.members.contains(user),
-            .None => false,
-        }
-        if member && client.outgoing.queues[index].not_before_ms < due_ms {
-            client.outgoing.queues[index].not_before_ms = due_ms
-        }
+priv fn charge_device_change(mut client: Client, index: u64, user: wire.Id) {
+    let now = client.state.now_ms
+    let previous = client.outgoing.queues[index].refresh_tries
+    let expired = previous == 0 || now > client.outgoing.queues[index].refresh_last_ms.saturating_add(DEVICE_REFRESH_BURST_MS)
+    let tries = if expired { 1u64 } else { std.num.min(previous.saturating_add(1), MAX_DEVICE_REFRESH_TRIES) }
+    client.outgoing.queues[index].refresh_tries = tries
+    client.outgoing.queues[index].refresh_last_ms = now
+    if tries > 1 {
+        let due = wait_due_ms(now, client.outgoing.queues[index].refresh_until_ms, tries - 1, 0)
+        client.outgoing.queues[index].refresh_until_ms = due
+        keyring.push_unique_id(mut client.outgoing.queues[index].refresh_users, user)
     }
 }
 
 priv fn invalidate_device_lookups(mut client: Client, user: wire.Id) {
-    let tries = note_device_change(mut client, user)
-    let existing = client.device_due_ms.get_cloned(user) ?? 0
-    let due = wait_due_ms(client.state.now_ms, existing, tries.saturating_sub(1), 0)
-    if due > client.state.now_ms { client.device_due_ms.insert(user, due) }
-    hold_device_chats(mut client, user, due)
+    let affected: Vec<u64> = Vec.new()
     for index in 0..client.outgoing.queues.len() {
-        let affected: bool = client.outgoing.queues[index].deferred_ops.any({ op =>
+        let touches: bool = client.outgoing.queues[index].deferred_ops.any({ op =>
             match op {
                 .ListDevices { users } => users.contains(user),
                 _ => false,
             }
         })
-        if affected { client.outgoing.queues[index].deferred_ops.clear() }
+        if touches {
+            client.outgoing.queues[index].deferred_ops.clear()
+            affected.push(index)
+        }
     }
     client.requested_users.retain({ entry => entry != user })
     for n in client.pending_keyring_ops.keys() {
@@ -200,9 +182,14 @@ priv fn invalidate_device_lookups(mut client: Client, user: wire.Id) {
         }
         let _ = client.pending_keyring_ops.remove(n)
         let _ = client.state.pending_requests.remove(n)
-        if client.retired_device_lookups.len() >= 512 { client.retired_device_lookups.drop_front(1) }
-        client.retired_device_lookups.push(n)
-        remember_retired_key_request(mut client, n, pending.purpose)
+        let channel: Option<wire.Id> = if pending.purpose is .Outgoing { channel } { .Some(channel) } else { .None }
+        retire_lookup(mut client, n, channel)
+        if channel is .Some(owner) {
+            if client.outgoing.queues.find_index({ queue => queue.channel == owner }) is .Some(index)
+                && !affected.contains(index) {
+                affected.push(index)
+            }
+        }
         settle_key_request(mut client, n, .Superseded)
         if pending.purpose is .Handover { device } && client.handovers.get_cloned(device) is .Some(transfer) {
             transfer.wait = .Ready
@@ -214,6 +201,7 @@ priv fn invalidate_device_lookups(mut client: Client, user: wire.Id) {
             keyring.push_unique_id(mut client.device_refresh, wanted)
         }
     }
+    for index in affected { charge_device_change(mut client, index, user) }
 }
 
 priv fn push_unique_key(mut keys: Vec<model.ThreadKey>, key: model.ThreadKey) {
