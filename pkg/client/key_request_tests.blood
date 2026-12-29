@@ -722,3 +722,169 @@ test "wrong answers to every key request of a chat end after a limited number of
         }
     }
 }
+
+test "a split key request respects the chat's rate limit wait" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let lists = say_to_wide_group(mut p)?
+        assert lists.len() == 2 && lists.all({ request => request.op is .ListDevices { .. } })
+        let _ = p.a.receive_frame(.Fault { n: lists[0].n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        let _ = p.a.receive_frame(.Fault { n: lists[1].n, code: .TooLarge, message: "large" }, 10_000)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(10_999)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(11_000)
+        let sent = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        assert sent.len() == 2 && sent.all({ request => request.op is .ListDevices { .. } })
+    }
+}
+
+test "a rate limit for a replaced key request pauses the chat" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let first = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(old) = first.find({ request => request.op is .ListDevices { .. } }) else { assert false; return }
+        let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, 10_000)
+        let second = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(next) = second.find({ request => request.op is .ListDevices { .. } }) else { assert false; return }
+        let _ = p.a.receive_frame(.Fault { n: old.n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, next.op)
+        let _ = p.a.receive_frame(.Reply { n: next.n, answer }, 10_000)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(11_000)
+        assert !p.a.take_outbox().is_empty()
+        assert p.a.state.pending_sends.any({ pending => pending.nonce == nonce })
+    }
+}
+
+test "repeated device change reports do not make one message ask for keys without limit" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let asked: u64 = 0
+        let sent = false
+        for _ in 0..60u64 {
+            for text in p.a.take_outbox() {
+                let request = wire.decode_request(text)?
+                if request.op is .Send { .. } {
+                    sent = true
+                    continue
+                }
+                if request.op is .ListDevices { .. } {
+                    asked += 1
+                    let _ = p.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, 3_000)
+                }
+                let answer = hub_handle(mut p.hub, ALICE, ADEV, request.op)
+                let _ = p.a.receive_frame(.Reply { n: request.n, answer }, 3_000)
+            }
+        }
+        assert asked <= 4 && !sent && p.a.take_outbox().is_empty()
+        let delivered = false
+        let now: u64 = 3_000
+        for _ in 0..8u64 {
+            now += 60_000
+            let _ = p.a.tick(now)
+            let traffic = exchange(mut p, now)?
+            if traffic.changes.any({ change => change is .SendConfirmed { nonce: done, .. } && done == nonce }) { delivered = true }
+            if delivered { break }
+        }
+        assert delivered && !p.a.is_sealing()
+    }
+}
+
+test "a refused key publication waits longer after each failure and resets after success" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://a")
+        c.link_up(1)
+        let _ = fixture_sign_in(mut c, pair_session(42, 9, "ta", 500), 1_000)
+        let first = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(publication) = first.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: publication.n, code: .Internal, message: "no", retry_ms: 0 }, 1_000)
+        let sent: u64 = 1
+        for _ in 0..60u64 {
+            for text in c.take_outbox() {
+                let request = wire.decode_request(text)?
+                if request.op is .PublishKeys { .. } {
+                    sent += 1
+                    let _ = c.receive_frame(.Fault { n: request.n, code: .Internal, message: "no", retry_ms: 0 }, 1_000)
+                }
+            }
+            let _ = c.tick(1_000)
+        }
+        assert sent == 1 && c.take_outbox().is_empty()
+        let _ = c.tick(1_999)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(2_000)
+        let second = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(retry) = second.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: retry.n, code: .Internal, message: "no", retry_ms: 0 }, 2_000)
+        let _ = c.tick(3_999)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(4_000)
+        let third = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(again) = third.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Reply { n: again.n, answer: .Done }, 4_000)
+        assert c.publish_failures == 0 && c.publish_due_ms == 0
+        let _ = c.tick(5_000)
+        assert c.take_outbox().is_empty()
+    }
+}
+
+test "a refused key publication respects a longer server wait and caps its own backoff" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://a")
+        c.link_up(1)
+        let _ = fixture_sign_in(mut c, pair_session(42, 9, "ta", 500), 1_000)
+        let first = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(publication) = first.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: publication.n, code: .RateLimited, message: "wait", retry_ms: 5_000 }, 1_000)
+        let _ = c.tick(5_999)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(6_000)
+        let second = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(limited) = second.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: limited.n, code: .RateLimited, message: "wait", retry_ms: 10 }, 6_000)
+        let _ = c.tick(7_999)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(8_000)
+        let third = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(huge) = third.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: huge.n, code: .RateLimited, message: "wait", retry_ms: std.u64.MAX }, 8_000)
+        let _ = c.tick(2_000_000_000)
+        assert c.take_outbox().is_empty()
+        assert c.publish_due_ms == std.u64.MAX
+        let _ = c.tick(std.u64.MAX - 1)
+        assert c.take_outbox().is_empty()
+    }
+}
+
+test "a reconnect tries a refused key publication once without resetting its backoff" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://a")
+        c.link_up(1)
+        let _ = fixture_sign_in(mut c, pair_session(42, 9, "ta", 500), 1_000)
+        let first = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(publication) = first.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: publication.n, code: .Internal, message: "no", retry_ms: 0 }, 1_000)
+        let _ = c.tick(1_000)
+        assert c.take_outbox().is_empty()
+        c.link_down(1_100)
+        c.link_up(2)
+        let resume = fixture_snapshot_number(mut c)
+        let _ = c.receive_frame(.Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } }, 1_100)
+        let again = c.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(retry) = again.find({ request => request.op is .PublishKeys { .. } }) else { assert false; return }
+        let _ = c.receive_frame(.Fault { n: retry.n, code: .Internal, message: "no", retry_ms: 0 }, 1_100)
+        c.link_down(1_200)
+        c.link_up(3)
+        let resume2 = fixture_snapshot_number(mut c)
+        let _ = c.receive_frame(.Reply { n: resume2, answer: .Session { session: pair_session(42, 9, "ta", 500) } }, 1_200)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(3_099)
+        assert c.take_outbox().is_empty()
+        let _ = c.tick(3_100)
+        let third = c.take_outbox().map { text => wire.decode_request(text)? }
+        assert third.any({ request => request.op is .PublishKeys { .. } })
+    }
+}

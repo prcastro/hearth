@@ -34,7 +34,8 @@ priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer, mu
             return
         }
         if pending.purpose is .Outgoing { .. } { let _ = ensure_keyring(mut client) }
-        if pending.op is .PublishKeys { client.publish_in_flight = false }
+        let publish_reply = pending.op is .PublishKeys { .. }
+        if publish_reply { client.publish_in_flight = false }
         match pending.op {
             .ListDevices { users } => {
                 for user in users { client.requested_users.retain({ entry => entry != user }) }
@@ -44,6 +45,7 @@ priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer, mu
                         let _ = client.listed_users.insert(user)
                         let _ = client.recovery_suspended.remove(user)
                         let _ = client.device_due_ms.remove(user)
+                        let _ = client.device_change_tries.remove(user)
                         model.clear_devices_changed(mut client.state, user);
                         forget_devices_of(mut client, user)
                         let roster = client.devices(user)
@@ -70,9 +72,13 @@ priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer, mu
             },
             _ => {
                 let learned = kr_learn(mut client, pending.op, answer, pending.issued_at)
+                let learned_ok = learned.is_ok()
                 if learned is .Err(_) { keep_post_receipt(mut client, pending.op, answer) }
                 let outcome: KeyOutcome = if learned is .Err(error) { failed_key_outcome(client, error, .Refused) } else { .Learned }
                 settle_key_request(mut client, n, outcome)
+                if publish_reply {
+                    if learned_ok && answer is .Done { note_publish_success(mut client) } else { note_publish_failure(mut client, 0) }
+                }
             },
         }
         if pending.op is .RemoveDevice { device } && answer is .Done {
@@ -100,7 +106,8 @@ priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode, r
             return true
         }
         if publish {
-            client.publish_in_flight = false
+            let wait_ms: u64 = if code is .RateLimited { retry_ms } else { 0u64 }
+            note_publish_failure(mut client, wait_ms)
             if code is .Conflict {
                 let text: str = "This device's key file is missing or changed. Log in again as a new device."
                 client.forget_saved_session()
@@ -111,9 +118,20 @@ priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode, r
             for user in users { client.requested_users.retain({ entry => entry != user }) }
             if recorded.is_ok() && code is .TooLarge && users.len() > 1 && (!(pending.purpose is .Outgoing { .. }) || key_request_wanted(client, n)) {
                 let middle = users.len() / 2
-                let first = send_keyring_op(mut client, .ListDevices { users: users.slice(0, middle) }, pending.purpose)
-                let second = send_keyring_op(mut client, .ListDevices { users: users.slice(middle, users.len()) }, pending.purpose)
-                return split_key_request(mut client, n, [first, second])
+                let ops: Vec<wire.Op> = [
+                    .ListDevices { users: users.slice(0, middle) },
+                    .ListDevices { users: users.slice(middle, users.len()) },
+                ]
+                if pending.purpose is .Outgoing { .. } {
+                    if asking_index(client, n) is .Some(index) && client.outgoing.queues[index].not_before_ms > client.state.now_ms {
+                        client.outgoing.queues[index].deferred_ops = ops.clone()
+                        settle_key_request(mut client, n, .Learned)
+                        return true
+                    }
+                }
+                let parts: Vec<u64> = []
+                for op in ops { parts.push(send_keyring_op(mut client, op, pending.purpose)) }
+                return split_key_request(mut client, n, parts)
             }
             for user in users { let _ = client.recovery_suspended.insert(user) }
         }
@@ -125,13 +143,12 @@ priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode, r
 }
 
 priv fn defer_background_keys(mut client: Client, op: wire.Op, retry_ms: u64) -> bool {
-    let due = retry_due(client.state.now_ms, retry_ms)
     match op {
         .PublishKeys { .. } => {
-            client.publish_in_flight = false
-            client.publish_due_ms = due
+            note_publish_failure(mut client, retry_ms)
         },
         .ListDevices { users } => {
+            let due = retry_due(client.state.now_ms, retry_ms)
             for user in users {
                 client.requested_users.retain({ entry => entry != user })
                 client.device_due_ms.insert(user, due)

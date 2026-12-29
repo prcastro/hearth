@@ -66,7 +66,12 @@ pub struct Client {
     pending_acks: Vec<wire.Id>
     ack_due_ms: u64 = 0
     publish_due_ms: u64 = 0
+    publish_failures: u64 = 0
+    publish_server_wait: bool = false
+    publish_reconnect_pending: bool = false
+    publish_reconnect_used: bool = false
     device_due_ms: Map<wire.Id, u64> = Map.new()
+    device_change_tries: Map<wire.Id, u64> = Map.new()
     processed_letters: Vec<wire.Id>
     deferred_letters: Vec<DeferredLetter>
     history_full: bool
@@ -220,7 +225,12 @@ priv fn reset_session_state(mut client: Client) {
     client.pending_acks.clear()
     client.ack_due_ms = 0
     client.publish_due_ms = 0
+    client.publish_failures = 0
+    client.publish_server_wait = false
+    client.publish_reconnect_pending = false
+    client.publish_reconnect_used = false
     client.device_due_ms.clear()
+    client.device_change_tries.clear()
     client.processed_letters.clear()
     client.deferred_letters.clear()
     client.history_full = false
@@ -335,6 +345,42 @@ priv fn report_keyring_problem(mut client: Client, message: str) {
     client.pending_changes.push(.KeyringProblem { message: message.clone() })
 }
 
+priv const RETRY_BASE_MS: u64 = 1_000
+priv const RETRY_MAX_MS: u64 = 60_000
+priv const RETRY_MAX_SHIFT: u64 = 16
+
+priv fn retry_due(now_ms: u64, delay_ms: u64) -> u64 {
+    now_ms.saturating_add(std.num.max(1u64, delay_ms))
+}
+
+priv fn backoff_delay_ms(failures: u64) -> u64 {
+    if failures == 0 { return 0u64 }
+    let shift = std.num.min(failures - 1, RETRY_MAX_SHIFT)
+    let delay = RETRY_BASE_MS << shift
+    std.num.min(delay, RETRY_MAX_MS)
+}
+
+priv fn wait_due_ms(now_ms: u64, current_ms: u64, failures: u64, retry_ms: u64) -> u64 {
+    let backoff = if failures == 0 { 0u64 } else { retry_due(now_ms, backoff_delay_ms(failures)) }
+    let server = if retry_ms == 0 { 0u64 } else { retry_due(now_ms, retry_ms) }
+    std.num.max(current_ms, std.num.max(backoff, server))
+}
+
+priv fn note_publish_failure(mut client: Client, retry_ms: u64) {
+    client.publish_in_flight = false
+    if retry_ms > 0 { client.publish_server_wait = true }
+    client.publish_failures = client.publish_failures.saturating_add(1)
+    client.publish_due_ms = wait_due_ms(client.state.now_ms, client.publish_due_ms, client.publish_failures, retry_ms)
+}
+
+priv fn note_publish_success(mut client: Client) {
+    client.publish_failures = 0
+    client.publish_due_ms = 0
+    client.publish_server_wait = false
+    client.publish_reconnect_pending = false
+    client.publish_reconnect_used = false
+}
+
 priv fn kr_open(mut client: Client, user: wire.Id, device: wire.Id) -> Result<bool, keyring.Error> needs { Store, std.sys.Random } {
     if client.keyring is .Some(_) { return Result.Ok(true) }
     let slot = KeySlot { server: effective_server(client), user, device }
@@ -423,9 +469,19 @@ pub fn Client.link_down(mut client: Client, retry_at_ms: u64) needs { Store, std
     if !(client.access is .Authenticating(pending) && pending.unsent.is_some() && !(pending.intent is .Resume { .. })) {
         client.access = .SignedOut
     }
+    let lost_publish = client.pending_keyring_ops.values_view().any({ pending => pending.op is .PublishKeys { .. } })
     fail_pending_keyring_ops(mut client)
     reset_sending_after_loss(mut client)
     client.publish_in_flight = false
+    if lost_publish {
+        client.publish_failures = client.publish_failures.saturating_add(1)
+        if client.publish_failures >= 2 {
+            client.publish_due_ms = wait_due_ms(client.state.now_ms, client.publish_due_ms, client.publish_failures, 0)
+            client.publish_reconnect_used = true
+        }
+    }
+    client.publish_reconnect_pending = client.publish_due_ms > client.state.now_ms
+        && !client.publish_reconnect_used && !client.publish_server_wait
     client.requested_users.clear()
     invalidate_rosters(mut client)
     client.device_refresh.clear()
@@ -566,14 +622,19 @@ pub fn Client.tick(mut client: Client, now_ms: u64) -> Vec<model.Change> needs {
 }
 
 priv fn maybe_publish(mut client: Client) needs { Store, std.sys.Random } {
-    if client.state.now_ms < client.publish_due_ms { return }
     if !client.ready() || client.keyring is .None || client.publish_in_flight { return }
+    let waiting = client.state.now_ms < client.publish_due_ms
+    if waiting && (!client.publish_reconnect_pending || client.publish_server_wait) { return }
+    client.publish_reconnect_pending = false
+    if waiting { client.publish_reconnect_used = true }
     client.publish_due_ms = 0
+    client.publish_server_wait = false
     let should = match client.keyring {
         .Some(kr) => keyring.should_publish(kr),
         .None => false,
     }
     if !should { return }
+    if !waiting { client.publish_reconnect_used = false }
     match kr_publish(mut client) {
         .Ok(op) => {
             let _ = send_keyring_op(mut client, op, .Background)

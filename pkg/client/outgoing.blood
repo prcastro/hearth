@@ -28,6 +28,8 @@ priv struct OutgoingQueue {
     actions: Vec<OutgoingAction> = []
     head: HeadState = .Preparing {}
     not_before_ms: u64 = 0
+    rate_limited: bool = false
+    deferred_ops: Vec<wire.Op> = []
     sealed_order: Option<u64> = .None
     stale_tries: u64 = 0
 }
@@ -40,6 +42,7 @@ priv struct PostReceipt {
 priv struct Outgoing {
     queues: Vec<OutgoingQueue> = []
     retired: Vec<u64> = []
+    retired_key_requests: Map<u64, wire.Id> = Map.new()
     receipts: Vec<PostReceipt> = []
 }
 
@@ -124,8 +127,21 @@ priv fn hold_head(mut client: Client, index: u64) -> bool {
 
 priv fn reset_head(mut client: Client, index: u64) {
     set_head(mut client, index, .Preparing {})
+    client.outgoing.queues[index].deferred_ops.clear()
     client.outgoing.queues[index].sealed_order = .None
     client.outgoing.queues[index].stale_tries = 0
+}
+
+priv fn remember_retired_key_request(mut client: Client, n: u64, purpose: KeyPurpose) {
+    let .Outgoing { channel } = purpose else { return }
+    if client.outgoing.retired_key_requests.len() >= 512 {
+        let oldest: u64 = {
+            let keys = client.outgoing.retired_key_requests.keys_view()
+            if keys.len() > 0 { keys[0] } else { 0u64 }
+        }
+        let _ = client.outgoing.retired_key_requests.remove(oldest)
+    }
+    client.outgoing.retired_key_requests.insert(n, channel)
 }
 
 priv fn retire_action_number(mut client: Client, n: u64) {
@@ -393,7 +409,8 @@ pub fn Client.is_sealing(client: Client) -> bool {
 
 pub fn Client.retry_scheduled(client: Client, channel: wire.Id) -> bool {
     let .Some(index) = queue_index(client, channel) else { return false }
-    client.outgoing.queues[index].head is .Preparing { .. } && client.outgoing.queues[index].not_before_ms != 0
+    let queue: view OutgoingQueue = client.outgoing.queues[index]
+    queue.head is .Preparing { .. } && queue.rate_limited && queue.not_before_ms != 0
 }
 
 priv fn outgoing_needs_tick(client: Client) -> bool {
@@ -426,6 +443,7 @@ pub fn Client.refresh_blocked(mut client: Client, channel: wire.Id, nonce: str) 
     let listed = if users.is_empty() { current.members.clone() } else { users.clone() }
     for user in listed {
         let _ = kr_devices_changed(mut client, user)
+        let _ = client.device_change_tries.remove(user);
         let _ = client.listed_users.remove(user)
         invalidate_device_lookups(mut client, user)
         keyring.push_unique_id(mut client.device_refresh, user)
@@ -480,6 +498,14 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: 
         return
     }
     client.outgoing.queues[index].not_before_ms = 0
+    client.outgoing.queues[index].rate_limited = false
+    let deferred = std.mem.take(mut client.outgoing.queues[index].deferred_ops)
+    if !deferred.is_empty() {
+        let numbers: Vec<u64> = []
+        for op in deferred { numbers.push(send_keyring_op(mut client, op, .Outgoing { channel: channel_id })) }
+        set_head(mut client, index, .Preparing { requests: numbers, rounds })
+        return
+    }
     let action = client.outgoing.queues[index].actions[0].clone()
     let .Some(channel) = client.state.channels.get_cloned(channel_id) else {
         drop_failed_head(mut client, index, "This conversation is no longer available. Your message was not sent.")
@@ -668,18 +694,26 @@ priv fn sent_index(client: Client, n: u64) -> Option<u64> {
 }
 
 priv fn outgoing_request(client: Client, n: u64) -> bool {
-    sent_index(client, n).is_some() || (client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.purpose is .Outgoing { .. })
+    if sent_index(client, n).is_some() { return true }
+    let .Some(pending) = client.pending_keyring_ops.get_view(n) else { return false }
+    pending.purpose is .Outgoing { .. } || pending.op is .PublishKeys { .. }
+}
+
+priv fn limited_channel(client: Client, n: u64) -> Option<wire.Id> {
+    if client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.purpose is .Outgoing { channel } {
+        return .Some(channel)
+    }
+    if sent_index(client, n) is .Some(index) { return .Some(client.outgoing.queues[index].channel) }
+    client.outgoing.retired_key_requests.get_cloned(n)
 }
 
 priv fn defer_limited(mut client: Client, n: u64, retry_ms: u64, now_ms: u64) -> bool {
-    let limited = if client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.purpose is .Outgoing { channel } {
-        client.outgoing.queues.find_index { queue => queue.channel == channel }
-    } else {
-        sent_index(client, n)
-    }
-    let .Some(index) = limited else { return false }
+    let .Some(channel) = limited_channel(client, n) else { return false }
+    let .Some(index) = client.outgoing.queues.find_index { queue => queue.channel == channel } else { return false }
+    let _ = client.outgoing.retired_key_requests.remove(n)
     let due_ms = std.num.max(retry_due(now_ms, retry_ms), client.outgoing.queues[index].not_before_ms)
     client.outgoing.queues[index].not_before_ms = due_ms
+    client.outgoing.queues[index].rate_limited = true
     if sent_index(client, n).is_some() {
         set_head(mut client, index, .Preparing {})
         let _ = model.restart_sealed_send(mut client.state, client.outgoing.queues[index].actions[0].nonce)
@@ -771,6 +805,7 @@ priv fn confirm_send(mut client: Client, nonce: str, message: wire.Id, echo: Opt
 
 priv fn reset_sending_after_loss(mut client: Client) {
     for index in 0..client.outgoing.queues.len() {
+        client.outgoing.queues[index].deferred_ops.clear()
         if client.outgoing.queues[index].actions.is_empty() { continue }
         match client.outgoing.queues[index].head {
             .Held | .Blocked { .. } => (),
