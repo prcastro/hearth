@@ -16,6 +16,8 @@ Playing video links inside the app needs ffmpeg and has not been tried on Window
 
 In a voice channel, **Share screen** uses GDI to share the primary display or a chosen region. A region includes any window or notification that appears there. Individual window capture is unavailable on Windows. This capture path has been cross-compiled only.
 
+Choosing an image uses the Windows common item dialog, owned by the Hearth window and run on a worker thread so the app keeps running. This path has been cross-compiled only.
+
 ## Build it
 
 The build runs on Linux with Blood 0.0.25, CMake, Make, curl and an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) release that uses UCRT. The packaging script builds and links Opus, RNNoise and libvpx for Windows:
@@ -42,4 +44,5 @@ On the Linux build host, run `tools/windows/package.sh --test-update` with the s
 | Waking the window for new messages | The window watches a socket | `link.Nudge` signals the window |
 | Trusted certificates | The system bundle | The Windows store, plus the two Let's Encrypt roots, which a new PC may not have fetched yet |
 | Opening links | `xdg-open` | `rundll32 url.dll,FileProtocolHandler` |
+| Choosing an image | Portal file dialog, in-app browser fallback | `IFileOpenDialog` |
 | Emoji font | Memory | A copy in the data folder, rewritten if it changes |
