@@ -1024,6 +1024,123 @@ test "deafened playback writes silence while the microphone keeps sending" {
         }
 }
 
+test "muting others writes silence while the microphone keeps sending and turning it off restores sound" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "call-mute-others")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_in = std.path.join(dir.path(), "in.raw")
+        let path_out = std.path.join(dir.path(), "out.raw")
+        t_write_pcm(path_in, t_tone(96_000, 440.0, 12_000.0).view_of())?
+        let call = Loopback.start(Config { capture: path_in, playback: path_out.clone(), backend: .File })
+        t_sleep_ms(450)
+        call.set_mute_others(true)
+        t_sleep_ms(500)
+        call.set_mute_others(false)
+        t_sleep_ms(500)
+        let stats = call.stats()
+        t_stop(call)
+        let out = t_read_pcm(path_out)?
+        assert out.len() > 62_400
+        let early: [i16] = out.view_of()[9_600..19_200]
+        let muted: [i16] = out.view_of()[33_600..43_200]
+        let resumed: [i16] = out.view_of()[52_800..62_400]
+        assert stats.sent_frames > 30
+        assert t_amplitude(early, 440.0) > 2_000.0
+        assert t_peak_abs(muted).1 < 50
+        assert t_amplitude(resumed, 440.0) > 2_000.0
+    }
+        }
+}
+
+test "muting others keeps per-source volumes and playback level" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let call = failed_call("bad key", 1, -1)
+            call.set_playback_volume(80)
+            call.set_participant_volume(7, 35)
+            let before = t_call_levels(call.control)
+            let before_sources = t_source_levels(call.control, 7, 8, 9)
+            call.set_mute_others(true)
+            let flag_on = std.sync.Shared.with_mutex(call.control, |c| c.voice.mute_others)
+            let mid = t_call_levels(call.control)
+            let mid_sources = t_source_levels(call.control, 7, 8, 9)
+            call.set(Voice { mute_others: false })
+            let flag_off = std.sync.Shared.with_mutex(call.control, |c| c.voice.mute_others)
+            let off = t_call_levels(call.control)
+            let off_sources = t_source_levels(call.control, 7, 8, 9)
+            call.set(Voice { mute_others: true })
+            let flag_restored = std.sync.Shared.with_mutex(call.control, |c| c.voice.mute_others)
+            let restored = t_call_levels(call.control)
+            let restored_sources = t_source_levels(call.control, 7, 8, 9)
+            t_stop(call)
+            assert flag_on && !flag_off && flag_restored
+            assert before.0 == 80 && before.1 == VOLUME_DEFAULT
+            assert before_sources.0 == 35 && before_sources.1 == VOLUME_DEFAULT && before_sources.2 == VOLUME_DEFAULT
+            assert mid == before && mid_sources == before_sources
+            assert off == before && off_sources == before_sources
+            assert restored == before && restored_sources == before_sources
+        }
+    }
+}
+
+test "a participant who joins after mute others is silent until it is turned off" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "call-mute-later")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_in = std.path.join(dir.path(), "in.raw")
+        let path_out = std.path.join(dir.path(), "out.raw")
+        t_write_pcm(path_in, t_tone(96_000, 440.0, 12_000.0).view_of())?
+        let key_a = t_key(61u8)
+        let key_b = t_key(62u8)
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        let port: u16 = std.sys.Net.local_port(socket)?
+        let socket_raw = socket.borrow().raw_fd()
+        let peers: Vec<RelayPeerConfig> = []
+        peers.push(RelayPeerConfig { source: 11u32, auth_key: key_a, seal_key: key_a })
+        peers.push(RelayPeerConfig { source: 22u32, auth_key: key_b, seal_key: key_b })
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let relay_result = try t_spawn_relay(socket_raw, move peers, 0, 0, stop)
+        let relay = match relay_result {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                std.sync.Shared.release_atomic<u64>(move stop)
+                fail err
+            },
+        }
+        let grant_a = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 11u32, key: t_hex(key_a) }
+        let grant_b = wire.MediaGrant { channel: wire.Id { raw: 1 }, host: "127.0.0.1", port, source: 22u32, key: t_hex(key_b) }
+        let call_b = Call.start(grant_b, "127.0.0.1", Config {
+            capture: "",
+            playback: path_out.clone(),
+            backend: .File,
+            initial_voice: Voice { mute_others: true },
+        })
+        let call_a = Call.start(grant_a, "127.0.0.1", Config { capture: path_in, playback: "", backend: .File })
+        t_sleep_ms(650)
+        let muted_stats = call_b.stats()
+        call_b.set_mute_others(false)
+        t_sleep_ms(650)
+        let final_stats = call_b.stats()
+        t_stop(call_a)
+        t_stop(call_b)
+        t_relay_stop_and_join(move relay, move stop)
+        let out = t_read_pcm(path_out)?
+        assert muted_stats.received_audio > 0 && final_stats.received_audio > muted_stats.received_audio
+        let from = 9_600
+        let to = 28_800
+        let quiet: [i16] = if out.len() > to { out.view_of()[from..to] } else { out.view_of()[0..0] }
+        let tail_start = if out.len() > 12_000 { out.len() - 12_000 } else { 0 }
+        let loud: [i16] = out.view_of()[tail_start..out.len()]
+        assert t_peak_abs(quiet).1 < 50
+        assert t_amplitude(loud, 440.0) > 2_000.0
+    }
+        }
+}
+
 priv fn t_null_loopback_impulse_delay_ms() -> u64 needs { NativeAudio } {
     let key = t_key(60)
     let sender_result: Result<voice.MediaKey, voice.PacketError> = try voice.MediaKey.new(key, .ClientToServer)
