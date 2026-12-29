@@ -44,6 +44,8 @@ Modelled on Google Chat's in-line threads.
 - Raw HTML is shown as text. Only `http` and `https` links open. Linked images and video load on click, in a fixed-size box.
 - Video uses the system `ffmpeg` as a subprocess, falling back to a link.
 - Messages can carry attachments in the protocol from v1; upload comes later.
+- Pasting an image uses the same preview and send path as the plus button. When the clipboard has non-empty text, text wins. Clipboard contents are untrusted: a read is capped at 64 MiB, and every Windows DIB header field is checked before it is used. A media worker reads the image, one at a time, so a slow or silent clipboard owner cannot freeze the window. On X11 it gives up after 2 seconds of silence or 5 seconds in total.
+- Image paste on Linux uses X11. In a Wayland session it works only when the desktop shares copied images with XWayland apps; the plus button always works. Blood 0.0.25 reads only text on Wayland and does not expose its `wl_display`. Capturing the display by replacing `wl_display_connect` was tried and rejected: it also catches connections made by other libraries, and a mistake on the shared connection ends the app.
 
 ## Voice and streams
 - Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. End-to-end calls come later. Every packet names its stream type and codec.

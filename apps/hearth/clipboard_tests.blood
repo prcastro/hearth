@@ -1,0 +1,419 @@
+namespace hearth
+
+priv struct FakeClipboardState {
+    result: ClipboardImageResult
+    calls: u64
+}
+
+pub service ClipboardImageControl {
+    fn set(move result: ClipboardImageResult)
+    fn calls() -> u64
+}
+
+pub layer ClipboardImage.Test: ClipboardImage, ClipboardImageControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeClipboardState>> =
+        std.sync.Shared.new_mutex<FakeClipboardState>(FakeClipboardState {
+            result: .None
+            calls: 0u64
+        })
+
+    fn read() -> ClipboardImageResult {
+        std.sync.Shared.with_mutex<FakeClipboardState, ClipboardImageResult>(state) { mut data =>
+            data.calls += 1u64
+            data.result.clone()
+        }
+    }
+
+    fn set(move result: ClipboardImageResult) {
+        std.sync.Shared.with_mutex<FakeClipboardState, ()>(state) { mut data =>
+            data.result = move result
+        }
+    }
+
+    fn calls() -> u64 {
+        std.sync.Shared.with_mutex<FakeClipboardState, u64>(state) { mut data => data.calls }
+    }
+}
+
+priv fn clip_png() -> Vec<u8> {
+    std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", .Standard) ?? []
+}
+
+priv fn clip_bmp_v5() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(14u64 + 124u64 + 4u64, 0u8)
+    out[0] = 'B'
+    out[1] = 'M'
+    std.bytes.store_u32_le_slice(mut out, 2u64, 142u32)
+    std.bytes.store_u32_le_slice(mut out, 10u64, 138u32)
+    std.bytes.store_u32_le_slice(mut out, 14u64, 124u32)
+    std.bytes.store_u32_le_slice(mut out, 18u64, 1u32)
+    std.bytes.store_u32_le_slice(mut out, 22u64, 1u32)
+    out[26] = 1u8
+    out[28] = 32u8
+    std.bytes.store_u32_le_slice(mut out, 30u64, 3u32)
+    std.bytes.store_u32_le_slice(mut out, 34u64, 4u32)
+    std.bytes.store_u32_le_slice(mut out, 54u64, 0x00ff_0000u32)
+    std.bytes.store_u32_le_slice(mut out, 58u64, 0x0000_ff00u32)
+    std.bytes.store_u32_le_slice(mut out, 62u64, 0x0000_00ffu32)
+    std.bytes.store_u32_le_slice(mut out, 66u64, 0xff00_0000u32)
+    out[138] = 16u8
+    out[139] = 32u8
+    out[140] = 64u8
+    out[141] = 128u8
+    out
+}
+
+priv fn clip_draft_text(composer: Composer, key: model.ThreadKey) -> str {
+    if composer.drafts.get_view(key) is .Some(draft) { draft.text.text.clone() } else { "" }
+}
+
+priv fn clip_draft_note(composer: Composer, key: model.ThreadKey) -> str {
+    if composer.drafts.get_view(key) is .Some(draft) { draft.note.clone() } else { "" }
+}
+
+priv fn clip_read_now(mut app: App, mut hub: Hub) needs { ClipboardImage, client.Store, std.sys.Random, Measure } {
+    if app.clipboard is .None { return }
+    let _ = Hub.next_job(mut hub)
+    hub.running -= 1
+    app.finish_clipboard_paste(ClipboardImage.read(), mut hub)
+}
+
+priv fn clip_finish_job(
+    mut app: App,
+    handle: u64,
+    move hub: Hub,
+) needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.sys.Process,
+    std.sys.Fs,
+    std.tasks.Tasks,
+    ui.WindowHost,
+    ClipboardImage,
+} {
+    let router = Hub.router(hub)
+    let .Some(id) = Hub.next_job(mut hub) else {
+        Hub.close(move hub)
+        std.sync.Shared.release_mutex<MediaRouter>(move router)
+        return
+    }
+    media_worker(router, id, "/tmp")
+    let outcomes: Vec<MediaOutcome> = []
+    let _ = Hub.poll(mut hub, mut outcomes)
+    if outcomes.get_cloned(0) is .Some(outcome) {
+        app.apply_media_outcome(handle, move outcome)
+    }
+    Hub.close(move hub)
+    std.sync.Shared.release_mutex<MediaRouter>(move router)
+}
+
+test "image bytes become a preview selection and preserve Windows DIBV5 alpha" {
+    let bmp = clip_bmp_v5()
+    let .Preview { url, picture, .. } = open_image_bytes(bmp.view_of(), "") else { assert false; return }
+    assert url.starts_with("data:image/png;base64,")
+    assert picture.width == 1u32 && picture.height == 1u32
+    assert picture.rgba.len() == 4u64
+    assert picture.rgba[0] == 64u8 && picture.rgba[1] == 32u8 && picture.rgba[2] == 16u8 && picture.rgba[3] == 128u8
+}
+
+test "malformed bitmap bytes become a readable problem" {
+    let bad: Vec<u8> = [66u8, 77u8, 0u8, 0u8]
+    assert open_image_bytes(bad.view_of(), "") is .Problem("The image is damaged.")
+}
+
+test "pasting clipboard image bytes reaches a preview ready to send" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.LiteralLookup,
+        ui.WindowHost,
+        client.Store.Memory,
+        Measure.Fixed,
+        ClipboardImage.Test,
+    } {
+        if ui.host_capabilities().is_empty() { return }
+        let window = ui.Window.open(64.0, 64.0, "clipboard preview", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer window.close()
+        let handle = window.host_handle()
+        ClipboardImageControl.set(.Image(clip_png()))
+        let app = frame_test_app()
+        app.servers[app.shown].here = wire.Id { raw: 101 }
+        let key = app.key(.Main)
+        let hub = Hub.new()
+        assert app.start_clipboard_paste(app.servers[app.shown].key, key, .Main, .None, mut hub)
+        clip_read_now(mut app, mut hub)
+        let .Dialog(dialog) = app.servers[app.shown].overlay else { assert false; return }
+        assert dialog.busy && dialog.kind is .Image { key: target } && target == key
+        clip_finish_job(mut app, handle, move hub)
+        let .Dialog(shown) = app.servers[app.shown].overlay else { assert false; return }
+        assert !shown.busy && !shown.image.url.is_empty()
+        assert app.media.view(shown.image.url) is .Ready { .. }
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Dialog(.Confirm), mut cmds)
+        assert app.servers[app.shown].overlay is .None
+        let .Some(request) = dialog_sent(mut app) else { assert false; return }
+        let .Send { body, .. } = request.op else { assert false; return }
+        assert body.starts_with(wire.IMAGE_PREFIX)
+        assert body.contains("data:image/png;base64,")
+    }
+}
+
+test "non-empty clipboard text wins over a clipboard image" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed, ClipboardImage.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        ClipboardImageControl.set(.Image(clip_png()))
+        let app = frame_test_app()
+        app.servers[app.shown].here = wire.Id { raw: 101 }
+        let key = app.key(.Main)
+        let hub = Hub.new()
+        assert app.start_clipboard_paste(app.servers[app.shown].key, key, .Main, .Some("hello"), mut hub)
+        clip_read_now(mut app, mut hub)
+        assert app.servers[app.shown].overlay is .None
+        assert ClipboardImageControl.calls() == 0u64
+        assert clip_draft_text(app.servers[app.shown].main.composer, key) == "hello"
+        Hub.close(move hub)
+    }
+}
+
+test "whitespace-only clipboard text falls back to a clipboard image" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed, ClipboardImage.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        ClipboardImageControl.set(.Image(clip_png()))
+        let app = frame_test_app()
+        app.servers[app.shown].here = wire.Id { raw: 101 }
+        let key = app.key(.Main)
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Composer { side: .Main, msg: .Insert { text: "keep", width_milli: 100_000 } }, mut cmds)
+        let hub = Hub.new()
+        assert app.start_clipboard_paste(app.servers[app.shown].key, key, .Main, .Some("   "), mut hub)
+        clip_read_now(mut app, mut hub)
+        assert ClipboardImageControl.calls() == 1u64
+        let .Dialog(open) = app.servers[app.shown].overlay else { assert false; return }
+        assert open.kind is .Image { .. } && open.busy
+        assert clip_draft_text(app.servers[app.shown].main.composer, key) == "keep"
+        Hub.close(move hub)
+    }
+}
+
+test "an oversized clipboard image shows a problem and preserves the draft" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed, ClipboardImage.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        ClipboardImageControl.set(.TooLarge { max: MEDIA_CLIPBOARD_MAX_BYTES })
+        let app = frame_test_app()
+        app.servers[app.shown].here = wire.Id { raw: 101 }
+        let key = app.key(.Main)
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Composer { side: .Main, msg: .Insert { text: "keep me", width_milli: 100_000 } }, mut cmds)
+        let hub = Hub.new()
+        assert app.start_clipboard_paste(app.servers[app.shown].key, key, .Main, .None, mut hub)
+        clip_read_now(mut app, mut hub)
+        let .Dialog(shown) = app.servers[app.shown].overlay else { assert false; return }
+        assert !shown.busy && shown.problem == "The clipboard image is too large." && shown.image.url.is_empty()
+        assert clip_draft_text(app.servers[app.shown].main.composer, key) == "keep me"
+        app.update(.Dismiss, mut cmds)
+        assert app.servers[app.shown].overlay is .None
+        assert clip_draft_text(app.servers[app.shown].main.composer, key) == "keep me"
+        Hub.close(move hub)
+    }
+}
+
+test "malformed clipboard image bytes show a problem without sending" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.LiteralLookup,
+        ui.WindowHost,
+        client.Store.Memory,
+        Measure.Fixed,
+        ClipboardImage.Test,
+    } {
+        ClipboardImageControl.set(.Image([66u8, 77u8, 0u8, 0u8]))
+        let app = frame_test_app()
+        app.servers[app.shown].here = wire.Id { raw: 101 }
+        let key = app.key(.Main)
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        app.update(.Composer { side: .Main, msg: .Insert { text: "keep", width_milli: 100_000 } }, mut cmds)
+        let _ = app.servers[app.shown].client.take_outbox()
+        let hub = Hub.new()
+        assert app.start_clipboard_paste(app.servers[app.shown].key, key, .Main, .None, mut hub)
+        clip_read_now(mut app, mut hub)
+        clip_finish_job(mut app, 0u64, move hub)
+        let .Dialog(dialog) = app.servers[app.shown].overlay else { assert false; return }
+        assert !dialog.busy && dialog.problem == "The image is damaged." && dialog.image.url.is_empty()
+        app.update(.Dialog(.Confirm), mut cmds)
+        assert dialog_sent(mut app) is .None
+        assert clip_draft_text(app.servers[app.shown].main.composer, key) == "keep"
+    }
+}
+
+test "image paste without attach permission shows the permission note" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed, ClipboardImage.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        ClipboardImageControl.set(.Image(clip_png()))
+        let app = dialog_app_as(wire.Id { raw: 4 }, false)
+        app.servers[app.shown].here = wire.Id { raw: 101 }
+        let key = app.key(.Main)
+        let hub = Hub.new()
+        assert app.start_clipboard_paste(app.servers[app.shown].key, key, .Main, .None, mut hub)
+        clip_read_now(mut app, mut hub)
+        assert app.servers[app.shown].overlay is .None
+        assert clip_draft_note(app.servers[app.shown].main.composer, key) == "You need permission to attach files in this channel."
+        Hub.close(move hub)
+    }
+}
+
+test "stale clipboard paste targets are ignored" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed, ClipboardImage.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        ClipboardImageControl.set(.Image(clip_png()))
+        let app = frame_test_app()
+        app.servers[app.shown].here = wire.Id { raw: 101 }
+        let hub = Hub.new()
+        let wrong_server = ServerKey.from_raw(999)
+        assert !app.start_clipboard_paste(wrong_server, app.key(.Main), .Main, .Some("text"), mut hub)
+        let wrong_key = model.ThreadKey { channel: wire.Id { raw: 101 }, thread: wire.Id { raw: 500 } }
+        assert !app.start_clipboard_paste(app.servers[app.shown].key, wrong_key, .Main, .Some("text"), mut hub)
+        assert app.servers[app.shown].overlay is .None
+        assert ClipboardImageControl.calls() == 0u64
+        assert clip_draft_text(app.servers[app.shown].main.composer, app.key(.Main)) == ""
+        Hub.close(move hub)
+    }
+}
+
+priv fn clip_close_preview_case(handle: u64, side: Side, thread: u64) needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.sys.Process,
+    std.sys.Fs,
+    std.tasks.Tasks,
+    ui.WindowHost,
+    client.Store,
+    Measure,
+    ClipboardImage,
+    ClipboardImageControl,
+} {
+    ClipboardImageControl.set(.Image(clip_png()))
+    let app = frame_test_app()
+    app.servers[app.shown].here = wire.Id { raw: 101 }
+    if side is .Thread { app.servers[app.shown].thread = wire.Id { raw: thread } }
+    let key = app.key(side)
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    app.update(.Composer { side, msg: .Insert { text: "keep this draft", width_milli: 100_000 } }, mut cmds)
+    let before = if side is .Main { clip_draft_text(app.servers[app.shown].main.composer, key) } else { clip_draft_text(app.servers[app.shown].side.composer, key) }
+    assert before == "keep this draft"
+    let hub = Hub.new()
+    assert app.start_clipboard_paste(app.servers[app.shown].key, key, side, .None, mut hub)
+    clip_read_now(mut app, mut hub)
+    if side is .Thread {
+        let .Dialog(open) = app.servers[app.shown].overlay else { assert false; return }
+        assert open.kind is .Image { key: target } && target.thread.raw == thread
+    }
+    clip_finish_job(mut app, handle, move hub)
+    app.update(.Dismiss, mut cmds)
+    assert app.servers[app.shown].overlay is .None
+    let draft_text = if side is .Main { clip_draft_text(app.servers[app.shown].main.composer, key) } else { clip_draft_text(app.servers[app.shown].side.composer, key) }
+    assert draft_text == "keep this draft"
+}
+
+test "closing an image preview leaves the draft unchanged in the main conversation" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.LiteralLookup,
+        ui.WindowHost,
+        client.Store.Memory,
+        Measure.Fixed,
+        ClipboardImage.Test,
+    } {
+        if ui.host_capabilities().is_empty() { return }
+        let window = ui.Window.open(64.0, 64.0, "clipboard main", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer window.close()
+        clip_close_preview_case(window.host_handle(), .Main, 0u64)
+    }
+}
+
+test "closing an image preview leaves the thread draft unchanged" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.LiteralLookup,
+        ui.WindowHost,
+        client.Store.Memory,
+        Measure.Fixed,
+        ClipboardImage.Test,
+    } {
+        if ui.host_capabilities().is_empty() { return }
+        let window = ui.Window.open(64.0, 64.0, "clipboard thread", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer window.close()
+        clip_close_preview_case(window.host_handle(), .Thread, 501u64)
+    }
+}
+
+test "the clipboard image is read by a media worker, once at a time" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.LiteralLookup,
+        client.Store.Memory,
+        Measure.Fixed,
+        ClipboardImage.Test,
+    } {
+        ClipboardImageControl.set(.Image(clip_png()))
+        let app = frame_test_app()
+        app.servers[app.shown].here = wire.Id { raw: 101 }
+        let key = app.key(.Main)
+        let server = app.servers[app.shown].key
+        let hub = Hub.new()
+        assert app.start_clipboard_paste(server, key, .Main, .None, mut hub)
+        assert !app.start_clipboard_paste(server, key, .Main, .None, mut hub)
+        assert ClipboardImageControl.calls() == 0u64
+        assert app.servers[app.shown].overlay is .None
+        let router = Hub.router(hub)
+        let .Some(id) = Hub.next_job(mut hub) else { assert false; return }
+        assert Hub.next_job(mut hub) is .None
+        media_worker(router, id, "/tmp")
+        assert ClipboardImageControl.calls() == 1u64
+        let outcomes: Vec<MediaOutcome> = []
+        assert Hub.poll(mut hub, mut outcomes) == 1u64
+        let .Some(.Clipboard(image)) = outcomes.get_cloned(0) else { assert false; return }
+        app.finish_clipboard_paste(move image, mut hub)
+        assert app.clipboard is .None
+        assert app.servers[app.shown].overlay is .Dialog(dialog) && dialog.kind is .Image { .. } && dialog.busy
+        assert app.modal_focus_pending
+        Hub.close(move hub)
+        std.sync.Shared.release_mutex<MediaRouter>(move router)
+    }
+}
+
+test "a clipboard image that arrives after the conversation changed is dropped" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed, ClipboardImage.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        ClipboardImageControl.set(.Image(clip_png()))
+        let app = frame_test_app()
+        app.servers[app.shown].here = wire.Id { raw: 101 }
+        let hub = Hub.new()
+        assert app.start_clipboard_paste(app.servers[app.shown].key, app.key(.Main), .Main, .None, mut hub)
+        app.servers[app.shown].here = wire.Id { raw: 102 }
+        clip_read_now(mut app, mut hub)
+        assert app.clipboard is .None
+        assert app.servers[app.shown].overlay is .None
+        Hub.close(move hub)
+    }
+}
+
+test "whitespace is pasted when the clipboard has no image" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed, ClipboardImage.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        ClipboardImageControl.set(.None)
+        let app = frame_test_app()
+        app.servers[app.shown].here = wire.Id { raw: 101 }
+        let key = app.key(.Main)
+        let hub = Hub.new()
+        assert app.start_clipboard_paste(app.servers[app.shown].key, key, .Main, .Some("  "), mut hub)
+        clip_read_now(mut app, mut hub)
+        assert clip_draft_text(app.servers[app.shown].main.composer, key) == "  "
+        assert app.servers[app.shown].overlay is .None
+        Hub.close(move hub)
+    }
+}
