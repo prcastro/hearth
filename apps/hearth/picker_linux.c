@@ -23,12 +23,17 @@
 #define PICKER_MAX_CANCELS 64u
 #define PICKER_HANDLE_MAX 512u
 #define PICKER_OWNER_MAX 128u
+#ifndef PICKER_OPEN_TIMEOUT_MS
+#define PICKER_OPEN_TIMEOUT_MS 10000
+#endif
 #define PICKER_TOKEN_LIMIT (1ULL << 61)
 #define PICKER_TOKEN_MASK (PICKER_TOKEN_LIMIT - 1ULL)
 #define PICKER_STATUS_PICKED 0u
 #define PICKER_STATUS_CANCELLED 1u
 #define PICKER_STATUS_UNAVAILABLE 2u
 #define PICKER_STATUS_FAILED 3u
+#define PICKER_BUS "org.freedesktop.DBus"
+#define PICKER_BUS_PATH "/org/freedesktop/DBus"
 #define PICKER_SERVICE "org.freedesktop.portal.Desktop"
 #define PICKER_PATH "/org/freedesktop/portal/desktop"
 #define PICKER_IFACE "org.freedesktop.portal.FileChooser"
@@ -62,7 +67,6 @@ typedef uint32_t (*FnThreadsInit)(void);
 typedef void (*FnError)(HNotifError *);
 typedef void (*FnErrorFree)(HNotifError *);
 typedef uint32_t (*FnErrorIsSet)(const HNotifError *);
-typedef uint32_t (*FnErrorHasName)(const HNotifError *, const char *);
 typedef void *(*FnBusGet)(int, HNotifError *);
 typedef const char *(*FnBusUniqueName)(void *);
 typedef void (*FnExitOnDisc)(void *, uint32_t);
@@ -85,6 +89,7 @@ typedef uint32_t (*FnCloseContainer)(HNotifIter *, HNotifIter *);
 typedef void *(*FnSendBlock)(void *, void *, int, HNotifError *);
 typedef int (*FnMessageType)(void *);
 typedef const char *(*FnMessageField)(void *);
+typedef uint32_t (*FnReplySerial)(void *);
 typedef int (*FnIterArgType)(HNotifIter *);
 typedef void (*FnIterGetBasic)(HNotifIter *, void *);
 typedef uint32_t (*FnIterNext)(HNotifIter *);
@@ -95,7 +100,6 @@ typedef struct {
     FnError error_init;
     FnErrorFree error_free;
     FnErrorIsSet error_is_set;
-    FnErrorHasName error_has_name;
     FnBusGet bus_get_private;
     FnBusUniqueName bus_get_unique_name;
     FnExitOnDisc exit_on_disconnect;
@@ -120,6 +124,7 @@ typedef struct {
     FnMessageField message_get_member;
     FnMessageField message_get_path;
     FnMessageField message_get_sender;
+    FnReplySerial message_get_reply_serial;
     FnIterInit iter_init;
     FnIterRecurse iter_recurse;
     FnIterArgType iter_get_arg_type;
@@ -142,7 +147,13 @@ typedef struct PickerResult {
 
 typedef struct {
     PickerJob *job;
+    void *conn;
+    int fd;
+    char owner[PICKER_OWNER_MAX];
     char handle[PICKER_HANDLE_MAX];
+    uint32_t serial;
+    bool opening;
+    long long deadline;
     bool answered;
     unsigned outcome;
     char *path;
@@ -193,7 +204,6 @@ static bool picker_load_api(void) {
         && load_symbol((void **)&api.error_init, lib, "dbus_error_init")
         && load_symbol((void **)&api.error_free, lib, "dbus_error_free")
         && load_symbol((void **)&api.error_is_set, lib, "dbus_error_is_set")
-        && load_symbol((void **)&api.error_has_name, lib, "dbus_error_has_name")
         && load_symbol((void **)&api.bus_get_private, lib, "dbus_bus_get_private")
         && load_symbol((void **)&api.bus_get_unique_name, lib, "dbus_bus_get_unique_name")
         && load_symbol((void **)&api.exit_on_disconnect, lib, "dbus_connection_set_exit_on_disconnect")
@@ -218,6 +228,7 @@ static bool picker_load_api(void) {
         && load_symbol((void **)&api.message_get_member, lib, "dbus_message_get_member")
         && load_symbol((void **)&api.message_get_path, lib, "dbus_message_get_path")
         && load_symbol((void **)&api.message_get_sender, lib, "dbus_message_get_sender")
+        && load_symbol((void **)&api.message_get_reply_serial, lib, "dbus_message_get_reply_serial")
         && load_symbol((void **)&api.iter_init, lib, "dbus_message_iter_init")
         && load_symbol((void **)&api.iter_recurse, lib, "dbus_message_iter_recurse")
         && load_symbol((void **)&api.iter_get_arg_type, lib, "dbus_message_iter_get_arg_type")
@@ -241,29 +252,10 @@ static void clear_error(HNotifError *err) {
     }
 }
 
-static bool error_is_unavailable(HNotifError *err) {
-    if (api.error_is_set(err) == 0) {
-        return false;
-    }
-    const char *names[] = {
-        "org.freedesktop.DBus.Error.ServiceUnknown",
-        "org.freedesktop.DBus.Error.NameHasNoOwner",
-        "org.freedesktop.DBus.Error.UnknownMethod",
-        "org.freedesktop.DBus.Error.UnknownInterface",
-        "org.freedesktop.DBus.Error.UnknownObject",
-        "org.freedesktop.DBus.Error.Spawn.ExecFailed",
-        "org.freedesktop.DBus.Error.Spawn.ChildExited",
-        "org.freedesktop.DBus.Error.Spawn.ConfigFileInvalid",
-        "org.freedesktop.DBus.Error.Spawn.ServiceNotValid",
-        "org.freedesktop.DBus.Error.Spawn.ServiceNotFound",
-        "org.freedesktop.DBus.Error.Spawn.Failed"
-    };
-    for (unsigned int i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        if (api.error_has_name(err, names[i]) != 0) {
-            return true;
-        }
-    }
-    return false;
+static long long monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 static void emit_event(uint64_t token, unsigned status) {
@@ -409,21 +401,6 @@ static PickerJob *remove_job(uint64_t token) {
         }
         found->next = NULL;
         job_count--;
-    }
-    pthread_mutex_unlock(&picker_lock);
-    return found;
-}
-
-static bool consume_cancel(uint64_t token) {
-    pthread_mutex_lock(&picker_lock);
-    bool found = false;
-    for (unsigned int i = 0; i < cancel_count; i++) {
-        if (cancel_list[i] == token) {
-            cancel_list[i] = cancel_list[cancel_count - 1u];
-            cancel_count--;
-            found = true;
-            break;
-        }
     }
     pthread_mutex_unlock(&picker_lock);
     return found;
@@ -768,183 +745,96 @@ static bool valid_handle(const char *handle) {
     return true;
 }
 
-static int portal_owner(void *conn, char *out, size_t cap) {
+static void portal_owner(void *conn, char *out, size_t cap) {
     out[0] = '\0';
-    void *message = api.new_method_call(
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "GetNameOwner"
-    );
+    void *message = api.new_method_call(PICKER_BUS, PICKER_BUS_PATH, PICKER_BUS, "GetNameOwner");
     if (!message) {
-        return -1;
+        return;
     }
     HNotifIter iter;
     api.iter_init_append(message, &iter);
     if (!append_string(&iter, PICKER_SERVICE)) {
         api.message_unref(message);
-        return -1;
+        return;
     }
     HNotifError err;
     setup_error(&err);
     void *reply = api.send_with_reply_and_block(conn, message, 300, &err);
     api.message_unref(message);
-    int status = -1;
-    if (api.error_is_set(&err) != 0) {
-        status = error_is_unavailable(&err) ? 0 : -1;
-    } else if (reply && api.message_get_type(reply) == 2) {
-        HNotifIter reply_iter;
-        if (api.iter_init(reply, &reply_iter) != 0 && api.iter_get_arg_type(&reply_iter) == 's') {
-            const char *owner = NULL;
-            api.iter_get_basic(&reply_iter, &owner);
-            if (owner && owner[0] == ':') {
-                size_t len = strlen(owner);
-                if (len < cap) {
-                    memcpy(out, owner, len + 1u);
-                    status = 1;
-                }
-            }
+    HNotifIter reply_iter;
+    if (reply && api.message_get_type(reply) == 2 && api.iter_init(reply, &reply_iter) != 0
+        && api.iter_get_arg_type(&reply_iter) == 's') {
+        const char *owner = NULL;
+        api.iter_get_basic(&reply_iter, &owner);
+        if (owner && owner[0] == ':' && strlen(owner) < cap) {
+            memcpy(out, owner, strlen(owner) + 1u);
         }
     }
     if (reply) {
         api.message_unref(reply);
     }
     clear_error(&err);
-    return status;
 }
 
-static int picker_connect(void **conn_ptr, int *fd_ptr, char *owner, size_t owner_cap) {
-    owner[0] = '\0';
+static bool picker_connect(PickerActive *active) {
     HNotifError err;
     setup_error(&err);
-    void *conn = api.bus_get_private(0, &err);
-    if (!conn || api.error_is_set(&err) != 0) {
-        clear_error(&err);
-        if (conn) {
-            api.connection_close(conn);
-            api.connection_unref(conn);
-        }
-        return 0;
+    active->conn = api.bus_get_private(0, &err);
+    clear_error(&err);
+    if (!active->conn) {
+        return false;
     }
-    api.exit_on_disconnect(conn, 0);
+    api.exit_on_disconnect(active->conn, 0);
     const char *rules[2] = {
         "type='signal',interface='org.freedesktop.portal.Request',member='Response'",
-        "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.portal.Desktop'"
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.portal.Desktop'"
     };
     for (unsigned int i = 0; i < 2; i++) {
         setup_error(&err);
-        api.add_match(conn, rules[i], &err);
+        api.add_match(active->conn, rules[i], &err);
         bool ok = api.error_is_set(&err) == 0;
         clear_error(&err);
         if (!ok) {
-            api.connection_close(conn);
-            api.connection_unref(conn);
-            return -1;
+            return false;
         }
     }
-    api.flush(conn);
-    int owner_status = portal_owner(conn, owner, owner_cap);
-    if (owner_status != 1) {
-        api.connection_close(conn);
-        api.connection_unref(conn);
-        return owner_status == 0 ? 0 : -1;
-    }
-    int fd = -1;
-    if (api.get_unix_fd(conn, &fd) == 0 || fd < 0) {
-        api.connection_close(conn);
-        api.connection_unref(conn);
-        return -1;
-    }
-    *conn_ptr = conn;
-    *fd_ptr = fd;
-    return 1;
+    portal_owner(active->conn, active->owner, sizeof(active->owner));
+    return api.get_unix_fd(active->conn, &active->fd) != 0 && active->fd >= 0;
 }
 
-static void picker_disconnect(void **conn_ptr, int *fd_ptr, char *owner) {
-    void *conn = *conn_ptr;
-    if (conn) {
-        api.connection_close(conn);
-        api.connection_unref(conn);
-    }
-    *conn_ptr = NULL;
-    if (fd_ptr) {
-        *fd_ptr = -1;
-    }
-    if (owner) {
-        owner[0] = '\0';
-    }
-}
-
-static int open_result_status(void *conn, PickerJob *job, char *owner, size_t owner_cap, char *handle, size_t handle_cap) {
-    const char *unique = api.bus_get_unique_name(conn);
-    if (!unique || unique[0] != ':') {
-        return PICKER_STATUS_FAILED;
-    }
+static bool send_open(PickerActive *active) {
     char token[96];
     int token_len = snprintf(token, sizeof(token), "hearth_%llu_%llu",
-        (unsigned long long)getpid(), (unsigned long long)job->token);
+        (unsigned long long)getpid(), (unsigned long long)active->job->token);
     if (token_len <= 0 || (size_t)token_len >= sizeof(token)) {
-        return PICKER_STATUS_FAILED;
+        return false;
     }
-    if (!predicted_handle(conn, token, handle, handle_cap)) {
-        return PICKER_STATUS_FAILED;
+    if (!predicted_handle(active->conn, token, active->handle, sizeof(active->handle))) {
+        return false;
     }
     void *message = api.new_method_call(PICKER_SERVICE, PICKER_PATH, PICKER_IFACE, "OpenFile");
     if (!message) {
-        return PICKER_STATUS_FAILED;
+        return false;
     }
     char parent[64];
     picker_parent_window(parent, sizeof(parent));
     HNotifIter iter;
     api.iter_init_append(message, &iter);
-    bool ok = append_string(&iter, parent)
-        && append_string(&iter, job->title ? job->title : "");
     HNotifIter options;
-    if (ok) {
-        ok = api.iter_open_container(&iter, 'a', "{sv}", &options) != 0
-            && append_string_option(&options, "handle_token", token)
-            && append_bool_option(&options, "multiple", false)
-            && append_bool_option(&options, "modal", true)
-            && append_filters_option(&options)
-            && api.iter_close_container(&iter, &options) != 0;
-    }
-    if (!ok) {
-        api.message_unref(message);
-        return PICKER_STATUS_FAILED;
-    }
-    HNotifError err;
-    setup_error(&err);
-    void *reply = api.send_with_reply_and_block(conn, message, 1000, &err);
+    bool ok = append_string(&iter, parent)
+        && append_string(&iter, active->job->title)
+        && api.iter_open_container(&iter, 'a', "{sv}", &options) != 0
+        && append_string_option(&options, "handle_token", token)
+        && append_bool_option(&options, "multiple", false)
+        && append_bool_option(&options, "modal", true)
+        && append_filters_option(&options)
+        && api.iter_close_container(&iter, &options) != 0
+        && api.send(active->conn, message, &active->serial) != 0;
     api.message_unref(message);
-    int outcome = PICKER_STATUS_FAILED;
-    if (api.error_is_set(&err) != 0) {
-        outcome = error_is_unavailable(&err) ? PICKER_STATUS_UNAVAILABLE : PICKER_STATUS_FAILED;
-    } else if (reply && api.message_get_type(reply) == 2) {
-        const char *sender = api.message_get_sender(reply);
-        if (sender && sender[0] == ':' && strlen(sender) < owner_cap) {
-            memcpy(owner, sender, strlen(sender) + 1u);
-        }
-        HNotifIter reply_iter;
-        if (api.iter_init(reply, &reply_iter) != 0) {
-            int arg_type = api.iter_get_arg_type(&reply_iter);
-            if (arg_type == 'o' || arg_type == 's') {
-                const char *handle_value = NULL;
-                api.iter_get_basic(&reply_iter, &handle_value);
-                if (valid_handle(handle_value)) {
-                    size_t len = strlen(handle_value);
-                    if (len < handle_cap) {
-                        memcpy(handle, handle_value, len + 1u);
-                        outcome = 0;
-                    }
-                }
-            }
-        }
+    if (ok) {
+        api.flush(active->conn);
     }
-    if (reply) {
-        api.message_unref(reply);
-    }
-    clear_error(&err);
-    return outcome;
+    return ok;
 }
 
 static void send_close(void *conn, const char *handle) {
@@ -1088,9 +978,13 @@ static bool decode_file_uri(const char *uri, char **out, size_t *out_len) {
     return true;
 }
 
-static void parse_response(void *message, PickerActive *active) {
+static void answer(PickerActive *active, unsigned outcome) {
     active->answered = true;
-    active->outcome = PICKER_STATUS_FAILED;
+    active->outcome = outcome;
+}
+
+static void parse_response(void *message, PickerActive *active) {
+    answer(active, PICKER_STATUS_FAILED);
     HNotifIter iter;
     if (api.iter_init(message, &iter) == 0) {
         return;
@@ -1100,8 +994,12 @@ static void parse_response(void *message, PickerActive *active) {
     }
     uint32_t response = 0;
     api.iter_get_basic(&iter, &response);
-    if (response == 1u || response == 2u) {
+    if (response == 1u) {
         active->outcome = PICKER_STATUS_CANCELLED;
+        return;
+    }
+    if (response == 2u) {
+        active->outcome = PICKER_STATUS_UNAVAILABLE;
         return;
     }
     if (response != 0u) {
@@ -1163,71 +1061,120 @@ static void parse_response(void *message, PickerActive *active) {
     free(first_uri);
 }
 
-static void drain_messages(void *conn, PickerActive *active, char *owner, size_t owner_cap) {
-    for (;;) {
-        void *message = api.pop_message(conn);
-        if (!message) {
-            break;
+static void read_open_reply(void *message, int type, const char *sender, PickerActive *active) {
+    if (type == 3) {
+        if (strcmp(sender, PICKER_BUS) == 0 || strcmp(sender, active->owner) == 0) {
+            answer(active, PICKER_STATUS_UNAVAILABLE);
         }
-        if (api.message_get_type(message) == 4) {
-            const char *iface = api.message_get_interface(message);
-            const char *member = api.message_get_member(message);
-            const char *sender = api.message_get_sender(message);
-            const char *path = api.message_get_path(message);
-            if (iface && member && sender && path) {
-                if (strcmp(iface, PICKER_REQUEST_IFACE) == 0 && strcmp(member, "Response") == 0) {
-                    if (active && active->job && !active->answered && owner[0] != '\0'
-                        && strcmp(sender, owner) == 0 && strcmp(path, active->handle) == 0) {
-                        parse_response(message, active);
-                    }
-                } else if (strcmp(iface, "org.freedesktop.DBus") == 0
-                    && strcmp(member, "NameOwnerChanged") == 0
-                    && strcmp(sender, "org.freedesktop.DBus") == 0
-                    && strcmp(path, "/org/freedesktop/DBus") == 0) {
-                    const char *name = NULL;
-                    const char *old_owner = NULL;
-                    const char *new_owner = NULL;
-                    if (read_three_strings(message, &name, &old_owner, &new_owner)
-                        && name && strcmp(name, PICKER_SERVICE) == 0 && new_owner) {
-                        bool same = owner[0] != '\0' && strcmp(owner, new_owner) == 0;
-                        if (!same) {
-                            if (active && active->job && !active->answered) {
-                                active->answered = true;
-                                active->outcome = PICKER_STATUS_FAILED;
-                            }
-                            if (new_owner[0] == ':' && strlen(new_owner) < owner_cap) {
-                                memcpy(owner, new_owner, strlen(new_owner) + 1u);
-                            } else {
-                                owner[0] = '\0';
-                            }
-                        }
-                    }
-                }
-            }
+        return;
+    }
+    if (strcmp(sender, active->owner) != 0) {
+        return;
+    }
+    HNotifIter iter;
+    const char *handle = NULL;
+    if (api.iter_init(message, &iter) != 0 && api.iter_get_arg_type(&iter) == 'o') {
+        api.iter_get_basic(&iter, &handle);
+    }
+    if (!valid_handle(handle)) {
+        answer(active, PICKER_STATUS_FAILED);
+        return;
+    }
+    memcpy(active->handle, handle, strlen(handle) + 1u);
+    active->opening = false;
+}
+
+static void read_owner_change(void *message, PickerActive *active) {
+    const char *name = NULL;
+    const char *old_owner = NULL;
+    const char *new_owner = NULL;
+    if (!read_three_strings(message, &name, &old_owner, &new_owner) || strcmp(name, PICKER_SERVICE) != 0) {
+        return;
+    }
+    if (active->owner[0] == '\0') {
+        if (new_owner[0] == ':' && strlen(new_owner) < sizeof(active->owner)) {
+            memcpy(active->owner, new_owner, strlen(new_owner) + 1u);
         }
-        api.message_unref(message);
+    } else if (strcmp(old_owner, active->owner) == 0) {
+        answer(active, active->opening ? PICKER_STATUS_UNAVAILABLE : PICKER_STATUS_FAILED);
     }
 }
 
-static void finish_active(PickerActive *active, bool override_status, unsigned status) {
-    if (!active->job) {
+static void read_message(void *message, PickerActive *active) {
+    int type = api.message_get_type(message);
+    const char *sender = api.message_get_sender(message);
+    if (!sender) {
         return;
     }
-    PickerJob *job = active->job;
-    unsigned result = override_status ? status : active->outcome;
-    if (result == PICKER_STATUS_PICKED) {
-        if (!active->path || active->path_len == 0
-            || !store_result(job->token, active->path, active->path_len)) {
-            result = PICKER_STATUS_FAILED;
+    if (type == 2 || type == 3) {
+        if (active->opening && api.message_get_reply_serial(message) == active->serial) {
+            read_open_reply(message, type, sender, active);
         }
+        return;
     }
-    emit_event(job->token, result);
+    const char *iface = api.message_get_interface(message);
+    const char *member = api.message_get_member(message);
+    const char *path = api.message_get_path(message);
+    if (type != 4 || !iface || !member || !path) {
+        return;
+    }
+    if (strcmp(iface, PICKER_REQUEST_IFACE) == 0 && strcmp(member, "Response") == 0) {
+        if (strcmp(sender, active->owner) == 0 && strcmp(path, active->handle) == 0) {
+            parse_response(message, active);
+        }
+    } else if (strcmp(iface, PICKER_BUS) == 0 && strcmp(member, "NameOwnerChanged") == 0
+        && strcmp(sender, PICKER_BUS) == 0 && strcmp(path, PICKER_BUS_PATH) == 0) {
+        read_owner_change(message, active);
+    }
+}
+
+static void finish_active(PickerActive *active, unsigned status) {
+    PickerJob *job = active->job;
+    if (status == PICKER_STATUS_PICKED && !store_result(job->token, active->path, active->path_len)) {
+        status = PICKER_STATUS_FAILED;
+    }
+    if (active->conn) {
+        api.connection_close(active->conn);
+        api.connection_unref(active->conn);
+    }
     free(active->path);
-    active->path = NULL;
-    active->path_len = 0;
+    memset(active, 0, sizeof(*active));
+    emit_event(job->token, status);
     free_job(job);
-    active->job = NULL;
-    active->answered = false;
+}
+
+static void cancel_active(PickerActive *active) {
+    send_close(active->conn, active->handle);
+    finish_active(active, PICKER_STATUS_CANCELLED);
+}
+
+static void begin_job(PickerActive *active, PickerJob *job) {
+    active->job = job;
+    active->opening = true;
+    active->deadline = monotonic_ms() + PICKER_OPEN_TIMEOUT_MS;
+    if (!picker_connect(active) || !send_open(active)) {
+        finish_active(active, PICKER_STATUS_UNAVAILABLE);
+    }
+}
+
+static void advance_active(PickerActive *active) {
+    bool live = api.read_write(active->conn, 0) != 0 && api.is_connected(active->conn) != 0;
+    while (!active->answered) {
+        void *message = api.pop_message(active->conn);
+        if (!message) {
+            break;
+        }
+        read_message(message, active);
+        api.message_unref(message);
+    }
+    if (active->answered) {
+        finish_active(active, active->outcome);
+    } else if (!live) {
+        finish_active(active, active->opening ? PICKER_STATUS_UNAVAILABLE : PICKER_STATUS_FAILED);
+    } else if (active->opening && monotonic_ms() >= active->deadline) {
+        send_close(active->conn, active->handle);
+        finish_active(active, PICKER_STATUS_UNAVAILABLE);
+    }
 }
 
 static void drain_requests(void) {
@@ -1240,153 +1187,60 @@ static void drain_requests(void) {
     }
 }
 
+static void apply_cancels(PickerActive *active) {
+    uint64_t tokens[PICKER_MAX_CANCELS];
+    size_t count = take_cancels(tokens, PICKER_MAX_CANCELS);
+    for (size_t i = 0; i < count; i++) {
+        if (active->job && active->job->token == tokens[i]) {
+            cancel_active(active);
+            continue;
+        }
+        PickerJob *removed = remove_job(tokens[i]);
+        if (removed) {
+            emit_event(removed->token, PICKER_STATUS_CANCELLED);
+            free_job(removed);
+        }
+    }
+}
+
+static void wait_for_work(PickerActive *active) {
+    struct pollfd fds[2] = {
+        { .fd = request_pipe[0], .events = POLLIN },
+        { .fd = active->fd, .events = POLLIN }
+    };
+    int timeout = -1;
+    if (active->job && active->opening) {
+        long long left = active->deadline - monotonic_ms();
+        timeout = left > 0 ? (int)left : 0;
+    }
+    int ready = poll(fds, active->job ? 2 : 1, timeout);
+    if (ready > 0 && (fds[0].revents & POLLIN) != 0) {
+        drain_requests();
+    }
+}
+
 static void *picker_worker(void *unused) {
     (void)unused;
-    void *conn = NULL;
-    int conn_fd = -1;
-    char owner[PICKER_OWNER_MAX];
-    owner[0] = '\0';
     PickerActive active;
     memset(&active, 0, sizeof(active));
     while (!atomic_load(&picker_stopping)) {
-        uint64_t cancels_batch[PICKER_MAX_CANCELS];
-        size_t cancel_n = take_cancels(cancels_batch, PICKER_MAX_CANCELS);
-        for (size_t i = 0; i < cancel_n; i++) {
-            uint64_t token = cancels_batch[i];
-            if (active.job && active.job->token == token) {
-                send_close(conn, active.handle);
-                finish_active(&active, true, PICKER_STATUS_CANCELLED);
-            } else {
-                PickerJob *removed = remove_job(token);
-                if (removed) {
-                    emit_event(removed->token, PICKER_STATUS_CANCELLED);
-                    free_job(removed);
-                }
-            }
-        }
-        if (atomic_load(&picker_stopping)) {
-            break;
-        }
+        apply_cancels(&active);
         if (!active.job) {
             PickerJob *job = take_job();
             if (job) {
-                if (consume_cancel(job->token)) {
-                    emit_event(job->token, PICKER_STATUS_CANCELLED);
-                    free_job(job);
-                } else {
-                    if (!conn) {
-                        int connected = picker_connect(&conn, &conn_fd, owner, sizeof(owner));
-                        if (connected != 1) {
-                            emit_event(job->token, connected == 0 ? PICKER_STATUS_UNAVAILABLE : PICKER_STATUS_FAILED);
-                            free_job(job);
-                            job = NULL;
-                        }
-                    }
-                    if (job) {
-                        int status = open_result_status(conn, job, owner, sizeof(owner), active.handle, sizeof(active.handle));
-                        if (status == 0) {
-                            active.job = job;
-                            active.answered = false;
-                            active.outcome = PICKER_STATUS_FAILED;
-                            active.path = NULL;
-                            active.path_len = 0;
-                        } else {
-                            emit_event(job->token, (unsigned)status);
-                            free_job(job);
-                            job = NULL;
-                            if (owner[0] == '\0') {
-                                picker_disconnect(&conn, &conn_fd, owner);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (conn && conn_fd >= 0) {
-            if (api.read_write(conn, 0) == 0 || api.is_connected(conn) == 0) {
-                if (active.job) {
-                    finish_active(&active, true, PICKER_STATUS_FAILED);
-                }
-                picker_disconnect(&conn, &conn_fd, owner);
-            } else {
-                drain_messages(conn, &active, owner, sizeof(owner));
-                if (active.job && active.answered) {
-                    finish_active(&active, false, 0);
-                }
-                if (owner[0] == '\0') {
-                    if (active.job) {
-                        finish_active(&active, true, PICKER_STATUS_FAILED);
-                    }
-                    picker_disconnect(&conn, &conn_fd, owner);
-                }
-            }
-        }
-        if (atomic_load(&picker_stopping)) {
-            break;
-        }
-        struct pollfd fds[2];
-        int count = 0;
-        if (conn && conn_fd >= 0) {
-            fds[count].fd = conn_fd;
-            fds[count].events = POLLIN;
-            fds[count].revents = 0;
-            count++;
-        }
-        fds[count].fd = request_pipe[0];
-        fds[count].events = POLLIN;
-        fds[count].revents = 0;
-        count++;
-        int timeout = conn && conn_fd >= 0 ? 1000 : -1;
-        int ready = poll(fds, (nfds_t)count, timeout);
-        if (ready < 0) {
-            if (errno == EINTR) {
+                begin_job(&active, job);
                 continue;
             }
-            continue;
-        }
-        if (conn && conn_fd >= 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-            if (api.read_write(conn, 0) == 0 || api.is_connected(conn) == 0) {
-                if (active.job) {
-                    finish_active(&active, true, PICKER_STATUS_FAILED);
-                }
-                picker_disconnect(&conn, &conn_fd, owner);
+        } else {
+            advance_active(&active);
+            if (!active.job) {
                 continue;
             }
-            drain_messages(conn, &active, owner, sizeof(owner));
-            if (active.job && active.answered) {
-                finish_active(&active, false, 0);
-            }
-            if (owner[0] == '\0') {
-                if (active.job) {
-                    finish_active(&active, true, PICKER_STATUS_FAILED);
-                }
-                picker_disconnect(&conn, &conn_fd, owner);
-            }
         }
-        int request_index = count - 1;
-        if ((fds[request_index].revents & POLLIN) != 0) {
-            drain_requests();
-        }
-        if (conn && api.is_connected(conn) == 0) {
-            if (active.job) {
-                finish_active(&active, true, PICKER_STATUS_FAILED);
-            }
-            picker_disconnect(&conn, &conn_fd, owner);
-        }
+        wait_for_work(&active);
     }
     if (active.job) {
-        send_close(conn, active.handle);
-        finish_active(&active, true, PICKER_STATUS_CANCELLED);
-    }
-    PickerJob *leftover = take_job();
-    while (leftover) {
-        PickerJob *next = leftover->next;
-        emit_event(leftover->token, PICKER_STATUS_CANCELLED);
-        free_job(leftover);
-        leftover = next;
-    }
-    if (conn) {
-        picker_disconnect(&conn, &conn_fd, owner);
+        cancel_active(&active);
     }
     return NULL;
 }

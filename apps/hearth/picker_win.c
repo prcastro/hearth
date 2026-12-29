@@ -13,6 +13,8 @@
 #define PICKER_MAX_RESULTS 64u
 #define PICKER_TOKEN_LIMIT (1ULL << 61)
 #define PICKER_TOKEN_MASK (PICKER_TOKEN_LIMIT - 1ULL)
+#define PICKER_CANCEL_POLL_MS 50u
+#define PICKER_STOP_WAIT_MS 2000u
 #define PICKER_STATUS_PICKED 0u
 #define PICKER_STATUS_CANCELLED 1u
 #define PICKER_STATUS_UNAVAILABLE 2u
@@ -38,7 +40,6 @@ typedef struct PickerJob {
     HWND owner;
     wchar_t *title;
     bool cancelled;
-    bool started;
     struct PickerJob *next;
 } PickerJob;
 
@@ -49,6 +50,8 @@ static PickerEvent *event_tail = NULL;
 static PickerResult *result_head = NULL;
 static unsigned int result_count = 0;
 static bool picker_stopping = false;
+static _Thread_local PickerJob *shown_job = NULL;
+static _Thread_local IFileOpenDialog *shown_dialog = NULL;
 
 static void emit_event(uint64_t token, unsigned status) {
     if (token == 0 || (token & ~PICKER_TOKEN_MASK) != 0) {
@@ -228,89 +231,106 @@ static bool convert_path(const wchar_t *wide, char **out, size_t *out_len) {
     return true;
 }
 
-static DWORD WINAPI picker_worker_thread(LPVOID param) {
-    PickerJob *job = (PickerJob *)param;
-    AcquireSRWLockExclusive(&picker_lock);
-    bool skip = job->cancelled || picker_stopping;
-    job->started = true;
-    ReleaseSRWLockExclusive(&picker_lock);
-    if (skip) {
-        emit_event(job->token, PICKER_STATUS_CANCELLED);
-        remove_job(job);
-        free_job(job);
-        return 0;
+static void CALLBACK close_when_cancelled(HWND window, UINT message, UINT_PTR timer, DWORD now) {
+    (void)window;
+    (void)message;
+    (void)timer;
+    (void)now;
+    if (shown_dialog && job_is_cancelled(shown_job)) {
+        IFileOpenDialog_Close(shown_dialog, HRESULT_FROM_WIN32(ERROR_CANCELLED));
     }
-    HRESULT initialized = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (FAILED(initialized)) {
-        emit_event(job->token, PICKER_STATUS_FAILED);
-        remove_job(job);
-        free_job(job);
-        return 0;
+}
+
+static HRESULT show_dialog(PickerJob *job, IFileOpenDialog *dialog) {
+    shown_job = job;
+    shown_dialog = dialog;
+    UINT_PTR timer = SetTimer(NULL, 0, PICKER_CANCEL_POLL_MS, close_when_cancelled);
+    HRESULT shown = IFileOpenDialog_Show(dialog, job->owner);
+    if (timer) {
+        KillTimer(NULL, timer);
     }
-    IFileOpenDialog *dialog = NULL;
-    HRESULT created = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
-        &IID_IFileOpenDialog, (void **)&dialog);
-    if (FAILED(created) || !dialog) {
-        emit_event(job->token, PICKER_STATUS_UNAVAILABLE);
-        CoUninitialize();
-        remove_job(job);
-        free_job(job);
-        return 0;
-    }
-    DWORD options = 0;
-    if (SUCCEEDED(IFileDialog_GetOptions(dialog, &options))) {
-        options |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
-        IFileDialog_SetOptions(dialog, options);
-    }
-    if (job->title && job->title[0] != L'\0') {
-        IFileDialog_SetTitle(dialog, job->title);
-    }
+    shown_dialog = NULL;
+    shown_job = NULL;
+    return shown;
+}
+
+static bool configure_dialog(PickerJob *job, IFileOpenDialog *dialog) {
     static const COMDLG_FILTERSPEC filters[3] = {
         { L"Images (*.png; *.jpg; *.jpeg)", L"*.png;*.jpg;*.jpeg" },
         { L"PNG images (*.png)", L"*.png" },
         { L"JPEG images (*.jpg; *.jpeg)", L"*.jpg;*.jpeg" }
     };
-    IFileDialog_SetFileTypes(dialog, 3, filters);
-    IFileDialog_SetFileTypeIndex(dialog, 1);
-    HRESULT shown = IFileOpenDialog_Show(dialog, job->owner);
-    bool cancelled = job_is_cancelled(job);
-    if (cancelled) {
-        emit_event(job->token, PICKER_STATUS_CANCELLED);
-    } else if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
-        emit_event(job->token, PICKER_STATUS_CANCELLED);
-    } else if (FAILED(shown)) {
-        emit_event(job->token, PICKER_STATUS_FAILED);
-    } else {
-        IShellItem *item = NULL;
-        bool picked = false;
-        if (SUCCEEDED(IFileOpenDialog_GetResult(dialog, &item)) && item) {
-            PWSTR wide_path = NULL;
-            if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &wide_path)) && wide_path) {
-                char *path = NULL;
-                size_t path_len = 0;
-                if (convert_path(wide_path, &path, &path_len)) {
-                    if (job_is_cancelled(job)) {
-                        emit_event(job->token, PICKER_STATUS_CANCELLED);
-                        picked = true;
-                    } else if (store_result(job->token, path, path_len)) {
-                        emit_event(job->token, PICKER_STATUS_PICKED);
-                        picked = true;
-                    }
-                    free(path);
-                }
-                CoTaskMemFree(wide_path);
-            }
-            IShellItem_Release(item);
-        }
-        if (!picked) {
-            emit_event(job->token, job_is_cancelled(job) ? PICKER_STATUS_CANCELLED : PICKER_STATUS_FAILED);
+    DWORD options = 0;
+    if (FAILED(IFileOpenDialog_GetOptions(dialog, &options))) {
+        return false;
+    }
+    options |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
+    return SUCCEEDED(IFileOpenDialog_SetOptions(dialog, options))
+        && SUCCEEDED(IFileOpenDialog_SetTitle(dialog, job->title))
+        && SUCCEEDED(IFileOpenDialog_SetFileTypes(dialog, 3, filters))
+        && SUCCEEDED(IFileOpenDialog_SetFileTypeIndex(dialog, 1));
+}
+
+static bool store_choice(PickerJob *job, IFileOpenDialog *dialog) {
+    IShellItem *item = NULL;
+    if (FAILED(IFileOpenDialog_GetResult(dialog, &item)) || !item) {
+        return false;
+    }
+    PWSTR wide_path = NULL;
+    char *path = NULL;
+    size_t path_len = 0;
+    bool stored = SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &wide_path))
+        && convert_path(wide_path, &path, &path_len)
+        && store_result(job->token, path, path_len);
+    free(path);
+    CoTaskMemFree(wide_path);
+    IShellItem_Release(item);
+    return stored;
+}
+
+static unsigned ask_for_file(PickerJob *job) {
+    IFileOpenDialog *dialog = NULL;
+    HRESULT created = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+        &IID_IFileOpenDialog, (void **)&dialog);
+    if (FAILED(created) || !dialog) {
+        return PICKER_STATUS_UNAVAILABLE;
+    }
+    unsigned status = PICKER_STATUS_UNAVAILABLE;
+    if (configure_dialog(job, dialog)) {
+        HRESULT shown = show_dialog(job, dialog);
+        if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED) || job_is_cancelled(job)) {
+            status = PICKER_STATUS_CANCELLED;
+        } else if (SUCCEEDED(shown) && store_choice(job, dialog)) {
+            status = PICKER_STATUS_PICKED;
+        } else {
+            status = PICKER_STATUS_FAILED;
         }
     }
     IFileOpenDialog_Release(dialog);
-    CoUninitialize();
+    return status;
+}
+
+static DWORD WINAPI picker_worker_thread(LPVOID param) {
+    PickerJob *job = (PickerJob *)param;
+    unsigned status = PICKER_STATUS_CANCELLED;
+    if (!job_is_cancelled(job)) {
+        status = PICKER_STATUS_UNAVAILABLE;
+        if (SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {
+            status = ask_for_file(job);
+            CoUninitialize();
+        }
+    }
+    emit_event(job->token, status);
     remove_job(job);
     free_job(job);
     return 0;
+}
+
+static bool jobs_running(void) {
+    AcquireSRWLockShared(&picker_lock);
+    bool running = job_head != NULL;
+    ReleaseSRWLockShared(&picker_lock);
+    return running;
 }
 
 int32_t hearth_picker_start(void) {
@@ -324,6 +344,12 @@ void hearth_picker_stop(void) {
         job->cancelled = true;
     }
     ReleaseSRWLockExclusive(&picker_lock);
+    ULONGLONG deadline = GetTickCount64() + PICKER_STOP_WAIT_MS;
+    while (jobs_running() && GetTickCount64() < deadline) {
+        MSG message;
+        (void)MsgWaitForMultipleObjectsEx(0, NULL, 10, QS_SENDMESSAGE, 0);
+        (void)PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
 }
 
 uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title, size_t title_len) {
@@ -348,7 +374,6 @@ uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title,
     job->owner = (HWND)owner;
     job->title = copy_title(title, title_len);
     job->cancelled = false;
-    job->started = false;
     job->next = NULL;
     if (!job->title) {
         free(job);
@@ -391,28 +416,19 @@ uint64_t hearth_picker_take(uint64_t *out, size_t cap) {
     if (!out || cap == 0) {
         return 0;
     }
-    AcquireSRWLockExclusive(&picker_lock);
     size_t count = 0;
-    PickerEvent *taken = NULL;
+    AcquireSRWLockExclusive(&picker_lock);
     while (count < cap && event_head) {
         PickerEvent *event = event_head;
         event_head = event->next;
-        if (!event_head) {
-            event_tail = NULL;
-        }
-        event->next = taken;
-        taken = event;
-        count++;
+        out[count++] = event->raw;
+        free(event);
+    }
+    if (!event_head) {
+        event_tail = NULL;
     }
     ReleaseSRWLockExclusive(&picker_lock);
-    size_t index = 0;
-    while (taken) {
-        PickerEvent *next = taken->next;
-        out[index++] = taken->raw;
-        free(taken);
-        taken = next;
-    }
-    return (uint64_t)index;
+    return (uint64_t)count;
 }
 
 uint64_t hearth_picker_result_len(uint64_t token) {

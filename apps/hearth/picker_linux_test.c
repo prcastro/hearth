@@ -85,6 +85,7 @@ typedef int (*TFnMessageType)(void *);
 typedef const char *(*TFnMessageField)(void *);
 typedef void *(*TFnNewReturn)(void *);
 typedef void *(*TFnNewSignal)(const char *, const char *, const char *);
+typedef void *(*TFnNewError)(void *, const char *, const char *);
 typedef void (*TFnMessageUnref)(void *);
 
 typedef struct {
@@ -119,6 +120,7 @@ typedef struct {
     TFnMessageField message_sender;
     TFnNewReturn new_method_return;
     TFnNewSignal new_signal;
+    TFnNewError new_error;
     TFnMessageUnref message_unref;
 } TApi;
 
@@ -171,6 +173,7 @@ static bool load_api(TApi *api) {
         && load_sym((void **)&api->message_sender, lib, "dbus_message_get_sender")
         && load_sym((void **)&api->new_method_return, lib, "dbus_message_new_method_return")
         && load_sym((void **)&api->new_signal, lib, "dbus_message_new_signal")
+        && load_sym((void **)&api->new_error, lib, "dbus_message_new_error")
         && load_sym((void **)&api->message_unref, lib, "dbus_message_unref");
     if (ok && api->threads_init() == 0) {
         ok = false;
@@ -394,7 +397,7 @@ static bool validate_openfile(TApi *api, void *message, char *handle_token, size
         digits = true;
         p++;
     }
-    if (!digits || *p != '_' || strcmp(p + 1, "42") != 0) {
+    if (!digits || *p != '_' || (strcmp(p + 1, "42") != 0 && strcmp(p + 1, "43") != 0)) {
         fprintf(stderr, "fake: bad handle_token [%s]\n", handle_token);
         return false;
     }
@@ -488,6 +491,18 @@ static bool send_response(
     return ok;
 }
 
+static bool send_no_chooser(TApi *api, void *conn, void *call) {
+    void *reply = api->new_error(call, "org.freedesktop.DBus.Error.UnknownMethod", "No such interface");
+    if (!reply) {
+        return false;
+    }
+    uint32_t serial = 0;
+    bool ok = api->send(conn, reply, &serial) != 0;
+    api->message_unref(reply);
+    api->flush(conn);
+    return ok;
+}
+
 static bool make_portal_handle(const char *sender, const char *token, char *out, size_t cap) {
     if (!sender || sender[0] != ':') {
         return false;
@@ -542,9 +557,10 @@ static int run_fake(const char *scenario) {
         }
         api.exit_on_disconnect(spoof, 0);
     }
-    bool stall_open = strcmp(scenario, "stall-openfile") == 0;
+    bool stall_open = strcmp(scenario, "stall-openfile") == 0 || strcmp(scenario, "open-timeout") == 0;
     bool stall_response = strcmp(scenario, "stall-response") == 0;
     bool cancel_active = strcmp(scenario, "cancel") == 0;
+    bool reopen = strcmp(scenario, "reopen") == 0;
     bool done = false;
     int result = 0;
     char active_handle[512];
@@ -587,6 +603,23 @@ static int run_fake(const char *scenario) {
                         api.message_unref(message);
                         continue;
                     }
+                    if (strcmp(scenario, "no-chooser") == 0) {
+                        result = send_no_chooser(&api, conn, message) ? 0 : 1;
+                        api.message_unref(message);
+                        sleep_ms(40);
+                        done = true;
+                        break;
+                    }
+                    if (strcmp(scenario, "early-response") == 0
+                        && !send_response(&api, conn, active_handle, 0, "file:///tmp/early.png", 1)) {
+                        result = 1;
+                    }
+                    if (strcmp(scenario, "slow-open") == 0) {
+                        sleep_ms(1400);
+                    }
+                    if (strcmp(scenario, "other-handle") == 0) {
+                        snprintf(active_handle, sizeof(active_handle), "%s/other", TEST_PATH);
+                    }
                     if (!send_handle_reply(&api, conn, message, active_handle)) {
                         api.message_unref(message);
                         result = 1;
@@ -597,8 +630,13 @@ static int run_fake(const char *scenario) {
                     if (cancel_active) {
                         continue;
                     }
-                    if (stall_response) {
+                    if (stall_response || (reopen && strcmp(strrchr(token, '_'), "_42") == 0)) {
                         continue;
+                    }
+                    if (strcmp(scenario, "early-response") == 0 || strcmp(scenario, "vanish") == 0) {
+                        sleep_ms(40);
+                        done = true;
+                        break;
                     }
                     sleep_ms(strcmp(scenario, "ok") == 0 ? 400 : 20);
                     if (strcmp(scenario, "response1") == 0 || strcmp(scenario, "response2") == 0) {
@@ -682,6 +720,10 @@ static int run_fake(const char *scenario) {
         fprintf(stderr, "fake: no Close received\n");
         result = 1;
     }
+    if (reopen && !done) {
+        fprintf(stderr, "fake: second request missing\n");
+        result = 1;
+    }
     if (stall_open || stall_response) {
         result = 0;
     }
@@ -702,10 +744,8 @@ typedef struct {
 } PickOutcome;
 
 static bool take_one(uint64_t token, PickOutcome *out) {
-    uint64_t values[16] = { 0 };
-    uint64_t count = hearth_picker_take(values, 16);
-    for (uint64_t i = 0; i < count; i++) {
-        uint64_t raw = values[i];
+    uint64_t raw = 0;
+    while (hearth_picker_take(&raw, 1) == 1) {
         uint64_t got_token = raw & TEST_TOKEN_MASK;
         if (got_token != token) {
             continue;
@@ -781,17 +821,38 @@ static int client_normal(const char *scenario) {
             return 1;
         }
     }
+    uint64_t wanted = TEST_TOKEN;
+    if (strcmp(scenario, "reopen") == 0) {
+        const char *title = "Choose an image";
+        sleep_ms(200);
+        hearth_picker_cancel(TEST_TOKEN);
+        PickOutcome cancelled;
+        memset(&cancelled, 0, sizeof(cancelled));
+        wanted = TEST_TOKEN + 1u;
+        if (!hearth_picker_open(wanted, 0u, (const uint8_t *)title, strlen(title))
+            || !wait_event(TEST_TOKEN, 2000, &cancelled) || cancelled.status != TEST_STATUS_CANCELLED) {
+            fprintf(stderr, "client reopen: first request not cancelled\n");
+            hearth_picker_stop();
+            return 1;
+        }
+    }
     int expected = TEST_STATUS_PICKED;
     const char *expected_path = NULL;
-    if (strcmp(scenario, "ok") == 0) {
+    if (strcmp(scenario, "early-response") == 0) {
+        expected_path = "/tmp/early.png";
+    } else if (strcmp(scenario, "ok") == 0 || strcmp(scenario, "slow-open") == 0
+        || strcmp(scenario, "other-handle") == 0 || strcmp(scenario, "activated") == 0
+        || strcmp(scenario, "reopen") == 0) {
         expected_path = "/tmp/My Shot \xC3\xA9.png";
     } else if (strcmp(scenario, "localhost") == 0) {
         expected_path = "/tmp/a b.png";
     } else if (strcmp(scenario, "spoof") == 0) {
         expected_path = "/tmp/real.png";
-    } else if (strcmp(scenario, "response1") == 0 || strcmp(scenario, "response2") == 0
-        || strcmp(scenario, "cancel") == 0) {
+    } else if (strcmp(scenario, "response1") == 0 || strcmp(scenario, "cancel") == 0) {
         expected = TEST_STATUS_CANCELLED;
+    } else if (strcmp(scenario, "response2") == 0 || strcmp(scenario, "no-chooser") == 0
+        || strcmp(scenario, "open-timeout") == 0) {
+        expected = TEST_STATUS_UNAVAILABLE;
     } else {
         expected = TEST_STATUS_FAILED;
     }
@@ -801,7 +862,7 @@ static int client_normal(const char *scenario) {
     }
     PickOutcome out;
     memset(&out, 0, sizeof(out));
-    if (!wait_event(TEST_TOKEN, 4000, &out)) {
+    if (!wait_event(wanted, 6000, &out)) {
         fprintf(stderr, "client %s: no event\n", scenario);
         hearth_picker_stop();
         return 1;
@@ -866,7 +927,7 @@ static int client_stall(const char *scenario) {
     hearth_picker_stop();
     long long elapsed = monotonic_ms() - started;
     hearth_picker_stop();
-    if (elapsed >= 3000) {
+    if (elapsed >= 500) {
         fprintf(stderr, "client %s: stop took %lld ms\n", scenario, elapsed);
         return 1;
     }
@@ -927,8 +988,12 @@ int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "fake") == 0) {
         return run_fake(argv[2]);
     }
-    if (argc >= 2 && strcmp(argv[1], "client-no-service") == 0) {
-        return client_no_service();
+    if (argc >= 2 && strcmp(argv[1], "activated") == 0) {
+        if (client_normal("activated") != 0) {
+            return 1;
+        }
+        printf("activated_OK\n");
+        return 0;
     }
     if (argc >= 2 && strcmp(argv[1], "all") == 0) {
         if (client_no_service() != 0) {
@@ -950,12 +1015,21 @@ int main(int argc, char **argv) {
             "bad-nul",
             "bad-long",
             "spoof",
-            "cancel"
+            "cancel",
+            "reopen",
+            "no-chooser",
+            "early-response",
+            "slow-open",
+            "other-handle",
+            "vanish"
         };
         for (unsigned int i = 0; i < sizeof(normal) / sizeof(normal[0]); i++) {
             if (run_pair(argv[0], normal[i], false) != 0) {
                 return 1;
             }
+        }
+        if (run_pair(argv[0], "open-timeout", true) != 0) {
+            return 1;
         }
         if (run_pair(argv[0], "stall-openfile", true) != 0) {
             return 1;
@@ -966,6 +1040,6 @@ int main(int argc, char **argv) {
         printf("ALL_OK\n");
         return 0;
     }
-    fprintf(stderr, "usage: picker_linux_test all\n");
+    fprintf(stderr, "usage: picker_linux_test all | activated\n");
     return 2;
 }
