@@ -36,7 +36,7 @@ An arm64 Linux comparison of the suppressors alone, using the small model where 
 
 The last model took about 1% of one core in the local standalone run. It improved the typing result and built without the missing `os_support.h` from the v0.2 ARM path. Pin the source and model separately in [the build](../../tools/audio-libs.sh). Leave suppression off initially: the delay matters, and the model can remove sustained tones. It does not cancel acoustic echo.
 
-Use **Hear yourself** to try suppression before saving. Both switches and the device controls fit in the 720×480 window.
+Use **Hear yourself** to try suppression before saving. In a 720×480 window the settings scroll, and Tab brings each control into view.
 
 ![Voice settings at 720×480 with noise suppression enabled](../images/voice-settings.png)
 

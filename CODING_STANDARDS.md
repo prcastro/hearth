@@ -38,6 +38,7 @@ Keep one-off layouts in the feature. When two panes need the same interaction, s
 | Select a list item | [selectable_row](apps/hearth/ui_row.blood). Supply the label, detail and selected state. Keep keyboard focus distinct from selection. |
 | Show a person or mentions | [identity_avatar, mention_badge](apps/hearth/ui_identity.blood). Use `direct_color_id` for direct chats. The badge announces the full count even when it displays `99+`. |
 | Edit a single line | [text_field](apps/hearth/ui_field.blood). Keep password masking in [secret_field](apps/hearth/secret_field.blood) and multiline editing in the [composer](apps/hearth/composer.blood). |
+| Scroll a form with controls | [scroll_area](apps/hearth/ui_scroll.blood). The toolkit's Tab skips controls scrolled out of view, so bind a `TabStop` to each one as [Voice settings](apps/hearth/dialog_voice.blood) does. |
 | Open an overlay | [modal](apps/hearth/ui_modal.blood) provides the backdrop, viewport bounds, dialog semantics and Escape binding. |
 | Edit permissions | [permission_row](apps/hearth/ui_permissions.blood) renders the shared [permission descriptions](apps/hearth/permissions.blood). Roles supply a switch; channel access supplies Inherit, Allow and Deny. |
 
