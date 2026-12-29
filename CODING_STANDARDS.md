@@ -25,6 +25,8 @@ Implement conversation behaviour once. Pass `Side` to select the pane and `model
 
 Incoming frames follow a separate path through [events.blood](apps/hearth/events.blood). Resolve the server by key and use `model.Change` to refresh the affected panes.
 
+To show a channel, thread, community or server, call `App.open` in [navigation.blood](apps/hearth/navigation.blood). Say why: `.Choose` when the person picked this conversation, `.Browse` when they are looking around in the sidebar, `.Answer` when the server replied to an earlier request (it moves the keyboard to the new conversation only if the message box on screen has it while empty and not composing, or if the answer completes the dialog that asked for it; otherwise the keyboard stays where it is, or nowhere if that message box is gone) and `.Background` when nobody asked. Only `navigation.blood` sets `here` and `thread`. Three other places set `shown`: loading saved servers at startup, keeping the index right when a server is removed, and the short swap in `events.blood` around device checks. To put the keyboard in a message box, call `App.type_in`. Do not remember which box had it; `App.return_focus` works that out from what is on screen.
+
 ### Reuse the control that owns the interaction
 
 Keep colours, type sizes and spacing in [pkg/theme](pkg/theme/theme.blood), independent of `ui`. [look.blood](apps/hearth/look.blood) turns those values into styles. Use semantic colours such as `selection`, `error` and `on_accent` so both Soot and Paper work.
