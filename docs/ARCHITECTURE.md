@@ -81,6 +81,7 @@ Window: one thread for drawing and state, one network thread per server, microph
 - `app.blood`: the state, `Msg` and `Act`. `server.blood`: everything that belongs to one server.
 - `actions.blood`: what the person did. `events.blood`: what a server said.
 - `frame.blood`, `sidebar.blood`, `messages.blood`, `composer.blood`, `dialog*.blood`: the parts on screen.
+- `message_parts.blood`: what a message row contains and how tall each part is, for heights, the height cache and drawing.
 - `message_layout.blood`: shared rich-text layout for drawing, text selection hit testing and copied text.
 - `device_notices.blood`: warnings about your own and your contacts' devices: how they combine, their limit, and removals. One per server, no I/O.
 - `encryption.blood`: routes private-chat events and clicks to their server and draws safety numbers and device checks.

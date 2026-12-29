@@ -53,3 +53,8 @@ start_display() {
     done
     DISPLAY_NAME=":$(cat "$1")"
 }
+
+keep_test_tones() {
+    mkdir -p "$1/hearth"
+    printf '%s\n' '{"noise_suppression":false}' >"$1/hearth/voice.json"
+}
