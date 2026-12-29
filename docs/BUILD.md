@@ -12,6 +12,12 @@ The proof first checks that closing a selected X11 window and reusing its ID can
 
 Run `tools/prove-screens.sh --four` to test the limit. A fifth client joins after four presenters start. The test checks all four moving pictures and microphone tones, tries to start a fifth share, then checks that the new caller can take a slot when a presenter stops. This mode saves screenshots without recording a video.
 
+## Test cameras without hardware
+
+Run `tools/prove-cameras.sh` on Linux with the same tools as the screen proof. It builds clients with `tools/build-gui.sh --test-camera`, which swaps in a synthetic camera backend for that test build only; normal development and release builds never read `HEARTH_CAMERA_TEST` and cannot reach the synthetic device. The proof sets `HEARTH_CAMERA_TEST=1` and `=2` on separate clients and checks the preview before confirmation, cancelling the preview, live camera and screen together, that an open picker closes and releases the camera once four videos are active, turning the camera off, leaving the call and quitting. It also checks that the camera marker descriptor is released after each case. Unit tests cover a refusal by the server, automatic media reconnect, joining another call and device release with the same synthetic backend. Real V4L2 and Media Foundation devices are not exercised by the proof.
+
+Run `tools/test-native-camera.sh` after changing `pkg/call/native_camera.c`. It runs the Linux capture code against a fake driver under the address and undefined behaviour sanitizers: odd sizes and strides, a busy or unplugged device, damaged frames and refused requests.
+
 ## Share the machine
 
 - Work in your own git worktree, and keep scratch files in your own folder under `/tmp/opencode`.

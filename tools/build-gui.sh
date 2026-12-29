@@ -5,15 +5,23 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:?usage: tools/build-gui.sh OUTPUT [--test-update] [--target TRIPLE]}
 shift
 fixture=false
-if [[ ${1:-} == --test-update ]]; then
-    fixture=true
-    shift
-    if [[ ${HEARTH_AUTO_UPDATE:-} == 0 ]]; then
-        echo 'The loopback fixture requires updates. Unset HEARTH_AUTO_UPDATE.' >&2
-        exit 2
-    fi
-    HEARTH_VERSION=v0.0.1
-fi
+camera_test=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --test-update)
+            fixture=true
+            shift
+            if [[ ${HEARTH_AUTO_UPDATE:-} == 0 ]]; then
+                echo 'The loopback fixture requires updates. Unset HEARTH_AUTO_UPDATE.' >&2
+                exit 2
+            fi
+            HEARTH_VERSION=v0.0.1 ;;
+        --test-camera)
+            camera_test=true
+            shift ;;
+        *) break ;;
+    esac
+done
 [[ $out == /* ]] || out="$PWD/$out"
 cd "$root"
 if ! command -v blood >/dev/null; then
@@ -46,6 +54,9 @@ trap 'rm -rf "$build"' EXIT
 mkdir "$build/apps"
 cp -R workspace.blood package.lock assets pkg "$build/"
 cp -R apps/hearth "$build/apps/"
+if $camera_test; then
+    cp "$root/tools/test-camera.blood" "$build/pkg/call/camera_build.blood"
+fi
 cd "$build"
 if $fixture; then
     echo 'Building the loopback-only desktop update fixture'

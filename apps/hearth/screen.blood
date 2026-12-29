@@ -34,7 +34,6 @@ pub struct ScreenShare {
     pub unavailable: bool = false
     pub watching: Vec<call.VideoTrack> = []
     pub images: Vec<ScreenImage> = []
-    priv generation: u32 = 0
     priv selected: u64 = 0
     priv retired: Vec<ui.ImageId> = []
     pub host: HostFullscreen = HostFullscreen {}
@@ -66,13 +65,14 @@ pub fn App.settle_screen_turn(mut app: App, was_fullscreen: bool) -> bool {
     toggle
 }
 
-priv fn screen_slots_full(state: model.State, channel: wire.Id) -> bool {
+priv fn video_slots_full(state: model.State, channel: wire.Id) -> bool {
     let .Some(members) = state.voice.get_view(channel) else { return false }
     let count: u64 = 0
     for member in members {
         if member.screen != 0 { count += 1 }
+        if member.camera != 0 { count += 1 }
     }
-    count >= wire.MAX_SCREENS
+    count >= wire.MAX_VIDEOS
 }
 
 pub fn App.can_pick_screen(app: App) -> bool {
@@ -81,7 +81,7 @@ pub fn App.can_pick_screen(app: App) -> bool {
         && server.here == app.voice.channel && server.client.status is .Online
         && app.voice.screen.source != 0 && app.voice.screen.publishing == 0 && !app.voice.screen.unavailable
         && actions_channel_bits(server.client.state, server.here) & access.SPEAK != 0
-        && !screen_slots_full(server.client.state, server.here)
+        && !video_slots_full(server.client.state, server.here)
 }
 
 pub fn App.screen_choices(mut app: App, source: u32, move sources: Vec<call.ScreenSource>) {
@@ -118,10 +118,13 @@ pub fn App.screen_action(mut app: App, action: ScreenMsg) {
             let .ScreenPicker(picker) = app.servers[slot].overlay else { return }
             if picker.source != source || picker.selected == 0 { return }
             let selected = picker.selected
-            if app.voice.screen.generation == std.u32.MAX { return }
+            if app.voice.next_video_id == std.u32.MAX {
+                app.voice.next_video_id = 1
+            } else {
+                app.voice.next_video_id += 1
+            }
             app.servers[slot].overlay = .None
-            app.voice.screen.generation += 1
-            let screen = app.voice.screen.generation
+            let screen = app.voice.next_video_id
             app.voice.screen.publishing = screen
             app.voice.screen.selected = selected
             app.voice.screen.pending = .Some(app.servers[slot].client.ask(.SetScreen { source, screen }))
@@ -189,32 +192,50 @@ pub fn Voice.screen_changed(mut voice: Voice, state: model.State) {
     }
 }
 
-pub fn App.remote_screens(app: App) -> Vec<call.VideoTrack> {
+pub fn App.remote_videos(app: App) -> Vec<call.VideoTrack> {
     let .Some(slot) = app.voice_owner_slot() else { return [] }
     if !app.voice.call_started || app.voice.screen.unavailable { return [] }
     let .Some(members) = app.servers[slot].client.state.voice.get_view(app.voice.channel) else { return [] }
     let tracks: Vec<call.VideoTrack> = []
     for member in members {
-        if member.screen != 0 && member.source != 0 && member.source != app.voice.screen.source {
-            tracks.push(call.VideoTrack { source: member.source, screen: member.screen })
-            if tracks.len() == wire.MAX_SCREENS { break }
+        if member.source == 0 || member.source == app.voice.screen.source { continue }
+        if member.screen != 0 {
+            tracks.push(call.VideoTrack { source: member.source, screen: member.screen, kind: .Screen })
+            if tracks.len() == wire.MAX_VIDEOS { break }
+        }
+        if member.camera != 0 {
+            tracks.push(call.VideoTrack { source: member.source, screen: member.camera, kind: .Camera })
+            if tracks.len() == wire.MAX_VIDEOS { break }
         }
     }
     tracks
 }
 
-priv fn ScreenShare.includes(screen: ScreenShare, track: call.VideoTrack) -> bool {
-    if track.source == screen.source { return track.screen != 0 && screen.publishing == track.screen }
+pub fn video_tile_index(track: call.VideoTrack) -> u64 {
+    match track.kind {
+        .Screen => track.source.to_u64()
+        .Camera => track.source.to_u64() + (1u64 << 32)
+    }
+}
+
+priv fn ScreenShare.includes(screen: ScreenShare, camera_publishing: u32, track: call.VideoTrack) -> bool {
+    if track.source == screen.source {
+        if track.screen == 0 { return false }
+        return match track.kind {
+            .Screen => screen.publishing == track.screen
+            .Camera => camera_publishing == track.screen
+        }
+    }
     screen.watching.contains(track)
 }
 
-priv fn ScreenShare.release_old(mut screen: ScreenShare, handle: u64) -> bool needs { ui.WindowHost } {
+priv fn ScreenShare.release_old(mut screen: ScreenShare, camera_publishing: u32, handle: u64) -> bool needs { ui.WindowHost } {
     let focus = screen.focus
     if focus != 0 {
         let current = if screen.focus_track.source != 0 {
-            screen.includes(screen.focus_track)
+            screen.includes(camera_publishing, screen.focus_track)
         } else {
-            let found = focus == screen.source && screen.publishing != 0
+            let found = focus == screen.source && (screen.publishing != 0 || camera_publishing != 0)
             for track in screen.watching { if track.source == focus { found = true } }
             found
         }
@@ -227,7 +248,7 @@ priv fn ScreenShare.release_old(mut screen: ScreenShare, handle: u64) -> bool ne
     let i = screen.images.len()
     while i > 0 {
         i -= 1
-        if !screen.includes(screen.images[i].track) {
+        if !screen.includes(camera_publishing, screen.images[i].track) {
             screen.retired.push(screen.images[i].image)
             let _ = screen.images.try_remove(i)
         }
@@ -237,8 +258,8 @@ priv fn ScreenShare.release_old(mut screen: ScreenShare, handle: u64) -> bool ne
     changed
 }
 
-priv fn ScreenShare.display(mut screen: ScreenShare, handle: u64, frame: call.VideoFrame) -> bool needs { ui.WindowHost } {
-    if !screen.includes(frame.track) || handle == 0 || frame.rgba.len() != call.VIDEO_RGBA { return false }
+priv fn ScreenShare.display(mut screen: ScreenShare, camera_publishing: u32, handle: u64, frame: call.VideoFrame) -> bool needs { ui.WindowHost } {
+    if !screen.includes(camera_publishing, frame.track) || handle == 0 || frame.rgba.len() != call.VIDEO_RGBA { return false }
     let previous: u64 = 0
     for item in screen.images {
         if item.track == frame.track { previous = item.image.raw.to_u64() }
@@ -252,7 +273,7 @@ priv fn ScreenShare.display(mut screen: ScreenShare, handle: u64, frame: call.Vi
 }
 
 pub fn App.poll_screens(mut app: App, host: VoiceHost, handle: u64) -> bool needs { ui.WindowHost, call.NativeScreen } {
-    let changed = false
+    let changed = app.close_unused_camera()
     if app.servers[app.shown].overlay is .ScreenPicker(_) && !app.can_pick_screen() {
         app.servers[app.shown].overlay = .None
         changed = true
@@ -261,7 +282,7 @@ pub fn App.poll_screens(mut app: App, host: VoiceHost, handle: u64) -> bool need
         call.NativeScreen.dismiss()
     }
     if host.call is .Some(active) {
-        let tracks = app.remote_screens()
+        let tracks = app.remote_videos()
         if tracks != app.voice.screen.watching {
             active.watch_screens(tracks)
             app.voice.screen.watching = tracks
@@ -272,9 +293,31 @@ pub fn App.poll_screens(mut app: App, host: VoiceHost, handle: u64) -> bool need
             app.stop_sharing("Screen sharing ended. Choose an available screen or window and try again.")
             changed = true
         }
+        let camera_failed = active.camera_failed()
+        if camera_failed != 0 && camera_failed == app.voice.camera.publishing {
+            app.stop_camera("Camera stopped. Choose a camera and try again.")
+            changed = true
+        }
+        let preview_failed = active.take_camera_preview_failure()
+        if preview_failed != 0 && app.camera_preview_failed(preview_failed) { changed = true }
         for frame in active.take_video() {
-            if app.voice.screen.display(handle, frame) { changed = true }
+            if frame.track.source == app.voice.camera.source && frame.track.kind is .Camera && frame.track.screen == 0 {
+                if app.voice.camera.previewing != 0 && handle != 0 && frame.rgba.len() == call.VIDEO_RGBA {
+                    let previous: u64 = if app.voice.camera.preview_image.is_none() { 0u64 } else { app.voice.camera.preview_image.raw.to_u64() }
+                    let raw = ui.WindowHost.image(handle, previous, frame.rgba.view_of(), call.VIDEO_WIDTH, call.VIDEO_HEIGHT)
+                    if raw != 0 {
+                        if previous == 0 {
+                            app.voice.camera.preview_image = ui.ImageId { raw: raw.to_u32() }
+                        }
+                        changed = true
+                    }
+                }
+            } else if app.voice.screen.display(app.voice.camera.publishing, handle, frame) {
+                changed = true
+            }
         }
     }
-    app.voice.screen.release_old(handle) || changed
+    if app.voice.screen.release_old(app.voice.camera.publishing, handle) { changed = true }
+    if app.voice.camera.release_old(handle) { changed = true }
+    changed
 }

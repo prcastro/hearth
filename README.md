@@ -14,14 +14,14 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 - **Select and copy message text:** drag within a message to highlight the words as shown, then press **Ctrl+C** or **Cmd+C**. Table cells copy with tabs and rows with new lines. The message box keeps its own selection.
 - **Image messages:** click the plus button and choose a PNG or JPEG (up to 8 MiB and 16 megapixels), or copy an image and press **Ctrl+V** in the message box. Preview the resized copy and select **Send image**. If the clipboard also holds text, the text is pasted. On Wayland, pasting an image depends on the desktop sharing it with X11 apps. Community members need **Attach files** permission. Use the paper airplane or Enter to send text.
 - **Voice channels** with automatic speech levels. Right-click someone in a call to change their volume for you. Click the gear at the bottom of the sidebar and choose **Voice settings**. Turn on **Noise suppression** to reduce fan and keyboard noise. Use **Hear yourself** to check the result. Suppression adds about 20 ms and starts off.
-- **Screen sharing.** Join a voice channel, click **Share screen**, choose a source and confirm. Everyone in the call sees up to four live screens together. Click a screen to enlarge it, or choose **Full screen** to fill the window with the picture in its real proportions. Leave full screen with **Exit full screen** or Escape. **Stop sharing** keeps you in the call. Leaving or losing the connection ends the share. Microphone mute leaves it running.
+- **Video in calls.** Join a voice channel and use **Share screen** or **Turn on camera**. A call carries four live videos in total, screens and cameras together; one person can share a screen and a camera at once. Click a video to enlarge it, or choose **Full screen** to fill the window with the picture in its real proportions. Leave full screen with **Exit full screen** or Escape. **Stop sharing** and **Turn off camera** keep you in the call. The camera opens only for the preview you asked for or while it is on, and closes when you cancel the preview, turn it off, leave or lose the call, or join another call. Leaving or losing the connection ends the share. Microphone mute leaves video running. Cameras use V4L2 on Linux and Media Foundation on Windows.
 - **Roles and permissions,** per community and per channel
 - **Several servers in one window,** standing alone or linked through a central server
 - **A command line client** for scripts, bots and tests
 
 Not built yet: general file sharing, search, game streaming, and apps for macOS and phones. A Windows app builds from Linux but has not been tried on a real Windows PC yet; see [WINDOWS.md](docs/WINDOWS.md).
 
-Sharing requires **Speak** permission. Only the picture is shared; the microphone works as usual. On X11, sharing a window requires the Composite extension. On Wayland, choose the source in the system screen picker. That path needs the ScreenCast portal, PipeWire, `/usr/bin/python3` with PyGObject and GStreamer bindings, and GStreamer's base and PipeWire plugins. Watching a share needs none of the capture tools.
+Sharing a screen or camera requires **Speak** permission. Only the picture is shared; the microphone works as usual. On X11, sharing a window requires the Composite extension. On Wayland, choose the source in the system screen picker. That path needs the ScreenCast portal, PipeWire, `/usr/bin/python3` with PyGObject and GStreamer bindings, and GStreamer's base and PipeWire plugins. Watching a share needs none of the capture tools.
 
 | Voice channel | Quick switcher |
 |---|---|
@@ -82,7 +82,7 @@ Keep the executable in a folder you own. Updates use [public GitHub releases](ht
 [`tools/`](tools) has a systemd unit, a Dockerfile and an example Caddy configuration.
 
 - **On the internet,** put Hearth behind a proxy that handles HTTPS, and name the proxy in `trusted_proxy`. The server refuses to listen publicly without encryption unless you set `allow_plain`.
-- **Voice and screen sharing** use one UDP port. Upgrade the server and callers together. [DEPLOY.md](docs/DEPLOY.md) covers bandwidth, virtual machines, Docker and Fly.io.
+- **Voice, screen and camera sharing** use one UDP port. Upgrade the server and callers together. [DEPLOY.md](docs/DEPLOY.md) covers bandwidth, virtual machines, Docker and Fly.io.
 - **Back up** with `hearthd backup FILE`. Do it before every upgrade: a newer database cannot be opened by an older version.
 - **Link several servers** with [FLEET.md](docs/FLEET.md).
 
@@ -90,7 +90,7 @@ Keep the executable in a folder you own. Updates use [public GitHub releases](ht
 
 - **Community channels:** everything. They are not end-to-end encrypted.
 - **Private chats:** not the text, by design, but it does see who talks to whom, when, and how much.
-- **Voice calls and shared screens:** encrypted on the way. Whoever runs the server can listen and see the screen.
+- **Voice calls and shared video:** encrypted on the way. Whoever runs the server can listen and see shared screens and cameras.
 
 ## How it is built
 
@@ -109,7 +109,7 @@ Start with [ARCHITECTURE.md](docs/ARCHITECTURE.md). Then [DESIGN.md](docs/DESIGN
 
 Before changing code, read [CODING_STANDARDS.md](CODING_STANDARDS.md) for Hearth’s desktop components, package boundaries, Blood conventions and tests.
 
-To [test screen sharing without a desktop](docs/BUILD.md#test-screen-sharing-without-a-desktop), run `tools/prove-screens.sh`. It records three clients on a local server and checks for motion and voice audio.
+To [test screen sharing without a desktop](docs/BUILD.md#test-screen-sharing-without-a-desktop), run `tools/prove-screens.sh`. It records three clients on a local server and checks for motion and voice audio. [Test cameras without hardware](docs/BUILD.md#test-cameras-without-hardware) with `tools/prove-cameras.sh`.
 
 ```sh
 tools/check.sh           # type check, lint and all tests
