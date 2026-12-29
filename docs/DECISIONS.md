@@ -41,6 +41,7 @@ Modelled on Google Chat's in-line threads.
 
 ## Text and media
 - Markdown (GFM) source is the stored form. The client renders with `pkg/md`; the server only scans for mentions. Shared test cases keep both in agreement.
+- Dragging selects displayed text within one message and one selection exists in the whole window. Copying takes the visible text without Markdown symbols, with table cells separated by tabs and rows by new lines; text wraps do not add newlines. The message box keeps its own selection and Ctrl+C. New messages, other edits and older history leave a selection in place; editing or deleting the selected message clears it. Deleted, locked and still encrypted messages never expose hidden text through copy. Selection is ephemeral local UI state; it does not change the protocol or storage.
 - Raw HTML is shown as text. Only `http` and `https` links open. Linked images and video load on click, in a fixed-size box.
 - Video uses the system `ffmpeg` as a subprocess, falling back to a link.
 - Messages can carry attachments in the protocol from v1; upload comes later.

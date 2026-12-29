@@ -1,0 +1,872 @@
+namespace hearth
+
+pub struct LayoutPiece {
+    pub text: str
+    pub x: f32
+    pub width: f32
+    pub flat_lo: u64
+    pub flat_hi: u64
+    pub font: ui.Font
+    pub link: str
+}
+
+pub struct LayoutLine {
+    pub y: f32
+    pub height: f32
+    pub box_x: f32
+    pub box_w: f32
+    pub flat_lo: u64
+    pub flat_hi: u64
+    pub pieces: Vec<LayoutPiece>
+}
+
+pub struct DocLayout {
+    pub text: str
+    pub text_hash: u64
+    pub height: f32
+    pub lines: Vec<LayoutLine>
+}
+
+pub struct SelectionPaint {
+    pub active: bool
+    pub lo: u64
+    pub hi: u64
+    cursor: std.sync.Atomic<u64>
+}
+
+pub fn SelectionPaint.new(active: bool, lo: u64, hi: u64) -> SelectionPaint {
+    SelectionPaint { active, lo, hi, cursor: std.sync.Atomic.new<u64>(0u64) }
+}
+
+pub fn SelectionPaint.next_line(paint: SelectionPaint) -> u64 {
+    if paint.active {
+        std.sync.Atomic.fetch_add(paint.cursor, 1u64, std.sync.Ordering.Relaxed)
+    } else {
+        0
+    }
+}
+
+pub fn DocLayout.empty() -> DocLayout {
+    DocLayout { text: "", text_hash: 0, height: 0.0, lines: [] }
+}
+
+struct LayoutWrapPiece {
+    run: rich.Run
+    lo: u64
+    hi: u64
+}
+
+struct LayoutWrapLine {
+    pieces: Vec<LayoutWrapPiece>
+    empty_at: u64
+}
+
+struct LayoutWrapState {
+    lines: Vec<LayoutWrapLine>
+    line: Vec<LayoutWrapPiece>
+    width: f32
+    max: f32
+    size: f32
+    strong: bool
+    line_base: u64
+}
+
+struct LayoutBuilder {
+    text: str
+    lines: Vec<LayoutLine>
+}
+
+pub fn list_marker(ordered: bool, start: u64, index: u64, checked: Option<bool>) -> str {
+    if checked is .Some(value) {
+        return if value { "[x]" } else { "[ ]" }
+    }
+    if ordered { "${start + index}." } else { "•" }
+}
+
+pub fn display_mention(state: model.State, id: wire.Id) -> str {
+    if state.users.get_view(id) is .Some(user) {
+        let text: str = "@"
+        text.push(user.display)
+        return text
+    }
+    "@${id.raw}"
+}
+
+pub fn display_runs(state: model.State, runs: [rich.Run]) -> Vec<rich.Run> {
+    let out: Vec<rich.Run> = []
+    for run in runs {
+        if run.mention.is_none() {
+            out.push(run.clone())
+        } else {
+            let label = display_mention(state, run.mention)
+            out.push(rich.Run { text: label, ..run.clone() })
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn selection_text_hash(text: str) -> u64 {
+    let hash: u64 = 14_695_981_039_346_656_037
+    for i in 0..text.len() {
+        hash ^= text.byte(i).to_u64()
+        hash *= 1_099_511_628_211
+    }
+    hash
+}
+
+priv fn layout_same_style(left: rich.Run, right: rich.Run) -> bool {
+    left.bold == right.bold
+        && left.italic == right.italic
+        && left.strike == right.strike
+        && left.code == right.code
+        && left.link == right.link
+        && left.mention == right.mention
+}
+
+priv fn layout_with_text(run: rich.Run, text: str) -> rich.Run {
+    rich.Run {
+        text: text.clone()
+        bold: run.bold
+        italic: run.italic
+        strike: run.strike
+        code: run.code
+        link: run.link.clone()
+        mention: run.mention
+    }
+}
+
+priv fn LayoutWrapState.append(mut state: LayoutWrapState, move piece: LayoutWrapPiece) {
+    if state.line.len() > 0 && state.line[state.line.len() - 1].hi == piece.lo
+        && layout_same_style(state.line[state.line.len() - 1].run, piece.run)
+    {
+        let last = state.line.len() - 1
+        let hi = piece.hi
+        state.line[last].run.text.push(piece.run.text)
+        state.line[last].hi = hi
+    } else {
+        state.line.push(move piece)
+    }
+}
+
+priv fn LayoutWrapState.flush(mut state: LayoutWrapState) {
+    let pieces = std.mem.replace(mut state.line, [])
+    state.lines.push(LayoutWrapLine { pieces, empty_at: state.line_base })
+    state.width = 0.0
+}
+
+priv fn LayoutWrapState.space(
+    mut state: LayoutWrapState,
+    move piece: LayoutWrapPiece,
+    width: f32,
+) {
+    if state.line.len() == 0 { return }
+    if state.width + width > state.max { return }
+    state.append(move piece)
+    state.width += width
+}
+
+priv fn LayoutWrapState.word(
+    mut state: LayoutWrapState,
+    move piece: LayoutWrapPiece,
+    width: f32,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) {
+    if state.line.len() > 0 && state.width + width > state.max {
+        state.flush()
+    }
+    if width <= state.max {
+        if state.line.len() == 0 { state.line_base = piece.lo }
+        state.append(move piece)
+        state.width += width
+        return
+    }
+    state.long_word(move piece, widths, measure)
+}
+
+priv fn LayoutWrapState.long_word(
+    mut state: LayoutWrapState,
+    move piece: LayoutWrapPiece,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) {
+    let text = piece.run.text.clone()
+    let font = run_font(piece.run, state.size, state.strong)
+    let lo = piece.lo
+    let at = 0u64
+    if !has_emoji(text) {
+        while at < text.len() {
+            let decoded = std.text.decode_char(text, at)
+            let width = widths.char_width(font, decoded.c, measure)
+            if state.line.len() > 0 && state.width + width > state.max {
+                state.flush()
+            }
+            let chunk = text[at..(at + decoded.len)].clone()
+            let sub = layout_with_text(piece.run, chunk)
+            let next_lo = lo + at
+            let next_hi = lo + at + decoded.len
+            if state.line.len() == 0 { state.line_base = next_lo }
+            state.append(LayoutWrapPiece { run: sub, lo: next_lo, hi: next_hi })
+            state.width += width
+            at += decoded.len
+        }
+        return
+    }
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        let chunk = text[at..next].clone()
+        let sub = layout_with_text(piece.run, chunk)
+        let width = widths.cluster_width(font, sub.text, measure)
+        if state.line.len() > 0 && state.width + width > state.max {
+            state.flush()
+        }
+        let next_lo = lo + at
+        let next_hi = lo + next
+        if state.line.len() == 0 { state.line_base = next_lo }
+        state.append(LayoutWrapPiece { run: sub, lo: next_lo, hi: next_hi })
+        state.width += width
+        at = next
+    }
+}
+
+priv fn LayoutWrapState.feed(
+    mut state: LayoutWrapState,
+    run: rich.Run,
+    run_offset: u64,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) {
+    let text = run.text
+    let font = run_font(run, state.size, state.strong)
+    let at = 0u64
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte == '\n' {
+            state.flush()
+            state.line_base = run_offset + at + 1
+            at += 1
+            continue
+        }
+        let whitespace = byte == ' ' || byte == '\t' || byte == '\r'
+        let start = at
+        while at < text.len() {
+            let current = text.byte(at)
+            if current == '\n' { break }
+            let current_space = current == ' ' || current == '\t' || current == '\r'
+            if current_space != whitespace { break }
+            at += 1
+        }
+        let chunk = text[start..at].clone()
+        let piece = LayoutWrapPiece {
+            run: layout_with_text(run, chunk)
+            lo: run_offset + start
+            hi: run_offset + at
+        }
+        let width = text_width(widths, chunk, font, measure)
+        if whitespace {
+            state.space(move piece, width)
+        } else {
+            state.word(move piece, width, widths, measure)
+        }
+    }
+}
+
+priv fn wrap_indexed(
+    runs: [rich.Run],
+    base: u64,
+    max_width: f32,
+    size: f32,
+    strong: bool,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) -> Vec<LayoutWrapLine> {
+    let state = LayoutWrapState {
+        lines: []
+        line: []
+        width: 0.0
+        max: std.num.max(max_width, 20.0)
+        size
+        strong
+        line_base: base
+    }
+    let offset = base
+    for run in runs {
+        let length = run.text.len()
+        state.feed(run, offset, widths, measure)
+        offset += length
+    }
+    if state.line.len() > 0 || state.lines.len() == 0 {
+        let pieces = std.mem.replace(mut state.line, [])
+        state.lines.push(LayoutWrapLine { pieces, empty_at: state.line_base })
+    }
+    state.lines
+}
+
+priv fn align_offset(align: rich.Align, box_w: f32, line_w: f32) -> f32 {
+    match align {
+        .Center => std.num.max((box_w - line_w) * 0.5, 0.0)
+        .Right => std.num.max(box_w - line_w, 0.0)
+        _ => 0.0
+    }
+}
+
+priv fn styled_lines(
+    mut b: LayoutBuilder,
+    runs: [rich.Run],
+    x: f32,
+    y: f32,
+    width: f32,
+    size: f32,
+    line_height: f32,
+    strong: bool,
+    align: rich.Align,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) -> f32 {
+    let base = b.text.len()
+    let flat: str = ""
+    for run in runs { flat.push(run.text) }
+    b.text.push(flat)
+    let wrapped = wrap_indexed(runs, base, width, size, strong, widths, measure)
+    for i in 0..wrapped.len() {
+        let source = wrapped[i]
+        let line_y = y + i.to_f32() * line_height
+        let widths_total = 0.0
+        for j in 0..source.pieces.len() {
+            let p = source.pieces[j]
+            let font = run_font(p.run, size, strong)
+            widths_total += text_width(widths, p.run.text, font, measure)
+        }
+        let start_x = x + align_offset(align, width, widths_total)
+        let pieces: Vec<LayoutPiece> = []
+        let cursor_x = start_x
+        for j in 0..source.pieces.len() {
+            let p = source.pieces[j]
+            let font = run_font(p.run, size, strong)
+            let piece_w = text_width(widths, p.run.text, font, measure)
+            pieces.push(LayoutPiece {
+                text: p.run.text.clone()
+                x: cursor_x
+                width: piece_w
+                flat_lo: p.lo
+                flat_hi: p.hi
+                font
+                link: p.run.link.clone()
+            })
+            cursor_x += piece_w
+        }
+        let flat_lo = if pieces.len() > 0 { pieces[0].flat_lo } else { source.empty_at }
+        let flat_hi = if pieces.len() > 0 { pieces[pieces.len() - 1].flat_hi } else { source.empty_at }
+        b.lines.push(LayoutLine {
+            y: line_y
+            height: line_height
+            box_x: x
+            box_w: width
+            flat_lo
+            flat_hi
+            pieces
+        })
+    }
+    wrapped.len().to_f32() * line_height
+}
+
+priv fn layout_blocks(
+    mut b: LayoutBuilder,
+    blocks: [rich.Block],
+    state: model.State,
+    x: f32,
+    y: f32,
+    width: f32,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) -> f32 {
+    let height: f32 = 0.0
+    let count = 0u64
+    for block in blocks {
+        if count > 0 {
+            b.text.push("\n")
+            height += BLOCK_GAP
+        }
+        height += layout_block(mut b, block, state, x, y + height, width, widths, measure)
+        count += 1
+    }
+    if count == 0 { BODY_LINE } else { height }
+}
+
+priv fn layout_block(
+    mut b: LayoutBuilder,
+    block: rich.Block,
+    state: model.State,
+    x: f32,
+    y: f32,
+    width: f32,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) -> f32 {
+    match block {
+        .Paragraph { runs } => {
+            let display = display_runs(state, runs.view_of())
+            styled_lines(
+                mut b,
+                display.view_of(),
+                x,
+                y,
+                width,
+                theme.TEXT_SIZE_BODY,
+                BODY_LINE,
+                false,
+                .Left,
+                widths,
+                measure,
+            )
+        }
+        .Heading { level, runs } => {
+            let display = display_runs(state, runs.view_of())
+            styled_lines(
+                mut b,
+                display.view_of(),
+                x,
+                y,
+                width,
+                heading_size(level),
+                heading_line(level),
+                true,
+                .Left,
+                widths,
+                measure,
+            )
+        }
+        .Quote { blocks: quoted } => {
+            let inner = block_width_after_quote(width)
+            let inner_height = layout_blocks(
+                mut b,
+                quoted.view_of(),
+                state,
+                x + 14.0,
+                y + theme.SPACE_4,
+                inner,
+                widths,
+                measure,
+            )
+            inner_height + 8.0
+        }
+        .List { ordered, start, items } => {
+            let inner = list_width(width)
+            let cursor = y
+            let count = items.len()
+            if count == 0 { return BODY_LINE }
+            for i in 0..count {
+                let item = items[i]
+                if i > 0 { b.text.push("\n") }
+                let marker = list_marker(ordered, start, i, item.checked)
+                let marker_base = b.text.len()
+                let marker_hi = marker_base + marker.len()
+                b.text.push(marker)
+                b.text.push(" ")
+                let marker_font = ui.Font.sized(theme.TEXT_SIZE_BODY, ui.FACE_REGULAR)
+                let marker_w = text_width(widths, marker, marker_font, measure)
+                b.lines.push(LayoutLine {
+                    y: cursor
+                    height: BODY_LINE
+                    box_x: x
+                    box_w: 18.0
+                    flat_lo: marker_base
+                    flat_hi: marker_hi
+                    pieces: [LayoutPiece {
+                        text: marker
+                        x
+                        width: marker_w
+                        flat_lo: marker_base
+                        flat_hi: marker_hi
+                        font: marker_font
+                        link: ""
+                    }]
+                })
+                let inner_height = layout_blocks(
+                    mut b,
+                    item.blocks.view_of(),
+                    state,
+                    x + 18.0,
+                    cursor,
+                    inner,
+                    widths,
+                    measure,
+                )
+                cursor += inner_height + theme.SPACE_2
+            }
+            cursor - y
+        }
+        .Code { language, text } => {
+            let _ = language
+            let inner = std.num.max(width - 24.0, 80.0)
+            let font = ui.Font.sized(theme.TEXT_SIZE_LABEL, ui.FACE_MONO)
+            let source_lines = text.split("\n")
+            let actual = if source_lines.len() > 0 && source_lines[source_lines.len() - 1].is_empty() {
+                source_lines.len() - 1
+            } else {
+                source_lines.len()
+            }
+            let display_row = 0u64
+            for li in 0..actual {
+                if li > 0 { b.text.push("\n") }
+                let source_line = source_lines[li]
+                let line_base = b.text.len()
+                b.text.push(source_line)
+                let chunks = code_chunks(widths, source_line, inner, measure)
+                for chunk in chunks {
+                    let chunk_text = source_line[chunk.0..chunk.1].clone()
+                    let piece_w = text_width(widths, chunk_text, font, measure)
+                    let line_y = y + 26.0 + display_row.to_f32() * CODE_LINE
+                    let pieces: Vec<LayoutPiece> = if chunk.1 > chunk.0 {
+                        [LayoutPiece {
+                            text: chunk_text
+                            x: x + theme.SPACE_12
+                            width: piece_w
+                            flat_lo: line_base + chunk.0
+                            flat_hi: line_base + chunk.1
+                            font
+                            link: ""
+                        }]
+                    } else {
+                        []
+                    }
+                    b.lines.push(LayoutLine {
+                        y: line_y
+                        height: CODE_LINE
+                        box_x: x + theme.SPACE_12
+                        box_w: inner
+                        flat_lo: line_base + chunk.0
+                        flat_hi: line_base + chunk.1
+                        pieces
+                    })
+                    display_row += 1
+                }
+            }
+            let rows = if display_row == 0 { 1u64 } else { display_row }
+            26.0 + rows.to_f32() * CODE_LINE + 8.0
+        }
+        .Table { alignments, rows } => {
+            let columns = alignments.len()
+            if columns == 0 { return table_block_height(alignments, rows, width, widths, measure) }
+            let column_w = width / columns.to_f32()
+            let cell_w = std.num.max(column_w - 16.0, 48.0)
+            let cursor = y
+            for r in 0..rows.len() {
+                let table_row = rows[r]
+                if r > 0 { b.text.push("\n") }
+                let tallest = 0u64
+                for c in 0..table_row.len() {
+                    if c >= columns { break }
+                    if c > 0 { b.text.push("\t") }
+                    let cell = table_row[c]
+                    let display = display_runs(state, cell.view_of())
+                    let base = b.text.len()
+                    let cell_text: str = ""
+                    for run in display { cell_text.push(run.text) }
+                    b.text.push(cell_text)
+                    let block_slice = display.view_of()
+                    let wrapped = wrap_indexed(
+                        block_slice,
+                        base,
+                        cell_w,
+                        theme.TEXT_SIZE_LABEL,
+                        r == 0,
+                        widths,
+                        measure,
+                    )
+                    if wrapped.len() > tallest { tallest = wrapped.len() }
+                    let cell_x = x + c.to_f32() * column_w + theme.SPACE_8
+                    let line_y0 = cursor + theme.SPACE_4
+                    let align = alignments[c]
+                    for li in 0..wrapped.len() {
+                        let source = wrapped[li]
+                        let line_w = 0.0
+                        for j in 0..source.pieces.len() {
+                            let p = source.pieces[j]
+                            let font = run_font(p.run, theme.TEXT_SIZE_LABEL, r == 0)
+                            line_w += text_width(widths, p.run.text, font, measure)
+                        }
+                        let start_x = cell_x + align_offset(align, cell_w, line_w)
+                        let pieces: Vec<LayoutPiece> = []
+                        let cursor_x = start_x
+                        for j in 0..source.pieces.len() {
+                            let p = source.pieces[j]
+                            let font = run_font(p.run, theme.TEXT_SIZE_LABEL, r == 0)
+                            let piece_w = text_width(widths, p.run.text, font, measure)
+                            pieces.push(LayoutPiece {
+                                text: p.run.text.clone()
+                                x: cursor_x
+                                width: piece_w
+                                flat_lo: p.lo
+                                flat_hi: p.hi
+                                font
+                                link: p.run.link.clone()
+                            })
+                            cursor_x += piece_w
+                        }
+                        let flat_lo = if pieces.len() > 0 { pieces[0].flat_lo } else { source.empty_at }
+                        let flat_hi = if pieces.len() > 0 { pieces[pieces.len() - 1].flat_hi } else { source.empty_at }
+                        b.lines.push(LayoutLine {
+                            y: line_y0 + li.to_f32() * TABLE_LINE
+                            height: TABLE_LINE
+                            box_x: cell_x
+                            box_w: cell_w
+                            flat_lo
+                            flat_hi
+                            pieces
+                        })
+                    }
+                }
+                let row_lines = if tallest < 1 { 1u64 } else { tallest }
+                cursor += row_lines.to_f32() * TABLE_LINE + 8.0
+            }
+            if rows.len() == 0 { TABLE_LINE + 8.0 } else { cursor - y }
+        }
+        .Image { url, alt } => layout_media(mut b, state, url, alt, x, y, width, widths, measure),
+        .Video { url, alt } => layout_media(mut b, state, url, alt, x, y, width, widths, measure),
+        .Rule => 1.0,
+    }
+}
+
+priv fn layout_media(
+    mut b: LayoutBuilder,
+    state: model.State,
+    url: str,
+    alt: str,
+    x: f32,
+    y: f32,
+    width: f32,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) -> f32 {
+    let _ = url
+    let _ = state
+    if !alt.is_empty() {
+        let base = b.text.len()
+        b.text.push(alt)
+        let runs = [rich.Run { text: alt.clone() }]
+        let wrap_w = std.num.max(width - 80.0, 80.0)
+        let wrapped = wrap_indexed(runs, base, wrap_w, theme.TEXT_SIZE_LABEL, false, widths, measure)
+        let alt_y = y + 10.0 + 26.0 + 8.0 + MEDIA_PREVIEW_HEIGHT + theme.SPACE_4
+        let inner_x = x + theme.SPACE_12
+        for i in 0..wrapped.len() {
+            let source = wrapped[i]
+            let pieces: Vec<LayoutPiece> = []
+            let cursor_x = inner_x
+            for j in 0..source.pieces.len() {
+                let p = source.pieces[j]
+                let font = run_font(p.run, theme.TEXT_SIZE_LABEL, false)
+                let piece_w = text_width(widths, p.run.text, font, measure)
+                pieces.push(LayoutPiece {
+                    text: p.run.text.clone()
+                    x: cursor_x
+                    width: piece_w
+                    flat_lo: p.lo
+                    flat_hi: p.hi
+                    font
+                    link: p.run.link.clone()
+                })
+                cursor_x += piece_w
+            }
+            let flat_lo = if pieces.len() > 0 { pieces[0].flat_lo } else { source.empty_at }
+            let flat_hi = if pieces.len() > 0 { pieces[pieces.len() - 1].flat_hi } else { source.empty_at }
+            b.lines.push(LayoutLine {
+                y: alt_y + i.to_f32() * META_LINE
+                height: META_LINE
+                box_x: inner_x
+                box_w: wrap_w
+                flat_lo
+                flat_hi
+                pieces
+            })
+        }
+    }
+    media_card_height(alt, width, widths, measure)
+}
+
+pub fn layout_doc(
+    blocks: [rich.Block],
+    state: model.State,
+    width: f32,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) -> DocLayout {
+    let b = LayoutBuilder { text: "", lines: [] }
+    let height = layout_blocks(mut b, blocks, state, 0.0, 0.0, width, widths, measure)
+    DocLayout { text: b.text, text_hash: selection_text_hash(b.text), height, lines: b.lines }
+}
+
+pub fn body_origin(row: RowSpec) -> (f32, f32) {
+    let x = ROW_PAD_X + AVATAR_SIZE + AVATAR_GAP
+    let height: f32 = 0.0
+    if row.show_day { height += DAY_HEIGHT }
+    if row.show_new { height += NEW_HEIGHT }
+    if row.continuation { height += ROW_TOP_MORE } else { height += ROW_TOP_FIRST + HEADER_LINE + 2.0 }
+    if row.forwarded { height += FORWARDED_HEIGHT }
+    if !(row.quote_author.is_empty() && row.quote_body.is_empty()) { height += QUOTE_LINE }
+    (x, height)
+}
+
+pub fn hit_offset(
+    layout: DocLayout,
+    x: f32,
+    y: f32,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) -> u64 {
+    if layout.lines.len() == 0 { return 0 }
+    let best = 0u64
+    let best_score: f32 = 1.0e30
+    for i in 0..layout.lines.len() {
+        let line = layout.lines[i]
+        let vertical = if y < line.y {
+            line.y - y
+        } else if y > line.y + line.height {
+            y - (line.y + line.height)
+        } else {
+            0.0
+        }
+        let horizontal = if x < line.box_x {
+            line.box_x - x
+        } else if x > line.box_x + line.box_w {
+            x - (line.box_x + line.box_w)
+        } else {
+            0.0
+        }
+        let score = vertical * 1_000_000.0 + horizontal
+        if score < best_score {
+            best_score = score
+            best = i
+        }
+    }
+    let line = layout.lines[best]
+    if line.pieces.len() == 0 { return line.flat_lo }
+    if x <= line.pieces[0].x { return line.pieces[0].flat_lo }
+    let last = line.pieces[line.pieces.len() - 1]
+    if x >= last.x + last.width { return last.flat_hi }
+    for piece in line.pieces {
+        if x < piece.x { return piece.flat_lo }
+        if x <= piece.x + piece.width {
+            return piece_offset(piece, x - piece.x, widths, measure)
+        }
+    }
+    last.flat_hi
+}
+
+priv fn piece_offset(
+    piece: LayoutPiece,
+    local: f32,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) -> u64 {
+    let text = piece.text
+    let at = 0u64
+    let accumulated: f32 = 0.0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        let chunk = text[at..next].clone()
+        let w = widths.cluster_width(piece.font, chunk, measure)
+        if local < accumulated + w * 0.5 {
+            return piece.flat_lo + at
+        }
+        accumulated += w
+        at = next
+    }
+    piece.flat_hi
+}
+
+pub fn selection_line_spans(
+    line: LayoutLine,
+    lo: u64,
+    hi: u64,
+    widths: Widths,
+    measure: (str, ui.Font) -> f32,
+) -> Vec<(f32, f32)> {
+    let spans: Vec<(f32, f32)> = []
+    if hi <= lo { return spans }
+    for piece in line.pieces {
+        if piece.flat_hi <= piece.flat_lo { continue }
+        if hi <= piece.flat_lo || lo >= piece.flat_hi { continue }
+        let start = std.num.max(lo, piece.flat_lo)
+        let end = std.num.min(hi, piece.flat_hi)
+        if end <= start { continue }
+        let rel_a = start - piece.flat_lo
+        let rel_b = end - piece.flat_lo
+        let cut_a = if piece.text.is_char_boundary(rel_a) { rel_a } else { piece.text.floor_char_boundary(rel_a) }
+        let cut_b = if piece.text.is_char_boundary(rel_b) { rel_b } else { piece.text.floor_char_boundary(rel_b) }
+        let x1 = if cut_a == 0 {
+            piece.x
+        } else {
+            let prefix = piece.text[0..cut_a].clone()
+            piece.x + text_width(widths, prefix, piece.font, measure)
+        }
+        let x2 = if cut_b >= piece.text.len() {
+            piece.x + piece.width
+        } else {
+            let prefix = piece.text[0..cut_b].clone()
+            piece.x + text_width(widths, prefix, piece.font, measure)
+        }
+        if x2 > x1 {
+            spans.push((x1 - line.box_x, x2 - x1))
+        }
+    }
+    spans
+}
+
+pub fn selected_text(layout: DocLayout, lo: u64, hi: u64) -> str {
+    let a = std.num.min(lo, layout.text.len())
+    let b = std.num.min(hi, layout.text.len())
+    if b <= a { return "" }
+    let start = if layout.text.is_char_boundary(a) { a } else { layout.text.floor_char_boundary(a) }
+    let limit = start + MAX_COPY_BYTES
+    let capped = if b < limit { b } else { limit }
+    let end_limit = std.num.min(capped, layout.text.len())
+    let end = if layout.text.is_char_boundary(end_limit) {
+        end_limit
+    } else {
+        layout.text.floor_char_boundary(end_limit)
+    }
+    if end <= start { return "" }
+    layout.text[start..end].clone()
+}
+
+priv fn word_space(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r'
+}
+
+pub fn word_at(text: str, offset: u64) -> (u64, u64) {
+    let p = if offset > text.len() { text.len() } else { text.floor_char_boundary(offset) }
+    if p < text.len() && word_space(text.byte(p)) {
+        if p == 0 { return (p, p) }
+        let previous = editing.prev_cluster(text, p)
+        if word_space(text.byte(previous)) { return (p, p) }
+    }
+    let start = p
+    while start > 0 {
+        let previous = editing.prev_cluster(text, start)
+        if word_space(text.byte(previous)) { break }
+        start = previous
+    }
+    let end = p
+    while end < text.len() && !word_space(text.byte(end)) {
+        end = editing.next_cluster(text, end)
+    }
+    if end > start { (start, end) } else { (p, p) }
+}
+
+pub fn link_at(layout: DocLayout, offset: u64) -> str {
+    for line in layout.lines {
+        for piece in line.pieces {
+            if piece.link.is_empty() { continue }
+            if offset >= piece.flat_lo && offset < piece.flat_hi { return piece.link.clone() }
+        }
+    }
+    for line in layout.lines {
+        for piece in line.pieces {
+            if piece.link.is_empty() { continue }
+            if offset >= piece.flat_lo && offset <= piece.flat_hi { return piece.link.clone() }
+        }
+    }
+    ""
+}
