@@ -45,4 +45,4 @@ On the Linux build host, run `tools/windows/package.sh --test-update` with the s
 | Trusted certificates | The system bundle | The Windows store, plus the two Let's Encrypt roots, which a new PC may not have fetched yet |
 | Opening links | `xdg-open` | `rundll32 url.dll,FileProtocolHandler` |
 | Choosing an image | Portal file dialog, in-app browser fallback | `IFileOpenDialog` |
-| Emoji font | Memory | A copy in the data folder, rewritten if it changes |
+| Emoji font | Memory | A copy in the data folder, rewritten if it changes. Twemoji color PNGs are packed into the binary on both systems; Noto stays the fallback |

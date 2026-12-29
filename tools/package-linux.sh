@@ -71,6 +71,12 @@ fi
 if [ -f "$ROOT/assets/fonts/NotoEmoji-OFL.txt" ]; then
     cp "$ROOT/assets/fonts/NotoEmoji-OFL.txt" "$stage/NotoEmoji-OFL.txt"
 fi
+if [ -f "$ROOT/assets/emoji/LICENSE-GRAPHICS.txt" ]; then
+    cp "$ROOT/assets/emoji/LICENSE-GRAPHICS.txt" "$stage/Twemoji-LICENSE-GRAPHICS.txt"
+fi
+if [ -f "$ROOT/assets/emoji/README.md" ]; then
+    cp "$ROOT/assets/emoji/README.md" "$stage/Twemoji-README.md"
+fi
 cp "$ROOT/licenses/Opus-COPYING.txt" "$ROOT/licenses/RNNoise-COPYING.txt" \
     "$ROOT/licenses/libvpx-LICENSE.txt" "$ROOT/licenses/libvpx-PATENTS.txt" "$stage/"
 if [ -f "$ROOT/tools/hearth.service" ]; then
