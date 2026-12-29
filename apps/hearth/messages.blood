@@ -165,6 +165,7 @@ pub struct RowSpec {
     pub forwarded: bool = false
     pub content: RowContent = RowContent {}
     priv layout_id: u64 = 0
+    priv reaction_add: bool = false
 }
 
 pub const PRESS_SLOP: f32 = 4.0
@@ -492,9 +493,11 @@ pub fn Server.changed_messages(mut server: Server, side: Side, change: model.Cha
     server.controls = controls
 }
 
-pub fn Server.adopt_message_heights(mut server: Server, heights: HeightTable) {
-    server.main.messages.adopt_heights(heights, server.client)
-    server.side.messages.adopt_heights(heights, server.client)
+pub fn Server.adopt_message_heights(
+    mut server: Server, heights: HeightTable, photos: PhotoCache = PhotoCache.new(),
+) {
+    server.main.messages.adopt_heights(heights, server.client, photos)
+    server.side.messages.adopt_heights(heights, server.client, photos)
 }
 
 pub fn Server.refresh_message_panes(mut server: Server) {
@@ -1370,7 +1373,8 @@ pub fn Messages.draw(messages: Messages, app: App, side: Side, mut v: ui.View<Ms
             let pinned = messages.timeline.pinned()
             let layout_h = list_layout_height(messages, pane_h)
             let layout_w = pane_w
-            let window = visible_window(messages, app, state, key, layout_w, layout_h, mut v)
+            let reaction_allowed = can_react(state, key.channel, state.now_ms)
+            let window = visible_window(messages, app, state, key, layout_w, layout_h, reaction_allowed, mut v)
             let root_id = v.scope_id()
             let message_list_id = ui.Id.child(root_id, "message_list")
             let action_rows_id = ui.Id.child(root_id, "actions_layer")
@@ -1555,7 +1559,8 @@ priv fn other_pane_holds_controls(app: App, controls: MessageControls, side: Sid
     let state = app.servers[app.shown].client.state
     let (width, pane_h) = pane_size(messages, app, side, view_w, v.height())
     let height = list_layout_height(messages, pane_h)
-    let window = visible_window(messages, app, state, key, width, height, mut v)
+    let reaction_allowed = can_react(state, key.channel, state.now_ms)
+    let window = visible_window(messages, app, state, key, width, height, reaction_allowed, mut v)
     pinned_action_row(controls, side, state, key, window.rows.view_of()) is .Some(_)
 }
 
@@ -1660,6 +1665,7 @@ priv struct ShownRow {
     row: RowSpec
     message: wire.Message
     parts: RowParts
+    reactions: ReactionPlan
     height: f32
     unprepared: Option<Parsed>
 }
@@ -1679,11 +1685,12 @@ priv fn visible_window(
     key: model.ThreadKey,
     width: u64,
     height: u64,
+    reaction_allowed: bool,
     mut v: ui.View<Msg>,
 ) -> Window {
     let rows: Vec<ShownRow> = []
     let (first, end, above) = messages.window_range(height, { index =>
-        let .Some(shown) = messages.shown_row(app, state, key, index, width, mut v) else { return MISSING_ROW_HEIGHT }
+        let .Some(shown) = messages.shown_row(app, state, key, index, width, reaction_allowed, mut v) else { return MISSING_ROW_HEIGHT }
         let drawn = shown.height
         rows.push(shown)
         drawn
@@ -1735,29 +1742,54 @@ priv fn Messages.window_range(messages: Messages, height: u64, row_height: |u64|
     (first, end, above)
 }
 
+priv fn reaction_ready_for_message(row: RowSpec, message: wire.Message, photos: PhotoCache) -> u64 {
+    if !row.content.image_reactions { return 0u64 }
+    reaction_ready_mask(message.reactions.view_of(), { hash => photos.image(hash).is_some() })
+}
+
+priv fn live_parts_with(
+    row: RowSpec, client: client.Client, width: u64, reaction_allowed: bool, reaction_ready: u64,
+) -> RowParts {
+    let delivery: Delivery = if !row.pending { .Sent } else if pending_failed(client.state, row.nonce) { .Failed } else { .Sending }
+    row_parts(row, width, delivery, live_row_warnings(row, client), reaction_allowed, reaction_ready)
+}
+
 priv fn Messages.shown_row(
-    messages: Messages, app: App, state: model.State, key: model.ThreadKey, index: u64, width: u64, mut v: ui.View<Msg>,
+    messages: Messages,
+    app: App,
+    state: model.State,
+    key: model.ThreadKey,
+    index: u64,
+    width: u64,
+    reaction_allowed: bool,
+    mut v: ui.View<Msg>,
 ) -> Option<ShownRow> {
     let stored = messages.rows[index]
     let .Some(message) = resolve_message(state, key, stored) else { return .None }
     let row = current_row(state, key, stored, message)
-    let parts = live_parts(row, app.servers[app.shown].client, width)
+    let ready_mask = reaction_ready_for_message(row, message, app.photos)
+    let parts = live_parts_with(
+        row, app.servers[app.shown].client, width, row.content.reactions && reaction_allowed, ready_mask,
+    )
     let id = layout_id(row, parts)
+    let plan = if parts.reactions {
+        reaction_plan(
+            message.reactions.view_of(), parts.reaction_add, parts.reaction_ready, body_width(width),
+            { text, font => std.f32.abs(settled_width(mut v, text, font)) },
+        )
+    } else {
+        ReactionPlan.empty()
+    }
     let prepared = !(parts.body is .Text) || messages.cache.holds(row.key, row.version)
     let unprepared: Option<Parsed> = if prepared { .None } else { .Some(parse_message(message, row.version)) }
-    let shown = ShownRow { index, row, message, parts, height: 0.0, unprepared }
+    let shown = ShownRow { index, row, message, parts, reactions: plan, height: 0.0, unprepared }
     if app.heights.lookup(id) is .Some(height) {
         shown.height = height.to_f32()
         return .Some(shown)
     }
-    let height = if shown.message.reactions.len() == 0 {
-        parts.measure(messages.document(shown), app.widths, { text, font => settled_width(mut v, text, font) })
-    } else {
-        parts.measure_reactions(
-            messages.document(shown), app.widths, shown.message.reactions.view_of(),
-            { text, font => settled_width(mut v, text, font) },
-        )
-    }
+    let height = parts.measure(
+        messages.document(shown), app.widths, { text, font => settled_width(mut v, text, font) }, shown.reactions,
+    )
     if !v.has_pending_measure() { app.heights.store(id, height) }
     shown.height = height.to_f32()
     .Some(shown)
@@ -1809,9 +1841,8 @@ priv fn live_row_warnings(row: RowSpec, client: client.Client) -> MessageWarning
 }
 
 priv fn live_parts(row: RowSpec, client: client.Client, width: u64) -> RowParts {
-    let delivery: Delivery = if !row.pending { .Sent } else if pending_failed(client.state, row.nonce) { .Failed } else { .Sending }
     let reaction_add = row.content.reactions && can_react(client.state, row.channel, client.state.now_ms)
-    row_parts(row, width, delivery, live_row_warnings(row, client), reaction_add)
+    live_parts_with(row, client, width, reaction_add, 0u64)
 }
 
 priv fn pending_failed(state: model.State, nonce: str) -> bool {
@@ -1823,44 +1854,70 @@ priv fn pending_failed(state: model.State, nonce: str) -> bool {
     false
 }
 
-pub fn Messages.adopt_heights(mut messages: Messages, heights: HeightTable, client: client.Client) {
+pub fn Messages.adopt_heights(
+    mut messages: Messages, heights: HeightTable, client: client.Client, photos: PhotoCache = PhotoCache.new(),
+) {
     if !messages.has_key || messages.width == 0 || messages.rows.len() == 0 { return }
+    let reaction_allowed = can_react(client.state, messages.key.channel, client.state.now_ms)
     for i in 0..messages.rows.len() {
         let row = messages.rows[i]
-        let live = row.sealed || row.pending || row.content.reactions
+        let permission_changed = row.content.reactions && row.reaction_add != reaction_allowed
+        let live = row.sealed || row.pending || row.content.image_reactions || permission_changed
         let id = if live {
-            layout_id(row, live_parts(row, client, messages.width))
+            let ready = if row.content.image_reactions {
+                if resolve_message(client.state, messages.key, row) is .Some(message) {
+                    reaction_ready_for_message(row, message, photos)
+                } else {
+                    0u64
+                }
+            } else {
+                0u64
+            }
+            let parts = live_parts_with(
+                row, client, messages.width, row.content.reactions && reaction_allowed, ready,
+            )
+            layout_id(row, parts)
         } else {
             row.layout_id
         }
         if heights.lookup(id) is .Some(height) {
-            messages.set_height(i, id, height)
+            let add = if live { row.content.reactions && reaction_allowed } else { row.reaction_add }
+            messages.set_height(i, id, height, add)
         } else if row.layout_id != id {
-            messages.ensure_height(i, client, messages.key)
+            messages.ensure_height(i, client, messages.key, reaction_allowed, photos)
         }
     }
 }
 
-priv fn Messages.set_height(mut messages: Messages, index: u64, id: u64, height: u64) {
+priv fn Messages.set_height(mut messages: Messages, index: u64, id: u64, height: u64, reaction_add: bool) {
     let key = messages.rows[index].key
     if messages.timeline.row(key) is .Some(current) && current.height != height {
         let _ = messages.timeline.measure(key, height)
     }
     messages.rows[index].layout_id = id
+    messages.rows[index].reaction_add = reaction_add
 }
 
-priv fn Messages.ensure_height(mut messages: Messages, index: u64, client: client.Client, key: model.ThreadKey) {
+priv fn Messages.ensure_height(
+    mut messages: Messages, index: u64, client: client.Client, key: model.ThreadKey,
+    reaction_allowed: bool, photos: PhotoCache,
+) {
     let row = messages.rows[index]
-    let parts = live_parts(row, client, messages.width)
+    let ready = if row.content.image_reactions {
+        if resolve_message(client.state, key, row) is .Some(message) {
+            reaction_ready_for_message(row, message, photos)
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+    let parts = live_parts_with(row, client, messages.width, row.content.reactions && reaction_allowed, ready)
     let id = layout_id(row, parts)
     if row.layout_id == id { return }
     let .Some(message) = resolve_message(client.state, key, row) else { return }
-    let estimate = if message.reactions.len() == 0 {
-        parts.estimate(message.body, messages.metrics)
-    } else {
-        parts.estimate_reactions(message.body, message.reactions.view_of(), messages.metrics)
-    }
-    messages.set_height(index, id, estimate)
+    let estimate = parts.estimate(message.body, messages.metrics, message.reactions.view_of())
+    messages.set_height(index, id, estimate, parts.reaction_add)
 }
 
 pub fn Messages.apply_size(mut messages: Messages, width: u64, height: u64, client: client.Client, key: model.ThreadKey) {
@@ -1889,8 +1946,10 @@ pub fn Messages.apply_width(mut messages: Messages, width: u64, client: client.C
 }
 
 priv fn Messages.relayout_all(mut messages: Messages, client: client.Client, key: model.ThreadKey) {
+    let reaction_allowed = can_react(client.state, key.channel, client.state.now_ms)
+    let photos = PhotoCache.new()
     for i in 0..messages.rows.len() {
-        messages.ensure_height(i, client, key)
+        messages.ensure_height(i, client, key, reaction_allowed, photos)
     }
 }
 
@@ -1928,8 +1987,10 @@ pub fn Messages.refresh(mut messages: Messages, mut controls: MessageControls, s
     messages.reconcile_actions(mut controls, side, client.state, key)
     messages.sync(client)
     messages.validate_selection(client.state, key)
+    let reaction_allowed = can_react(client.state, key.channel, client.state.now_ms)
+    let photos = PhotoCache.new()
     for i in 0..messages.rows.len() {
-        if messages.rows[i].sealed { messages.ensure_height(i, client, messages.key) }
+        if messages.rows[i].sealed { messages.ensure_height(i, client, messages.key, reaction_allowed, photos) }
     }
 }
 
@@ -2156,17 +2217,60 @@ priv fn quote_sources(state: model.State, key: model.ThreadKey) -> Map<u64, Quot
     sources
 }
 
-priv fn quoted_message(state: model.State, row: RowSpec) -> Option<wire.Message> {
-    let .Some(source) = row.quote_source else { return .None }
-    let .Some(message) = model.message_at(state, source.key, source.seq) else { return .None }
-    if message.id == row.quote { .Some(message) } else { .None }
+priv fn quote_timeline_message(
+    state: model.State, key: model.ThreadKey, seq: u64, id: wire.Id,
+) -> Option<view wire.Message> from { state } {
+    let .Some(tl) = state.timelines.get_view(key) else { return .None }
+    let messages = tl.messages.view_of()
+    let lo = 0u64
+    let hi = messages.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if messages[mid].seq < seq {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let .Some(message) = tl.messages.get_view(lo) else { return .None }
+    if message.seq == seq && message.id == id { .Some(message) } else { .None }
+}
+
+priv fn quote_source_message(state: model.State, row: RowSpec) -> Option<view wire.Message> from { state } {
+    if row.quote.is_none() { return .None }
+    if row.quote_source is .Some(source) && source.key.channel == row.channel {
+        if quote_timeline_message(state, source.key, source.seq, row.quote) is .Some(message) {
+            return .Some(message)
+        }
+    }
+    let root_key = model.ThreadKey { channel: row.channel, thread: row.quote }
+    if state.roots.get_view(root_key) is .Some(root)
+        && root.id == row.quote && root.thread.is_none() && root.channel == row.channel {
+        return .Some(root)
+    }
+    .None
+}
+
+@derive(Eq, Show)
+priv struct QuoteContent {
+    loaded: bool
+    author: str
+    body: str
+}
+
+priv fn quote_content(state: model.State, row: RowSpec) -> QuoteContent {
+    if row.quote.is_none() { return QuoteContent { loaded: false, author: "", body: "" } }
+    if quote_source_message(state, row) is .Some(message) {
+        let author = display_name_of(state, message.author)
+        let body = if message.deleted { "Original message was deleted" } else { preview_text(message.body) }
+        return QuoteContent { loaded: true, author, body }
+    }
+    QuoteContent { loaded: false, author: "", body: "Original message not loaded" }
 }
 
 priv fn quote_preview(state: model.State, row: RowSpec) -> (str, str) {
-    if row.quote.is_none() { return ("", "") }
-    let .Some(message) = quoted_message(state, row) else { return ("", "Original message not loaded") }
-    let author = display_name_of(state, message.author)
-    if message.deleted { (author, "Original message was deleted") } else { (author, preview_text(message.body)) }
+    let content = quote_content(state, row)
+    (content.author, content.body)
 }
 
 priv fn message_order_uncertain(state: model.State, key: model.ThreadKey, message: wire.Message) -> bool {
@@ -2214,7 +2318,6 @@ priv fn RowWalk.describe(
         continuation
         order_warning: walk.order_warning && message_order_uncertain(state, walk.key, message)
         quote_source: if message.quote.is_none() { .None } else { walk.sources.lookup(message.quote.raw) }
-        reaction_layout: .None
     }
     describe_row(place, walk.key, message, nonce, known)
 }
@@ -2227,7 +2330,6 @@ priv struct RowPlace {
     continuation: bool
     order_warning: bool
     quote_source: Option<QuoteSource>
-    reaction_layout: Option<u64>
 }
 
 priv fn describe_row(
@@ -2257,25 +2359,19 @@ priv fn describe_row(
         quote_source: place.quote_source
         sealed: !message.sealed.is_empty()
         device: message.device
-        content: row_content_reusing(message, key, link, place.reaction_layout)
+        content: row_content(message, key, link)
         forwarded: message.forwarded
     }
 }
 
 priv fn current_row(state: model.State, key: model.ThreadKey, stored: RowSpec, message: wire.Message) -> RowSpec {
-    let known_reaction_layout: Option<u64> = if stored.content.reactions && message.reactions.len() > 0 {
-        .Some(stored.content.reaction_layout)
-    } else {
-        .None
-    }
     let place = RowPlace {
         key: stored.key
         show_day: stored.show_day
         show_new: stored.show_new
         continuation: stored.continuation
         order_warning: message_order_uncertain(state, key, message)
-        quote_source: if message.quote == stored.quote && quoted_message(state, stored).is_some() { stored.quote_source } else { .None }
-        reaction_layout: known_reaction_layout
+        quote_source: if message.quote == stored.quote { stored.quote_source } else { .None }
     }
     describe_row(place, key, message, stored.nonce, .Some(stored))
 }
@@ -2343,10 +2439,12 @@ priv fn Messages.update_rows(mut messages: Messages, client: client.Client, sour
     let state = client.state
     let key = messages.key
     let walk = messages.walk(sources)
+    let reaction_allowed = can_react(state, key.channel, state.now_ms)
+    let photos = PhotoCache.new()
     let at = 0u64
     if shown_messages(state, key) is .Some(shown) {
         for message in shown {
-            if !messages.update_row(mut walk, at, message, "", client) { return false }
+            if !messages.update_row(mut walk, at, message, "", client, reaction_allowed, photos) { return false }
             at += 1
         }
     }
@@ -2355,7 +2453,7 @@ priv fn Messages.update_rows(mut messages: Messages, client: client.Client, sour
         if pending.channel != key.channel || pending.thread != key.thread { continue }
         if kept >= MAX_PENDING_ROWS { break }
         kept += 1
-        if !messages.update_row(mut walk, at, pending.message, pending.nonce, client) { return false }
+        if !messages.update_row(mut walk, at, pending.message, pending.nonce, client, reaction_allowed, photos) { return false }
         at += 1
     }
     at == messages.rows.len()
@@ -2363,11 +2461,12 @@ priv fn Messages.update_rows(mut messages: Messages, client: client.Client, sour
 
 priv fn Messages.update_row(
     mut messages: Messages, mut walk: RowWalk, at: u64, message: wire.Message, nonce: str, client: client.Client,
+    reaction_allowed: bool, photos: PhotoCache,
 ) -> bool {
     if at == messages.rows.len() {
         let row_key = messages.key_for(row_token(message, nonce))
         let row = walk.describe(client.state, row_key, message, nonce, .None)
-        let height = messages.first_height(mut row, message, client)
+        let height = messages.first_height(mut row, message, client, reaction_allowed, photos)
         let _ = messages.timeline.append(row.key, height)
         messages.rows.push(row)
         return true
@@ -2375,17 +2474,24 @@ priv fn Messages.update_row(
     if !messages.rows[at].shows(message, nonce) { return false }
     let next = walk.describe(client.state, messages.rows[at].key, message, nonce, .Some(messages.rows[at]))
     next.layout_id = messages.rows[at].layout_id
+    next.reaction_add = messages.rows[at].reaction_add
     let changed = messages.rows[at] != next
     if changed { messages.rows[at] = next }
-    if changed || !nonce.is_empty() { messages.ensure_height(at, client, messages.key) }
+    if changed || !nonce.is_empty() {
+        messages.ensure_height(at, client, messages.key, reaction_allowed, photos)
+    }
     true
 }
 
-priv fn Messages.first_height(messages: Messages, mut row: RowSpec, message: wire.Message, client: client.Client) -> u64 {
-    let parts = live_parts(row, client, messages.width)
+priv fn Messages.first_height(
+    messages: Messages, mut row: RowSpec, message: wire.Message, client: client.Client,
+    reaction_allowed: bool, photos: PhotoCache,
+) -> u64 {
+    let ready = reaction_ready_for_message(row, message, photos)
+    let parts = live_parts_with(row, client, messages.width, row.content.reactions && reaction_allowed, ready)
     row.layout_id = layout_id(row, parts)
-    if message.reactions.len() == 0 { return parts.estimate(message.body, messages.metrics) }
-    parts.estimate_reactions(message.body, message.reactions.view_of(), messages.metrics)
+    row.reaction_add = parts.reaction_add
+    parts.estimate(message.body, messages.metrics, message.reactions.view_of())
 }
 
 priv fn Messages.align_rows(mut messages: Messages, client: client.Client, sources: Map<u64, QuoteSource>) -> bool {
@@ -2427,12 +2533,14 @@ priv fn Messages.prepend_rows(
     mut messages: Messages, older: [wire.Message], client: client.Client, sources: Map<u64, QuoteSource>,
 ) {
     let walk = messages.walk(sources)
-    let heights: Vec<timeline.NewRow> = Vec.with_capacity(older.len())
-    let combined: Vec<RowSpec> = Vec.with_capacity(older.len() + messages.rows.len())
+    let reaction_allowed = can_react(client.state, messages.key.channel, client.state.now_ms)
+    let photos = PhotoCache.new()
+    let heights: Vec<timeline.NewRow> = Vec.with_capacity<timeline.NewRow>(older.len())
+    let combined: Vec<RowSpec> = Vec.with_capacity<RowSpec>(older.len() + messages.rows.len())
     for message in older {
         let row_key = messages.key_for(row_token(message, ""))
         let row = walk.describe(client.state, row_key, message, "", .None)
-        let height = messages.first_height(mut row, message, client)
+        let height = messages.first_height(mut row, message, client, reaction_allowed, photos)
         heights.push(timeline.NewRow { key: row.key, height })
         combined.push(row)
     }
