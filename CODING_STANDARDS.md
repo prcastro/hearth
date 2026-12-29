@@ -25,6 +25,8 @@ Implement conversation behaviour once. Pass `Side` to select the pane and `model
 
 Incoming frames follow a separate path through [events.blood](apps/hearth/events.blood). Resolve the server by key and use `model.Change` to refresh the affected panes.
 
+To show a channel, thread, community or server, call `App.open` or `App.show_server` in [navigation.blood](apps/hearth/navigation.blood). Do not set `here`, `thread` or `shown` yourself. Choose `.Follow` when the person just asked, `.FollowIfFree` for the answer to an earlier request and `.Stay` otherwise.
+
 ### Reuse the control that owns the interaction
 
 Keep colours, type sizes and spacing in [pkg/theme](pkg/theme/theme.blood), independent of `ui`. [look.blood](apps/hearth/look.blood) turns those values into styles. Use semantic colours such as `selection`, `error` and `on_accent` so both Soot and Paper work.

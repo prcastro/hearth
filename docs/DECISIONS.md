@@ -24,6 +24,11 @@ Modelled on Google Chat's in-line threads.
 - [Forward](research/53-forward-delivery.md) creates an independent top-level copy on the current server. The sender [confirms the audience](research/56-sharing-ui.md), which may include people who cannot see the original. A private message may be forwarded to a community channel (owner decision, 2026-12-29). The dialog warns that this copy is not encrypted and that the server can read it. In a sealed destination, encrypt both body and forwarded label using the ordinary recipient checks and group omission notices. Preserve the body without notifying mentions again.
 - Copy link shares only a reference. The [source server checks access](research/54-message-lookup.md) for each reader. [Across a fleet](research/55-message-link-identity.md), use the same hub account on two existing connections. A preview sends only the original message location in its lookup; the excerpt stays on the reader’s device and never loads media or visits an external site.
 
+## Moving between conversations
+- Choosing a conversation closes open dialogs and puts the keyboard in its message box. Browsing communities and servers leaves the keyboard where it is.
+- An answer from the server may open the conversation it was asked for. It never closes a dialog the person opened since, or takes the keyboard from it.
+- Opening a thread keeps the reader's place in its channel. A channel covered by a thread is not marked read.
+
 ## Server
 - One binary with modes `solo` (default), `node` and `hub`. Nodes dial out. How a fleet works is in `docs/FLEET.md`. Each channel has exactly one owning server. Local use continues when the hub is down.
 - SQLite through `bsqlite`, behind a storage port. One writer, WAL, `synchronous=FULL`, group commit. Persist before broadcast. Postgres is a later adapter.
