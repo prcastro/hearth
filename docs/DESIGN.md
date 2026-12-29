@@ -34,6 +34,8 @@ Voice is encrypted between each person and the server, not end to end: the relay
 
 The microphone and **Hear yourself** use the same path. Optional RNNoise suppression runs on two 10 ms blocks at a time. The app then levels speech, applies the microphone volume slider, limits peaks and encodes a 20 ms frame of mono Opus at 48 kHz. Each listener keeps a jitter buffer and Opus decoder per speaker, uses the decoder to cover short gaps, and mixes the speakers locally.
 
+Up to four people may each share a screen with the voice channel. Each screen has its own VP8 stream and the same encryption boundary as voice. Listeners decode the screens locally. Stopping one share leaves the others and voice running.
+
 Game sharing is planned as its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 
 ## Desktop notifications

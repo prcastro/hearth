@@ -14,9 +14,11 @@ Stable standalone builds check for desktop updates. Keep the executable in a wri
 
 Playing video links inside the app needs ffmpeg and has not been tried on Windows; they can be opened in the browser instead. The server does not build for Windows.
 
+In a voice channel, **Share screen** uses GDI to share the primary display or a chosen region. A region includes any window or notification that appears there. Individual window capture is unavailable on Windows. This capture path has been cross-compiled only.
+
 ## Build it
 
-The build runs on Linux with Blood 0.0.25, CMake, Make, curl and an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) release that uses UCRT. The packaging script builds and links Opus and RNNoise for Windows:
+The build runs on Linux with Blood 0.0.25, CMake, Make, curl and an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) release that uses UCRT. The packaging script builds and links Opus, RNNoise and libvpx for Windows:
 
 ```sh
 export LLVM_MINGW=/path/to/llvm-mingw

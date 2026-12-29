@@ -13,11 +13,14 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 - **Rich text:** tables, lists, highlighted code, linked images and video that load only when you click
 - **Image messages:** click the paperclip, choose a PNG or JPEG (up to 8 MiB and 16 megapixels), preview the resized copy and select **Send image**. Community members need **Attach files** permission. Use the paper airplane or Enter to send text.
 - **Voice channels** with automatic speech levels. Click the gear at the bottom of the sidebar and choose **Voice settings**. Turn on **Noise suppression** to reduce fan and keyboard noise. Use **Hear yourself** to check the result. Suppression adds about 20 ms and starts off.
+- **Screen sharing.** Join a voice channel, click **Share screen**, choose a source and confirm. Everyone in the call sees up to four live screens together. Click a screen to enlarge it. **Stop sharing** keeps you in the call. Leaving or losing the connection ends the share. Microphone mute leaves it running.
 - **Roles and permissions,** per community and per channel
 - **Several servers in one window,** standing alone or linked through a central server
 - **A command line client** for scripts, bots and tests
 
 Not built yet: general file sharing, search, game streaming, and apps for macOS and phones. A Windows app builds from Linux but has not been tried on a real Windows PC yet; see [WINDOWS.md](docs/WINDOWS.md).
+
+Sharing requires **Speak** permission. Only the picture is shared; the microphone works as usual. On X11, sharing a window requires the Composite extension. On Wayland, choose the source in the system screen picker. That path needs the ScreenCast portal, PipeWire, `/usr/bin/python3` with PyGObject and GStreamer bindings, and GStreamer's base and PipeWire plugins. Watching a share needs none of the capture tools.
 
 | Voice channel | Quick switcher |
 |---|---|
@@ -37,7 +40,7 @@ Not built yet: general file sharing, search, game streaming, and apps for macOS 
 | | |
 |---|---|
 | Server program | 7.7 MB |
-| Desktop app, with its emoji font, Opus and RNNoise | 9.8 MB |
+| Desktop app, with its emoji font, Opus, RNNoise and libvpx | 10.6 MB |
 | Server memory, 1,000 people connected | 23 MB |
 | Server memory, 10,000 people connected | 111 MB |
 | Delivery to 10,000 people at 20 messages a second | half within about 9 ms, 99% within about 15 to 27 ms |
@@ -46,7 +49,7 @@ Measured on one 16-core ARM Linux machine with release builds; the test clients 
 
 ## Try it
 
-You need Linux, Blood 0.0.25, Clang 19 or newer, CMake, Make and curl. `lld` is used when installed and makes builds faster. The first desktop build downloads and checks pinned sources for Opus and RNNoise, including the suppression model, and links both into the app.
+You need Linux, Blood 0.0.25, Clang 19 or newer, CMake, Make and curl. `lld` is used when installed and makes builds faster. The first desktop build downloads and checks pinned sources for Opus, RNNoise (including the suppression model) and libvpx, and links them into the app.
 
 ```sh
 export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
@@ -78,7 +81,7 @@ Keep the executable in a folder you own. Updates use [public GitHub releases](ht
 [`tools/`](tools) has a systemd unit, a Dockerfile and an example Caddy configuration.
 
 - **On the internet,** put Hearth behind a proxy that handles HTTPS, and name the proxy in `trusted_proxy`. The server refuses to listen publicly without encryption unless you set `allow_plain`.
-- **Voice** needs one UDP port open to the internet. Upgrade all callers together: older G.722 clients cannot hear Opus calls. [DEPLOY.md](docs/DEPLOY.md) covers virtual machines, Docker and Fly.io.
+- **Voice and screen sharing** use one UDP port. Upgrade the server and callers together. [DEPLOY.md](docs/DEPLOY.md) covers bandwidth, virtual machines, Docker and Fly.io.
 - **Back up** with `hearthd backup FILE`. Do it before every upgrade: a newer database cannot be opened by an older version.
 - **Link several servers** with [FLEET.md](docs/FLEET.md).
 
@@ -86,7 +89,7 @@ Keep the executable in a folder you own. Updates use [public GitHub releases](ht
 
 - **Community channels:** everything. They are not end-to-end encrypted.
 - **Private chats:** not the text, by design, but it does see who talks to whom, when, and how much.
-- **Voice calls:** encrypted on the way, but whoever runs the server can listen.
+- **Voice calls and shared screens:** encrypted on the way. Whoever runs the server can listen and see the screen.
 
 ## How it is built
 
@@ -104,6 +107,8 @@ Start with [ARCHITECTURE.md](docs/ARCHITECTURE.md). Then [DESIGN.md](docs/DESIGN
 ## Work on it
 
 Before changing code, read [CODING_STANDARDS.md](CODING_STANDARDS.md) for Hearth’s desktop components, package boundaries, Blood conventions and tests.
+
+To [test screen sharing without a desktop](docs/BUILD.md#test-screen-sharing-without-a-desktop), run `tools/prove-screens.sh`. It records three clients on a local server and checks for motion and voice audio.
 
 ```sh
 tools/check.sh           # type check, lint and all tests

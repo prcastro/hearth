@@ -260,6 +260,66 @@ priv fn test_learn(
     sender
 }
 
+priv fn test_send_video(
+    fd: std.os.Fd,
+    port: u16,
+    mut sender: voice.MediaKey,
+    source: u32,
+    screen: u32,
+    frame_no: u32,
+    frame: [u8],
+    index: u16,
+) -> u64 needs { std.sys.Net } {
+    let payload: [u8; 1200] = [0; 1200]
+    let packet: [u8; 1200] = [0; 1200]
+    let plen: u64 = voice.video_part(screen, frame, index, mut payload)
+    assert plen > 0u64
+    let header = voice.Header {
+        stream: .Video
+        codec: .Vp8
+        source: source
+        sequence: index
+        timestamp: frame_no
+        flags: 0u8
+    }
+    let n: u64 = test_seal(mut sender, header, payload[0..plen], mut packet)
+    test_send(fd, std.sys.SocketAddr.localhost(port), packet[0..n])
+    n
+}
+
+priv fn test_recv_video(
+    fd: std.os.Fd,
+    timeout_ms: u64,
+    key: [u8; 32],
+    source: u32,
+    frame_no: u32,
+    index: u16,
+    mut out: [u8],
+) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let got = test_must_recv(fd, timeout_ms)
+    let receiver: voice.MediaKey = voice.MediaKey.new(key, .ClientToServer) catch {
+        _ => {
+            assert false
+            return 0u64
+        }
+    }
+    let window = voice.ReplayWindow.new()
+    let opened = test_open(receiver, got.data.view_of(), mut window, mut out)
+    assert opened.header.stream is .Video
+    assert opened.header.codec is .Vp8
+    assert opened.header.source == source
+    assert opened.header.timestamp == frame_no
+    assert opened.header.sequence == index
+    assert opened.header.flags == 0u8
+    opened.len
+}
+
+priv fn test_video_matches(screen: u32, frame: [u8], index: u16, got: [u8]) -> bool {
+    let expected: [u8; 1200] = [0; 1200]
+    let plen: u64 = voice.video_part(screen, frame, index, mut expected)
+    plen > 0u64 && got.len == plen && got[0..plen] == expected[0..plen]
+}
+
 priv fn test_no_drops(stats: Stats) -> bool {
     stats.dropped_malformed == 0
         && stats.dropped_unknown_source == 0
@@ -268,6 +328,7 @@ priv fn test_no_drops(stats: Stats) -> bool {
         && stats.dropped_rate_limited == 0
         && stats.dropped_muted == 0
         && stats.dropped_stream == 0
+        && stats.dropped_video == 0
         && stats.dropped_send_failed == 0
         && stats.rejected_room_full == 0
         && stats.rejected_total_full == 0
@@ -1024,7 +1085,7 @@ test "property: rate bucket keeps its token range and refill law" {
             now += step
             let before = bucket.tokens
             let elapsed = now - bucket.last_ms
-            let max_before = std.num.min(before + elapsed / 10, RATE_BURST)
+            let max_before = std.num.min(before + (elapsed * RATE_PER_SECOND + bucket.credit) / 1000, RATE_BURST)
             let allowed = bucket_take(mut bucket, now)
             if allowed && max_before == 0 { ok = false }
             if !allowed && max_before > 0 { ok = false }
@@ -1474,5 +1535,451 @@ test "a source that moves rooms is heard only in its new room" {
         test_send(fd2, std.sys.SocketAddr.localhost(port), packet[0..n2])
         assert test_must_recv(fd1, 1000).data.len() > 0u64
         test_no_recv(fd3, 20)
+    }
+}
+
+test "video reaches other confirmed participants in the same room only" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer {
+            let stats = test_stop(move commands, move waker, move thread)
+            assert stats.dropped_video == 0u64
+            assert stats.dropped_stream == 0u64
+            assert stats.dropped_rate_limited == 0u64
+            assert stats.dropped_send_failed == 0u64
+        }
+        let (a_fd, _) = test_client()?
+        defer test_close(move a_fd)
+        let (b_fd, _) = test_client()?
+        defer test_close(move b_fd)
+        let (c_fd, _) = test_client()?
+        defer test_close(move c_fd)
+        let (d_fd, _) = test_client()?
+        defer test_close(move d_fd)
+        let (e_fd, _) = test_client()?
+        defer test_close(move e_fd)
+        let key_a = test_key(51)
+        let key_b = test_key(52)
+        let key_d = test_key(54)
+        let key_e = test_key(55)
+        test_open_source(commands, waker, 1, 12, key_a)
+        test_open_source(commands, waker, 2, 12, key_b)
+        test_open_source(commands, waker, 3, 12, test_key(53))
+        test_open_source(commands, waker, 4, 13, key_d)
+        test_open_source(commands, waker, 5, 12, key_e)
+        test_sleep(20)
+        let client_a: voice.MediaKey = test_learn(port, a_fd, key_a, 1, 1)?
+        let _ = test_learn(port, b_fd, key_b, 2, 1)?
+        let _ = test_learn(port, d_fd, key_d, 4, 1)?
+        let _ = test_learn(port, e_fd, key_e, 5, 1)?
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 5 })
+        test_sleep(20)
+        let frame: [u8; 32] = [0x5au8; 32]
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 5, 1, frame, 0u16)
+        let out_b: [u8; 1200] = [0; 1200]
+        let len_b = test_recv_video(b_fd, 1000, key_b, 1, 1, 0u16, mut out_b)
+        assert test_video_matches(5, frame, 0u16, out_b[0..len_b])
+        let out_e: [u8; 1200] = [0; 1200]
+        let len_e = test_recv_video(e_fd, 1000, key_e, 1, 1, 0u16, mut out_e)
+        assert test_video_matches(5, frame, 0u16, out_e[0..len_e])
+        test_no_recv(a_fd, 20)
+        test_no_recv(c_fd, 20)
+        test_no_recv(d_fd, 20)
+        let big: [u8; 1200] = [0x3cu8; 1200]
+        let parts: u64 = voice.video_parts(1200u64)
+        assert parts > 1u64
+        for index in 0..parts {
+            let _ = test_send_video(a_fd, port, mut client_a, 1, 5, 2, big, index.to_u16())
+        }
+        for index in 0..parts {
+            let part_b: [u8; 1200] = [0; 1200]
+            let len_part_b = test_recv_video(b_fd, 1000, key_b, 1, 2, index.to_u16(), mut part_b)
+            assert test_video_matches(5, big, index.to_u16(), part_b[0..len_part_b])
+            let part_e: [u8; 1200] = [0; 1200]
+            let len_part_e = test_recv_video(e_fd, 1000, key_e, 1, 2, index.to_u16(), mut part_e)
+            assert test_video_matches(5, big, index.to_u16(), part_e[0..len_part_e])
+        }
+        test_no_recv(a_fd, 20)
+        test_no_recv(c_fd, 20)
+        test_no_recv(d_fd, 20)
+    }
+}
+
+test "muting a publisher blocks audio but not screen video" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer {
+            let stats = test_stop(move commands, move waker, move thread)
+            assert stats.dropped_muted == 1u64
+            assert stats.dropped_video == 0u64
+            assert stats.forwarded == 1u64
+        }
+        let (a_fd, _) = test_client()?
+        defer test_close(move a_fd)
+        let (b_fd, _) = test_client()?
+        defer test_close(move b_fd)
+        let key_a = test_key(61)
+        let key_b = test_key(62)
+        test_open_source(commands, waker, 1, 22, key_a)
+        test_open_source(commands, waker, 2, 22, key_b)
+        test_sleep(20)
+        let client_a: voice.MediaKey = test_learn(port, a_fd, key_a, 1, 1)?
+        let _ = test_learn(port, b_fd, key_b, 2, 1)?
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 8 })
+        test_push_command(commands, waker, Command.Mute { source: 1, muted: true })
+        test_sleep(20)
+        let packet: [u8; 1200] = [0; 1200]
+        let audio_header = voice.Header { stream: .Audio, codec: .G722, source: 1, sequence: 1, timestamp: 960 }
+        let audio_n = test_seal(mut client_a, audio_header, [0x44u8; 32], mut packet)
+        test_send(a_fd, std.sys.SocketAddr.localhost(port), packet[0..audio_n])
+        test_no_recv(b_fd, 40)
+        let frame: [u8; 32] = [0x66u8; 32]
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 8, 1, frame, 0u16)
+        let out: [u8; 1200] = [0; 1200]
+        let len = test_recv_video(b_fd, 1000, key_b, 1, 1, 0u16, mut out)
+        assert test_video_matches(8, frame, 0u16, out[0..len])
+    }
+}
+
+test "stopping, replacing or closing a screen revokes old video" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer {
+            let stats = test_stop(move commands, move waker, move thread)
+            assert stats.dropped_video == 4u64
+            assert stats.dropped_unknown_source == 1u64
+            assert stats.dropped_rate_limited == 0u64
+        }
+        let (a_fd, _) = test_client()?
+        defer test_close(move a_fd)
+        let (b_fd, _) = test_client()?
+        defer test_close(move b_fd)
+        let key_a = test_key(63)
+        let key_b = test_key(64)
+        test_open_source(commands, waker, 1, 23, key_a)
+        test_open_source(commands, waker, 2, 23, key_b)
+        test_sleep(20)
+        let client_a: voice.MediaKey = test_learn(port, a_fd, key_a, 1, 1)?
+        let _ = test_learn(port, b_fd, key_b, 2, 1)?
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 4 })
+        test_sleep(20)
+        let frame: [u8; 32] = [0x7au8; 32]
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 4, 1, frame, 0u16)
+        let out_one: [u8; 1200] = [0; 1200]
+        let len_one = test_recv_video(b_fd, 1000, key_b, 1, 1, 0u16, mut out_one)
+        assert test_video_matches(4, frame, 0u16, out_one[0..len_one])
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 0 })
+        test_sleep(20)
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 4, 2, frame, 0u16)
+        test_no_recv(b_fd, 40)
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 6 })
+        test_sleep(20)
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 4, 3, frame, 0u16)
+        test_no_recv(b_fd, 40)
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 6, 4, frame, 0u16)
+        let out_two: [u8; 1200] = [0; 1200]
+        let len_two = test_recv_video(b_fd, 1000, key_b, 1, 4, 0u16, mut out_two)
+        assert test_video_matches(6, frame, 0u16, out_two[0..len_two])
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 7 })
+        test_sleep(20)
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 6, 5, frame, 0u16)
+        test_no_recv(b_fd, 40)
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 7, 6, frame, 0u16)
+        let out_three: [u8; 1200] = [0; 1200]
+        let len_three = test_recv_video(b_fd, 1000, key_b, 1, 6, 0u16, mut out_three)
+        assert test_video_matches(7, frame, 0u16, out_three[0..len_three])
+        test_push_command(commands, waker, Command.Close { source: 1 })
+        test_sleep(20)
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 7, 7, frame, 0u16)
+        test_no_recv(b_fd, 40)
+        let new_key = test_key(65)
+        test_open_source(commands, waker, 1, 23, new_key)
+        test_sleep(20)
+        let client_new: voice.MediaKey = test_learn(port, a_fd, new_key, 1, 1)?
+        let _ = test_send_video(a_fd, port, mut client_new, 1, 7, 8, frame, 0u16)
+        test_no_recv(b_fd, 40)
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 7 })
+        test_sleep(20)
+        let _ = test_send_video(a_fd, port, mut client_new, 1, 7, 9, frame, 0u16)
+        let out_four: [u8; 1200] = [0; 1200]
+        let len_four = test_recv_video(b_fd, 1000, key_b, 1, 9, 0u16, mut out_four)
+        assert test_video_matches(7, frame, 0u16, out_four[0..len_four])
+    }
+}
+
+test "moving rooms clears the active screen publication" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer {
+            let stats = test_stop(move commands, move waker, move thread)
+            assert stats.dropped_video == 2u64
+            assert stats.dropped_rate_limited == 0u64
+        }
+        let (a_fd, _) = test_client()?
+        defer test_close(move a_fd)
+        let (b_fd, _) = test_client()?
+        defer test_close(move b_fd)
+        let (c_fd, _) = test_client()?
+        defer test_close(move c_fd)
+        let key_a = test_key(66)
+        let key_b = test_key(67)
+        let key_c = test_key(68)
+        test_open_source(commands, waker, 1, 30, key_a)
+        test_open_source(commands, waker, 2, 30, key_b)
+        test_open_source(commands, waker, 3, 40, key_c)
+        test_sleep(20)
+        let client_a: voice.MediaKey = test_learn(port, a_fd, key_a, 1, 1)?
+        let _ = test_learn(port, b_fd, key_b, 2, 1)?
+        let _ = test_learn(port, c_fd, key_c, 3, 1)?
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 9 })
+        test_sleep(20)
+        let frame: [u8; 32] = [0x18u8; 32]
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 9, 1, frame, 0u16)
+        let out_b: [u8; 1200] = [0; 1200]
+        let len_b = test_recv_video(b_fd, 1000, key_b, 1, 1, 0u16, mut out_b)
+        assert test_video_matches(9, frame, 0u16, out_b[0..len_b])
+        test_no_recv(c_fd, 20)
+        test_open_source(commands, waker, 1, 40, key_a)
+        test_sleep(20)
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 9, 2, frame, 0u16)
+        test_no_recv(b_fd, 40)
+        test_no_recv(c_fd, 40)
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 10 })
+        test_sleep(20)
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 9, 3, frame, 0u16)
+        test_no_recv(c_fd, 40)
+        let _ = test_send_video(a_fd, port, mut client_a, 1, 10, 4, frame, 0u16)
+        let out_c: [u8; 1200] = [0; 1200]
+        let len_c = test_recv_video(c_fd, 1000, key_c, 1, 4, 0u16, mut out_c)
+        assert test_video_matches(10, frame, 0u16, out_c[0..len_c])
+        test_no_recv(b_fd, 20)
+    }
+}
+
+test "unconfirmed video is dropped until its address answers a challenge" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer {
+            let stats = test_stop(move commands, move waker, move thread)
+            assert stats.dropped_stream == 2u64
+            assert stats.forwarded == 2u64
+            assert stats.dropped_video == 0u64
+        }
+        let (a1_fd, _) = test_client()?
+        defer test_close(move a1_fd)
+        let (a2_fd, _) = test_client()?
+        defer test_close(move a2_fd)
+        let (b_fd, _) = test_client()?
+        defer test_close(move b_fd)
+        let key_a = test_key(69)
+        let key_b = test_key(70)
+        test_open_source(commands, waker, 1, 50, key_a)
+        test_open_source(commands, waker, 2, 50, key_b)
+        test_sleep(20)
+        let client_a: voice.MediaKey = test_learn(port, a1_fd, key_a, 1, 1)?
+        let _ = test_learn(port, b_fd, key_b, 2, 1)?
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 3 })
+        test_sleep(20)
+        let frame: [u8; 32] = [0x2du8; 32]
+        let _ = test_send_video(a1_fd, port, mut client_a, 1, 3, 1, frame, 0u16)
+        let out_b: [u8; 1200] = [0; 1200]
+        let len_b = test_recv_video(b_fd, 1000, key_b, 1, 1, 0u16, mut out_b)
+        assert test_video_matches(3, frame, 0u16, out_b[0..len_b])
+        let _ = test_send_video(a2_fd, port, mut client_a, 1, 3, 2, frame, 0u16)
+        test_no_recv(b_fd, 40)
+        let challenge_data = test_must_recv(a2_fd, 1000)
+        let receiver_a: voice.MediaKey = voice.MediaKey.new(key_a, .ClientToServer) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let challenge_out: [u8; 1200] = [0; 1200]
+        let window = voice.ReplayWindow.new()
+        let challenge = test_open(receiver_a, challenge_data.data.view_of(), mut window, mut challenge_out)
+        assert challenge.header.is_challenge()
+        let packet: [u8; 1200] = [0; 1200]
+        let answer_n = test_seal(mut client_a, voice.challenge_answer(challenge.header), [], mut packet)
+        test_send(a2_fd, std.sys.SocketAddr.localhost(port), packet[0..answer_n])
+        let confirmed = test_must_recv(a2_fd, 1000)
+        assert confirmed.data.len() > 0u64
+        let _ = test_send_video(a1_fd, port, mut client_a, 1, 3, 3, frame, 0u16)
+        test_no_recv(b_fd, 40)
+        let _ = test_send_video(a2_fd, port, mut client_a, 1, 3, 4, frame, 0u16)
+        let out_after: [u8; 1200] = [0; 1200]
+        let len_after = test_recv_video(b_fd, 1000, key_b, 1, 4, 0u16, mut out_after)
+        assert test_video_matches(3, frame, 0u16, out_after[0..len_after])
+    }
+}
+
+test "invalid video packets are dropped and audio still flows" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer {
+            let stats = test_stop(move commands, move waker, move thread)
+            assert stats.dropped_video == 5u64
+            assert stats.forwarded == 1u64
+            assert stats.dropped_stream == 0u64
+            assert stats.dropped_send_failed == 0u64
+        }
+        let (a_fd, _) = test_client()?
+        defer test_close(move a_fd)
+        let (b_fd, _) = test_client()?
+        defer test_close(move b_fd)
+        let key_a = test_key(71)
+        let key_b = test_key(72)
+        test_open_source(commands, waker, 1, 60, key_a)
+        test_open_source(commands, waker, 2, 60, key_b)
+        test_sleep(20)
+        let client_a: voice.MediaKey = test_learn(port, a_fd, key_a, 1, 1)?
+        let _ = test_learn(port, b_fd, key_b, 2, 1)?
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 8 })
+        test_sleep(20)
+        let packet: [u8; 1200] = [0; 1200]
+        let truncated: [u8; 12] = [0, 0, 0, 8, 0, 0, 0, 100, 1, 2, 3, 4]
+        let bad_header = voice.Header { stream: .Video, codec: .Vp8, source: 1, sequence: 0, timestamp: 1, flags: 0 }
+        let truncated_n = test_seal(mut client_a, bad_header, truncated, mut packet)
+        test_send(a_fd, std.sys.SocketAddr.localhost(port), packet[0..truncated_n])
+        let frame: [u8; 32] = [0x35u8; 32]
+        let valid_payload: [u8; 1200] = [0; 1200]
+        let valid_len: u64 = voice.video_part(8, frame, 0u16, mut valid_payload)
+        assert valid_len > 0u64
+        let bad_index = voice.Header { stream: .Video, codec: .Vp8, source: 1, sequence: 5, timestamp: 2, flags: 0 }
+        let bad_index_n = test_seal(mut client_a, bad_index, valid_payload[0..valid_len], mut packet)
+        test_send(a_fd, std.sys.SocketAddr.localhost(port), packet[0..bad_index_n])
+        let wrong_payload: [u8; 1200] = [0; 1200]
+        let wrong_len: u64 = voice.video_part(9, frame, 0u16, mut wrong_payload)
+        assert wrong_len > 0u64
+        let wrong_screen = voice.Header { stream: .Video, codec: .Vp8, source: 1, sequence: 0, timestamp: 3, flags: 0 }
+        let wrong_screen_n = test_seal(mut client_a, wrong_screen, wrong_payload[0..wrong_len], mut packet)
+        test_send(a_fd, std.sys.SocketAddr.localhost(port), packet[0..wrong_screen_n])
+        let bad_codec = voice.Header { stream: .Video, codec: .Raw, source: 1, sequence: 0, timestamp: 4, flags: 0 }
+        let bad_codec_n = test_seal(mut client_a, bad_codec, valid_payload[0..valid_len], mut packet)
+        test_send(a_fd, std.sys.SocketAddr.localhost(port), packet[0..bad_codec_n])
+        let bad_flags = voice.Header { stream: .Video, codec: .Vp8, source: 1, sequence: 0, timestamp: 5, flags: 1 }
+        let bad_flags_n = test_seal(mut client_a, bad_flags, valid_payload[0..valid_len], mut packet)
+        test_send(a_fd, std.sys.SocketAddr.localhost(port), packet[0..bad_flags_n])
+        test_no_recv(b_fd, 50)
+        let audio_payload: [u8; 32] = [0x33u8; 32]
+        let audio_header = voice.Header { stream: .Audio, codec: .G722, source: 1, sequence: 9, timestamp: 960 }
+        let audio_n = test_seal(mut client_a, audio_header, audio_payload, mut packet)
+        test_send(a_fd, std.sys.SocketAddr.localhost(port), packet[0..audio_n])
+        let got = test_must_recv(b_fd, 1000)
+        assert got.data.len() > 0u64
+    }
+}
+
+test "video rate bucket starts with burst 110 and refills 350 per second" {
+    let bucket = video_bucket_full(0)
+    for _ in 0..110 {
+        assert video_bucket_take(mut bucket, 0)
+    }
+    assert !video_bucket_take(mut bucket, 0)
+    assert !video_bucket_take(mut bucket, 1)
+    assert !video_bucket_take(mut bucket, 2)
+    assert video_bucket_take(mut bucket, 3)
+    assert !video_bucket_take(mut bucket, 3)
+    assert !video_bucket_take(mut bucket, 5)
+    assert video_bucket_take(mut bucket, 6)
+    assert video_bucket_take(mut bucket, 1000)
+    for _ in 1..110 {
+        assert video_bucket_take(mut bucket, 1000)
+    }
+    assert !video_bucket_take(mut bucket, 1000)
+}
+
+test "a video flood is capped without spending the audio budget" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Threads.Live,
+    } {
+        let (port, thread, waker, commands) = test_start(Config {})?
+        defer {
+            let stats = test_stop(move commands, move waker, move thread)
+            assert stats.received == 224u64
+            assert stats.keepalives == 2u64
+            assert stats.forwarded >= 130u64
+            assert stats.forwarded < 220u64
+            assert stats.dropped_rate_limited > 0u64
+            assert stats.forwarded + stats.dropped_rate_limited == 220u64
+            assert stats.dropped_video == 0u64
+            assert stats.dropped_stream == 0u64
+            assert stats.dropped_send_failed == 0u64
+        }
+        let (a_fd, _) = test_client()?
+        defer test_close(move a_fd)
+        let (b_fd, _) = test_client()?
+        defer test_close(move b_fd)
+        let key_a = test_key(73)
+        let key_b = test_key(74)
+        test_open_source(commands, waker, 1, 70, key_a)
+        test_open_source(commands, waker, 2, 70, key_b)
+        test_sleep(20)
+        let client_a: voice.MediaKey = test_learn(port, a_fd, key_a, 1, 1)?
+        let _ = test_learn(port, b_fd, key_b, 2, 1)?
+        test_push_command(commands, waker, Command.Screen { source: 1, screen: 11 })
+        test_sleep(20)
+        let frame: [u8; 32] = [0x5eu8; 32]
+        let payload: [u8; 1200] = [0; 1200]
+        let plen: u64 = voice.video_part(11, frame, 0u16, mut payload)
+        assert plen > 0u64
+        let packet: [u8; 1200] = [0; 1200]
+        for i in 0..200u64 {
+            let header = voice.Header {
+                stream: .Video
+                codec: .Vp8
+                source: 1
+                sequence: 0
+                timestamp: i.to_u32() + 1
+                flags: 0
+            }
+            let n = test_seal(mut client_a, header, payload[0..plen], mut packet)
+            test_send(a_fd, std.sys.SocketAddr.localhost(port), packet[0..n])
+        }
+        let audio_payload: [u8; 160] = [0x44u8; 160]
+        for i in 0..20u64 {
+            let header = voice.Header {
+                stream: .Audio
+                codec: .G722
+                source: 1
+                sequence: i.to_u16()
+                timestamp: i.to_u32() * 960
+            }
+            let n = test_seal(mut client_a, header, audio_payload, mut packet)
+            test_send(a_fd, std.sys.SocketAddr.localhost(port), packet[0..n])
+        }
+        test_sleep(120)
     }
 }

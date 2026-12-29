@@ -2,7 +2,15 @@
 
 Several agents build and test here at the same time. The [README](../README.md#try-it) has the toolchain setup and [CODING_STANDARDS.md](../CODING_STANDARDS.md) the code and test rules.
 
-Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. `tools/build.sh` and `tools/check.sh` do this for you.
+Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. It builds the pinned Opus, RNNoise and VP8 libraries. `tools/build.sh` and `tools/check.sh` do this for you.
+
+## Test screen sharing without a desktop
+
+Run `tools/prove-screens.sh` on Linux with Xvfb, xdotool, ImageMagick, Python 3, FFmpeg (including ffplay, libx264 and drawtext), DejaVu fonts and the normal desktop build dependencies. The script prints a temporary directory containing the recording `screens.mp4`, screenshots, logs and raw audio. Keep the test accounts and server data in that directory private.
+
+The proof first checks that closing a selected X11 window and reusing its ID cannot redirect a share. Three release clients then join a local server on separate X displays. Two share different windows with changing colours and clocks. The proof checks the third display before confirmation, checks that both pictures change, and measures the two microphone tones in the third client's speaker output during that interval. It then checks stopping one share while still speaking, and leaving the call with the other share active. The MP4 is silent. `tools/prove-voice.sh` separately exercises packet loss, reordering and address changes.
+
+Run `tools/prove-screens.sh --four` to test the limit. A fifth client joins after four presenters start. The test checks all four moving pictures and microphone tones, tries to start a fifth share, then checks that the new caller can take a slot when a presenter stops. This mode saves screenshots without recording a video.
 
 ## Share the machine
 

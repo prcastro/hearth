@@ -1,0 +1,647 @@
+namespace call
+
+priv fn vt_key(seed: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        key[i] = seed.wrapping_add(i.to_u8())
+    }
+    key
+}
+
+priv fn vt_byte(index: u64) -> u8 {
+    (index % 251u64).to_u8()
+}
+
+priv fn vt_frame(size: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size {
+        data.push(vt_byte(i))
+    }
+    data
+}
+
+priv fn vt_same_frame(data: [u8], size: u64) -> bool {
+    if data.len() != size {
+        return false
+    }
+    for i in 0..size {
+        if data[i] != vt_byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vt_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+test "share state is idempotent and cancel clears queued and local previews" {
+    let state = video_state_new(7)
+    let local_track = VideoTrack { source: 7, screen: 5 }
+    let remote_track = VideoTrack { source: 8, screen: 1 }
+    video_set_share(state, 5, 99)
+    let first = video_share_snapshot(state)
+    assert first.0 == 1
+    let request = match first.1 {
+        .Some(value) => value,
+        .None => { assert false; LocalShare {} },
+    }
+    assert request.screen == 5 && request.id == 99 && request.generation == 1
+    video_store_local_pending(state, 1, local_track, move vt_frame(64))
+    video_set_watch(state, [remote_track, local_track, VideoTrack { source: 0, screen: 9 }, VideoTrack { source: 8, screen: 1 }])
+    video_store_remote_pending(state, remote_track, move vt_frame(48))
+    video_set_share(state, 5, 99)
+    let repeated = video_share_snapshot(state)
+    assert repeated.0 == 1
+    video_enqueue_out(state, EncodedFrame {
+        generation: 1,
+        screen: 5,
+        frame_number: 1,
+        data: vt_frame(16),
+    })
+    video_set_share(state, 0, 0)
+    let cancelled = video_share_snapshot(state)
+    assert cancelled.0 == 2 && cancelled.1 is .None
+    assert video_take_outbox_frame(state) is .None
+    let frames = video_take_frames(state)
+    assert frames.len() == 1 && frames[0].track == remote_track && frames[0].rgba.len() == 48
+    video_set_share(state, 6, 100)
+    let next = video_share_snapshot(state)
+    let requeued = match next.1 {
+        .Some(value) => value,
+        .None => { assert false; LocalShare {} },
+    }
+    assert next.0 == 3 && requeued.screen == 6
+    video_fail_local(state, 3, 6)
+    assert video_failed(state) == 6
+    let failed = video_share_snapshot(state)
+    assert failed.1 is .None && failed.0 == 4
+    video_set_share(state, 7, 101)
+    assert video_failed(state) == 0
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "a media interruption invalidates queued frames and delayed capture commands" {
+    let state = video_state_new(7)
+    video_set_share(state, 5, 99)
+    video_enqueue_out(state, EncodedFrame { generation: 1, screen: 5, frame_number: 1, data: vt_frame(64) })
+    video_disconnected(state)
+    assert video_take_outbox_frame(state).is_none()
+    assert video_share_snapshot(state).1.is_none()
+    video_set_share(state, 5, 99, 0)
+    assert video_share_snapshot(state).1.is_none()
+    video_set_share(state, 6, 100, 1)
+    assert video_share_snapshot(state).1 is .Some(req) && req.screen == 6
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "watch list is sorted, filtered, capped and idempotent" {
+    let state = video_state_new(7)
+    let tracks: Vec<VideoTrack> = [
+        VideoTrack { source: 5, screen: 2 },
+        VideoTrack { source: 3, screen: 4 },
+        VideoTrack { source: 9, screen: 1 },
+        VideoTrack { source: 1, screen: 3 },
+        VideoTrack { source: 4, screen: 2 },
+        VideoTrack { source: 7, screen: 8 },
+        VideoTrack { source: 0, screen: 1 },
+        VideoTrack { source: 4, screen: 2 },
+    ]
+    video_set_watch(state, tracks)
+    let first = video_watch_snapshot(state)
+    assert first.version == 1 && first.count == 4
+    assert first.tracks[0] == VideoTrack { source: 1, screen: 3 }
+    assert first.tracks[1] == VideoTrack { source: 3, screen: 4 }
+    assert first.tracks[2] == VideoTrack { source: 4, screen: 2 }
+    assert first.tracks[3] == VideoTrack { source: 5, screen: 2 }
+    let reordered: Vec<VideoTrack> = [
+        VideoTrack { source: 5, screen: 2 },
+        VideoTrack { source: 1, screen: 3 },
+        VideoTrack { source: 4, screen: 2 },
+        VideoTrack { source: 3, screen: 4 },
+        VideoTrack { source: 3, screen: 4 },
+    ]
+    video_set_watch(state, reordered)
+    let repeated = video_watch_snapshot(state)
+    assert repeated.version == 1 && repeated.count == 4
+    video_set_watch(state, [VideoTrack { source: 5, screen: 2 }, VideoTrack { source: 3, screen: 4 }])
+    let shrunk = video_watch_snapshot(state)
+    assert shrunk.version == 2 && shrunk.count == 2
+    video_set_watch(state, [])
+    let empty = video_watch_snapshot(state)
+    assert empty.version == 3 && empty.count == 0
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "outbox keeps the newest bounded frames and drops stale generations" {
+    let state = video_state_new(7)
+    video_set_share(state, 5, 10)
+    let generation = video_generation(state)
+    for number in 1..=6u32 {
+        video_enqueue_out(state, EncodedFrame {
+            generation,
+            screen: 5,
+            frame_number: number,
+            data: vt_frame(8),
+        })
+    }
+    let first = video_take_outbox_frame(state)
+    let one = match first {
+        .Some(value) => value,
+        .None => { assert false; EncodedFrame {} },
+    }
+    assert one.frame_number == 3
+    let second = video_take_outbox_frame(state)
+    let two = match second {
+        .Some(value) => value,
+        .None => { assert false; EncodedFrame {} },
+    }
+    assert two.frame_number == 4
+    video_enqueue_out(state, EncodedFrame {
+        generation,
+        screen: 5,
+        frame_number: 7,
+        data: vt_frame(8),
+    })
+    video_set_share(state, 0, 0)
+    assert video_take_outbox_frame(state) is .None
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "watched tracks assemble frames and the inbox keeps the newest bounded frames" {
+    let state = video_state_new(7)
+    let track = VideoTrack { source: 8, screen: 1 }
+    video_set_watch(state, [track])
+    let recv = video_recv_new()
+    video_recv_sync(mut recv, state)
+    let data = vt_frame(3_000)
+    let payload: [u8; 1162] = [0; 1162]
+    let parts = voice.video_parts(data.len())
+    assert parts == 4
+    for index in 0..parts {
+        let payload_len = voice.video_part(1, data.view_of(), index.to_u16(), mut payload)
+        let header = voice.Header {
+            version: voice.VERSION,
+            stream: .Video,
+            codec: .Vp8,
+            source: 8,
+            sequence: index.to_u16(),
+            timestamp: 1,
+            flags: 0,
+        }
+        video_recv_push(mut recv, track, header, payload[0..payload_len], state)
+    }
+    let items = std.sync.Shared.with_mutex(state, |mut s| -> Vec<DecodeItem> {
+        std.mem.replace<Vec<DecodeItem>>(mut s.inbox, [])
+    })
+    assert items.len() == 1
+    assert items[0].track == track && items[0].frame_number == 1
+    assert vt_same_frame(items[0].data.view_of(), 3_000)
+    let unauthorized = VideoTrack { source: 9, screen: 1 }
+    for index in 0..parts {
+        let payload_len = voice.video_part(1, data.view_of(), index.to_u16(), mut payload)
+        let header = voice.Header {
+            version: voice.VERSION,
+            stream: .Video,
+            codec: .Vp8,
+            source: 9,
+            sequence: index.to_u16(),
+            timestamp: 1,
+            flags: 0,
+        }
+        video_recv_push(mut recv, unauthorized, header, payload[0..payload_len], state)
+    }
+    let none = std.sync.Shared.with_mutex(state, |mut s| -> Vec<DecodeItem> {
+        std.mem.replace<Vec<DecodeItem>>(mut s.inbox, [])
+    })
+    assert none.is_empty()
+    let changed = VideoTrack { source: 8, screen: 2 }
+    video_set_watch(state, [changed])
+    video_recv_sync(mut recv, state)
+    let small = vt_frame(20)
+    let single_payload = voice.video_part(2, small.view_of(), 0, mut payload)
+    assert single_payload > 0
+    let header = voice.Header {
+        version: voice.VERSION,
+        stream: .Video,
+        codec: .Vp8,
+        source: 8,
+        sequence: 0,
+        timestamp: 1,
+        flags: 0,
+    }
+    video_recv_push(mut recv, changed, header, payload[0..single_payload], state)
+    let changed_items = std.sync.Shared.with_mutex(state, |mut s| -> Vec<DecodeItem> {
+        std.mem.replace<Vec<DecodeItem>>(mut s.inbox, [])
+    })
+    assert changed_items.len() == 1 && changed_items[0].track == changed
+    assert vt_same_frame(changed_items[0].data.view_of(), 20)
+    for number in 1..=10u32 {
+        let frame = vt_frame(8)
+        let len = voice.video_part(2, frame.view_of(), 0, mut payload)
+        let frame_header = voice.Header {
+            version: voice.VERSION,
+            stream: .Video,
+            codec: .Vp8,
+            source: 8,
+            sequence: 0,
+            timestamp: number,
+            flags: 0,
+        }
+        video_recv_push(mut recv, changed, frame_header, payload[0..len], state)
+    }
+    let bounded = std.sync.Shared.with_mutex(state, |mut s| -> Vec<DecodeItem> {
+        std.mem.replace<Vec<DecodeItem>>(mut s.inbox, [])
+    })
+    assert bounded.len() == VIDEO_MAX_INBOX
+    assert bounded[0].frame_number == 3 && bounded[bounded.len() - 1].frame_number == 10
+    std.sync.Shared.release_mutex<VideoState>(move state)
+}
+
+test "mic video sender paces six fragments per tick and reconstructs the frame" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let recv_socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move recv_socket)
+            std.sys.Net.set_nonblocking(recv_socket, true)?
+            let recv_port: u16 = std.sys.Net.local_port(recv_socket)?
+            let recv_raw = recv_socket.borrow().raw_fd()
+            let send_socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move send_socket)
+            std.sys.Net.set_nonblocking(send_socket, true)?
+            let send_raw = send_socket.borrow().raw_fd()
+            let control = Control {
+                own_source: 7,
+                socket_raw: send_raw,
+                destination: .Some(std.sys.SocketAddr.localhost(recv_port)),
+                socket_ready: true,
+                mic_done: true,
+                playback_done: true,
+                stats: Stats { running: true },
+            }
+            let key = vt_key(3)
+            let media_key = voice.MediaKey.new(key, .ClientToServer)?
+            let receiver_key = voice.MediaKey.receiver(key, .ServerToClient)?
+            let control_ref = std.sync.Shared.new_mutex<Control>(control)
+            let state = video_state_new(7)
+            video_set_share(state, 5, 123)
+            let generation = video_generation(state)
+            video_enqueue_out(state, EncodedFrame {
+                generation,
+                screen: 5,
+                frame_number: 1,
+                data: vt_frame(10_000),
+            })
+            let replay = voice.ReplayWindow.new()
+            let sender = MicVideo {}
+            let packet: [u8; 1200] = [0; 1200]
+            let payload: [u8; 1162] = [0; 1162]
+            let rx = std.bytes.Bytes.with_capacity(voice.MAX_PACKET)
+            let plain: [u8; 1162] = [0; 1162]
+            let assembled = voice.VideoBuffer {}
+            let first_count: u64 = 0
+            mic_video_tick(
+                mut media_key,
+                control_ref,
+                state,
+                7,
+                mut sender,
+                mut packet,
+                mut payload,
+            )
+            let draining = true
+            while draining {
+                rx.clear()
+                match recv_datagram(recv_raw, mut rx, voice.MAX_PACKET) {
+                    .Err(err) => {
+                        if err.kind is std.sys.IoKind.WouldBlock { draining = false }
+                    },
+                    .Ok(_) => {
+                        let opened_result: Result<voice.Opened, voice.PacketError> = try receiver_key.open_into(
+                            rx.view_of(),
+                            mut replay,
+                            mut plain,
+                        )
+                        let .Ok(opened) = opened_result else { assert false; continue }
+                        assert opened.header.stream is .Video && opened.header.codec is .Vp8
+                        assert opened.header.source == 7 && opened.header.timestamp == 1
+                        assert opened.header.sequence == first_count.to_u16() && opened.header.flags == 0
+                        let opened_payload = plain[0..opened.len]
+                        assert voice.video_screen(opened.header, opened_payload) == 5
+                        let complete = assembled.push(opened.header, opened_payload)
+                        assert complete is .None
+                        first_count += 1
+                    },
+                }
+            }
+            assert first_count == 6
+            mic_video_tick(
+                mut media_key,
+                control_ref,
+                state,
+                7,
+                mut sender,
+                mut packet,
+                mut payload,
+            )
+            let second_count: u64 = 0
+            let completed: Option<Vec<u8>> = .None
+            let draining2 = true
+            while draining2 {
+                rx.clear()
+                match recv_datagram(recv_raw, mut rx, voice.MAX_PACKET) {
+                    .Err(err) => {
+                        if err.kind is std.sys.IoKind.WouldBlock { draining2 = false }
+                    },
+                    .Ok(_) => {
+                        let opened_result: Result<voice.Opened, voice.PacketError> = try receiver_key.open_into(
+                            rx.view_of(),
+                            mut replay,
+                            mut plain,
+                        )
+                        let .Ok(opened) = opened_result else { assert false; continue }
+                        let opened_payload = plain[0..opened.len]
+                        assert voice.video_screen(opened.header, opened_payload) == 5
+                        let complete = assembled.push(opened.header, opened_payload)
+                        match complete {
+                            .Some(frame) => { completed = .Some(frame) },
+                            .None => (),
+                        }
+                        second_count += 1
+                    },
+                }
+            }
+            assert second_count == 5
+            let frame_bytes: Vec<u8> = match completed {
+                .Some(frame) => frame,
+                .None => { assert false; [] },
+            }
+            assert vt_same_frame(frame_bytes.view_of(), 10_000)
+            std.sync.Shared.release_mutex<VideoState>(move state)
+            std.sync.Shared.release_mutex<Control>(move control_ref)
+        }
+    }
+}
+
+test "canceling a share stops queued video before the next tick" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let recv_socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move recv_socket)
+            std.sys.Net.set_nonblocking(recv_socket, true)?
+            let recv_port: u16 = std.sys.Net.local_port(recv_socket)?
+            let recv_raw = recv_socket.borrow().raw_fd()
+            let send_socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move send_socket)
+            std.sys.Net.set_nonblocking(send_socket, true)?
+            let send_raw = send_socket.borrow().raw_fd()
+            let control = Control {
+                own_source: 7,
+                socket_raw: send_raw,
+                destination: .Some(std.sys.SocketAddr.localhost(recv_port)),
+                socket_ready: true,
+                mic_done: true,
+                playback_done: true,
+                stats: Stats { running: true },
+            }
+            let media_key = voice.MediaKey.new(vt_key(4), .ClientToServer)?
+            let control_ref = std.sync.Shared.new_mutex<Control>(control)
+            let state = video_state_new(7)
+            video_set_share(state, 5, 124)
+            let generation = video_generation(state)
+            video_enqueue_out(state, EncodedFrame {
+                generation,
+                screen: 5,
+                frame_number: 1,
+                data: vt_frame(12_000),
+            })
+            let sender = MicVideo {}
+            let packet: [u8; 1200] = [0; 1200]
+            let payload: [u8; 1162] = [0; 1162]
+            let rx = std.bytes.Bytes.with_capacity(voice.MAX_PACKET)
+            mic_video_tick(
+                mut media_key,
+                control_ref,
+                state,
+                7,
+                mut sender,
+                mut packet,
+                mut payload,
+            )
+            let sent_before: u64 = 0
+            let draining = true
+            while draining {
+                rx.clear()
+                match recv_datagram(recv_raw, mut rx, voice.MAX_PACKET) {
+                    .Err(err) => {
+                        if err.kind is std.sys.IoKind.WouldBlock { draining = false }
+                    },
+                    .Ok(_) => { sent_before += 1 },
+                }
+            }
+            assert sent_before == 6
+            video_set_share(state, 0, 0)
+            mic_video_tick(
+                mut media_key,
+                control_ref,
+                state,
+                7,
+                mut sender,
+                mut packet,
+                mut payload,
+            )
+            let sent_after: u64 = 0
+            let draining2 = true
+            while draining2 {
+                rx.clear()
+                match recv_datagram(recv_raw, mut rx, voice.MAX_PACKET) {
+                    .Err(err) => {
+                        if err.kind is std.sys.IoKind.WouldBlock { draining2 = false }
+                    },
+                    .Ok(_) => { sent_after += 1 },
+                }
+            }
+            assert sent_after == 0
+            let none = video_take_outbox_frame(state)
+            assert none is .None
+            std.sync.Shared.release_mutex<VideoState>(move state)
+            std.sync.Shared.release_mutex<Control>(move control_ref)
+        }
+    }
+}
+
+test "a muted call still sends queued video through the mic thread" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let recv_socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move recv_socket)
+            std.sys.Net.set_nonblocking(recv_socket, true)?
+            let recv_port: u16 = std.sys.Net.local_port(recv_socket)?
+            let recv_raw = recv_socket.borrow().raw_fd()
+            let key = vt_key(5)
+            let grant = wire.MediaGrant {
+                channel: wire.Id { raw: 1 },
+                host: "127.0.0.1",
+                port: recv_port,
+                source: 21,
+                key: std.enc.hex_str(key),
+            }
+            let call = Call.start(
+                grant,
+                "127.0.0.1",
+                Config { backend: .Null, initial_voice: Voice { muted: true } },
+            )
+            vt_sleep_ms(100)
+            match call.video {
+                .Some(state) => {
+                    video_set_share(state, 5, 77)
+                    let generation = video_generation(state)
+                    video_enqueue_out(state, EncodedFrame {
+                        generation,
+                        screen: 5,
+                        frame_number: 1,
+                        data: vt_frame(3_000),
+                    })
+                },
+                .None => assert false,
+            }
+            vt_sleep_ms(120)
+            let stats = call.stats()
+            t_stop(call)
+            assert stats.running && stats.mic_frames > 0 && stats.sent_frames == 0
+            let receiver_key = voice.MediaKey.receiver(key, .ServerToClient)?
+            let replay = voice.ReplayWindow.new()
+            let rx = std.bytes.Bytes.with_capacity(voice.MAX_PACKET)
+            let plain: [u8; 1162] = [0; 1162]
+            let assembled = voice.VideoBuffer {}
+            let video_packets: u64 = 0
+            let complete: Option<Vec<u8>> = .None
+            let draining = true
+            while draining {
+                rx.clear()
+                match recv_datagram(recv_raw, mut rx, voice.MAX_PACKET) {
+                    .Err(err) => {
+                        if err.kind is std.sys.IoKind.WouldBlock { draining = false }
+                    },
+                    .Ok(_) => {
+                        let opened_result: Result<voice.Opened, voice.PacketError> = try receiver_key.open_into(
+                            rx.view_of(),
+                            mut replay,
+                            mut plain,
+                        )
+                        let .Ok(opened) = opened_result else { assert false; continue }
+                        if opened.header.stream is .Video && opened.header.codec is .Vp8 {
+                            video_packets += 1
+                            let payload = plain[0..opened.len]
+                            assert voice.video_screen(opened.header, payload) == 5
+                            match assembled.push(opened.header, payload) {
+                                .Some(frame) => { complete = .Some(frame) },
+                                .None => (),
+                            }
+                        }
+                    },
+                }
+            }
+            assert video_packets == 4
+            let frame_bytes: Vec<u8> = match complete {
+                .Some(frame) => frame,
+                .None => { assert false; [] },
+            }
+            assert vt_same_frame(frame_bytes.view_of(), 3_000)
+        }
+    }
+}
+
+test "repeated encode failures stop the publication without displaying an unsent preview" {
+    provide { NativeVideo } {
+        let state = video_state_new(7)
+        video_set_share(state, 5, 99)
+        let track = VideoTrack { source: 7, screen: 5 }
+        let w = VideoWorker { active_gen: video_generation(state), screen: 5, encoder_handle: NativeVideo.encoder() }
+        assert w.encoder_handle != 0
+        defer NativeVideo.free_encoder(w.encoder_handle)
+        let pixels = Vec.zeroed_u8(VIDEO_RGBA)
+        for _ in 0..VIDEO_FAILURE_LIMIT {
+            assert video_failed(state) == 0
+            video_encode_frame(mut w, state, track, 0, move pixels)
+            pixels = std.mem.take(mut w.capture_buf)
+            assert w.need_keyframe && video_take_frames(state).is_empty()
+        }
+        assert video_failed(state) == 5 && video_share_snapshot(state).1.is_none()
+        assert video_take_outbox_frame(state).is_none()
+        std.sync.Shared.release_mutex<VideoState>(move state)
+    }
+}
+
+test "capture failure reports the screen and leaves voice running" {
+    provide { std.Unsafe } {
+        provide { TestEnv, NativeScreen, NativeVideo } {
+            let call = Loopback.start(Config { backend: .Null })
+            assert call.enable_video()
+            call.share_screen(1, 9_223_372_036_854_775_808u64, call.screen_epoch())
+            let deadline = std.sys.Clock.now() + 1_500_000_000
+            while call.screen_failed() != 1 && std.sys.Clock.now() < deadline {
+                vt_sleep_ms(5)
+            }
+            assert call.screen_failed() == 1
+            let before = call.stats()
+            vt_sleep_ms(80)
+            let after = call.stats()
+            assert after.running && after.mic_frames > before.mic_frames
+            call.watch_screens([VideoTrack { source: 9, screen: 2 }])
+            assert call.take_video().is_empty()
+            call.share_screen(2, 1u64 << 63u64, call.screen_epoch())
+            let deadline2 = std.sys.Clock.now() + 1_500_000_000
+            while call.screen_failed() != 2 && std.sys.Clock.now() < deadline2 {
+                vt_sleep_ms(5)
+            }
+            assert call.screen_failed() == 2
+            t_stop(call)
+        }
+    }
+}
+
+test "remote decoding requires a keyframe after resume and after a gap" {
+    provide { std.Unsafe } {
+        provide { NativeVideo } {
+            let encoder = NativeVideo.encoder()
+            assert encoder != 0
+            defer NativeVideo.free_encoder(encoder)
+            let rgba = Vec.filled(VIDEO_RGBA, 120u8)
+            let out = Vec.zeroed_u8(voice.MAX_VIDEO_BYTES)
+            let first = NativeVideo.encode(encoder, rgba.view_of(), 1, mut out.view_of_mut())
+            assert first > 0 && (out[0] & 1) == 0
+            let key_data = std.slice.to_vec(out.view_of()[0..first])
+            let second = NativeVideo.encode(encoder, rgba.view_of(), 0, mut out.view_of_mut())
+            assert second > 0 && (out[0] & 1) == 1
+            let inter_data = std.slice.to_vec(out.view_of()[0..second])
+            let state = video_state_new(7)
+            let track = VideoTrack { source: 8, screen: 1 }
+            video_set_watch(state, [track])
+            let w = VideoWorker {
+                encode_buf: Vec.zeroed_u8(voice.MAX_VIDEO_BYTES),
+                decoders: Vec.with_capacity<TrackDecoder>(VIDEO_MAX_TRACKS),
+            }
+            video_sync_decoders(mut w, state)
+            video_push_inbox(state, track, 1, move key_data)
+            video_process_inbox(mut w, state)
+            let frames = video_take_frames(state)
+            assert frames.len() == 1 && frames[0].rgba.len() == VIDEO_RGBA
+            video_push_inbox(state, track, 4, move inter_data)
+            video_process_inbox(mut w, state)
+            let gap = video_take_frames(state)
+            assert gap.is_empty()
+            let out2 = Vec.zeroed_u8(voice.MAX_VIDEO_BYTES)
+            let third = NativeVideo.encode(encoder, rgba.view_of(), 1, mut out2.view_of_mut())
+            assert third > 0 && (out2[0] & 1) == 0
+            let resume_data = std.slice.to_vec(out2.view_of()[0..third])
+            video_push_inbox(state, track, 5, move resume_data)
+            video_process_inbox(mut w, state)
+            let resumed = video_take_frames(state)
+            assert resumed.len() == 1 && resumed[0].track == track
+            video_cleanup_decoders(mut w)
+            std.sync.Shared.release_mutex<VideoState>(move state)
+        }
+    }
+}

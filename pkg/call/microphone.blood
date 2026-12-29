@@ -15,6 +15,60 @@ priv struct MicJob {
     source: u32,
     key: Option<voice.MediaKey>,
     api: Option<sound.AlsaApi>,
+    video: Option<std.sync.Shared<std.sync.Mutex<VideoState>>> = .None,
+}
+
+priv struct MicVideo {
+    frame: EncodedFrame = EncodedFrame {},
+    next_part: u16 = 0,
+    parts: u16 = 0,
+}
+
+priv fn mic_video_tick(
+    mut media_key: voice.MediaKey,
+    control: std.sync.Shared<std.sync.Mutex<Control>>,
+    state: std.sync.Shared<std.sync.Mutex<VideoState>>,
+    source: u32,
+    mut sender: MicVideo,
+    mut packet: [u8],
+    mut payload: [u8],
+) needs { std.sys.Net } {
+    for _ in 0..VIDEO_SEND_PER_TICK {
+        if sender.next_part == sender.parts || sender.frame.generation != video_generation(state) {
+            sender = MicVideo {}
+            let .Some(frame) = video_take_outbox_frame(state) else { return }
+            let parts = voice.video_parts(frame.data.len())
+            if parts == 0 { return }
+            sender = MicVideo { frame, parts: parts.to_u16() }
+        }
+        let part = sender.next_part
+        let payload_len = voice.video_part(sender.frame.screen, sender.frame.data.view_of(), part, mut payload)
+        if payload_len == 0 {
+            sender = MicVideo {}
+            return
+        }
+        let header = voice.Header {
+            stream: .Video,
+            codec: .Vp8,
+            source,
+            sequence: part,
+            timestamp: sender.frame.frame_number,
+        }
+        let sealed = try media_key.seal_into(header, payload[0..payload_len], mut packet)
+        let .Ok(total) = sealed else {
+            sender = MicVideo {}
+            return
+        }
+        let generation = sender.frame.generation
+        let sent = std.sync.Shared.with_mutex(state, |s| {
+            s.generation == generation && send_control(control, packet[0..total])
+        })
+        if !sent {
+            sender = MicVideo {}
+            return
+        }
+        sender.next_part += 1
+    }
 }
 
 priv struct MicPipeline {
@@ -74,9 +128,13 @@ priv fn encode_mic_pipeline(
 }
 
 priv fn release_mic_job(move job: MicJob) {
-    let MicJob { control, source: _, key, api: _ } = move job
+    let MicJob { control, source: _, key, api: _, video } = move job
     match move key {
         .Some(value) => value.wipe(),
+        .None => (),
+    }
+    match move video {
+        .Some(state) => std.sync.Shared.release_mutex<VideoState>(move state),
         .None => (),
     }
     std.sync.Shared.release_mutex<Control>(move control)
@@ -123,7 +181,9 @@ priv fn mic_session(mut job: MicJob) -> bool needs {
     let port = new_port(choice.backend, choice.capture, true, job.api)
     let input: [i16; 960] = [0; 960]
     let encoded: [u8; 256] = [0; 256]
-    let packet: [u8; 512] = [0; 512]
+    let packet: [u8; 1200] = [0; 1200]
+    let video_payload: [u8; 1162] = [0; 1162]
+    let video_sender = MicVideo {}
     let pipeline = new_mic_pipeline()
     let start_at = wait_start(control)
     wait_until(start_at)
@@ -254,6 +314,18 @@ priv fn mic_session(mut job: MicJob) -> bool needs {
         timestamp = timestamp.wrapping_add(voice.FRAME_SAMPLES.to_u32())
         delta.missing = port.missing
         publish_mic(control, now_ns / 1_000_000, delta, job.source, speaking)
+        match job.video {
+            .Some(state) => mic_video_tick(
+                mut media_key,
+                control,
+                state,
+                job.source,
+                mut video_sender,
+                mut packet,
+                mut video_payload,
+            ),
+            .None => (),
+        }
         if !port.opened {
             std.sys.Clock.sleep(std.time.millis(20))
         }

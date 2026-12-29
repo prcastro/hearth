@@ -49,7 +49,7 @@ Modelled on Google Chat's in-line threads.
 - Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. End-to-end calls come later. Every packet names its stream type and codec.
 - [Voice processing](research/52-voice-processing.md): Opus at 48 kHz mono, 20 ms per packet, over the existing UDP relay. All callers must upgrade together. The desktop app links libopus and RNNoise statically. ALSA is loaded at run time and optional.
 - Level speech at the microphone, apply the user's microphone volume, then limit peaks before encoding. RNNoise is optional because it adds about 20 ms. Keep speech processing out of game and system audio.
-- Revisit WebRTC for screen sharing, webcams or a browser client. A remote desktop needs its own latency budget and input permissions.
+- [Live screens](research/57-live-screens.md) use VP8 over the same encrypted UDP relay. Up to four callers with Speak permission may each share one source with the call. Muting a microphone does not stop a screen. Stop on loss of permission or connection; require a fresh choice to start again. The operator can see shared screens. Revisit WebRTC for a browser client, adaptive forwarding or large webcam grids.
 - Game sharing will be its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 
 ## Crypto

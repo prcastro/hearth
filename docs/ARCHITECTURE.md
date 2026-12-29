@@ -33,7 +33,7 @@ So tests run the real logic with memory storage and a fixed clock, and a new dat
 | | `chat` | All server rules: accounts, communities, roles, messages, threads, unread, voice rooms, fleet |
 | | `store` | The storage port: what the rules need from a database, as services |
 | | `store_sql` | The storage adapter: SQL, migrations, SQLite |
-| | `relay` | Voice packets between the people in a room |
+| | `relay` | Authorized audio and screen packets between callers in a room |
 | | `ticket`, `config` | Signed fleet tickets; settings |
 | Client | `link` | Network edge: connects, reconnects, limits what a server may queue |
 | | `model` | What the client knows, and how each event changes it. Pure |
@@ -43,8 +43,8 @@ So tests run the real logic with memory storage and a fixed clock, and a new dat
 | Encryption | `vault` | The only package that calls Blood's crypto |
 | | `seal` | Message and letter formats |
 | | `keyring` | Keys on this device, which devices are trusted, who is in each chat |
-| Voice | `voice` | Packets, speech levels, jitter buffer and mixing. Pure |
-| | `call`, `sound` | A running call, Opus and RNNoise; microphone and speaker |
+| Voice | `voice` | Packets, video fragmentation and recovery, speech levels, jitter buffer and mixing. Pure |
+| | `call`, `sound` | A running call, Opus, RNNoise and VP8; microphone, speaker and screen capture |
 
 ## A message, from key press to screen
 
@@ -67,12 +67,12 @@ Server:
 | Gate, plus up to 8 workers | Sockets |
 | Chat (one) | All rules and the database. One owner means no locks and no races |
 | Password | Argon2, which is slow on purpose |
-| Relay | Voice over UDP, never waits for chat |
+| Relay | Voice and screen sharing over UDP, never waits for chat |
 | Fleet link | Connection to the hub, only on a node |
 
 They only exchange messages. If the database fails, the chat thread stops the server instead of continuing with wrong state.
 
-Window: one thread for drawing and state, one network thread per server, two for a call, and workers for images.
+Window: one thread for drawing and state, one network thread per server, microphone and playback threads for a call, a video worker for capture and codecs, and workers for images. The microphone thread sends both audio and video so one owner advances the media encryption counter.
 
 ## The window
 
