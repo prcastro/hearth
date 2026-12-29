@@ -55,6 +55,18 @@ Leaving, disconnecting or losing permission ends the publication. The client als
 - `MessageChanged` carries the whole message after an edit, delete or reaction. For a sealed edit, `device` names the editing session's device in the event and stored message. The original author, ID, position and sent timestamp stay the same.
 - A reply also produces `ThreadChanged` for the root.
 
+## Small images
+
+Profile photos, community photos and reaction images share one store. `User.avatar` is the lowercase hex SHA-256 of the image bytes, left out of the JSON when empty. Sessions, events, messages and member pages carry only hashes.
+
+`PutImage { data }` takes standard padded base64 of a PNG or JPEG and answers `ImageSaved { hash }`. The server computes the hash itself. It refuses more than 32 KiB of bytes, more than 256 pixels on a side or more than 256 container chunks, and checks these before it allocates. It never decodes pixels. All images together may use 64 MiB and one person's 4 MiB, with each image counted as at least 4 KiB. Past either limit the answer is `Conflict`. An upload costs 5 requests.
+
+`GetImage { hash }` answers `Image { hash, data }`, about 44 KiB at most. A person may read an image that they uploaded in the last hour, that is the photo of someone they may know, or that belongs to a community they are in. A hidden image and a missing one both answer `NotFound` with the same message. A hash that is not 64 lowercase hex characters answers `BadRequest`. `GetImage` has its own limit of 600 a minute with a burst of 120.
+
+`SetProfile { display, avatar }` keeps the photo when `avatar` is absent, as in clients from before photos. An empty `avatar` removes it. A hash replaces it if the person may read that image, and otherwise answers `NotFound`. `UserChanged` carries the new hash to the same people as a display name change.
+
+An image without a reference is removed one hour after its last upload. An image in use is never removed.
+
 ## Unread
 - `ReadMark` exists per user for a channel's main timeline (`thread` is none) and for each followed thread. `latest` is the newest `seq` in that timeline, `seq` the last one read, `mentions` the unread mentions of this user in it.
 - Unread means `latest > seq`. The interface shows a dot for unread and a number for mentions, never a message count.
