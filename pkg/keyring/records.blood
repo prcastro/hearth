@@ -75,6 +75,61 @@ priv fn Cursor.finished(c: Cursor) -> bool {
     c.at == c.data.len()
 }
 
+priv fn read_start_id(mut cursor: Cursor) -> StartId fails { Error } {
+    StartId { channel: wire.Id { raw: cursor.u64()? }, key_id: cursor.bytes16()? }
+}
+
+priv fn apply_recovery_record(mut ring: Keyring, payload: [u8]) fails { Error } {
+    let cursor = new_cursor(payload)
+    let action = cursor.u8()?
+    let id = read_start_id(mut cursor)?
+    if ring.legacy_modern_ids.len() >= MAX_SENDERS && !ring.legacy_modern_ids.contains(id) {
+        ring.legacy_mixed_limit = true
+    } else {
+        let _ = ring.legacy_modern_ids.insert(id)
+    }
+    if action == 2 {
+        if !cursor.finished() { fail Error.Corrupt }
+        remove_recovery_start(mut ring, id)
+        return
+    }
+    if action != 1 { fail Error.Corrupt }
+    let epoch = cursor.u64()?
+    let chain = cursor.bytes32()?
+    let index = cursor.u64()?
+    let count = cursor.u32()?.to_u64()
+    if count >= MAX_SHARE_DEVICES { fail Error.Corrupt }
+    let grants: Vec<Grant> = []
+    for _ in 0..count {
+        let user = wire.Id { raw: cursor.u64()? }
+        let device = wire.Id { raw: cursor.u64()? }
+        let delivery: Delivery = match cursor.u8()? {
+            0 => .Posted,
+            1 => .Owed,
+            2 => .Revoked,
+            _ => fail Error.Corrupt,
+        }
+        grants.push(Grant { user, device, delivery })
+    }
+    if !cursor.finished() { fail Error.Corrupt }
+    let _ = remember_start(mut ring, RecoveryStart { id, epoch, chain, index, grants })?
+}
+
+priv fn read_optional_time(mut cursor: Cursor) -> Option<u64> fails { Error } {
+    match cursor.u8()? { 0 => .None, 1 => .Some(cursor.u64()?), _ => fail Error.Corrupt }
+}
+
+priv fn apply_recovery_clock(mut ring: Keyring, payload: [u8]) fails { Error } {
+    let cursor = new_cursor(payload)
+    let device = wire.Id { raw: cursor.u64()? }
+    if device.is_none() || !ring.devices.contains(device.raw) { fail Error.Corrupt }
+    let asked_ms = read_optional_time(mut cursor)?
+    let replied_ms = read_optional_time(mut cursor)?
+    let after: Option<StartId> = match cursor.u8()? { 0 => .None, 1 => .Some(read_start_id(mut cursor)?), _ => fail Error.Corrupt }
+    if !cursor.finished() { fail Error.Corrupt }
+    ring.recovery_clocks.insert(device, RecoveryClock { device, asked_ms, replied_ms, after })
+}
+
 
 priv fn read_device_body(mut cursor: Cursor) -> wire.Device fails { Error } {
     let id: u64 = cursor.u64()?
@@ -116,17 +171,28 @@ priv fn apply_sender_start_record(mut keyring: Keyring, payload: [u8]) fails { E
 }
 
 
-priv fn apply_channel_members_record(mut keyring: Keyring, payload: [u8]) fails { Error } {
+priv fn apply_channel_members_record(mut keyring: Keyring, payload: [u8], has_pending: bool) fails { Error } {
     let cursor = new_cursor(payload)
     let channel: wire.Id = wire.Id { raw: cursor.u64()? }
     let flags: u8 = cursor.u8()?
     if flags > 1u8 { fail Error.Corrupt }
     let count: u64 = cursor.u32()?.to_u64()
-    if count > MAX_MEMBERS { fail Error.Corrupt }
+    if count > MAX_MEMBERS || cursor.remaining() < 8 * count { fail Error.Corrupt }
     let members: Vec<wire.Id> = Vec.with_capacity<wire.Id>(count)
     for _ in 0..count { members.push(wire.Id { raw: cursor.u64()? }) }
+    let pending: Vec<wire.Id> = []
+    if has_pending {
+        if flags != 0 || channel.is_none() || !valid_group_members(members) { fail Error.Corrupt }
+        let additions = cursor.u32()?.to_u64()
+        if additions == 0 || additions > count || cursor.remaining() != 8 * additions { fail Error.Corrupt }
+        for _ in 0..additions {
+            let user = wire.Id { raw: cursor.u64()? }
+            if !members.contains(user) || pending.contains(user) { fail Error.Corrupt }
+            pending.push(user)
+        }
+    }
     if !cursor.finished() { fail Error.Corrupt }
-    keyring.channel_members.insert(channel.raw, StoredMembers { members, direct: flags == 1u8 })
+    keyring.channel_members.insert(channel.raw, StoredMembers { members, direct: flags == 1u8, pending })
 }
 
 priv fn apply_group_members_record(mut keyring: Keyring, payload: [u8]) fails { Error } {
@@ -204,6 +270,7 @@ priv fn apply_order_record(mut keyring: Keyring, payload: [u8]) fails { Error } 
         return
     }
     if section == 4u8 {
+        keyring.legacy_recovery = true
         let device = wire.Id { raw: cursor.u64()? }
         let channel = wire.Id { raw: cursor.u64()? }
         let key_id: [u8; 16] = cursor.bytes16()?
@@ -225,10 +292,17 @@ priv fn apply_order_record(mut keyring: Keyring, payload: [u8]) fails { Error } 
         let device = wire.Id { raw: cursor.u64()? }
         let tries: u64 = cursor.u64()?
         if !cursor.finished() { fail Error.Corrupt }
-        if tries == 0u64 { let _ = keyring.full_tries.remove(device.raw) } else { keyring.full_tries.insert(device.raw, tries) }
+        if tries == 0u64 {
+            let _ = keyring.mailboxes.remove(device)
+        } else {
+            let mailbox = keyring.mailboxes.get_cloned(device) ?? Mailbox {}
+            mailbox.failures = std.num.min(tries, MAILBOX_MAX_FAILURES)
+            keyring.mailboxes.insert(device, mailbox)
+        }
         return
     }
     if section == 6u8 {
+        keyring.legacy_recovery = true
         let device = wire.Id { raw: cursor.u64()? }
         let channel = wire.Id { raw: cursor.u64()? }
         if !cursor.finished() { fail Error.Corrupt }
@@ -239,7 +313,10 @@ priv fn apply_order_record(mut keyring: Keyring, payload: [u8]) fails { Error } 
         let device = wire.Id { raw: cursor.u64()? }
         let at_ms: u64 = cursor.u64()?
         if !cursor.finished() { fail Error.Corrupt }
-        if at_ms == 0u64 { let _ = keyring.full_retry.remove(device.raw) } else { keyring.full_retry.insert(device.raw, at_ms) }
+        if keyring.mailboxes.get_cloned(device) is .Some(mailbox) {
+            mailbox.due_ms = at_ms
+            keyring.mailboxes.insert(device, mailbox)
+        }
         return
     }
     fail Error.Corrupt
@@ -252,6 +329,8 @@ priv struct StoredDevice {
     approved: bool
     removed: bool
     trusted: bool
+    requires_check: bool = false
+    history_trusted: bool = false
 }
 
 priv struct StoredNotice {
@@ -279,6 +358,7 @@ priv struct StoredSenderStart {
 priv struct StoredMembers {
     members: Vec<wire.Id>
     direct: bool
+    pending: Vec<wire.Id> = []
 }
 
 priv struct StoredOrderObs {
@@ -384,7 +464,8 @@ priv fn remove_pending_change(items: Vec<wire.Device>, device: wire.Device) -> (
 priv fn prune_old_senders(mut keyring: Keyring, channel: wire.Id, epoch: u64) {
     let kept: Vec<StoredSender> = Vec.new()
     for existing in keyring.senders {
-        if !(existing.channel == channel && existing.epoch < epoch) { kept.push(existing.clone()) }
+        let pending = keyring.pending_shares.any({ share => share.channel == existing.channel && share.key_id == existing.key_id })
+        if pending || !(existing.channel == channel && existing.epoch < epoch) { kept.push(existing.clone()) }
     }
     keyring.senders = kept
 }
@@ -397,7 +478,10 @@ priv fn upsert_sender(mut keyring: Keyring, entry: StoredSender) {
             return
         }
     }
-    if keyring.senders.len() >= MAX_SENDERS { keyring.senders.drop_front(1) }
+    if keyring.senders.len() >= MAX_SENDERS {
+        let index = keyring.senders.find_index({ sender => !keyring.pending_shares.any({ share => share.channel == sender.channel && share.key_id == sender.key_id }) }) ?? 0
+        let _ = keyring.senders.try_remove(index)
+    }
     keyring.senders.push(entry.clone())
 }
 
@@ -412,21 +496,28 @@ priv fn apply_device_record(mut keyring: Keyring, payload: [u8]) fails { Error }
         if keyring.devices.get_view(device.id.raw) is .None && keyring.devices.len() >= MAX_DEVICES {
             fail Error.TooLarge
         }
-        let kept_trust: bool = match keyring.devices.get_view(device.id.raw) {
-            .Some(existing) => existing.trusted,
-            .None => false,
-        }
+        let previous = keyring.devices.get_view(device.id.raw)
+        let kept_trust = previous is .Some(entry) && entry.trusted
+        let removed = second & 4 != 0
+        let requires_check = removed || second & 8 != 0
+        let approved = second & 2 != 0
+        let was_own_approval = device.user == keyring.user && approved
+        let previous_trust = previous is .Some(entry) && same_device_keys(entry.device, device)
+            && (entry.history_trusted || entry.trusted || (entry.device.user == keyring.user && entry.approved))
         keyring.devices.insert(device.id.raw, StoredDevice {
             device,
             confirmed: second & 1 != 0,
-            approved: second & 2 != 0,
-            removed: second & 4 != 0,
-            trusted: kept_trust,
+            approved: approved && !requires_check,
+            removed,
+            trusted: kept_trust && !requires_check,
+            requires_check,
+            history_trusted: removed && (second & DEVICE_HISTORY_TRUSTED != 0 || was_own_approval || previous_trust),
         })
     } else if action == DEVICE_TRUST {
         if second > 1u8 { fail Error.Corrupt }
         let .Some(existing) = keyring.devices.get_cloned(device.id.raw) else { fail Error.Corrupt }
-        existing.trusted = second == 1u8
+        existing.trusted = second == 1u8 && !existing.requires_check
+        if existing.removed && second == 1u8 && same_device_keys(existing.device, device) { existing.history_trusted = true }
         keyring.devices.insert(device.id.raw, existing)
     } else if action == DEVICE_PENDING_ADD {
         if keyring.pending_changes.len() < MAX_PENDING_CHANGES {
@@ -481,7 +572,9 @@ priv fn apply_sender_record(mut keyring: Keyring, payload: [u8]) fails { Error }
     let shared_with: Vec<wire.Id> = Vec.with_capacity<wire.Id>(count)
     for _ in 0..count { shared_with.push(wire.Id { raw: cursor.u64()? }) }
     if !cursor.finished() { fail Error.Corrupt }
-    upsert_sender(mut keyring, StoredSender { channel, key_id, epoch, chain, index, created_at_ms, shared_with })
+    let sender = StoredSender { channel, key_id, epoch, chain, index, created_at_ms, shared_with }
+    remember_legacy_sender(mut keyring, sender)
+    upsert_sender(mut keyring, sender)
 }
 
 priv fn apply_receiver_record(mut keyring: Keyring, payload: [u8]) fails { Error } {
@@ -522,14 +615,14 @@ priv fn read_letter_cursor(mut cursor: Cursor) -> wire.Letter fails { Error } {
     }
 }
 
-priv fn upsert_pending(mut keyring: Keyring, entry: StoredPending) {
+priv fn upsert_pending(mut keyring: Keyring, entry: StoredPending) fails { Error } {
     for existing in mut keyring.pending_shares {
         if existing.channel == entry.channel && existing.key_id == entry.key_id {
             existing = entry.clone()
             return
         }
     }
-    if keyring.pending_shares.len() >= MAX_PENDING_SHARES { keyring.pending_shares.drop_front(1) }
+    if keyring.pending_shares.len() >= MAX_PENDING_SHARES { fail Error.TooLarge }
     keyring.pending_shares.push(entry.clone())
 }
 
@@ -544,7 +637,7 @@ priv fn remove_pending_matching(items: Vec<StoredPending>, channel: wire.Id, key
 priv fn apply_pending_section(mut keyring: Keyring, payload: [u8]) fails { Error } {
     let cursor = new_cursor(payload)
     let section: u8 = cursor.u8()?
-    if section == SECTION_PENDING {
+    if section == SECTION_PENDING || section == SECTION_COMPLETE_PENDING {
         let channel = wire.Id { raw: cursor.u64()? }
         let key_id: [u8; 16] = cursor.bytes16()?
         let epoch: u64 = cursor.u64()?
@@ -557,8 +650,13 @@ priv fn apply_pending_section(mut keyring: Keyring, payload: [u8]) fails { Error
         let letters: Vec<wire.Letter> = Vec.with_capacity<wire.Letter>(letter_count)
         for _ in 0..letter_count { letters.push(read_letter_cursor(mut cursor)?) }
         if !cursor.finished() { fail Error.Corrupt }
-        let entry = StoredPending { channel, key_id, epoch, targets, letters }
-        upsert_pending(mut keyring, entry)
+        if section == SECTION_PENDING {
+            keyring.legacy_recovery = true
+        } else {
+            if !valid_group_members(targets) || letters.any({ entry => !targets.contains(entry.to_device) }) { fail Error.Corrupt }
+            let entry = StoredPending { channel, key_id, epoch, targets, letters }
+            upsert_pending(mut keyring, entry)?
+        }
         return
     }
     if section == SECTION_PENDING_REMOVE {
@@ -597,7 +695,7 @@ priv fn apply_device_keys_record(mut keyring: Keyring, payload: [u8]) fails { Er
     keyring.published_upto = published_upto
 }
 
-priv fn records_login_owner(records: Vec<Record>) -> Option<(wire.Id, wire.Id)> {
+pub fn login_owner(records: Vec<Record>) -> Option<(wire.Id, wire.Id)> {
     for record in records {
         let raw: [u8] = record.data.view_of()
         if raw.len() < 18u64 || raw[0] != RECORD_DEVICE_KEYS || raw[1] != RECORD_VERSION { continue }
@@ -606,6 +704,30 @@ priv fn records_login_owner(records: Vec<Record>) -> Option<(wire.Id, wire.Id)> 
         return .Some((user, device))
     }
     .None
+}
+
+priv fn apply_held_letter_record(mut keyring: Keyring, payload: [u8]) fails { Error } {
+    let cursor = new_cursor(payload)
+    let action = cursor.u8()?
+    let sender = wire.Id { raw: cursor.u64()? }
+    let digest = cursor.bytes32()?
+    if sender.is_none() || sender == keyring.device { fail Error.Corrupt }
+    if action == HELD_REMOVE {
+        if !cursor.finished() { fail Error.Corrupt }
+        remove_held(mut keyring, sender, digest)
+        return
+    }
+    if action != HELD_ADD { fail Error.Corrupt }
+    let .Some(pin) = keyring.devices.get_view(sender.raw) else { fail Error.Corrupt }
+    if pin.device.user != keyring.user { fail Error.Corrupt }
+    let data = cursor.text_limit(MAX_HELD_DATA)?
+    if !cursor.finished() { fail Error.Corrupt }
+    if held_index(keyring, sender, digest) is .Some(index) {
+        if keyring.held_letters[index].data != data { fail Error.Corrupt }
+        return
+    }
+    if !hold_fits(keyring, data.len()) { fail Error.Corrupt }
+    add_held(mut keyring, HeldLetter { sender, digest, data })
 }
 
 priv fn load_keyring(user: wire.Id, device: wire.Id, records: Vec<Record>) -> Keyring needs { std.sys.Random } fails { Error } {
@@ -644,18 +766,32 @@ priv fn load_keyring(user: wire.Id, device: wire.Id, records: Vec<Record>) -> Ke
         } else if kind == RECORD_GROUP_MEMBERS {
             apply_group_members_record(mut keyring, payload)?
         } else if kind == RECORD_SENDER_START {
+            keyring.legacy_recovery = true
             apply_sender_start_record(mut keyring, payload)?
         } else if kind == RECORD_SENT_REACTION {
             apply_sent_reaction_record(mut keyring, payload)?
-        } else if kind == RECORD_CHANNEL_MEMBERS {
-            apply_channel_members_record(mut keyring, payload)?
+        } else if kind == RECORD_CHANNEL_MEMBERS || kind == RECORD_GROUP_ADDITIONS {
+            apply_channel_members_record(mut keyring, payload, kind == RECORD_GROUP_ADDITIONS)?
         } else if kind == RECORD_ORDER {
             apply_order_record(mut keyring, payload)?
+        } else if kind == RECORD_HELD_LETTER {
+            apply_held_letter_record(mut keyring, payload)?
+        } else if kind == RECORD_RECOVERY_START {
+            apply_recovery_record(mut keyring, payload)?
+        } else if kind == RECORD_RECOVERY_CLOCK {
+            apply_recovery_clock(mut keyring, payload)?
         } else {
             fail Error.Corrupt
         }
     }
     if !seen_keys { fail Error.Corrupt }
+    if keyring.legacy_recovery && !keyring.legacy_mixed_limit { import_legacy_recovery(mut keyring)? }
+    keyring.skipped_starts.clear()
+    keyring.sender_starts.clear()
+    keyring.legacy_senders.clear()
+    keyring.legacy_sender_order.clear()
+    keyring.legacy_modern_ids.clear()
+    keyring.senders.retain({ sender => sender.index > 0 || keyring.pending_shares.any({ pending => pending.channel == sender.channel && pending.key_id == sender.key_id }) })
     keyring.log_bytes = log_bytes
     keyring
 }
@@ -693,17 +829,18 @@ priv fn live_size(keyring: Keyring) -> u64 {
     }
     for entry in keyring.channel_members.values_view() {
         total += FRAME_OVERHEAD + RECORD_HEADER + 13 + 8 * entry.members.len()
+        if !entry.pending.is_empty() { total += 4 + 8 * entry.pending.len() }
     }
-    total += keyring.sender_starts.len() * (FRAME_OVERHEAD + RECORD_HEADER + 60)
+    total += keyring.recovery_order.len() * 115 + keyring.recovery_grants * 17
+    total += keyring.recovery_clocks.len() * 89
+    total += keyring.held_bytes
     for entry in keyring.sent_reactions {
         total += FRAME_OVERHEAD + RECORD_HEADER + 16 + entry.emoji.len() + entry.sealed.len()
     }
     for _ in keyring.orders.keys() { total += FRAME_OVERHEAD + RECORD_HEADER + 25 }
     for _ in keyring.sent_orders.keys() { total += FRAME_OVERHEAD + RECORD_HEADER + 17 }
     total += keyring.order_obs_count * (FRAME_OVERHEAD + RECORD_HEADER + 50)
-    for _ in keyring.full_tries.keys() { total += FRAME_OVERHEAD + RECORD_HEADER + 17 }
-    for _ in keyring.full_retry.keys() { total += FRAME_OVERHEAD + RECORD_HEADER + 17 }
-    total += keyring.skipped_starts.len() * (FRAME_OVERHEAD + RECORD_HEADER + 82)
+    total += keyring.mailboxes.len() * 2 * (FRAME_OVERHEAD + RECORD_HEADER + 17)
     total
 }
 
@@ -711,14 +848,17 @@ priv fn snapshot_records(keyring: Keyring) -> Vec<Record> fails { Error } {
     let out: Vec<Record> = Vec.new()
     out.push(device_keys_record(keyring))
     for entry in keyring.devices.values_view() {
-        out.push(device_upsert_record(entry.device, entry.confirmed, entry.approved, entry.removed)?)
+        out.push(stored_device_record(entry)?)
         if entry.trusted { out.push(device_trust_record(entry.device, true)?) }
     }
     for device in keyring.pending_changes {
         out.push(device_pending_record(DEVICE_PENDING_ADD, device)?)
     }
     for entry in keyring.senders { out.push(sender_record(entry)) }
-    for entry in keyring.sender_starts { out.push(sender_start_record(entry)) }
+    for id in keyring.recovery_order {
+        if keyring.recovery_starts.get_view(id) is .Some(start) { out.push(recovery_record(start)) }
+    }
+    for clock in keyring.recovery_clocks.values_view() { out.push(recovery_clock_record(clock)) }
     for entry in keyring.sent_reactions { out.push(sent_reaction_record(entry)) }
     for ref_entry in keyring.receiver_order {
         if find_receiver(keyring, ref_entry.device, ref_entry.key_id) is .Some(receiver) {
@@ -743,6 +883,7 @@ priv fn snapshot_records(keyring: Keyring) -> Vec<Record> fails { Error } {
         let digest: [u8; 32] = array32_from_hex(digest_text)?
         out.push(seen_record(digest))
     }
+    for entry in keyring.held_letters { out.push(held_add_record(entry)) }
     for entry in keyring.notice_queue {
         out.push(notice_add_record(entry.changed, entry.device)?)
     }
@@ -784,18 +925,9 @@ priv fn snapshot_records(keyring: Keyring) -> Vec<Record> fails { Error } {
             }
         }
     }
-    let tried: Vec<u64> = keyring.full_tries.keys()
-    for device in tried {
-        if keyring.full_tries.get_cloned(device) is .Some(tries) {
-            out.push(full_try_record(wire.Id { raw: device }, tries))
-        }
-    }
-    for skipped in keyring.skipped_starts { out.push(skipped_start_record(skipped.clone())) }
-    let retries: Vec<u64> = keyring.full_retry.keys()
-    for device in retries {
-        if keyring.full_retry.get_cloned(device) is .Some(at_ms) {
-            out.push(full_retry_record(wire.Id { raw: device }, at_ms))
-        }
+    for (device, mailbox) in keyring.mailboxes.entries() {
+        out.push(full_try_record(device, mailbox.failures))
+        out.push(full_retry_record(device, mailbox.due_ms))
     }
     out
 }
@@ -812,29 +944,24 @@ priv fn saved(mut keyring: Keyring, records: Result<Vec<Record>, Error>) -> () n
 }
 
 priv fn commit(mut keyring: Keyring, records: Vec<Record>) -> () needs { Shelf } fails { Error } {
-    if records.len() > 0 {
-        let added: u64 = records_bytes(records)
-        try {
-            Shelf.append(records)?
-        } catch {
-            error => {
-                keyring.broken = true
-                fail Error.Storage
-            },
-        }
-        keyring.log_bytes += added
-    }
-    if keyring.log_bytes > COMPACT_MIN_BYTES && keyring.log_bytes > 2 * live_size(keyring) {
-        let snapshot: Vec<Record> = snapshot_records(keyring)?
-        let new_size: u64 = records_bytes(snapshot)
-        try {
+    let new_length = keyring.log_bytes.saturating_add(records_bytes(records))
+    let written: Result<u64, Error> = try {
+        if new_length > MAX_FILE_BYTES || (new_length > COMPACT_MIN_BYTES && new_length > 2 * live_size(keyring)) {
+            let snapshot: Vec<Record> = snapshot_records(keyring)?
+            let new_size = records_bytes(snapshot)
+            if new_size > MAX_FILE_BYTES { fail Error.TooLarge }
             Shelf.replace(snapshot)?
-        } catch {
-            error => {
-                keyring.broken = true
-                fail Error.Storage
-            },
+            new_size
+        } else {
+            if records.len() > 0 { Shelf.append(records)? }
+            new_length
         }
-        keyring.log_bytes = new_size
+    }
+    match written {
+        .Ok(size) => keyring.log_bytes = size,
+        .Err(_) => {
+            keyring.broken = true
+            fail Error.Storage
+        },
     }
 }

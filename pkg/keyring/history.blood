@@ -1,0 +1,141 @@
+namespace keyring
+
+priv const MAX_HELD_LETTERS: u64 = 512
+priv const MAX_HELD_BYTES: u64 = 6_291_456
+priv const MAX_HELD_DATA: u64 = 11_092
+priv const HELD_OVERHEAD: u64 = FRAME_OVERHEAD + RECORD_HEADER + 45
+priv const HELD_ADD: u8 = 1
+priv const HELD_REMOVE: u8 = 2
+
+priv struct HeldLetter {
+    sender: wire.Id
+    digest: [u8; 32]
+    data: str
+}
+
+priv fn held_add_record(entry: HeldLetter) -> Record {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(HELD_ADD)
+    payload.push_u64_le(entry.sender.raw)
+    payload.push_bytes(entry.digest)
+    payload.push_u32_le(entry.data.len().to_u32())
+    payload.push_str(entry.data)
+    wrap_record(RECORD_HELD_LETTER, payload)
+}
+
+priv fn held_remove_record(sender: wire.Id, digest: [u8; 32]) -> Record {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(HELD_REMOVE)
+    payload.push_u64_le(sender.raw)
+    payload.push_bytes(digest)
+    wrap_record(RECORD_HELD_LETTER, payload)
+}
+
+priv fn held_index(keyring: Keyring, sender: wire.Id, digest: [u8; 32]) -> Option<u64> {
+    keyring.held_letters.find_index { entry => entry.sender == sender && entry.digest == digest }
+}
+
+priv fn remove_held(mut keyring: Keyring, sender: wire.Id, digest: [u8; 32]) {
+    let .Some(index) = held_index(keyring, sender, digest) else { return }
+    let .Some(entry) = keyring.held_letters.try_remove(index) else { return }
+    keyring.held_bytes -= HELD_OVERHEAD + entry.data.len()
+}
+
+priv fn hold_fits(keyring: Keyring, length: u64, budget: u64 = MAX_HELD_BYTES) -> bool {
+    length > 0 && length <= MAX_HELD_DATA && keyring.held_letters.len() < MAX_HELD_LETTERS
+        && keyring.held_bytes + HELD_OVERHEAD + length <= budget
+}
+
+priv fn add_held(mut keyring: Keyring, entry: HeldLetter) {
+    keyring.held_bytes += HELD_OVERHEAD + entry.data.len()
+    keyring.held_letters.push(entry.clone())
+}
+
+pub fn held_senders(keyring: Keyring) -> Vec<wire.Id> {
+    let ids: Vec<wire.Id> = []
+    for entry in keyring.held_letters { push_unique_id(mut ids, entry.sender) }
+    ids
+}
+
+pub fn discard_held(mut keyring: Keyring, sender: wire.Id) -> bool needs { Shelf } fails { Error } {
+    check_broken(keyring)?
+    let changes: Vec<Record> = []
+    let entries = keyring.held_letters.clone()
+    for entry in entries {
+        if entry.sender != sender { continue }
+        remove_held(mut keyring, entry.sender, entry.digest)
+        changes.push(held_remove_record(entry.sender, entry.digest))
+    }
+    if changes.len() > 0 { commit(mut keyring, changes)? }
+    true
+}
+
+priv fn verified_local_letter(keyring: Keyring, sender: wire.Device, data: str) -> Option<seal.letter.VerifiedLetter> {
+    let .Ok(verified) = try keyring.keys.verify_letter(sender, data) else { return .None }
+    if verified.to != keyring.device { return .None }
+    .Some(verified)
+}
+
+priv fn retire_imported_hold(mut keyring: Keyring, entry: HeldLetter, verified: seal.letter.VerifiedLetter) needs { Shelf } fails { Error } {
+    let changes: Vec<Record> = []
+    if verified.one_time is .Some(id) && keyring.keys.consume_one_time(id) {
+        changes.push(device_keys_record(keyring))
+    }
+    remove_held(mut keyring, entry.sender, entry.digest)
+    changes.push(held_remove_record(entry.sender, entry.digest))
+    commit(mut keyring, changes)?
+}
+
+priv fn finish_interrupted_holds(mut keyring: Keyring) needs { Shelf } fails { Error } {
+    let held = keyring.held_letters.clone()
+    for entry in held {
+        if !keyring.seen_letters.contains(vault.hex_encode(entry.digest)) { continue }
+        let sender = device_by_id(keyring, entry.sender) ?? fail Error.Corrupt
+        let verified = verified_local_letter(keyring, sender, entry.data) ?? fail Error.Corrupt
+        if verified.digest != entry.digest { fail Error.Corrupt }
+        retire_imported_hold(mut keyring, entry, verified)?
+    }
+}
+
+pub fn release_history(mut keyring: Keyring, sender: wire.Id) -> Vec<Received> needs { Shelf } fails { Error } {
+    check_broken(keyring)?
+    let results: Vec<Received> = []
+    if !own_history_allowed(keyring, sender) { return results }
+    let .Some(pin) = keyring.devices.get_cloned(sender.raw) else { return results }
+    finish_interrupted_holds(mut keyring)?
+    let held = keyring.held_letters.clone()
+    for entry in held {
+        if entry.sender != sender { continue }
+        let data = wire.Letter {
+            id: wire.NONE,
+            from_user: keyring.user,
+            from_device: sender,
+            to_device: keyring.device,
+            data: entry.data.clone(),
+        }
+        let verified = verified_local_letter(keyring, pin.device, data.data) ?? fail Error.Corrupt
+        if verified.digest != entry.digest { fail Error.Corrupt }
+        let changes: Vec<Record> = []
+        results.push(import_letter(mut keyring, data, pin.device, verified, true, mut changes)?)
+    }
+    results
+}
+
+priv fn own_history_allowed(keyring: Keyring, sender: wire.Id) -> bool {
+    let .Some(pin) = keyring.devices.get_view(sender.raw) else { return false }
+    sender != keyring.device && pin.device.user == keyring.user && pin.approved
+        && !pin.removed && keyring.listed_devices.contains(sender)
+        && !keyring.pending_changes.any({ entry => entry.id == sender })
+}
+
+pub fn prepare_history_key(mut keyring: Keyring) -> bool needs { Shelf, std.sys.Random } fails { Error } {
+    check_broken(keyring)?
+    for entry in keyring.keys.one_time {
+        if entry.id > keyring.published_upto { return true }
+    }
+    let count = keyring.keys.one_time.len()
+    if count >= seal.letter.MAX_ONE_TIME { return false }
+    keyring.keys.refill(count + 1) catch { error => fail map_letter_error(error) }
+    commit(mut keyring, [device_keys_record(keyring)])?
+    true
+}

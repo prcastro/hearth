@@ -87,7 +87,7 @@ Window: one thread for drawing and state, one network thread per server, microph
 
 ## Private chats
 
-Every device has its own keys. A device sends its message key to each trusted device of the others in an encrypted letter, and then encrypts each message once. The server stores and passes on what it cannot read. A person's new device must be confirmed by one of their old ones before others send it keys. The rules and limits are in `DECISIONS.md`.
+Every device has its own keys. A sending device distributes sender starts to eligible devices in encrypted letters, then encrypts each message once. After the first valid contact list, new contact devices need a trusted forward vouch or an explicit code check. For own-device history, the old and new devices each check the other's code locally. A full mailbox delays delivery to that device; retained starts can catch up while authorized clients are running. See `DECISIONS.md` for prerequisites and recovery limits.
 
 This passed our tests, but the last independent review found serious problems. They were fixed; the fixes were not reviewed again. Treat it as experimental. Calls are encrypted only up to the server.
 

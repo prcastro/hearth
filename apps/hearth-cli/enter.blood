@@ -73,7 +73,7 @@ priv fn lookup_server(mut conn: Conn, raw: str) -> wire.Id
     fail Failure.runtime("no server named ${raw}")
 }
 
-priv fn hub_ticket(url: str, hub_state: str, server_arg: str) -> Result<(str, str), Failure>
+priv fn hub_ticket(url: str, hub_state: str, server_arg: str) -> Result<(str, str, wire.Id), Failure>
     needs {
         std.sys.Clock,
         client.Store,
@@ -86,24 +86,27 @@ priv fn hub_ticket(url: str, hub_state: str, server_arg: str) -> Result<(str, st
         std.tasks.Tasks,
         http.HostLookup,
     } {
-    let result: Result<(str, str), Failure> = try {
+    let result: Result<(str, str, wire.Id), Failure> = try {
         let session = client.Client.new_for_server(url)
+        if !session.acquire_lock() { fail Failure.runtime("another Hearth client is using the hub state directory") }
+        defer client.Store.unlock(url)
         if !session.restore() { fail Failure.runtime("no saved session in ${hub_state}; register or login at the hub first") }
         let made = make_conn(url, move session)
         let .Some(made_conn) = made else { fail Failure.runtime("cannot create the connection worker") }
         let (conn, worker, config) = made_conn
-        let outcome: Result<(str, str), Failure> = .Ok(("", ""))
+        let outcome: Result<(str, str, wire.Id), Failure> = .Err(Failure.runtime("not connected"))
         scope {
             let network = fork { link.run(config, worker) }
-            let inner: Result<(str, str), Failure> = try {
+            let inner: Result<(str, str, wire.Id), Failure> = try {
                 wait_online(mut conn, IO_TIMEOUT_MS)?
                 wait_hello(mut conn, IO_TIMEOUT_MS)?
                 wait_resumed(mut conn, IO_TIMEOUT_MS)?
                 clear_events(mut conn)
                 let server_id: wire.Id = lookup_server(mut conn, server_arg)?
+                let user = model.connected_id(conn.client.state)
                 let answer: wire.Answer = ask_answer(mut conn, .GetTicket { server: server_id })?
                 let .Ticket { ticket, address } = answer else { fail Failure.runtime("unexpected answer to get-ticket") }
-                .Ok((ticket.clone(), address.clone()))
+                .Ok((ticket.clone(), address.clone(), user))
             } catch {
                 err => .Err(err),
             }
@@ -120,7 +123,7 @@ priv fn hub_ticket(url: str, hub_state: str, server_arg: str) -> Result<(str, st
     result
 }
 
-priv fn server_enter(address: str, ticket: str) -> Result<wire.Session, Failure>
+priv fn server_enter(address: str, ticket: str, hub: str, user: wire.Id, start_fresh: Option<wire.Id>) -> Result<wire.Session, Failure>
     needs {
         std.sys.Clock,
         client.Store,
@@ -143,11 +146,13 @@ priv fn server_enter(address: str, ticket: str) -> Result<wire.Session, Failure>
             let inner: Result<wire.Session, Failure> = try {
                 wait_online(mut conn, IO_TIMEOUT_MS)?
                 wait_hello(mut conn, IO_TIMEOUT_MS)?
-                let n: u64 = conn.client.ask(.Enter { ticket: ticket.clone(), device: "hearth-cli" })
+                if start_fresh is .Some(expected) { conn.client.start_fresh(expected) }
+                let n = conn.client.enter(hub, user, ticket, "hearth-cli")
+                if n == 0 { fail Failure.runtime("could not sign in with the hub ticket") }
                 let answer: wire.Answer = wait_answer(mut conn, n, IO_TIMEOUT_MS)?
                 let .Session { session } = answer else { fail Failure.runtime("unexpected answer to enter") }
-                if session.token.len() == 0 { fail Failure.runtime("the server returned no token") }
-                emit_user_line(conn, session.user)?
+                let current = conn.client.state.session ?? fail Failure.runtime("sign-in was not accepted")
+                emit_user_line(conn, current.user)?
                 .Ok(session.clone())
             } catch {
                 err => .Err(err),
@@ -180,19 +185,22 @@ pub fn enter_main(command: Command) -> Result<(), Failure>
         http.HostLookup,
     } {
     match command.kind {
-        .Enter { hub_state, server } => {
+        .Enter { hub_state, server, start_fresh } => {
             let root: str = match command.state {
                 .Some(path) => path.clone(),
                 .None => client.default_root(),
             }
-            let ticket_result: Result<(str, str), Failure> = provide { client.Store.File(hub_state.clone()) } { hub_ticket(command.url, hub_state, server) }
-            let ticket_pair: (str, str) = match ticket_result {
+            let ticket_result: Result<(str, str, wire.Id), Failure> = provide { client.Store.File(hub_state.clone()) } { hub_ticket(command.url, hub_state, server) }
+            let (ticket, address, user) = match ticket_result {
                 .Ok(value) => value,
                 .Err(err) => return .Err(err),
             }
-            let ticket: str = ticket_pair.0
-            let address: str = ticket_pair.1
-            let session_result: Result<wire.Session, Failure> = provide { client.Store.File(root.clone()) } { server_enter(address, ticket) }
+            let session_result: Result<wire.Session, Failure> = provide { client.Store.File(root.clone()) } {
+                let locked = client.Store.lock(address) catch { client.StoreError.Storage => false }
+                if !locked { return .Err(Failure.runtime("another Hearth client is using the node state directory")) }
+                defer client.Store.unlock(address)
+                server_enter(address, ticket, command.url, user, start_fresh)
+            }
             match session_result {
                 .Ok(session) => {
                     let _ = session

@@ -1,0 +1,260 @@
+namespace client
+
+priv fn matrix_key(channel: wire.Id) -> model.ThreadKey {
+    model.ThreadKey { channel, thread: wire.NONE }
+}
+
+priv fn matrix_session(user: u64, device: u64, token: str, channels: Vec<wire.Channel>) -> wire.Session {
+    wire.Session { directs: channels.clone(), ..pair_session(user, device, token, DM.raw) }
+}
+
+priv struct CatchUpPage {
+    request: wire.Request
+    starts: Vec<keyring.StartId>
+}
+
+priv fn matrix_page(mut pair: Pair, now: u64) -> Option<CatchUpPage> needs { Store, std.sys.Random } fails { std.json.Bad } {
+    let _ = pair.a.tick(now)
+    for _ in 0..8u64 {
+        let packets = pair.a.take_outbox()
+        if packets.is_empty() { break }
+        let page: Option<CatchUpPage> = .None
+        for text in packets {
+            let request = wire.decode_request(text)?
+            if request.op is .PostLetters { letters } {
+                assert page.is_none() && letters.len() == 1 && letters[0].to_device == BDEV
+                assert letters[0].data.len() <= 11_092
+                let pending = pair.a.pending_keyring_ops.get_cloned(request.n) ?? { assert false; return .None }
+                let .CatchUp { starts, .. } = pending.purpose else { assert false; return .None }
+                page = .Some(CatchUpPage { request, starts: starts.clone() })
+            } else {
+                assert !(request.op is .Send { .. })
+                let answer = hub_handle(mut pair.hub, ALICE, ADEV, request.op)
+                let _ = pair.a.receive_frame(.Reply { n: request.n, answer }, now)
+            }
+        }
+        if page.is_some() { return page }
+    }
+    .None
+}
+
+priv fn matrix_deadline(pair: Pair) -> u64 {
+    let ring = pair.a.keyring ?? { assert false; return 0 }
+    keyring.mailbox_due(ring, BDEV)
+}
+
+priv fn matrix_resume(mut pair: Pair, channels: Vec<wire.Channel>, now: u64) needs { Store, std.sys.Random } {
+    assert pair.a.persist()
+    pair.a.link_down(now)
+    let sender = Client.new_for_server("ws://a")
+    assert sender.restore()
+    sender.link_up(10)
+    let n = fixture_resume_number(mut sender)
+    let session = matrix_session(ALICE.raw, ADEV.raw, "ta", channels)
+    let _ = sender.receive_frame(.Reply { n, answer: .Session { session } }, now)
+    assert sender.ready()
+    pair.a = sender
+}
+
+priv fn matrix_revoke_in_flight(mut pair: Pair, channels: Vec<wire.Channel>, now_ms: u64)
+    needs { Store, std.sys.Random } fails { std.json.Bad, seal.letter.Error } {
+    let now = now_ms
+    for group in channels {
+        let rotated = wire.Channel { epoch: group.epoch + 1, ..group.clone() }
+        let _ = pair.a.receive_frame(.Event { at: 0, event: .ChannelSet { channel: rotated } }, now)
+        pair.a.say(matrix_key(group.id), "new retained start", [], wire.NONE)
+        let _ = send_while_mailbox_full(mut pair, now)
+        now += 1
+    }
+    now = matrix_deadline(pair)
+    let pending = matrix_page(mut pair, now)? ?? { assert false; return }
+    assert pending.starts.len() == 2
+    let removed = wire.Channel { epoch: channels[0].epoch + 2, members: [ALICE], ..channels[0].clone() }
+    let _ = pair.a.receive_frame(.Event { at: 0, event: .ChannelSet { channel: removed.clone() } }, now + 1)
+    let replaced = seal.letter.DeviceKeys.new()?.public(BDEV, BOB, "different key under the same ID")
+    hub_put_device(mut pair.hub, replaced)
+    let _ = pair.a.receive_frame(.Event { at: 0, event: .DevicesChanged { user: BOB } }, now + 2)
+    let _ = pair.a.ask(.ListDevices { users: [BOB] })
+    assert matrix_page(mut pair, now + 3)?.is_none()
+    let changes = pair.a.receive_frame(.Reply { n: pending.request.n, answer: .Done }, now + 4)
+    assert !changes.any({ change => change is .MailboxReady { .. } })
+    matrix_resume(mut pair, [removed, channels[1].clone()], now + 5)
+    assert matrix_page(mut pair, now + 3_600_000)?.is_none()
+    assert !pair.a.is_trusted(BDEV) || !pair.a.devices(BOB).any({ device => device.id == BDEV })
+}
+
+priv fn run_catch_up_matrix(total: u64, downtime: u64) needs { Store, std.sys.Random } fails { std.json.Bad, seal.letter.Error } {
+    let pair = ready_pair()
+    pair.b.link_down(2_000)
+    let left = wire.Channel { id: wire.Id { raw: 501 }, kind: .Group, name: "Left", ..dm_channel(1) }
+    let right = wire.Channel { id: wire.Id { raw: 502 }, name: "Right", ..left.clone() }
+    let channels: Vec<wire.Channel> = [left, right]
+    let expected: Vec<wire.Message> = []
+    for step in 0..total {
+        let now = 3_000 + step * 100
+        let index = step % 2
+        let channel = wire.Channel { epoch: step + 1, ..channels[index].clone() }
+        channels[index] = channel.clone()
+        let _ = pair.a.receive_frame(.Event { at: 0, event: .ChannelSet { channel: channel.clone() } }, now)
+        pair.a.say(matrix_key(channel.id), "retained ${step}", [], wire.NONE)
+        let refusals = send_while_mailbox_full(mut pair, now)
+        assert refusals == if step == 0 { 1 } else { 0 }
+        let message = last_sent(pair)
+        assert message.channel == channel.id && !message.sealed.is_empty()
+        expected.push(message)
+    }
+    assert pair.a.state.pending_sends.is_empty()
+    let now = matrix_deadline(pair) + downtime
+    matrix_resume(mut pair, channels, now)
+    let phone = Client.new_for_server("ws://b")
+    assert phone.restore()
+    phone.link_up(11)
+    let n = fixture_resume_number(mut phone)
+    let session = matrix_session(BOB.raw, BDEV.raw, "tb", channels)
+    let _ = phone.receive_frame(.Reply { n, answer: .Session { session } }, now)
+    assert phone.ready() && phone.key_slot().device == BDEV
+    pair.b = phone
+    let _ = hub_pump(mut pair.hub, mut pair.b, BOB, BDEV, now)
+
+    let first = matrix_page(mut pair, now)? ?? { assert false; return }
+    assert first.starts.len() == 101
+    assert first.starts.any({ start => start.channel == channels[0].id })
+        && first.starts.any({ start => start.channel == channels[1].id })
+    let unknown = first.request.n + 10_000
+    let _ = pair.a.receive_frame(.Reply { n: unknown, answer: .Done }, now)
+    assert matrix_page(mut pair, now)?.is_none()
+    let _ = pair.a.receive_frame(.Reply { n: first.request.n, answer: .Letters { skipped: [ADEV, BDEV] } }, now)
+    assert matrix_deadline(pair) == now + 30_000
+    assert matrix_page(mut pair, now + 29_999)?.is_none()
+    now += 30_000
+    let retry = matrix_page(mut pair, now)? ?? { assert false; return }
+    assert retry.starts == first.starts && retry.request.n != first.request.n
+    let _ = pair.a.receive_frame(.Reply { n: first.request.n, answer: .Done }, now)
+    assert matrix_page(mut pair, now)?.is_none()
+
+    let accepted: Set<keyring.StartId> = Set.new()
+    let page = retry
+    let refused = false
+    loop {
+        assert page.starts.len() == std.num.min(total - accepted.len(), 101)
+        if !refused && !accepted.is_empty() {
+            refused = true
+            let _ = pair.a.receive_frame(.Fault { n: page.request.n, code: .RateLimited, message: "wait", retry_ms: 45_000 }, now)
+            assert matrix_deadline(pair) == now + 45_000
+            matrix_resume(mut pair, channels, now + 1)
+            assert matrix_page(mut pair, now + 44_999)?.is_none()
+            now += 45_000
+            let resumed = matrix_page(mut pair, now)? ?? { assert false; return }
+            assert resumed.starts == page.starts
+            let _ = pair.a.receive_frame(.Reply { n: resumed.request.n, answer: .Letters { skipped: [BDEV] } }, now)
+            let due = matrix_deadline(pair)
+            assert due == now + 60_000
+            assert matrix_page(mut pair, due - 1)?.is_none()
+            now = due
+            page = matrix_page(mut pair, now)? ?? { assert false; return }
+            assert page.starts == resumed.starts
+        }
+        for start in page.starts { assert accepted.insert(start) }
+        let answer = hub_handle(mut pair.hub, ALICE, ADEV, page.request.op)
+        assert answer is .Done
+        let changes = pair.a.receive_frame(.Reply { n: page.request.n, answer }, now)
+        hr_honest_letters(mut pair.hub, mut pair.b, BOB, BDEV, now)
+        assert pair.hub.letters.is_empty()
+        let ready = changes.any({ change => change is .MailboxReady { device } && device == BDEV })
+        assert ready == (accepted.len() == total)
+        if ready { break }
+        now += 1
+        page = matrix_page(mut pair, now)? ?? { assert false; return }
+    }
+    assert matrix_page(mut pair, now + 1)?.is_none()
+    for channel in channels { model.open_timeline(mut pair.b.state, matrix_key(channel.id)) }
+    for index in 0..expected.len() {
+        let message = expected[index]
+        let _ = pair.b.receive_frame(.Event { at: 0, event: .MessageSent { message: message.clone(), nonce: "" } }, now + 1)
+        let row = model.message_at(pair.b.state, matrix_key(message.channel), message.seq) ?? { assert false; return }
+        assert row.body == "retained ${index}"
+    }
+    if total == 203 { matrix_revoke_in_flight(mut pair, channels, now + 100)? }
+}
+
+test "101 owed sender starts settle only on acceptance of their catch-up page" {
+    provide { Store.Memory, std.sys.Random.Live } { run_catch_up_matrix(101, 0)? }
+}
+
+test "102 owed sender starts survive a refused second page and restart" {
+    provide { Store.Memory, std.sys.Random.Live } { run_catch_up_matrix(102, 0)? }
+}
+
+test "203 owed sender starts open after 28 simulated days with no new send" {
+    provide { Store.Memory, std.sys.Random.Live } { run_catch_up_matrix(203, 28 * 86_400_000)? }
+}
+
+test "after expiry a replacement opens history from a confirmed survivor without claiming the old mailbox" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let pair = ready_pair()
+        let living = wire.Id { raw: 19 }
+        let survivor = Client.new_for_server("ws://b-survivor")
+        survivor.link_up(5)
+        let _ = fixture_sign_in(mut survivor, pair_session(BOB.raw, living.raw, "surviving-device", DM.raw), 1_200)
+        let _ = hub_pump(mut pair.hub, mut survivor, BOB, living, 1_300)
+        let _ = pair.a.ask(.ListDevices { users: [BOB] })
+        let _ = hub_pump(mut pair.hub, mut pair.a, ALICE, ADEV, 1_400)
+        if !pair.a.is_trusted(living) {
+            let device = hub_device(pair.hub, living) ?? { assert false; return }
+            assert pair.a.confirm_device(device, device_code(device), .AcceptContact)
+        }
+        let _ = survivor.ask(.ListDevices { users: [ALICE] })
+        let _ = hub_pump(mut pair.hub, mut survivor, BOB, living, 1_500)
+        pair.a.say(DMKEY, "mail on the previous device", [], wire.NONE)
+        let _ = hub_pump(mut pair.hub, mut pair.a, ALICE, ADEV, 2_000)
+        let original = last_sent(pair)
+        let old = pair.hub.letters.find({ letter => letter.to_device == BDEV }) ?? { assert false; return }
+        hr_honest_letters(mut pair.hub, mut survivor, BOB, living, 2_100)
+        model.open_timeline(mut survivor.state, DMKEY)
+        let _ = survivor.receive_frame(.Event { at: 0, event: .MessageSent { message: original.clone(), nonce: "" } }, 2_200)
+        assert shown(survivor, original.seq) == "mail on the previous device"
+        let now = 1_000 + 31 * 86_400_000
+        let next = Client.new_for_server("ws://b")
+        assert next.restore()
+        next.link_up(3)
+        let n = fixture_resume_number(mut next)
+        let expired = next.receive_frame(.Fault { n, code: .Unauthenticated, message: "log in first" }, now)
+        assert expired.any({ change => change is .ReloginRequired { message } && message.contains("Your login ended.") })
+        assert !next.ready() && next.persist() && next.take_outbox().is_empty()
+        next.link_down(now)
+        next.link_up(4)
+        let fresh = wire.Id { raw: 81 }
+        let reply = pair_session(BOB.raw, fresh.raw, "replacement", DM.raw)
+        reply.letters.push(old.clone())
+        let _ = fixture_sign_in(mut next, reply, now + 1)
+        assert next.ready() && next.key_slot().device == fresh
+        model.open_timeline(mut next.state, DMKEY)
+        let _ = next.receive_frame(.Event { at: 0, event: .MessageSent { message: original.clone(), nonce: "" } }, now + 2)
+        assert shown(next, original.seq) != "mail on the previous device"
+        assert next.persist()
+        for text in next.take_outbox() {
+            let request = wire.decode_request(text)?
+            assert !(request.op is .AckLetters { .. })
+            let answer = hub_handle(mut pair.hub, BOB, fresh, request.op)
+            let _ = next.receive_frame(.Reply { n: request.n, answer }, now + 3)
+        }
+        assert pair.hub.letters.contains(old)
+
+        let _ = next.tick(now + 30_001)
+        let _ = hub_pump(mut pair.hub, mut next, BOB, fresh, now + 30_001)
+        let _ = next.ask(.ListDevices { users: [ALICE, BOB] })
+        let _ = hub_pump(mut pair.hub, mut next, BOB, fresh, now + 30_002)
+        let _ = survivor.ask(.ListDevices { users: [BOB] })
+        let _ = hub_pump(mut pair.hub, mut survivor, BOB, living, now + 30_003)
+        let target = hub_device(pair.hub, fresh) ?? { assert false; return }
+        let source = hub_device(pair.hub, living) ?? { assert false; return }
+        assert survivor.confirm_device(target, device_code(target), .ShareHistory)
+        let transfer = hub_pump(mut pair.hub, mut survivor, BOB, living, now + 30_004)
+        assert transfer.any({ change => change is .HandoverDone { device } && device == fresh })
+        hr_honest_letters(mut pair.hub, mut next, BOB, fresh, now + 30_005)
+        assert shown(next, original.seq) != "mail on the previous device"
+        assert next.confirm_device(source, device_code(source), .ReceiveHistory)
+        assert shown(next, original.seq) == "mail on the previous device"
+        assert pair.hub.letters.contains(old)
+    }
+}

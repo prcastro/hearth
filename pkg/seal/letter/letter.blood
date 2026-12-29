@@ -48,9 +48,24 @@ pub struct Letter {
 
 @derive(Copy)
 priv struct Header {
+    to: wire.Id
     header_len: u64
     ephemeral: [u8; 32]
     one_time_id: Option<u32>
+}
+
+@derive(Copy, Eq)
+pub struct VerifiedLetter {
+    pub digest: [u8; 32]
+    pub to: wire.Id
+    pub one_time: Option<u32>
+}
+
+priv struct SignedEnvelope {
+    raw: Vec<u8>
+    header: Header
+    agreement: [u8; 32]
+    associated_data: Vec<u8>
 }
 
 priv fn map_vault(error: vault.Error) -> Error {
@@ -86,14 +101,15 @@ priv fn build_header(to_device: u64, ephemeral: [u8; 32], one_time_id: Option<u3
 priv fn parse_header(raw: [u8]) -> Header fails { Error } {
     if raw.len() < HEADER_BASE { fail Error.Malformed }
     if raw[0] != VERSION { fail Error.UnsupportedVersion }
+    let to = wire.Id { raw: std.bytes.load_u64_le(raw, 1) }
     let ephemeral = array32(raw[9..41])
     let flag = raw[41]
     if flag == 0 {
-        return Header { header_len: HEADER_BASE, ephemeral, one_time_id: .None }
+        return Header { to, header_len: HEADER_BASE, ephemeral, one_time_id: .None }
     }
     if flag != 1 || raw.len() < HEADER_ONE_TIME { fail Error.Malformed }
     let id = std.bytes.load_u32_le(raw, 42)
-    Header { header_len: HEADER_ONE_TIME, ephemeral, one_time_id: .Some(id) }
+    Header { to, header_len: HEADER_ONE_TIME, ephemeral, one_time_id: .Some(id) }
 }
 
 priv fn aad(
@@ -277,11 +293,11 @@ pub fn DeviceKeys.write_letter(
     vault.base64url_encode(out.view_of())
 }
 
-pub fn DeviceKeys.read_letter(
-    mut keys: DeviceKeys,
+priv fn signed_envelope(
+    keys: DeviceKeys,
     from: wire.Device,
     data: str,
-) -> Letter fails { Error } {
+) -> SignedEnvelope fails { Error } {
     if data.len() == 0 || data.len() > MAX_DATA { fail Error.Malformed }
     let raw = vault.base64url_decode(data) catch { error => fail map_vault(error) }
     if raw.len() > MAX_RAW { fail Error.Malformed }
@@ -298,12 +314,38 @@ pub fn DeviceKeys.read_letter(
     let aad_bytes = aad(sender.identity, sender.agreement, recipient_agreement, raw_view[0..header.header_len])
     let signed = join(aad_bytes.view_of(), ciphertext)
     if !vault.verify(sender.identity, signed.view_of(), signature) { fail Error.BadSignature }
+    SignedEnvelope { raw, header, agreement: sender.agreement, associated_data: aad_bytes }
+}
+
+pub fn DeviceKeys.verify_letter(keys: DeviceKeys, from: wire.Device, data: str) -> VerifiedLetter fails { Error } {
+    let envelope = signed_envelope(keys, from, data)?
+    VerifiedLetter {
+        digest: vault.sha256(envelope.raw.view_of()),
+        to: envelope.header.to,
+        one_time: envelope.header.one_time_id,
+    }
+}
+
+pub fn DeviceKeys.consume_one_time(mut keys: DeviceKeys, id: u32) -> bool {
+    let .Some(index) = find_one_time(keys, id) else { return false }
+    let removed: OneTimeSecret = try { keys.one_time.remove(index)? } catch {
+        std.NotFound { .. } => return false
+    }
+    std.mem.volatile_zero_slice(mut removed.secret)
+    true
+}
+
+pub fn DeviceKeys.read_letter(mut keys: DeviceKeys, from: wire.Device, data: str) -> Letter fails { Error } {
+    let envelope = signed_envelope(keys, from, data)?
+    let header = envelope.header
+    let raw_view = envelope.raw.view_of()
+    let ciphertext = raw_view[header.header_len .. raw_view.len() - SIGNATURE]
     let used_index: Option<u64> = .None
     if header.one_time_id is .Some(id) {
         let .Some(index) = find_one_time(keys, id) else { fail Error.UnknownOneTimeKey }
         used_index = .Some(index)
     }
-    let dh1 = vault.agree(keys.agreement_secret, sender.agreement) catch { error => fail map_vault(error) }
+    let dh1 = vault.agree(keys.agreement_secret, envelope.agreement) catch { error => fail map_vault(error) }
     defer std.mem.volatile_zero_slice(mut dh1)
     let dh2 = vault.agree(keys.agreement_secret, header.ephemeral) catch { error => fail map_vault(error) }
     defer std.mem.volatile_zero_slice(mut dh2)
@@ -323,13 +365,10 @@ pub fn DeviceKeys.read_letter(
     let derived_key = array32(derived.view_of()[0..32])
     defer std.mem.volatile_zero_slice(mut derived_key)
     let nonce = array12(derived.view_of()[32..44])
-    let plain = vault.open(derived_key, nonce, aad_bytes.view_of(), ciphertext) catch { error => fail map_vault(error) }
+    let plain = vault.open(derived_key, nonce, envelope.associated_data.view_of(), ciphertext) catch { error => fail map_vault(error) }
     if plain.len() > MAX_PLAIN { fail Error.TooLarge }
-    if used_index is .Some(index) {
-        let removed: OneTimeSecret = try { keys.one_time.remove(index)? } catch {
-            std.NotFound { .. } => fail Error.UnknownOneTimeKey
-        }
-        std.mem.volatile_zero_slice(mut removed.secret)
+    if header.one_time_id is .Some(id) {
+        if !keys.consume_one_time(id) { fail Error.UnknownOneTimeKey }
     }
     let digest = vault.sha256(raw_view)
     Letter { plain, digest }

@@ -1,0 +1,131 @@
+namespace keyring
+
+priv layer InterruptedHistoryWrite(prefix: u64): Shelf needs { Shelf } {
+    fn append(records: Vec<Record>) fails { Error } {
+        assert prefix <= records.len()
+        if prefix > 0 { Shelf.append(records.slice(0, prefix))? }
+        fail Error.Storage
+    }
+    ..
+}
+
+priv struct HeldHistoryFixture {
+    user: wire.Id
+    device: wire.Id
+    source: wire.Device
+    roster: Vec<wire.Device>
+    initial: Vec<Record>
+    letter: wire.Letter
+    another: wire.Letter
+    messages: Vec<wire.Message>
+}
+
+priv fn held_history_fixture(dir: str) -> HeldHistoryFixture needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let group = Group.new(dir, 1)?
+    let user = group.users[0]
+    let old_channel = direct_channel(4_820, 1, [user])
+    let first = group.sender_message(0, old_channel, wire.NONE, "one retained note", 1_700_000_000_000)?
+    let next = wire.Channel { epoch: 2, ..old_channel.clone() }
+    let second = group.sender_message(0, next, wire.NONE, "two retained notes", 1_700_000_000_001)?
+    let device = wire.Id { raw: 4_899 }
+    let path = std.path.join(dir, "recipient.log")
+    let phone = open_at(path, user, device)?
+    let published = publish_at(path, mut phone)?
+    let _ = group.server.handle(published, user, device)
+    let source = group.server.device_of(group.devices[0]) ?? fail Error.Corrupt
+    let target = group.server.device_of(device) ?? fail Error.Corrupt
+    let roster = group.server.devices.clone()
+    group.learn(0, .ListDevices { users: [user] }, .Devices { devices: roster.clone() })?
+    assert group.accept_device(0, target)?
+    let .Bundles { bundles } = group.server.handle(.ClaimKeys { devices: [device] }, user, source.id) else { fail Error.Corrupt }
+    let bundle = bundles.get_cloned(0) ?? fail Error.Corrupt
+    let ops = group.hand_over_keys(0, bundle)?
+    let again = group.hand_over_keys(0, bundle)?
+    let .PostLetters { letters } = ops[0] else { fail Error.Corrupt }
+    let .PostLetters { letters: repeated } = again[0] else { fail Error.Corrupt }
+    let initial = provide { Shelf.File(path.clone()) } { Shelf.load()? }
+    HeldHistoryFixture {
+        user, device, source: source.clone(), roster, initial,
+        letter: wire.Letter { id: wire.Id { raw: 13_000 }, ..letters[0].clone() },
+        another: wire.Letter { id: wire.Id { raw: 13_001 }, ..repeated[0].clone() },
+        messages: [first, second],
+    }
+}
+
+priv fn list_history_source(mut ring: Keyring, fixture: HeldHistoryFixture) needs { Shelf } fails { Error } {
+    learn(mut ring, .ListDevices { users: [fixture.user] }, .Devices { devices: fixture.roster.clone() })?
+}
+
+test "a durable encrypted hold admits the exact framed byte limit and refuses overflow" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode/private-chat", "hearth-held-bytes-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = held_history_fixture(dir.path())?
+        provide { Shelf.Memory } {
+            Shelf.replace(fixture.initial)?
+            let phone = Keyring.open_existing(fixture.user, fixture.device)?
+            let exact = HELD_OVERHEAD + fixture.letter.data.len()
+            let overflow = receive_bounded(mut phone, fixture.letter, fixture.source, exact - 1)?
+            assert overflow.history_full && overflow.ack.is_none()
+            assert held_senders(phone).is_empty()
+            let admitted = receive_bounded(mut phone, fixture.letter, fixture.source, exact)?
+            assert !admitted.history_full && admitted.ack == fixture.letter.id
+            let refused = receive_bounded(mut phone, fixture.another, fixture.source, exact)?
+            assert refused.history_full && refused.ack.is_none()
+            let reopened = Keyring.open_existing(fixture.user, fixture.device)?
+            assert reopened.held_bytes == exact
+            assert reopened.held_letters.len() == 1
+            assert receive_bounded(mut reopened, fixture.letter, fixture.source, exact)?.ack == fixture.letter.id
+            assert discard_held(mut reopened, fixture.source.id)?
+            assert receive_bounded(mut reopened, fixture.another, fixture.source, exact)?.ack == fixture.another.id
+        }
+    }
+}
+
+test "a staged history letter can resume after interruption at every hold and import write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp/opencode/private-chat", "hearth-held-writes-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = held_history_fixture(dir.path())?
+        let (held_writes, approved, imported_writes) = provide { Shelf.Memory } {
+            Shelf.replace(fixture.initial)?
+            let phone = Keyring.open_existing(fixture.user, fixture.device)?
+            assert receive(mut phone, fixture.letter, fixture.source)?.ack == fixture.letter.id
+            let held_writes = Shelf.load()?.len() - fixture.initial.len()
+            list_history_source(mut phone, fixture)?
+            assert accept(mut phone, fixture.source)?
+            let approved = Shelf.load()?
+            assert !release_history(mut phone, fixture.source.id)?.is_empty()
+            (held_writes, approved.clone(), Shelf.load()?.len() - approved.len())
+        }
+        assert held_writes >= 2 && imported_writes == 5
+        for prefix in 0..=held_writes {
+            provide { Shelf.Memory } {
+                Shelf.replace(fixture.initial)?
+                let phone = Keyring.open_existing(fixture.user, fixture.device)?
+                let failed = provide { InterruptedHistoryWrite(prefix) } { try receive(mut phone, fixture.letter, fixture.source) }
+                assert failed is .Err(Error.Storage)
+                let reopened = Keyring.open_existing(fixture.user, fixture.device)?
+                assert receive(mut reopened, fixture.letter, fixture.source)?.ack == fixture.letter.id
+                assert reopened.held_letters.len() == 1 && reopened.seen_letters.is_empty()
+                assert open(mut reopened, fixture.messages[0])? is .Waiting
+            }
+        }
+        for prefix in 0..=imported_writes {
+            provide { Shelf.Memory } {
+                Shelf.replace(approved)?
+                let phone = Keyring.open_existing(fixture.user, fixture.device)?
+                list_history_source(mut phone, fixture)?
+                let failed = provide { InterruptedHistoryWrite(prefix) } { try release_history(mut phone, fixture.source.id) }
+                assert failed is .Err(Error.Storage)
+                let reopened = Keyring.open_existing(fixture.user, fixture.device)?
+                list_history_source(mut reopened, fixture)?
+                let _ = release_history(mut reopened, fixture.source.id)?
+                assert held_senders(reopened).is_empty()
+                assert receive(mut reopened, fixture.letter, fixture.source)?.ack == fixture.letter.id
+                assert open(mut reopened, fixture.messages[0])? is .Text { note, .. } && note.body == "one retained note"
+                assert open(mut reopened, fixture.messages[1])? is .Text { note, .. } && note.body == "two retained notes"
+            }
+        }
+    }
+}

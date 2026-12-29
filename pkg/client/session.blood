@@ -1,145 +1,103 @@
 namespace client
 
-priv fn require_new_device_login(mut client: Client) {
-    client.forget_saved_session()
-    client.device_added_ms = 0
-    client.login_records.clear()
-    client.pending_changes.push(.ReloginRequired { message: "The key file for this device is missing or belongs to another device. Log in again to sign in as a new device." })
+priv const MAX_ROSTER_RESULTS: u64 = 200
+
+priv fn learn_roster(mut client: Client, n: u64, users: Vec<wire.Id>, answer: wire.Answer, issued_at: u64)
+    -> Result<Vec<wire.Id>, keyring.Error> needs { Store, std.sys.Random } {
+    let .Devices { devices } = answer else { return Result.Err(keyring.Error.Malformed) }
+    if devices.len() > MAX_ROSTER_RESULTS || devices.any({ device => !users.contains(device.user) }) {
+        return Result.Err(keyring.Error.Malformed)
+    }
+    let current = users.filter { user => (client.roster_answers.get_cloned(user) ?? 0) < n }
+    if current.is_empty() { return Result.Ok([]) }
+    let roster = devices.filter { device => current.contains(device.user) }
+    let learned = kr_learn(mut client, .ListDevices { users: current.clone() }, .Devices { devices: roster }, issued_at)
+    match learned {
+        .Ok(true) => {
+            for user in current { client.roster_answers.insert(user, n) }
+            Result.Ok(current)
+        },
+        .Ok(false) => Result.Ok([]),
+        .Err(error) => Result.Err(error),
+    }
 }
 
-priv fn setup_session(mut client: Client, old_token: str, fresh_login: bool) needs { Store, std.sys.Random } {
-    let session_opt: Option<model.Session> = client.state.session.clone()
-    let .Some(session) = session_opt else { return }
-    let token: str = if fresh_login {
-        session.token.clone()
-    } else if old_token.len() > 0 {
-        old_token.clone()
-    } else {
-        client.saved_token.clone()
-    }
-    let updated = session.clone()
-    updated.token = token.clone()
-    client.state.session = .Some(updated)
-    client.saved_token = token
-    client.session_dirty = true
-    apply_sealed_account(mut client)
-    if fresh_login {
-        reset_session_state(mut client)
-        let key: str = effective_server(client)
-        let previous: Vec<keyring.Record> = Store.load_keyring(key) catch {
-            StoreError.Storage => Vec.new()
-        }
-        let failed: bool = try {
-            Store.archive_keyring(key)?
-            false
-        } catch {
-            StoreError.Storage => true
-        }
-        if failed {
-            client.keyring = .None
-            report_keyring_problem(mut client, "Could not move the old key file aside for the new login. Check disk space and permissions.")
-            return
-        }
-        client.login_records = previous
-        client.device_added_ms = client.state.now_ms
-    }
-    let resuming: bool = !fresh_login && (old_token.len() > 0 || client.saved_token.len() > 0)
-    if resuming && client.keyring is .None {
-        let key: str = effective_server(client)
-        let records: Vec<keyring.Record> = Store.load_keyring(key) catch {
-            StoreError.Storage => {
-                report_keyring_problem(mut client, "Could not read the keyring for this device. Check the key file and disk space.")
-                return
-            }
-        }
-        if records.len() == 0 {
-            require_new_device_login(mut client)
-            return
-        }
-    }
-    let opened: Result<bool, keyring.Error> = kr_open(mut client, session.user.id, session.device)
-    if opened is .Err(error) {
-        client.keyring = .None
-        if resuming && !(error is .Storage) {
-            require_new_device_login(mut client)
-        } else {
-            report_keyring_problem(mut client, "Could not open the keyring for this device. Check the key file and disk space.")
-        }
-        return
-    }
-    client.awaiting_session = false
-    for device in kr_devices_for(client, session.user.id) {
-        let _ = remember_device(mut client, device)
-    }
-    sync_direct_channels(mut client)
-    let accepted: Vec<wire.Id> = process_letters(mut client, Vec.new(), true)
-    let keys: Vec<model.ThreadKey> = collect_timeline_keys(client, accepted)
-    open_timelines(mut client, keys, true)
-    sync_notices(mut client)
-    maybe_publish(mut client)
-    drive_actions(mut client, client.state.now_ms)
-}
-
-priv fn handle_handover_reply(mut client: Client, n: u64, answer: wire.Answer) needs { Store, std.sys.Random } {
-    let device_opt: Option<wire.Id> = client.pending_handovers.remove(n)
-    let .Some(device_id) = device_opt else { return }
-    if answer is .Bundles { bundles } {
-        let list: Vec<wire.KeyBundle> = bundles.clone()
-        for bundle in list {
-            if bundle.device.id == device_id {
-                if !client.hand_over(bundle) {
-                    mark_handover_failed(mut client, device_id)
-                }
-                return
-            }
-        }
-    }
-    mark_handover_failed(mut client, device_id)
-}
-
-priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer) needs { Store, std.sys.Random } {
+priv fn handle_keyring_reply(mut client: Client, n: u64, answer: wire.Answer, mut progress: ReceiveProgress) needs { Store, std.sys.Random } {
     if client.pending_keyring_ops.remove(n) is .Some(pending) {
+        if pending.deadline_ms.is_some() {
+            retire_recovery_number(mut client, n)
+            if pending.purpose is .Ack {
+                if !(answer is .Done) { retry_ack(mut client, pending.op, RECOVERY_TIMEOUT_MS) }
+            } else {
+                finish_delivery_reply(mut client, pending, answer)
+            }
+            return
+        }
         if pending.op is .PublishKeys { client.publish_in_flight = false }
         match pending.op {
             .ListDevices { users } => {
-                for user in users {
-                    client.requested_users.retain({ entry => entry != user })
-                    let _ = client.listed_users.insert(user)
+                for user in users { client.requested_users.retain({ entry => entry != user }) }
+                let learned = learn_roster(mut client, n, users, answer, pending.issued_at)
+                if learned is .Ok(current) {
+                    for user in current {
+                        let _ = client.listed_users.insert(user)
+                        let _ = client.recovery_suspended.remove(user)
+                        let _ = client.device_due_ms.remove(user)
+                        model.clear_devices_changed(mut client.state, user);
+                        forget_devices_of(mut client, user)
+                        let roster = client.devices(user)
+                        let previous = client.state.devices.keys()
+                        for id in previous {
+                            if client.state.devices.get_view(id) is .Some(device) && device.user == user {
+                                let _ = client.state.devices.remove(id)
+                            }
+                        }
+                        for device in roster {
+                            client.state.devices.insert(device.id, device.clone())
+                        }
+                        progress.kept.push(.Devices { users: [user], devices: roster })
+                        progress.devices_refreshed = true
+                        keyring.push_unique_id(mut progress.refreshed_users, user)
+                        let unblocked = unblock_channels(mut client, .User(user))
+                        for change in unblocked { client.pending_changes.push(change.clone()) }
+                    }
+                }
+                if learned is .Err(_) {
+                    for user in users { let _ = client.recovery_suspended.insert(user) }
+                    if pending.purpose is .Channel { channel } {
+                        if channel_index(client, channel) is .Some(index) && client.sending[index].actions.get_cloned(0) is .Some(action) {
+                            block_head(mut client, index, action, [], [])
+                        }
+                    }
                 }
             },
-            _ => (),
+            _ => { let _ = kr_learn(mut client, pending.op, answer.clone(), pending.issued_at) },
         }
-        let learned = kr_learn(mut client, pending.op, answer.clone());
-        if pending.op is .PostLetters && answer is .Letters { client.sealed_retry_at = client.state.now_ms + 1_000u64 }
-        if pending.handover is .Some(device) && pending.op is .PostLetters { .. } {
-            match learned {
-                .Ok(_) => if answer is .Done && pending.handover_last {
-                    if client.handover_failed.remove(device.raw) {
-                        client.pending_changes.push(.HandoverFailed { device })
-                    } else {
-                        client.pending_changes.push(.HandoverDone { device })
-                    }
-                } else if answer is .Letters {
-                    mark_handover_failed(mut client, device)
-                },
-                .Err(_) => mark_handover_failed(mut client, device),
-            }
+        if pending.op is .RemoveDevice { device } && answer is .Done {
+            let _ = keyring_call(mut client, .DiscardHistory { sender: device })
         }
-        if pending.channel is .Some(channel) {
+        if pending.purpose is .Channel { channel } {
             release_channel_op(mut client, channel, n)
         }
     }
 }
 
-priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode) needs { Store, std.sys.Random } {
-    if client.pending_handovers.remove(n) is .Some(device_id) {
-        mark_handover_failed(mut client, device_id)
-    }
+priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode, retry_ms: u64) -> bool needs { Store, std.sys.Random } {
     if client.pending_keyring_ops.remove(n) is .Some(pending) {
+        if pending.deadline_ms.is_some() {
+            retire_recovery_number(mut client, n)
+            if pending.purpose is .Ack {
+                retry_ack(mut client, pending.op, if code is .RateLimited { retry_ms } else { RECOVERY_TIMEOUT_MS })
+            } else {
+                finish_delivery(mut client, pending, .Retry { retry_ms })
+            }
+            return true
+        }
         let publish: bool = pending.op is .PublishKeys { .. }
         let _ = kr_failed(mut client, pending.op)
-        if pending.handover is .Some(device) {
-            mark_handover_failed(mut client, device)
+        if code is .RateLimited && pending.purpose is .Background && defer_background_keys(mut client, pending.op, retry_ms) {
+            retire_recovery_number(mut client, n)
+            return true
         }
         if publish {
             client.publish_in_flight = false
@@ -149,16 +107,65 @@ priv fn handle_keyring_fault(mut client: Client, n: u64, code: wire.FaultCode) n
                 client.pending_changes.push(.ReloginRequired { message: text })
             }
         }
-        if pending.channel is .Some(channel) {
+        if pending.purpose is .Channel { channel } {
             release_channel_op(mut client, channel, n)
         }
+        if pending.op is .ListDevices { users } {
+            for user in users { client.requested_users.retain({ entry => entry != user }) }
+            if code is .TooLarge && users.len() > 1 {
+                let middle = users.len() / 2
+                let first = send_keyring_op(mut client, .ListDevices { users: users.slice(0, middle) }, pending.purpose)
+                let second = send_keyring_op(mut client, .ListDevices { users: users.slice(middle, users.len()) }, pending.purpose)
+                if pending.purpose is .Channel { channel } && channel_index(client, channel) is .Some(index) {
+                    client.sending[index].op_ns.push(first)
+                    client.sending[index].op_ns.push(second)
+                    client.sending[index].waiting_keyring = true
+                    return true
+                }
+            } else {
+                for user in users { let _ = client.recovery_suspended.insert(user) }
+                if pending.purpose is .Channel { channel } && channel_index(client, channel) is .Some(index) {
+                    if client.sending[index].actions.get_cloned(0) is .Some(action) {
+                        block_head(mut client, index, action, [], [])
+                    }
+                }
+            }
+        }
     }
+    false
 }
 
-priv fn flush_acks(mut client: Client) {
-    if client.status != .Online { return }
-    let acks: Vec<wire.Id> = std.mem.take(mut client.pending_acks)
-    if acks.len() == 0 { return }
-    let _ = send_plain_op(mut client, .AckLetters { letters: acks })
+priv fn defer_background_keys(mut client: Client, op: wire.Op, retry_ms: u64) -> bool {
+    let due = retry_due(client.state.now_ms, retry_ms)
+    match op {
+        .PublishKeys { .. } => {
+            client.publish_in_flight = false
+            client.publish_due_ms = due
+        },
+        .ListDevices { users } => {
+            for user in users {
+                client.requested_users.retain({ entry => entry != user })
+                client.device_due_ms.insert(user, due)
+                keyring.push_unique_id(mut client.device_refresh, user)
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn retry_ack(mut client: Client, op: wire.Op, retry_ms: u64) {
+    let .AckLetters { letters } = op else { return }
+    for id in letters { keyring.push_unique_id(mut client.pending_acks, id) }
+    client.ack_due_ms = retry_due(client.state.now_ms, retry_ms)
+}
+
+priv fn flush_acks(mut client: Client, now_ms: u64) {
+    if !client.ready() || now_ms < client.ack_due_ms || client.pending_acks.is_empty() { return }
+    if client.pending_keyring_ops.values_view().any({ pending => pending.purpose is .Ack }) { return }
+    let count = std.num.min<u64>(client.pending_acks.len(), 2_000)
+    let letters = client.pending_acks.slice(0, count)
+    client.pending_acks.drop_front(count)
+    let _ = send_keyring_op(mut client, .AckLetters { letters }, .Ack)
 }
 

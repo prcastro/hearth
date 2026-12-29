@@ -1,5 +1,76 @@
 namespace keyring
 
+test "a compacted legacy log stops trusting unapproved own devices and drops their pending shares" {
+    provide { Shelf.Memory, std.sys.Random.Live } {
+        let me = wire.Id { raw: 41 }
+        let computer = wire.Id { raw: 11 }
+        let unapproved = wire.Id { raw: 12 }
+        let approved = wire.Id { raw: 13 }
+        let contact = wire.Id { raw: 14 }
+        let ring = Keyring.open(me, computer)?
+        let waiting = seal.letter.DeviceKeys.new()?.public(unapproved, me, "Waiting")
+        let checked = seal.letter.DeviceKeys.new()?.public(approved, me, "Checked")
+        let person = seal.letter.DeviceKeys.new()?.public(contact, wire.Id { raw: 42 }, "Contact")
+        let pending = StoredPending {
+            channel: wire.Id { raw: 20 },
+            epoch: 1,
+            key_id: [7; 16],
+            targets: [unapproved],
+            letters: [wire.Letter {
+                from_user: me,
+                from_device: computer,
+                to_device: unapproved,
+                data: "pending ciphertext",
+            }],
+        }
+        let legacy = Shelf.load()?
+        legacy.push(device_upsert_record(waiting, false, false, false)?)
+        legacy.push(device_trust_record(waiting, true)?)
+        legacy.push(device_upsert_record(checked, false, true, false)?)
+        legacy.push(device_trust_record(checked, true)?)
+        legacy.push(device_upsert_record(person, false, false, false)?)
+        legacy.push(device_trust_record(person, true)?)
+        legacy.push(pending_add_record(pending))
+        Shelf.replace(legacy)?
+        reload(mut ring)?
+        assert !is_trusted(ring, unapproved)
+        assert !may_receive_keys(ring, unapproved)
+        assert may_receive_keys(ring, approved) && may_receive_keys(ring, contact)
+        assert ring.pending_shares.is_empty()
+        assert notices(ring)?.any({ notice => notice is .NewDevice { device } && device.id == unapproved })
+        Shelf.replace(snapshot_records(ring)?)?
+        let reopened = Keyring.open(me, computer)?
+        assert !is_trusted(reopened, unapproved)
+        assert reopened.pending_shares.is_empty()
+        assert may_receive_keys(reopened, approved) && may_receive_keys(reopened, contact)
+    }
+}
+
+test "two fresh logins do not turn the preceding local device into an approved sibling" {
+    provide { Shelf.Memory, std.sys.Random.Live } {
+        let me = wire.Id { raw: 41 }
+        let first = wire.Id { raw: 11 }
+        let second = wire.Id { raw: 12 }
+        let third = wire.Id { raw: 13 }
+        let other = wire.Id { raw: 14 }
+        let original = Keyring.open(me, first)?
+        let laptop = seal.letter.DeviceKeys.new()?.public(other, me, "Laptop")
+        learn(mut original, .ListDevices { users: [me] }, .Devices { devices: [laptop.clone()] })?
+        assert accept(mut original, laptop)?
+        let first_log = snapshot_records(original)?
+        Shelf.replace([])?
+        let newer = Keyring.open_login(me, second, first_log)?
+        assert !is_approved(newer, first) && !is_trusted(newer, first)
+        assert is_approved(newer, second) && is_approved(newer, other)
+        let second_log = snapshot_records(newer)?
+        Shelf.replace([])?
+        let latest = Keyring.open_login(me, third, second_log)?
+        assert !is_approved(latest, first) && !is_approved(latest, second)
+        assert is_approved(latest, third) && is_approved(latest, other)
+        assert device_by_id(latest, first) is .Some(_)
+    }
+}
+
 test "device trust reports a new device and refuses a changed key under a known device" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new_in("/tmp", "hearth-keyring-trust-")?
@@ -23,28 +94,29 @@ test "device trust reports a new device and refuses a changed key under a known 
             .Some(value) => value,
             .None => fail Error.Corrupt,
         }
-        group.learn(1u64, .ListDevices { users: [] }, .Devices { devices: [alice_old_device.clone(), new_device.clone()] })? 
+        let roster = wire.Op.ListDevices { users: [group.users[0]] }
+        group.learn(1u64, roster, .Devices { devices: [alice_old_device.clone(), new_device.clone()] })?
         let notices = group.take_notices(1u64)?
         assert notices.len() == 1u64
         match notices[0] {
             .NewDevice { device } => assert device.id == wire.Id { raw: 2999u64 },
             _ => assert false,
         }
-        group.learn(1u64, .ListDevices { users: [] }, .Devices { devices: [alice_old_device.clone(), new_device.clone()] })? 
+        group.learn(1u64, roster, .Devices { devices: [alice_old_device.clone(), new_device.clone()] })?
         assert group.take_notices(1u64)?.len() == 0u64
 
         let changed_keys = seal.letter.DeviceKeys.new()?
         let changed = changed_keys.public(alice_old_device.id, group.users[0], "changed")
         assert seal.letter.verify_device(changed)
         assert changed.identity != alice_old_device.identity
-        group.learn(1u64, .ListDevices { users: [] }, .Devices { devices: [changed.clone()] })? 
+        group.learn(1u64, roster, .Devices { devices: [changed.clone()] })?
         let changed_notices = group.take_notices(1u64)?
         assert changed_notices.len() == 1u64
         match changed_notices[0] {
             .ChangedIdentity { device } => assert device.id == alice_old_device.id && device.identity == changed.identity,
             _ => assert false,
         }
-        group.learn(1u64, .ListDevices { users: [] }, .Devices { devices: [changed.clone()] })? 
+        group.learn(1u64, roster, .Devices { devices: [changed.clone()] })?
         assert group.take_notices(1u64)?.len() == 0u64
         let m3 = group.sender_message(0u64, channel, wire.NONE, "still old", 1_700_000_001_000u64)?
         assert group.open_message(1u64, m3)? is Opening.Text { .. }
@@ -109,6 +181,7 @@ test "a removed device is marked gone after ListDevices and failed share restart
             match outcome {
                 .Ready { .. } => sealed_ok = true,
                 .Blocked { .. } => (),
+                .NoRecipient { .. } | .AtCapacity => fail Error.Corrupt,
                 .Needs { ops: more } => {
                     for op in more {
                         let answer: wire.Answer = group.server.handle(op, group.users[0], group.devices[0])
@@ -146,7 +219,12 @@ test "devices changed unlists the user and the next seal rotates for the new dev
             .None => fail Error.Corrupt,
         }
         let bob_old: Keyring = group.open_keyring(1u64)?
-        learn_at(group.paths[1].clone(), mut bob_old, .ListDevices { users: [group.users[1]] }, .Devices { devices: group.server.devices.clone() })?
+        let roster = wire.Op.ListDevices { users: [group.users[1]] }
+        let answer = group.server.handle(roster, group.users[1], group.devices[1])
+        learn_at(group.paths[1].clone(), mut bob_old, roster, answer)?
+        let refused = provide { Shelf.File(group.paths[1].clone()) } { vouch_device(mut bob_old, target) }
+        assert refused == Result.Err(Error.UntrustedDevice)
+        assert accept_at(group.paths[1], mut bob_old, target)?
         let signed: Result<str, Error> = provide { Shelf.File(group.paths[1].clone()) } { vouch_device(mut bob_old, target.clone()) }
         let vouch: str = match signed {
             .Ok(value) => value,
@@ -195,6 +273,39 @@ test "a removed device that returns with the same identity raises a notice" {
         }
         group.learn(0u64, list_op, .Devices { devices: [bob_device] })?
         assert group.take_notices(0u64)?.len() == 0u64
+    }
+}
+
+test "the same vouch cannot restore a removed device's trust after restart" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let alice = wire.Id { raw: 1 }
+        let local = wire.Id { raw: 10 }
+        let ben = wire.Id { raw: 2 }
+        let ring = Keyring.open(alice, local)?
+        let voucher_keys = seal.letter.DeviceKeys.new()?
+        let voucher = voucher_keys.public(wire.Id { raw: 20 }, ben, "Voucher")
+        let sibling_keys = seal.letter.DeviceKeys.new()?
+        let sibling = sibling_keys.public(wire.Id { raw: 21 }, ben, "Laptop")
+        sibling.vouched_by = voucher.id
+        sibling.vouch = seal.letter.vouch_for(voucher_keys, sibling)?
+        let list = wire.Op.ListDevices { users: [ben] }
+        learn_issued(mut ring, list, .Devices { devices: [voucher.clone()] }, 0, 1_000)?
+        learn_issued(mut ring, list, .Devices { devices: [voucher.clone(), sibling.clone()] }, 0, 1_100)?
+        assert may_receive_keys(ring, sibling.id)
+        assert accept(mut ring, sibling)?
+        learn_issued(mut ring, list, .Devices { devices: [voucher.clone()] }, 0, 1_200)?
+        assert !may_receive_keys(ring, sibling.id)
+
+        let restarted = Keyring.open_existing(alice, local)?
+        learn_issued(mut restarted, list, .Devices { devices: [voucher.clone(), sibling.clone()] }, 0, 1_300)?
+        assert current_device(restarted, sibling)
+        assert !may_receive_keys(restarted, sibling.id) && !is_approved(restarted, sibling.id)
+        Shelf.replace(snapshot_records(restarted)?)?
+        let compacted = Keyring.open_existing(alice, local)?
+        learn_issued(mut compacted, list, .Devices { devices: [voucher, sibling.clone()] }, 0, 1_400)?
+        assert !may_receive_keys(compacted, sibling.id)
+        assert accept(mut compacted, sibling)?
+        assert may_receive_keys(compacted, sibling.id)
     }
 }
 
@@ -398,6 +509,7 @@ test "an unvouched device waits and gets no keys while a chained vouch unlocks b
 
         group.learn(0u64, .ListDevices { users: [group.users[0]] }, .Devices { devices: [old_alice.clone(), two.clone(), mut_three.clone()] })?
         let old: Keyring = group.open_keyring(0u64)?
+        assert accept_at(group.paths[0], mut old, two)?
         let signed: Result<str, Error> = provide { Shelf.File(group.paths[0].clone()) } { vouch_device(mut old, two.clone()) }
         let vouch_two: str = match signed {
             .Ok(value) => value,
@@ -416,7 +528,7 @@ test "an unvouched device waits and gets no keys while a chained vouch unlocks b
         let _ = group.sender_message(0u64, channel, wire.NONE, "now both", 1_700_000_002_000u64)?
         let saw_two: bool = group.server.letters.any({ letter => letter.to_device == two_id })
         let saw_three: bool = group.server.letters.any({ letter => letter.to_device == three_id })
-        assert saw_two && saw_three
+        assert saw_two && !saw_three
     }
 }
 
@@ -583,16 +695,16 @@ test "a resend is refused for an untrusted or removed device and when membership
         let waiting = base_entry.clone()
         waiting.trusted = false
         alice.devices.insert(bob_device.id.raw, waiting)
-        let untrusted: Vec<wire.Op> = provide { Shelf.File(alice_path.clone()) } { answer_resend(mut alice, bob_device.clone(), 1_700_000_100_000u64)? }
+        let untrusted: Vec<wire.Op> = provide { Shelf.File(alice_path.clone()) } { recovery_ops(mut alice, bob_device.clone(), channel, 1_700_000_100_000u64)? }
         assert untrusted.len() == 0u64
         let removed = base_entry.clone()
         removed.removed = true
         alice.devices.insert(bob_device.id.raw, removed)
-        let gone: Vec<wire.Op> = provide { Shelf.File(alice_path.clone()) } { answer_resend(mut alice, bob_device.clone(), 1_700_000_200_000u64)? }
+        let gone: Vec<wire.Op> = provide { Shelf.File(alice_path.clone()) } { recovery_ops(mut alice, bob_device.clone(), channel, 1_700_000_200_000u64)? }
         assert gone.len() == 0u64
         alice.devices.insert(bob_device.id.raw, base_entry)
         let _ = alice.channel_members.remove(channel.id.raw)
-        let left: Vec<wire.Op> = provide { Shelf.File(alice_path) } { answer_resend(mut alice, bob_device, 1_700_000_300_000u64)? }
+        let left: Vec<wire.Op> = provide { Shelf.File(alice_path) } { recovery_ops(mut alice, bob_device, channel, 1_700_000_300_000u64)? }
         assert left.len() == 0u64
         group.keyrings.insert(0u64, alice)
     }
@@ -617,19 +729,129 @@ test "key trust and history trust split around removal and survive a new login" 
         group.learn(1u64, .ListDevices { users: [group.users[0]] }, .Devices { devices: [] })?
         let bob_after: Keyring = group.open_keyring(1u64)?
         assert was_trusted(bob_after, alice_old.id)
-        assert is_trusted(bob_after, alice_old.id)
+        assert !is_trusted(bob_after, alice_old.id)
         assert !may_receive_keys(bob_after, alice_old.id)
-        let snapshot: Vec<Record> = snapshot_records(bob_after.clone())?
-        group.keyrings.insert(1u64, bob_after)
+        let old_path = group.paths[1].clone()
+        let reopened = open_at(old_path, group.users[1], group.devices[1])?
+        assert was_trusted(reopened, alice_old.id) && !may_receive_keys(reopened, alice_old.id)
+        let snapshot = snapshot_records(reopened)?
+        provide { Shelf.File(old_path) } { Shelf.replace(snapshot)? }
+        let compacted = open_at(old_path, group.users[1], group.devices[1])?
+        assert was_trusted(compacted, alice_old.id) && !may_receive_keys(compacted, alice_old.id)
+        group.keyrings.insert(1u64, compacted)
         assert group.open_message(1u64, first)? is Opening.Text { .. }
         let next_id = wire.Id { raw: 7999u64 }
         let next_path: str = std.path.join(base, "bob-next.log")
         let bob_next: Keyring = provide { Shelf.File(next_path) } {
             Keyring.open_login(group.users[1], next_id, snapshot)?
         }
-        assert was_trusted(bob_next, alice_old.id) && !may_receive_keys(bob_next, alice_old.id)
+        assert was_trusted(bob_next, alice_old.id) && !is_trusted(bob_next, alice_old.id) && !may_receive_keys(bob_next, alice_old.id)
         assert device_by_id(bob_next, alice_old.id) is .Some(_)
         let _ = first
+    }
+}
+
+test "removing an approved own device preserves its history mark through a restart and fresh login" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let user = wire.Id { raw: 41 }
+        let own = wire.Id { raw: 51 }
+        let ring = Keyring.open(user, own)?
+        let sibling = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 52 }, user, "Laptop")
+        let list = wire.Op.ListDevices { users: [user] }
+        learn(mut ring, list, .Devices { devices: [sibling.clone()] })?
+        assert accept(mut ring, sibling)?
+        assert is_approved(ring, sibling.id) && was_trusted(ring, sibling.id)
+        learn(mut ring, .RemoveDevice { device: sibling.id }, .Done)?
+        assert was_trusted(ring, sibling.id) && !is_approved(ring, sibling.id) && !may_receive_keys(ring, sibling.id)
+        assert vouch_device(mut ring, sibling) is .Err(Error.UntrustedDevice)
+
+        let reopened = Keyring.open_existing(user, own)?
+        assert was_trusted(reopened, sibling.id) && !is_trusted(reopened, sibling.id)
+        let snapshot = snapshot_records(reopened)?
+        provide { Shelf.Memory } {
+            let fresh = Keyring.open_login(user, wire.Id { raw: 53 }, snapshot)?
+            assert was_trusted(fresh, sibling.id) && !is_approved(fresh, sibling.id) && !may_receive_keys(fresh, sibling.id)
+            learn(mut fresh, list, .Devices { devices: [sibling.clone()] })?
+            assert !was_trusted(fresh, sibling.id) && !may_receive_keys(fresh, sibling.id)
+            assert accept(mut fresh, sibling)?
+            assert was_trusted(fresh, sibling.id) && may_receive_keys(fresh, sibling.id)
+        }
+    }
+}
+
+test "old device logs retain recorded history trust without restoring key eligibility" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let user = wire.Id { raw: 61 }
+        let own = wire.Id { raw: 62 }
+        let contact = wire.Id { raw: 63 }
+        let from_main = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 64 }, contact, "Main contact")
+        let main_own = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 65 }, user, "Main own device")
+        let from_n6 = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 66 }, contact, "Earlier branch contact")
+        let no_recorded_trust = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 67 }, contact, "Earlier compacted log")
+        let _ = Keyring.open(user, own)?
+        Shelf.append([
+            device_upsert_record(from_main, false, false, true)?,
+            device_trust_record(from_main, true)?,
+            device_upsert_record(main_own, false, true, true)?,
+            device_trust_record(main_own, true)?,
+            device_upsert_record(from_n6, false, false, false)?,
+            device_trust_record(from_n6, true)?,
+            device_upsert_record(from_n6, false, false, true, true)?,
+            device_trust_record(from_n6, false)?,
+            device_upsert_record(no_recorded_trust, true, false, true, true)?,
+        ])?
+        let reopened = Keyring.open_existing(user, own)?
+        for id in [from_main.id, main_own.id, from_n6.id] {
+            assert was_trusted(reopened, id)
+            assert !is_trusted(reopened, id) && !is_approved(reopened, id) && !may_receive_keys(reopened, id)
+        }
+        assert !was_trusted(reopened, no_recorded_trust.id)
+    }
+}
+
+test "a fresh device carries remembered members, undismissed device notices and key conflicts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-login-key-evidence-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let user = wire.Id { raw: 10 }
+        let contact = wire.Id { raw: 11 }
+        let added = wire.Id { raw: 12 }
+        let old_device = wire.Id { raw: 20 }
+        let new_device = wire.Id { raw: 21 }
+        let phone = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 22 }, contact, "Phone")
+        let laptop = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 23 }, contact, "Laptop")
+        let conflict = seal.letter.DeviceKeys.new()?.public(phone.id, contact, "Different keys")
+        let pair = direct_channel(200, 1, [user, contact])
+        let group = wire.Channel { id: wire.Id { raw: 201 }, kind: .Group, ..pair.clone() }
+        let expanded = wire.Channel { epoch: 2, members: [user, contact, added], ..group.clone() }
+        let roster = wire.Op.ListDevices { users: [contact] }
+        let old_path = std.path.join(dir.path(), "old.log")
+        let previous = provide { Shelf.File(old_path) } {
+            let old = Keyring.open(user, old_device)?
+            assert remember_direct(mut old, pair)
+            assert note_group_members(mut old, group).is_empty()
+            assert note_group_members(mut old, expanded) == [added]
+            learn_issued(mut old, roster, .Devices { devices: [phone.clone()] }, 0, 1_000)?
+            learn_issued(mut old, roster, .Devices { devices: [conflict.clone(), laptop.clone()] }, 0, 1_100)?
+            assert has_key_conflict(old, phone.id) && notices(old)?.len() == 2
+            Shelf.load()?
+        }
+        let new_path = std.path.join(dir.path(), "new.log")
+        provide { Shelf.File(new_path) } {
+            let _ = Keyring.open_login(user, new_device, previous)?
+            let fresh = Keyring.open_existing(user, new_device)?
+            assert direct_members(fresh, pair.id) == .Some([user, contact])
+            assert remembered_members(fresh, group.id) == .Some([user, contact, added])
+            assert pending_additions(fresh) == [(group.id, added)]
+            assert has_key_conflict(fresh, phone.id)
+            let pending = notices(fresh)?.filter { notice => match notice {
+                .NewDevice { device } | .ChangedIdentity { device } => device.user == contact,
+            } }
+            assert pending.len() == 2
+            assert pending.any({ notice => notice is .NewDevice { device } && device == laptop })
+            assert pending.any({ notice => notice is .ChangedIdentity { device } && device == conflict })
+            assert device_by_id(fresh, phone.id) == .Some(phone)
+        }
     }
 }
 

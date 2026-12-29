@@ -8,6 +8,8 @@ Copy the folder to the PC and open `hearth.exe`. It needs no installer and no ex
 
 Accounts, keys and settings are kept in `%LOCALAPPDATA%\Hearth`. Deleting that folder signs the PC out and removes its encryption keys.
 
+Each server folder has one `session.json` and one lock shared by the desktop and CLI. Keys are under `accounts/<user ID>/<device ID>/keys.log`; comparisons are under `accounts/<user ID>/verified.json`. A matching legacy login is migrated by copying the keys and comparisons before replacing `session.json`. The original files are kept. Windows uses the directory's inherited access controls rather than Unix mode bits. If you pass `--state` to the CLI, use a directory that other users cannot access.
+
 Stable standalone builds check for desktop updates. Keep the executable in a writable directory. Clicking the down arrow in the community bar moves the running executable to a sibling `.old` file and puts the verified download in its place. If that fails, Hearth tries to move the old file back. Existing backups are left alone, so later backups may have a numeric suffix. You can remove backups after confirming the new version works.
 
 Playing video links inside the app needs ffmpeg and has not been tried on Windows; they can be opened in the browser instead. The server does not build for Windows.

@@ -9,14 +9,14 @@ pub struct Conn {
     pub down: Option<str>,
     pub inbox: Vec<wire.Frame>,
     pub changes: Vec<model.Change>,
+    pub raw_reply: Option<u64> = .None,
 }
 
 const IO_TIMEOUT_MS: u64 = 10_000;
 const PUMP_MS: u64 = 50;
 
 priv fn sat_add_ms(now_ns: u64, ms: u64) -> u64 {
-    let span: u64 = ms * 1_000_000
-    if span > std.u64.MAX - now_ns { std.u64.MAX } else { now_ns + span }
+    if ms > (std.u64.MAX - now_ns) / 1_000_000 { std.u64.MAX } else { now_ns + ms * 1_000_000 }
 }
 
 pub fn now_ns() -> u64 needs { std.sys.Clock } {
@@ -48,11 +48,18 @@ priv struct DeviceNoticeLine {
     code: str,
 }
 
-@derive(std.Json)
+@derive(Eq, Hash, std.Json)
 priv struct GroupMemberLine {
     notice: str,
     channel: wire.Id,
     user: wire.Id,
+}
+
+@derive(std.Json)
+priv struct GroupDeliveryLine {
+    notice: str,
+    channel: wire.Id,
+    users: Vec<wire.Id>,
 }
 
 @derive(std.Json)
@@ -63,11 +70,13 @@ priv struct UserLine {
     kind: wire.AccountKind,
     presence: wire.Presence,
     code: str,
+    device: wire.Id,
 }
 
 pub fn emit_user_line(conn: Conn, user: wire.User) needs { std.sys.Stdio } fails { Failure } {
-    let code: str = match conn.client.own_device() {
-        .Some(device) => client.device_code(device),
+    let device = conn.client.own_device()
+    let code: str = match device {
+        .Some(record) => client.device_code(record),
         .None => "",
     }
     emit_json<UserLine>(UserLine {
@@ -77,16 +86,22 @@ pub fn emit_user_line(conn: Conn, user: wire.User) needs { std.sys.Stdio } fails
         kind: user.kind
         presence: user.presence
         code
+        device: if device is .Some(record) { record.id } else { wire.NONE }
     })?
 }
 
 pub fn show_notices(mut conn: Conn) needs { client.Store, std.sys.Random, std.sys.Stdio } {
     let kept: Vec<model.Change> = Vec.new()
-    let shown: Set<u64> = Set.new()
+    let new_devices: Set<wire.Id> = Set.new()
+    let changed_devices: Set<wire.Id> = Set.new()
+    let waiting_devices: Set<wire.Id> = Set.new()
+    let full_mailboxes: Set<wire.Id> = Set.new()
+    let additions: Set<GroupMemberLine> = Set.new()
     for change in conn.changes.clone() {
         match change {
             .DeviceNotice { device, changed } => {
-                if !shown.insert(device.id.raw) { continue }
+                let first = if changed { changed_devices.insert(device.id) } else { new_devices.insert(device.id) }
+                if !first { continue }
                 let kind: str = if changed { "changed_keys" } else { "new_device" }
                 let line: DeviceNoticeLine = DeviceNoticeLine {
                     notice: kind
@@ -96,10 +111,12 @@ pub fn show_notices(mut conn: Conn) needs { client.Store, std.sys.Random, std.sy
                     code: client.device_code(device)
                 }
                 std.sys.Stdio.eprintln(std.json.encode<DeviceNoticeLine>(line))
-                let _ = conn.client.acknowledge_notice(device.id)
+                if !conn.client.acknowledge_notice(device.id) {
+                    std.sys.Stdio.eprintln("Could not save this notice’s dismissal. It will appear again.")
+                }
             },
             .WaitingDevice { device } => {
-                if !shown.insert(device.id.raw) { continue }
+                if !waiting_devices.insert(device.id) { continue }
                 let line: DeviceNoticeLine = DeviceNoticeLine {
                     notice: "waiting_device"
                     device: device.id
@@ -108,10 +125,12 @@ pub fn show_notices(mut conn: Conn) needs { client.Store, std.sys.Random, std.sy
                     code: client.device_code(device)
                 }
                 std.sys.Stdio.eprintln(std.json.encode<DeviceNoticeLine>(line))
-                let _ = conn.client.acknowledge_notice(device.id)
+                if !conn.client.acknowledge_notice(device.id) {
+                    std.sys.Stdio.eprintln("Could not save this notice’s dismissal. It will appear again.")
+                }
             },
             .MailboxFull { device } => {
-                if !shown.insert(device.raw) { continue }
+                if !full_mailboxes.insert(device) { continue }
                 let name: str = match conn.client.device(device) {
                     .Some(record) => client.device_label(record),
                     .None => "",
@@ -125,14 +144,31 @@ pub fn show_notices(mut conn: Conn) needs { client.Store, std.sys.Random, std.sy
                 }
                 std.sys.Stdio.eprintln(std.json.encode<DeviceNoticeLine>(line))
             },
+            .MailboxReady { device } => {
+                let name = if conn.client.device(device) is .Some(found) { client.device_label(found) } else { "" }
+                std.sys.Stdio.eprintln(std.json.encode<DeviceNoticeLine>(DeviceNoticeLine { notice: "mailbox_ready", device, name, changed: false, code: "" }))
+            },
+            .MailboxCleared { .. } => (),
+            .GroupDelivery { channel, users } => {
+                if !users.is_empty() {
+                    let line = GroupDeliveryLine { notice: "group_no_confirmed_device", channel, users: users.clone() }
+                    std.sys.Stdio.eprintln(std.json.encode<GroupDeliveryLine>(line))
+                }
+            },
             .GroupMemberAdded { channel, user } => {
                 let line: GroupMemberLine = GroupMemberLine {
                     notice: "group_member_added"
                     channel
                     user
                 }
-                std.sys.Stdio.eprintln(std.json.encode<GroupMemberLine>(line))
+                if additions.insert(line.clone()) {
+                    std.sys.Stdio.eprintln(std.json.encode<GroupMemberLine>(line))
+                    if !conn.client.acknowledge_addition(channel, user) {
+                        std.sys.Stdio.eprintln("Couldn’t dismiss this notice. Try again.")
+                    }
+                }
             },
+            .KeyringProblem { message } => std.sys.Stdio.eprintln(message),
             _ => kept.push(change.clone()),
         }
     }
@@ -180,12 +216,41 @@ priv fn process_text(mut conn: Conn, text: str) needs { std.sys.Clock, client.St
         std.json.Bad { .. } => .None
     }
     let now_ms: u64 = wall_ms()
+    if conn.raw_reply is .Some(expected) {
+        match decoded {
+            .Some(.Reply { n, .. }) | .Some(.Fault { n, .. }) if n == expected => {
+                if decoded is .Some(frame) { conn.inbox.push(frame.clone()) }
+                return
+            },
+            _ => (),
+        }
+    }
+    let handover_reply = match decoded {
+        .Some(.Reply { n, .. }) | .Some(.Fault { n, .. }) => conn.client.handover_reply(n) || conn.client.recovery_reply(n),
+        _ => false,
+    }
     let changes: Vec<model.Change> = conn.client.receive(text, now_ms)
+    for change in changes {
+        if change is .LoginStopped { message, recovery } {
+            let _ = conn.net.close_connection()
+            if recovery is .Some(user) {
+                fail Failure.runtime("${message} If you cannot restore it, sign in with --start-fresh ${user.raw}.")
+            }
+            fail Failure.runtime(message.clone())
+        }
+    }
     if !conn.client.persist() {
         fail Failure.runtime("cannot save the session or keyring")
     }
-    if decoded is .Some(frame) {
-        conn.inbox.push(frame)
+    if !handover_reply && decoded is .Some(frame) {
+        if frame is .Reply { n, answer: .Session { session } } {
+            if changes.any({ change => change is .Session { .. } }) {
+                let sanitized = wire.Session { token: "", ..session.clone() }
+                conn.inbox.push(.Reply { n, answer: .Session { session: sanitized } })
+            }
+        } else {
+            conn.inbox.push(frame)
+        }
     }
     for change in move changes {
         conn.changes.push(change)
@@ -217,6 +282,11 @@ priv fn handle_event(mut conn: Conn, move event: link.Event) needs { std.sys.Clo
 
 pub fn pump(mut conn: Conn, timeout_ms: u64) -> bool needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
     if conn.online {
+        if conn.client.needs_refresh() {
+            for change in conn.client.tick(wall_ms()) { conn.changes.push(change.clone()) }
+            if !conn.client.persist() { fail Failure.runtime("cannot save the session or keyring") }
+            show_notices(mut conn)
+        }
         flush_outbox(mut conn)?
     }
     let event: Option<link.Event> = conn.net.next_timeout(timeout_ms)
@@ -325,16 +395,14 @@ pub fn wait_reply_frame(mut conn: Conn, n: u64, timeout_ms: u64) -> wire.Frame n
 pub fn wait_resumed(mut conn: Conn, timeout_ms: u64) needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
     let deadline: u64 = sat_add_ms(now_ns(), timeout_ms)
     loop {
-        let resumed = false
+        if conn.client.ready() { return () }
         for change in conn.changes {
             match change {
                 .ReloginRequired { message } => fail Failure.runtime(message),
                 .Fault { fault, .. } => fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
-                .Session { .. } | .Done => resumed = true,
                 _ => (),
             }
         }
-        if resumed { return () }
         if conn.down is .Some(reason) {
             fail Failure.runtime("connection closed: ${reason}")
         }

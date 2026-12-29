@@ -26,7 +26,9 @@ pub struct Note {
 
 @derive(Eq, Show)
 pub enum Sealing {
-    Ready { sealed: str, epoch: u64 }
+    AtCapacity
+    NoRecipient { users: Vec<wire.Id>, devices: Vec<wire.Device> }
+    Ready { sealed: str, epoch: u64, uncovered: Vec<wire.Id> = [] }
     Needs { ops: Vec<wire.Op> }
     Blocked { devices: Vec<wire.Device> }
 }
@@ -44,6 +46,8 @@ pub struct Received {
     pub channels: Vec<wire.Id>
     pub resend: Option<wire.Device> = .None
     pub answer_resend: Option<wire.Device> = .None
+    pub history_retry: bool = false
+    pub history_full: bool = false
 }
 
 @derive(Eq, Show)
@@ -58,6 +62,7 @@ pub struct Keyring {
     priv keys: seal.letter.DeviceKeys
     priv published_upto: u32
     priv listed: Vec<wire.Id>
+    priv listed_devices: Vec<wire.Id>
     priv requested: Vec<wire.Id>
     priv devices: std.SecureMap<u64, StoredDevice>
     priv pending_changes: Vec<wire.Device>
@@ -72,6 +77,8 @@ pub struct Keyring {
     priv claim_head: u64
     priv pending_shares: Vec<StoredPending>
     priv seen_letters: Vec<str>
+    priv held_letters: Vec<HeldLetter>
+    priv held_bytes: u64
     priv log_bytes: u64
     priv broken: bool
     priv list_clock: u64
@@ -79,16 +86,27 @@ pub struct Keyring {
     priv channel_epochs: Map<u64, (u64, u64)>
     priv last_needs: Map<u64, Vec<wire.Op>>
     priv channel_members: Map<u64, StoredMembers>
-    priv resend_replies: Map<u64, u64>
     priv sender_starts: Vec<StoredSenderStart>
+    priv legacy_senders: Map<StartId, StoredSender>
+    priv legacy_sender_order: Vec<StartId>
+    priv legacy_modern_ids: Set<StartId>
+    priv legacy_mixed_limit: bool
+    priv recovery_starts: Map<StartId, RecoveryStart>
+    priv recovery_order: Vec<StartId>
+    priv recovery_grants: u64
+    priv recovery_by_device: Map<wire.Id, Vec<StartId>>
+    priv recovery_by_channel: Map<wire.Id, Vec<StartId>>
+    priv recovery_clocks: Map<wire.Id, RecoveryClock>
+    priv legacy_recovery: bool
+    priv recovery_expired: bool
     priv sent_reactions: Vec<StoredSentReaction>
     priv orders: Map<(u64, u64), u64>
     priv sent_orders: Map<u64, u64>
     priv order_groups: Map<(u64, u64, u64), OrderGroup>
+    priv order_devices: Map<(u64, u64, u64), wire.Id>
     priv order_queue: std.VecDeque<OrderRefId>
     priv order_obs_count: u64
-    priv full_tries: Map<u64, u64>
-    priv full_retry: Map<u64, u64>
+    priv mailboxes: Map<wire.Id, Mailbox>
     priv skipped_starts: Vec<StoredSkippedStart>
 }
 
@@ -103,8 +121,6 @@ priv const MAX_SEEN_LETTERS: u64 = 2048
 priv const MAX_SENT_REACTIONS: u64 = 4096
 priv const MAX_ORDER_OBS: u64 = 200_000
 priv const MAX_SKIPPED_STARTS: u64 = 8192
-priv const FULL_MAILBOX_TRIES: u64 = 3
-priv const FULL_MAILBOX_RETRY_MS: u64 = 30_000
 priv const MAX_PENDING_SHARES: u64 = 64
 priv const MAX_MEMBERS: u64 = 50
 priv const MAX_SHARE_DEVICES: u64 = 400
@@ -174,6 +190,7 @@ priv fn base_keyring(user: wire.Id, device: wire.Id, move keys: seal.letter.Devi
         keys,
         published_upto: 0u32,
         listed: [],
+        listed_devices: [],
         requested: [],
         devices,
         pending_changes: [],
@@ -188,6 +205,8 @@ priv fn base_keyring(user: wire.Id, device: wire.Id, move keys: seal.letter.Devi
         claim_head: 0,
         pending_shares: [],
         seen_letters: [],
+        held_letters: [],
+        held_bytes: 0,
         log_bytes: 0,
         broken: false,
         list_clock: 0,
@@ -195,16 +214,27 @@ priv fn base_keyring(user: wire.Id, device: wire.Id, move keys: seal.letter.Devi
         channel_epochs: Map.new(),
         last_needs: Map.new(),
         channel_members: Map.new(),
-        resend_replies: Map.new(),
         sender_starts: [],
+        legacy_senders: Map.new(),
+        legacy_sender_order: [],
+        legacy_modern_ids: Set.new(),
+        legacy_mixed_limit: false,
+        recovery_starts: Map.new(),
+        recovery_order: [],
+        recovery_grants: 0,
+        recovery_by_device: Map.new(),
+        recovery_by_channel: Map.new(),
+        recovery_clocks: Map.new(),
+        legacy_recovery: false,
+        recovery_expired: false,
         sent_reactions: [],
         orders: Map.new(),
         sent_orders: Map.new(),
         order_groups: Map.new(),
+        order_devices: Map.new(),
         order_queue: std.VecDeque.new<OrderRefId>(),
         order_obs_count: 0u64,
-        full_tries: Map.new(),
-        full_retry: Map.new(),
+        mailboxes: Map.new(),
         skipped_starts: [],
     }
 }
@@ -215,22 +245,16 @@ priv fn check_broken(keyring: Keyring) fails { Error } {
 
 pub fn reload(mut keyring: Keyring) needs { std.sys.Random, Shelf } fails { Error } {
     let records: Vec<Record> = Shelf.load()?
-    if records.len() == 0 { return }
-    let requested: Vec<wire.Id> = keyring.requested.clone()
-    let listed: Vec<wire.Id> = keyring.listed.clone()
-    let listed_at: Map<u64, u64> = keyring.listed_at.clone()
-    let list_clock: u64 = keyring.list_clock
+    if records.len() == 0 { fail Error.Corrupt }
+    let list_clock = keyring.list_clock.saturating_add(1)
     let channel_epochs: Map<u64, (u64, u64)> = keyring.channel_epochs.clone()
-    let last_needs: Map<u64, Vec<wire.Op>> = keyring.last_needs.clone()
-    let bundles: Vec<wire.KeyBundle> = keyring.bundles.clone()
     let loaded: Keyring = load_keyring(keyring.user, keyring.device, records)?
-    loaded.requested = requested
-    loaded.listed = listed
-    loaded.listed_at = listed_at
     loaded.list_clock = list_clock
     loaded.channel_epochs = channel_epochs
-    loaded.last_needs = last_needs
-    loaded.bundles = bundles
+    finalize_loaded_recovery(mut loaded, records)?
+    let changes = normalize_own_trust(mut loaded)?
+    if changes.len() > 0 { commit(mut loaded, changes)? }
+    finish_interrupted_holds(mut loaded)?
     keyring = loaded
 }
 
@@ -239,34 +263,54 @@ pub fn Keyring.open_login(user: wire.Id, device: wire.Id, previous: Vec<Record>)
     if device.is_none() { fail Error.WrongDevice }
     let keys: seal.letter.DeviceKeys = seal.letter.DeviceKeys.new() catch { error => fail map_letter_error(error) }
     let keyring: Keyring = base_keyring(user, device, move keys)?
-    match records_login_owner(previous.clone()) {
-        .Some((old_user, old_device)) => if old_user == user {
-            let carried: Option<Keyring> = .Some(load_keyring(user, old_device, previous)?)
-            match carried {
-                .Some(old) => {
-                    for entry in old.devices.values_view() {
-                        if keyring.devices.len() >= MAX_DEVICES { break }
-                        keyring.devices.insert(entry.device.id.raw, StoredDevice {
-                            device: entry.device.clone()
-                            confirmed: entry.confirmed
-                            approved: entry.approved
-                            removed: entry.removed
-                            trusted: entry.trusted
-                        })
-                    }
-                    keyring.channel_members = old.channel_members.clone()
-                    keyring.notice_queue = old.notice_queue.clone()
-                },
-                .None => (),
-            }
-        },
-        _ => (),
+    if previous.len() > 0 {
+        let (old_user, old_device) = login_owner(previous) ?? fail Error.Corrupt
+        if old_user != user { fail Error.WrongUser }
+        if old_device == device { fail Error.WrongDevice }
+        let old = load_keyring(user, old_device, previous)?
+        if old.devices.get_view(device.raw).is_some() { fail Error.WrongDevice }
+        if old.devices.len() >= MAX_DEVICES { fail Error.TooLarge }
+        for entry in old.devices.values_view() {
+            keyring.devices.insert(entry.device.id.raw, StoredDevice {
+                device: entry.device.clone()
+                confirmed: entry.confirmed
+                approved: entry.approved && entry.device.id != old_device
+                removed: entry.removed
+                trusted: entry.trusted
+                requires_check: entry.requires_check
+                history_trusted: entry.history_trusted
+            })
+        }
+        keyring.channel_members = old.channel_members.clone()
+        keyring.notice_queue = old.notice_queue.clone()
+        keyring.pending_changes = old.pending_changes.clone()
     }
     let own: wire.Device = own_device_record(keyring)
     keyring.devices.insert(device.raw, StoredDevice { device: own.clone(), confirmed: true, approved: true, removed: false, trusted: true })
+    let _ = normalize_own_trust(mut keyring)?
     let changes: Vec<Record> = snapshot_records(keyring)?
     commit(mut keyring, changes)?
     keyring
+}
+
+pub fn validate_existing(user: wire.Id, device: wire.Id, records: Vec<Record>) needs { std.sys.Random } fails { Error } {
+    if user.is_none() { fail Error.WrongUser }
+    if device.is_none() { fail Error.WrongDevice }
+    let _ = load_keyring(user, device, records)?
+}
+
+pub fn covers_prior_devices(user: wire.Id, device: wire.Id, records: Vec<Record>, devices: Vec<wire.Id>) -> bool
+    needs { std.sys.Random } fails { Error } {
+    let ring = load_keyring(user, device, records)?
+    devices.all({ id => id == device || (ring.devices.get_view(id.raw) is .Some(entry) && entry.device.user == user) })
+}
+
+pub fn Keyring.open_existing(user: wire.Id, device: wire.Id) -> Keyring needs { std.sys.Random, Shelf } fails { Error } {
+    if user.is_none() { fail Error.WrongUser }
+    if device.is_none() { fail Error.WrongDevice }
+    let records = Shelf.load()?
+    if records.is_empty() { fail Error.Corrupt }
+    open_loaded(user, device, records)?
 }
 
 pub fn Keyring.open(user: wire.Id, device: wire.Id) -> Keyring needs { std.sys.Random, Shelf } fails { Error } {
@@ -286,7 +330,12 @@ pub fn Keyring.open(user: wire.Id, device: wire.Id) -> Keyring needs { std.sys.R
         commit(mut keyring, changes)?
         return keyring
     }
+    open_loaded(user, device, records)?
+}
+
+priv fn open_loaded(user: wire.Id, device: wire.Id, records: Vec<Record>) -> Keyring needs { std.sys.Random, Shelf } fails { Error } {
     let keyring: Keyring = load_keyring(user, device, records)?
+    finalize_loaded_recovery(mut keyring, records)?
     if ensure_own_device(mut keyring) {
         let .Some(entry) = keyring.devices.get_cloned(keyring.device.raw) else { fail Error.Corrupt }
         let changes: Vec<Record> = [
@@ -295,5 +344,22 @@ pub fn Keyring.open(user: wire.Id, device: wire.Id) -> Keyring needs { std.sys.R
         ]
         commit(mut keyring, changes)?
     }
+    let changes = normalize_own_trust(mut keyring)?
+    if changes.len() > 0 { commit(mut keyring, changes)? }
+    finish_interrupted_holds(mut keyring)?
     keyring
+}
+
+priv fn finalize_loaded_recovery(mut ring: Keyring, original: Vec<Record>) needs { Shelf } fails { Error } {
+    let changes = reconcile_recovery(mut ring)?
+    if ring.legacy_recovery {
+        Shelf.back_up_recovery(original)?
+        let snapshot = snapshot_records(ring)?
+        Shelf.replace(snapshot)?
+        ring.log_bytes = 0
+        for record in snapshot { ring.log_bytes += FRAME_OVERHEAD + record.data.len() }
+        ring.legacy_recovery = false
+    } else if !changes.is_empty() {
+        commit(mut ring, changes)?
+    }
 }

@@ -37,21 +37,34 @@ priv fn letter_error_is_temporary(error: keyring.Error) -> bool {
 
 priv fn request_devices_for(mut client: Client, user: wire.Id) {
     if user.is_none() || client.requested_users.contains(user) { return }
+    if client.state.now_ms < (client.device_due_ms.get_cloned(user) ?? 0) {
+        keyring.push_unique_id(mut client.device_refresh, user)
+        return
+    }
+    let _ = client.device_due_ms.remove(user)
     client.requested_users.push(user)
-    let _ = send_keyring_op(mut client, .ListDevices { users: [user] }, .None)
+    let _ = send_keyring_op(mut client, .ListDevices { users: [user] }, .Background)
 }
 
 priv fn queue_ack(mut client: Client, id: wire.Id) {
     if !id.is_some() { return }
+    if client.pending_keyring_ops.values_view().any({ pending => pending.purpose is .Ack
+        && pending.op is .AckLetters { letters } && letters.contains(id) }) { return }
     if !client.pending_acks.contains(id) { client.pending_acks.push(id) }
 }
 
 priv fn process_letters(mut client: Client, retry_users: Vec<wire.Id>, retry_all: bool) -> Vec<wire.Id> needs { Store, std.sys.Random } {
     let accepted: Vec<wire.Id> = Vec.new()
+    let .Some(session) = client.state.session else { return accepted }
+    let device = session.device
     let candidates: Vec<wire.Letter> = Vec.new()
     let returned: Vec<wire.Id> = Vec.new()
     for letter in client.state.letters {
         if !letter.id.is_some() { continue }
+        if letter.to_device != device {
+            returned.push(letter.id)
+            continue
+        }
         if client.processed_letters.contains(letter.id) {
             queue_ack(mut client, letter.id)
             returned.push(letter.id)
@@ -69,10 +82,7 @@ priv fn process_letters(mut client: Client, retry_users: Vec<wire.Id>, retry_all
         undefer_letter(mut client, id)
     }
     for letter in candidates {
-        let sender_opt: Option<wire.Device> = match kr_device_by_id(client, letter.from_device) {
-            .Some(device) => Option.Some(device),
-            .None => client.devices.get_cloned(letter.from_device),
-        }
+        let sender_opt = kr_device_by_id(client, letter.from_device)
         match sender_opt {
             .Some(sender) => {
                 match kr_receive(mut client, letter, sender) {
@@ -85,16 +95,7 @@ priv fn process_letters(mut client: Client, retry_users: Vec<wire.Id>, retry_all
                         } else {
                             defer_letter(mut client, letter.id, letter.from_user)
                         }
-                        for channel in received.channels { keyring.push_unique_id(mut accepted, channel) }
-                        if received.resend is .Some(target) {
-                            if kr_resend_request(mut client, target) is .Some(letter) {
-                                let _ = send_plain_op(mut client, .PostLetters { letters: [letter] })
-                            }
-                        }
-                        if received.answer_resend is .Some(requester) {
-                            let replies: Vec<wire.Op> = kr_answer_resend(mut client, requester, client.state.now_ms)
-                            for op in replies { let _ = send_plain_op(mut client, op) }
-                        }
+                        apply_letter_result(mut client, mut accepted, received)
                     },
                     .Err(error) => {
                         if letter_error_is_temporary(error) {
@@ -128,41 +129,117 @@ priv fn process_letters(mut client: Client, retry_users: Vec<wire.Id>, retry_all
     accepted
 }
 
-pub fn Client.approve_device(mut client: Client, device: wire.Device) -> bool needs { Store, std.sys.Random } {
-    if client.device_key_changed(device) { return false }
-    let accepted: bool = client.accept(device, device.identity)
-    let me: wire.Id = model.connected_id(client.state)
-    let current: wire.Id = match client.state.session {
-        .Some(session) => session.device,
-        .None => wire.NONE
+priv fn apply_letter_result(mut client: Client, mut accepted: Vec<wire.Id>, received: keyring.Received) needs { Store, std.sys.Random } {
+    for channel in received.channels { keyring.push_unique_id(mut accepted, channel) }
+    if received.resend is .Some(target) {
+        schedule_recovery(mut client, target.id, .None, client.state.now_ms)
     }
-    if device.user == me && device.id != current {
-        let already: bool = match client.keyring {
-            .Some(kr) => match keyring.device_by_id(kr, device.id) {
-                .Some(known) => known.identity == device.identity && known.agreement == device.agreement && known.signature == device.signature,
-                .None => false,
-            },
-            .None => false
-        }
-        if !accepted && !already { return false }
-        match client.vouch_device(device.clone()) {
-            .Some(vouch) => {
-                let _ = send_plain_op(mut client, .VouchDevice { device: device.id, vouch })
-            },
-            .None => return false,
-        }
-        let n: u64 = client.ask(.ClaimKeys { devices: [device.id] })
-        client.pending_handovers.insert(n, device.id)
-        return true
+    if received.answer_resend is .Some(requester) {
+        schedule_recovery_reply(mut client, requester.id)
     }
-    accepted
+    if received.history_retry {
+        report_keyring_problem(mut client, "Some history couldn’t be opened. On your old device, choose Send history again.")
+    }
+    if received.history_full && !client.history_full {
+        client.history_full = true
+        report_keyring_problem(mut client, "History is waiting for confirmation. Confirm or remove a device to make room.")
+    }
 }
 
-pub fn Client.accept(mut client: Client, device: wire.Device, shown_identity: str) -> bool needs { Store, std.sys.Random } {
-    if shown_identity.is_empty() || device.identity != shown_identity { return false }
-    if client.devices.get_view(device.id) is .Some(seen) {
-        if !same_key(seen, device) { return false }
+pub fn Client.held_senders(client: Client) -> Vec<wire.Id> {
+    match client.keyring {
+        .Some(kr) => keyring.held_senders(kr),
+        .None => [],
     }
+}
+
+priv fn release_approved_history(mut client: Client, mut channels: Vec<wire.Id>) needs { Store, std.sys.Random } {
+    let me = model.connected_id(client.state)
+    let senders = client.held_senders()
+    if senders.len() == 0 || !client.ready() { return }
+    if !client.listed_users.contains(me) {
+        request_devices_for(mut client, me)
+        return
+    }
+    let released = false
+    for sender in senders {
+        if !client.is_approved(sender) { continue }
+        match keyring_call(mut client, .ReleaseHistory { sender }) {
+            .Ok(.Released { value }) => {
+                if value.len() > 0 { released = true }
+                for result in value { apply_letter_result(mut client, mut channels, result) }
+            },
+            .Err(.Storage) => {
+                report_keyring_problem(mut client, "Could not save received history. Check disk space and permissions.")
+                let waiting = collect_waiting_keys(client)
+                open_timelines(mut client, waiting, true)
+                return
+            },
+            _ => (),
+        }
+    }
+    if released {
+        client.history_full = false
+        for channel in process_letters(mut client, [me], false) { keyring.push_unique_id(mut channels, channel) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeviceAction {
+    ShareHistory
+    ReceiveHistory
+    AcceptContact
+}
+
+pub fn device_code_matches(shown: wire.Device, code: str) -> bool {
+    let expected = device_code(shown)
+    if code.len() != 30 && code.len() != 35 { return false }
+    let grouped = code.len() == 35
+    let typed_index: u64 = 0
+    for index in 0..expected.len() {
+        if expected.byte(index) == '-' {
+            if !grouped { continue }
+            if code.byte(typed_index) != '-' && code.byte(typed_index) != ' ' { return false }
+        } else if code.byte(typed_index) != expected.byte(index) {
+            return false
+        }
+        typed_index += 1
+    }
+    typed_index == code.len()
+}
+
+pub fn Client.confirm_device(mut client: Client, shown: wire.Device, code: str, action: DeviceAction) -> bool needs { Store, std.sys.Random } {
+    let .Some(session) = client.state.session.clone() else { return false }
+    if !client.ready() || shown.id == session.device { return false }
+    let own = shown.user == session.user.id
+    if own == (action == .AcceptContact) || !device_code_matches(shown, code) { return false }
+    if !client.listed_users.contains(shown.user) {
+        request_devices_for(mut client, shown.user)
+        return false
+    }
+    if client.device_key_changed(shown) || !kr_check_device(mut client, shown) { return false }
+    if own && client.is_approved(shown.id) {
+        if action == .ShareHistory { return start_handover(mut client, shown) }
+    } else if !accept_device(mut client, shown) {
+        return false
+    }
+    if action == .ShareHistory { return start_handover(mut client, shown) }
+    if action == .ReceiveHistory {
+        let channels: Vec<wire.Id> = []
+        release_approved_history(mut client, mut channels)
+        let keys = collect_timeline_keys(client, channels)
+        open_timelines(mut client, keys, true)
+        match keyring_call(mut client, .PrepareHistoryKey) {
+            .Ok(.Flag { value: true }) => maybe_publish(mut client),
+            .Ok(.Flag { value: false }) => report_keyring_problem(mut client, "This device cannot publish another one-time key yet."),
+            _ => report_keyring_problem(mut client, "Could not save a key for receiving history."),
+        }
+    }
+    let _ = client.acknowledge_notice(shown.id)
+    true
+}
+
+priv fn accept_device(mut client: Client, device: wire.Device) -> bool needs { Store, std.sys.Random } {
     let accepted: bool = match kr_accept(mut client, device) {
         .Ok(value) => value,
         .Err(_) => false,

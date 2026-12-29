@@ -35,6 +35,10 @@ priv fn message_in_place(message: wire.Message, channel: wire.Id, thread: wire.I
     message.thread.is_none() && message.id == thread
 }
 
+priv fn same_message_place(key: ThreadKey, message: wire.Message) -> bool {
+    message_in_place(message, key.channel, key.thread)
+}
+
 priv fn message_location(state: State, id: wire.Id) -> Option<ThreadKey> {
     if id.is_none() { return .None }
     for locator in state.message_index.keys_view() {
@@ -296,13 +300,46 @@ priv fn duplicate_message_id(state: State, key: ThreadKey, message: wire.Message
     }
 }
 
-priv fn upsert_message(mut state: State, key: ThreadKey, move message: wire.Message) -> bool {
+priv fn forget_message_locator(mut state: State, key: ThreadKey, id: wire.Id, seq: u64) {
+    let locator = MessageLocator { key, id }
+    if state.message_index.get_view(locator) != .Some(seq) { return }
+    let _ = state.message_index.remove(locator)
+    let _ = state.message_opens.remove(locator)
+    let _ = state.raw_reactions.remove(locator)
+    let _ = state.reaction_opens.remove(locator)
+    let _ = state.dirty_reactions.remove(locator)
+    let _ = state.sealed_dirty.remove(locator)
+    let _ = state.sealed_times.remove(locator)
+}
+
+priv fn forget_displaced(mut state: State, key: ThreadKey, incoming: wire.Message, mut changes: Vec<Change>) {
+    let .Some(old) = message_at(state, key, incoming.seq) else { return }
+    if old.id.is_none() || old.id == incoming.id { return }
+    forget_message_locator(mut state, key, old.id, old.seq)
+    if !old.thread.is_none() { return }
+    let root = ThreadKey { channel: key.channel, thread: old.id }
+    if state.roots.get_view(root) is .Some(row) && row.id == old.id && row.seq == old.seq {
+        let _ = state.roots.remove(root)
+    }
+    let other = if key == root { ThreadKey { channel: key.channel, thread: wire.NONE } } else { root }
+    let .Some(index) = state.timelines.index_of_opt(other) else { return }
+    let rows = state.timelines.values_view_mut()
+    let at = locate_seq(rows[index].messages.view_of(), old.seq)
+    if rows[index].messages.get_view(at) is .Some(row) && row.seq == old.seq && row.id == old.id {
+        let _ = rows[index].messages.try_remove(at)
+        forget_message_locator(mut state, other, old.id, old.seq)
+        changes.push(.Timeline { key: other })
+    }
+}
+
+priv fn upsert_message(mut state: State, key: ThreadKey, move message: wire.Message, mut changes: Vec<Change>) -> bool {
     if state.timelines.index_of_opt(key) is .None {
         return false
     }
     if duplicate_message_id(state, key, message) { return false }
-    if message_location(state, message.id) is .Some(other) && other != key { return false }
+    if message_location(state, message.id) is .Some(other) && !same_message_place(other, message) { return false }
     let idx: u64 = state.timelines.index_of_opt(key) ?? return false
+    forget_displaced(mut state, key, message, mut changes)
     let sanitized: wire.Message = sanitize_incoming(mut state, key, move message)
     let id: wire.Id = sanitized.id
     let seq: u64 = sanitized.seq
@@ -322,6 +359,7 @@ priv fn replace_message(mut state: State, key: ThreadKey, message: wire.Message)
         return false
     }
     if duplicate_message_id(state, key, message) { return false }
+    if !(message_at(state, key, message.seq) is .Some(current) && current.id == message.id) { return false }
     let idx: u64 = state.timelines.index_of_opt(key) ?? return false
     let sanitized: wire.Message = sanitize_incoming(mut state, key, message.clone())
     let seq: u64 = sanitized.seq
@@ -409,20 +447,26 @@ priv fn apply_page(
     after: u64,
     more: bool,
     move raw_messages: Vec<wire.Message>,
+    mut changes: Vec<Change>,
 ) {
-    let messages: Vec<wire.Message> = Vec.with_capacity<wire.Message>(raw_messages.len())
+    let accepted: Vec<wire.Message> = Vec.with_capacity<wire.Message>(raw_messages.len())
     let seen_ids: Set<wire.Id> = Set.new()
+    let seen_positions: Set<u64> = Set.new()
     for message in move raw_messages {
         if !message_in_place(message, key.channel, key.thread) { continue }
-        if message.id.is_some() && !seen_ids.insert(message.id) { continue }
+        if message.id.is_some() && seen_ids.contains(message.id) { continue }
         let mkey: ThreadKey = key
         if duplicate_message_id(state, mkey, message) { continue }
         let existing_place = message_location(state, message.id)
-        if existing_place is .Some(location) && location != mkey {
-            let root_copy: bool = message.thread.is_none() && key.thread == message.id && location.channel == key.channel && location.thread.is_none()
-            if !root_copy { continue }
-        }
-        messages.push(sanitize_incoming(mut state, mkey, move message))
+        if existing_place is .Some(location) && !same_message_place(location, message) { continue }
+        if !seen_positions.insert(message.seq) { continue }
+        if message.id.is_some() { let _ = seen_ids.insert(message.id) }
+        accepted.push(message)
+    }
+    let messages: Vec<wire.Message> = Vec.with_capacity<wire.Message>(accepted.len())
+    for message in move accepted {
+        forget_displaced(mut state, key, message, mut changes)
+        messages.push(sanitize_incoming(mut state, key, move message))
     }
     for message in messages {
         if key.thread.is_some()

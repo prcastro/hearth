@@ -3,21 +3,33 @@ namespace client
 priv enum KeyringInput {
     Publish
     Receive { letter: wire.Letter, sender: wire.Device }
-    Learn { op: wire.Op, answer: wire.Answer }
+    Learn { op: wire.Op, answer: wire.Answer, issued_at: u64, now_ms: u64 }
     Failed { op: wire.Op }
+    DeferOp { channel: wire.Id, op: wire.Op }
     Notices
     ClearNotices
     ClearNotice { device: wire.Id }
     DevicesChanged { user: wire.Id }
     Accept { device: wire.Device }
+    CheckDevice { device: wire.Device }
+    ReleaseHistory { sender: wire.Id }
+    PrepareHistoryKey
+    DiscardHistory { sender: wire.Id }
     VouchDevice { device: wire.Device }
     RememberChannel { channel: wire.Channel }
-    ResendRequest { target: wire.Device }
-    AnswerResend { requester: wire.Device, now_ms: u64 }
+    AcknowledgeAddition { channel: wire.Id, user: wire.Id }
+    ResendRequest { target: wire.Device, now_ms: u64 }
+    AnswerResend { requester: wire.Device, channels: Vec<wire.Channel>, now_ms: u64 }
+    NextCatchUp { target: wire.Device, channels: Vec<wire.Channel>, now_ms: u64, as_reply: bool }
+    FinishDelivery { post: keyring.RecoveryPost, channels: Vec<wire.Channel>, result: keyring.DeliveryResult, now_ms: u64 }
+    PruneMailboxes
+    ReclaimShares { owned: Vec<wire.Id> }
+    RevokeChannelRecovery { channel: wire.Id }
     RememberSentReaction { message: wire.Id, user: wire.Id, emoji: str, sealed: str }
     SentReaction { message: wire.Id, user: wire.Id, emoji: str }
     HandOver { bundle: wire.KeyBundle }
     Seal { channel: wire.Channel, thread: wire.Id, target: wire.Id, purpose: seal.Purpose, note: keyring.Note, now_ms: u64 }
+    SealEdit { channel: wire.Channel, thread: wire.Id, target: wire.Id, note: keyring.Note, origin: keyring.OrderOrigin, now_ms: u64 }
     SealReaction { channel: wire.Channel, thread: wire.Id, message: wire.Id, emoji: str, now_ms: u64 }
     OpenAll { messages: Vec<wire.Message> }
     CurrentOrder { channel: wire.Id, thread: wire.Id }
@@ -28,7 +40,9 @@ priv enum KeyringInput {
 priv enum KeyringOutput {
     Op { value: wire.Op }
     Ops { value: Vec<wire.Op> }
+    RecoveryPost { value: Option<keyring.RecoveryPost> }
     Received { value: keyring.Received }
+    Released { value: Vec<keyring.Received> }
     Flag { value: bool }
     Vouch { value: str }
     Users { value: Vec<wire.Id> }
@@ -43,18 +57,21 @@ priv enum KeyringOutput {
 
 priv fn keyring_call(mut client: Client, input: KeyringInput) -> Result<KeyringOutput, keyring.Error> needs { Store, std.sys.Random } {
     let .Some(kr) = take_keyring(mut client) else { return Result.Err(keyring.Error.WrongDevice) }
-    let server: str = effective_server(client)
-    let now_revision: u64 = Store.keyring_revision(server) catch { StoreError.Storage => {
+    let slot = client.key_slot()
+    let now_revision: u64 = Store.keyring_revision(slot) catch { StoreError.Storage => {
         client.keyring = .Some(kr)
         return Result.Err(keyring.Error.Storage)
     } }
     let reloaded: bool = false
     let outcome: Result<KeyringOutput, keyring.Error> = try {
-        provide { StoreShelf(server) } {
+        provide { StoreShelf(slot.clone()) } {
             if now_revision != client.keyring_revision {
                 keyring.reload(mut kr)?
                 reloaded = true
                 client.keyring_revision = now_revision
+                for device in client.state.devices.values_view() { keyring.push_unique_id(mut client.device_refresh, device.user) }
+                client.listed_users.clear()
+                client.state.devices.clear()
             }
             match input {
                 .Publish => {
@@ -65,12 +82,20 @@ priv fn keyring_call(mut client: Client, input: KeyringInput) -> Result<KeyringO
                     let value = keyring.receive(mut kr, letter, sender)?
                     .Received { value }
                 },
-                .Learn { op, answer } => {
-                    keyring.learn(mut kr, op, answer)?
-                    .Flag { value: true }
+                .Learn { op, answer, issued_at, now_ms } => {
+                    if reloaded && (op is .ListDevices { .. } || op is .ClaimKeys { .. }) {
+                        .Flag { value: false }
+                    } else {
+                        keyring.learn_issued(mut kr, op, answer, issued_at, now_ms)?
+                        .Flag { value: true }
+                    }
                 },
                 .Failed { op } => {
                     keyring.failed(mut kr, op)?
+                    .Flag { value: true }
+                },
+                .DeferOp { channel, op } => {
+                    keyring.defer_op(mut kr, channel, op)
                     .Flag { value: true }
                 },
                 .Notices => {
@@ -93,6 +118,19 @@ priv fn keyring_call(mut client: Client, input: KeyringInput) -> Result<KeyringO
                     let value = keyring.accept(mut kr, device)?
                     .Flag { value }
                 },
+                .CheckDevice { device } => .Flag { value: keyring.current_device(kr, device) },
+                .ReleaseHistory { sender } => {
+                    let value = keyring.release_history(mut kr, sender)?
+                    .Released { value }
+                },
+                .PrepareHistoryKey => {
+                    let value = keyring.prepare_history_key(mut kr)?
+                    .Flag { value }
+                },
+                .DiscardHistory { sender } => {
+                    let value = keyring.discard_held(mut kr, sender)?
+                    .Flag { value }
+                },
                 .VouchDevice { device } => {
                     let signed: Result<str, keyring.Error> = keyring.vouch_device(mut kr, device)
                     match signed {
@@ -104,16 +142,34 @@ priv fn keyring_call(mut client: Client, input: KeyringInput) -> Result<KeyringO
                     let value: Vec<wire.Id> = keyring.remember_channel_members(mut kr, channel)?
                     .Users { value }
                 },
-                .ResendRequest { target } => {
-                    let value: Option<wire.Letter> = match keyring.write_resend_request(kr, target) {
-                        .Ok(letter) => .Some(letter),
-                        .Err(_) => .None,
-                    }
-                    .Letter { value }
+                .AcknowledgeAddition { channel, user } => {
+                    .Flag { value: keyring.acknowledge_addition(mut kr, channel, user)? }
                 },
-                .AnswerResend { requester, now_ms } => {
-                    let value: Vec<wire.Op> = keyring.answer_resend(mut kr, requester, now_ms)?
-                    .Ops { value }
+                .ResendRequest { target, now_ms } => {
+                    .Letter { value: keyring.request_recovery(mut kr, target, now_ms)? }
+                },
+                .AnswerResend { requester, channels, now_ms } => {
+                    .RecoveryPost { value: keyring.answer_resend(mut kr, requester, channels, now_ms)? }
+                },
+                .NextCatchUp { target, channels, now_ms, as_reply } => {
+                    let page = keyring.next_catch_up(kr, target, channels, now_ms)?
+                    if as_reply && page is .Some(post) { keyring.record_catch_up_reply(mut kr, post, now_ms)? }
+                    .RecoveryPost { value: page }
+                },
+                .FinishDelivery { post, channels, result, now_ms } => {
+                    .Flag { value: keyring.finish_catch_up(mut kr, post, channels, result, now_ms)? }
+                },
+                .PruneMailboxes => {
+                    keyring.prune_obsolete_mailboxes(mut kr)?
+                    .Flag { value: true }
+                },
+                .ReclaimShares { owned } => {
+                    keyring.reclaim_abandoned_shares(mut kr, owned)?
+                    .Flag { value: true }
+                },
+                .RevokeChannelRecovery { channel } => {
+                    keyring.revoke_channel_recovery(mut kr, channel)?
+                    .Flag { value: true }
                 },
                 .RememberSentReaction { message, user, emoji, sealed } => {
                     keyring.remember_sent_reaction(mut kr, message, user, emoji.clone(), sealed.clone())?
@@ -130,6 +186,9 @@ priv fn keyring_call(mut client: Client, input: KeyringInput) -> Result<KeyringO
                 .Seal { channel, thread, target, purpose, note, now_ms } => {
                     let value = keyring.seal(mut kr, channel, thread, target, purpose, note, now_ms)?
                     .Sealing { value }
+                },
+                .SealEdit { channel, thread, target, note, origin, now_ms } => {
+                    .Sealing { value: keyring.seal_edit(mut kr, channel, thread, target, note, origin, now_ms)? }
                 },
                 .SealReaction { channel, thread, message, emoji, now_ms } => {
                     let value = keyring.seal_reaction(mut kr, channel, thread, message, emoji, now_ms)?
@@ -157,7 +216,7 @@ priv fn keyring_call(mut client: Client, input: KeyringInput) -> Result<KeyringO
     match outcome {
         .Ok(value) => {
             client.keyring = .Some(kr)
-            client.keyring_revision = Store.keyring_revision(server) catch { StoreError.Storage => client.keyring_revision }
+            client.keyring_revision = Store.keyring_revision(slot) catch { StoreError.Storage => client.keyring_revision }
             Result.Ok(value)
         },
         .Err(error) => {
@@ -166,12 +225,16 @@ priv fn keyring_call(mut client: Client, input: KeyringInput) -> Result<KeyringO
             } else {
                 client.keyring = .Some(kr)
                 if reloaded {
-                    client.keyring_revision = Store.keyring_revision(server) catch { StoreError.Storage => client.keyring_revision }
+                    client.keyring_revision = Store.keyring_revision(slot) catch { StoreError.Storage => client.keyring_revision }
                 }
             }
             Result.Err(error)
         },
     }
+}
+
+priv fn kr_check_device(mut client: Client, shown: wire.Device) -> bool needs { Store, std.sys.Random } {
+    keyring_call(mut client, .CheckDevice { device: shown.clone() }) is .Ok(.Flag { value: true })
 }
 
 priv fn kr_publish(mut client: Client) -> Result<wire.Op, keyring.Error> needs { Store, std.sys.Random } {
@@ -190,8 +253,12 @@ priv fn kr_receive(mut client: Client, letter: wire.Letter, sender: wire.Device)
     }
 }
 
-priv fn kr_learn(mut client: Client, op: wire.Op, answer: wire.Answer) -> Result<bool, keyring.Error> needs { Store, std.sys.Random } {
-    match keyring_call(mut client, .Learn { op: op.clone(), answer: answer.clone() }) {
+priv fn kr_list_clock(client: Client) -> u64 {
+    if client.keyring is .Some(ring) { keyring.list_clock(ring) } else { 0 }
+}
+
+priv fn kr_learn(mut client: Client, op: wire.Op, answer: wire.Answer, issued_at: u64) -> Result<bool, keyring.Error> needs { Store, std.sys.Random } {
+    match keyring_call(mut client, .Learn { op: op.clone(), answer: answer.clone(), issued_at, now_ms: client.state.now_ms }) {
         .Ok(.Flag { value }) => Result.Ok(value),
         .Ok(_) => Result.Err(keyring.Error.Corrupt),
         .Err(error) => Result.Err(error),
@@ -267,17 +334,18 @@ priv fn kr_remember_channel(mut client: Client, channel: wire.Channel) -> Result
     }
 }
 
-priv fn kr_resend_request(mut client: Client, target: wire.Device) -> Option<wire.Letter> needs { Store, std.sys.Random } {
-    match keyring_call(mut client, .ResendRequest { target: target.clone() }) {
+priv fn kr_resend_request(mut client: Client, target: wire.Device, now_ms: u64) -> Option<wire.Letter> needs { Store, std.sys.Random } {
+    match keyring_call(mut client, .ResendRequest { target: target.clone(), now_ms }) {
         .Ok(.Letter { value }) => value,
         _ => .None,
     }
 }
 
-priv fn kr_answer_resend(mut client: Client, requester: wire.Device, now_ms: u64) -> Vec<wire.Op> needs { Store, std.sys.Random } {
-    match keyring_call(mut client, .AnswerResend { requester: requester.clone(), now_ms }) {
-        .Ok(.Ops { value }) => value,
-        _ => Vec.new(),
+priv fn kr_answer_resend(mut client: Client, requester: wire.Device, channels: Vec<wire.Channel>, now_ms: u64)
+    -> Option<keyring.RecoveryPost> needs { Store, std.sys.Random } {
+    match keyring_call(mut client, .AnswerResend { requester: requester.clone(), channels: channels.clone(), now_ms }) {
+        .Ok(.RecoveryPost { value }) => value,
+        _ => .None,
     }
 }
 
@@ -382,7 +450,7 @@ priv fn kr_open_reaction(mut client: Client, message: wire.Message, user: wire.I
 
 priv fn kr_devices_for(client: Client, user: wire.Id) -> Vec<wire.Device> {
     match client.keyring {
-        .Some(kr) => keyring.devices_for(kr, user),
+        .Some(kr) => keyring.listed_devices_for(kr, user),
         .None => Vec.new(),
     }
 }
