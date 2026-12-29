@@ -86,6 +86,7 @@ for person in "${people[@]}"; do
         pids+=("$!")
         timeout 8 xdotool search --sync --onlyvisible --name "^$title$" >/dev/null
     fi
+    keep_test_tones "$OUT/$who/config"
     XDG_DATA_HOME="$OUT/$who" XDG_CONFIG_HOME="$OUT/$who/config" HEARTH_VOICE_BACKEND=File \
         HEARTH_VOICE_CAPTURE="$OUT/$who.in" HEARTH_VOICE_PLAYBACK="$OUT/$who.out" \
         "$BIN/hearth" "$URL" >"$OUT/$who.log" 2>&1 &
