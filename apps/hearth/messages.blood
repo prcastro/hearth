@@ -105,15 +105,20 @@ pub struct RowSpec {
     priv height_variant: u64 = 0
 }
 
+pub const PRESS_SLOP: f32 = 4.0
+
 @derive(Copy, Eq, Show)
 pub struct Selection {
     pub row: u64,
     pub message_id: wire.Id,
-    pub version: u64,
+    pub body_hash: u64,
     pub text_hash: u64,
     pub anchor: u64,
     pub focus: u64,
     pub dragging: bool,
+    pub resting: bool,
+    pub press_x: f32,
+    pub press_y: f32,
     pub width: u64,
 }
 
@@ -474,9 +479,9 @@ pub enum MessagesMsg {
     MenuHoverOut { row: u64 }
     MenuEscape
     MenuClose
-    SelectStart { row: u64, x: f32, y: f32, clicks: u32, extend: bool, width: u64 }
-    SelectMove { row: u64, x: f32, y: f32, width: u64 }
-    SelectEnd { row: u64 }
+    SelectStart { row: u64, point: PressPoint, clicks: u32, extend: bool, width: u64 }
+    SelectMove { row: u64, point: PressPoint, width: u64 }
+    SelectEnd { row: u64, link: str }
     SelectCancel { row: u64 }
     CopySelection
     ReadCheck
@@ -604,20 +609,19 @@ pub fn Messages.on(
             if root.is_none() { [] } else { [.OpenThread { channel: key.channel, root }] }
         }
         .Copy { text } => [.Copy { text }]
-        .SelectStart { row, x, y, clicks, extend, width } => messages.start_selection(
+        .SelectStart { row, point, clicks, extend, width } => messages.start_selection(
             mut controls,
             side,
             client,
             key,
             row,
-            x,
-            y,
+            point,
             clicks,
             extend,
             width,
         ),
-        .SelectMove { row, x, y, width } => messages.move_selection(client, key, row, x, y, width),
-        .SelectEnd { row } => messages.end_selection(client, key, row),
+        .SelectMove { row, point, width } => messages.move_selection(client, key, row, point, width),
+        .SelectEnd { row, link } => messages.end_selection(row, link),
         .SelectCancel { row } => {
             if messages.selection is .Some(sel) && sel.row == row {
                 messages.selection = .None
@@ -911,6 +915,13 @@ pub fn Messages.clear_selection(mut messages: Messages) {
     messages.selection = .None
 }
 
+pub fn Server.clear_selections(mut server: Server) -> bool {
+    let had = server.main.messages.has_selection() || server.side.messages.has_selection()
+    server.main.messages.clear_selection()
+    server.side.messages.clear_selection()
+    had
+}
+
 pub fn Messages.has_selection(messages: Messages) -> bool {
     messages.selection is .Some(_)
 }
@@ -933,21 +944,7 @@ priv fn Messages.clear_selection_for(mut messages: Messages, id: wire.Id) {
 
 priv fn Messages.validate_selection(mut messages: Messages, state: model.State, key: model.ThreadKey) {
     let .Some(sel) = messages.selection else { return }
-    let .Some(row) = messages.row_at_key(sel.row) else {
-        messages.selection = .None
-        return
-    }
-    if row.pending || row.version != sel.version || row.message_id != sel.message_id {
-        messages.selection = .None
-        return
-    }
-    let .Some(message) = resolve_message(state, key, row) else {
-        messages.selection = .None
-        return
-    }
-    if message.deleted || model.locked(message) {
-        messages.selection = .None
-    }
+    if messages.selected_row(state, key, sel) is .None { messages.selection = .None }
 }
 
 priv fn Messages.row_at_key(messages: Messages, row_key: u64) -> Option<RowSpec> {
@@ -957,31 +954,53 @@ priv fn Messages.row_at_key(messages: Messages, row_key: u64) -> Option<RowSpec>
     .None
 }
 
-priv fn layout_for_row(
-    messages: Messages,
-    state: model.State,
-    row: RowSpec,
-    width: u64,
-) -> Option<DocLayout> needs { Measure } {
-    let .Some(parsed) = messages.cache.get(row.key) else { return .None }
-    if parsed.version != row.version { return .None }
-    let blocks = parsed.doc.blocks.view_of()
-    .Some(layout_doc(blocks, state, body_width(width), messages.widths, {
-        text, font => Measure.width(text, font.effective_pt(), font.face)
-    }))
+priv fn selectable_message(state: model.State, key: model.ThreadKey, row: RowSpec) -> Option<wire.Message> {
+    if row.preview.standalone { return .None }
+    let .Some(message) = resolve_message(state, key, row) else { return .None }
+    if message.deleted || model.locked(message) { return .None }
+    .Some(message)
 }
 
-priv fn hit_for_row(
+priv fn Messages.selected_row(
+    messages: Messages,
+    state: model.State,
+    key: model.ThreadKey,
+    sel: Selection,
+) -> Option<(RowSpec, wire.Message)> {
+    let .Some(row) = messages.row_at_key(sel.row) else { return .None }
+    if row.message_id != sel.message_id { return .None }
+    let .Some(message) = selectable_message(state, key, row) else { return .None }
+    if row_text_hash(message.body) != sel.body_hash { return .None }
+    .Some((row, message))
+}
+
+priv fn Messages.selection_layout(
+    mut messages: Messages,
+    state: model.State,
     row: RowSpec,
-    layout: DocLayout,
-    x: f32,
-    y: f32,
-    widths: Widths,
-) -> u64 needs { Measure } {
-    let (origin_x, origin_y) = body_origin(row)
-    hit_offset(layout, x - origin_x, y - origin_y, widths, {
-        text, font => Measure.width(text, font.effective_pt(), font.face)
-    })
+    message: wire.Message,
+    width: u64,
+) -> DocLayout needs { Measure } {
+    let _ = messages.cache.ensure(row.key, message)
+    let .Some(parsed) = messages.cache.get(row.key) else { return DocLayout.empty() }
+    layout_doc(parsed.doc.blocks.view_of(), state, body_width(width), messages.widths, { text, font => drawn_width(text, font) })
+}
+
+priv fn Messages.selection_with_layout(
+    mut messages: Messages,
+    state: model.State,
+    key: model.ThreadKey,
+    sel: Selection,
+    width: u64,
+) -> Option<(RowSpec, DocLayout)> needs { Measure } {
+    let .Some((row, message)) = messages.selected_row(state, key, sel) else { return .None }
+    let layout = messages.selection_layout(state, row, message, width)
+    if layout.text_hash != sel.text_hash { return .None }
+    .Some((row, layout))
+}
+
+priv fn drawn_width(text: str, font: ui.Font) -> f32 needs { Measure } {
+    Measure.width(text, font.effective_pt(), font.face)
 }
 
 priv fn Messages.start_selection(
@@ -991,13 +1010,11 @@ priv fn Messages.start_selection(
     client: client.Client,
     key: model.ThreadKey,
     row_key: u64,
-    x: f32,
-    y: f32,
+    point: PressPoint,
     clicks: u32,
     extend: bool,
     width: u64,
 ) -> Vec<Act> needs { Measure } {
-    let _ = clicks
     controls.close_menu()
     let target = if has_row(messages, row_key) {
         MessageTarget { side, key, row: row_key }
@@ -1009,57 +1026,36 @@ priv fn Messages.start_selection(
     if controls.confirm is .Some(confirm) && !confirm.target.matches(side, key, target.row) {
         controls.confirm = .None
     }
-    let .Some(row) = messages.row_at_key(row_key) else {
-        messages.selection = .None
-        return []
-    }
-    if row.pending || row.preview.standalone {
-        messages.selection = .None
-        return []
-    }
+    let previous = messages.selection
+    messages.selection = .None
+    let .Some(row) = messages.row_at_key(row_key) else { return [] }
     let state = client.state
-    let .Some(message) = resolve_message(state, key, row) else {
-        messages.selection = .None
-        return []
-    }
-    if message.deleted || model.locked(message) {
-        messages.selection = .None
-        return []
-    }
-    let _ = messages.cache.ensure(row.key, message)
-    let .Some(layout) = layout_for_row(messages, state, row, width) else {
-        messages.selection = .None
-        return []
-    }
-    let hit = hit_for_row(row, layout, x, y, messages.widths)
-    let anchor = if extend {
-        match messages.selection {
-            .Some(prev) => if prev.row == row.key && prev.message_id == row.message_id
-                && prev.version == row.version && prev.text_hash == layout.text_hash
-            {
-                prev.anchor
-            } else {
-                hit
-            },
-            .None => hit,
-        }
-    } else {
-        hit
-    }
-    let focus = hit
-    if !extend && clicks >= 2 {
-        let (word_lo, word_hi) = word_at(layout.text, hit)
+    let .Some(message) = selectable_message(state, key, row) else { return [] }
+    let layout = messages.selection_layout(state, row, message, width)
+    let (press_x, press_y) = press_position(layout, row, point, { text, font => drawn_width(text, font) })
+    let focus = hit_offset(layout, press_x, press_y, { text, font => drawn_width(text, font) })
+    let anchor = focus
+    let resting = point is .Link { .. }
+    if extend && previous is .Some(prev) && prev.row == row.key && prev.text_hash == layout.text_hash {
+        anchor = prev.anchor
+        resting = false
+    } else if clicks >= 2 && press_y >= 0.0 && press_y < layout.height {
+        let (word_lo, word_hi) = word_at(layout.text, focus)
         anchor = word_lo
         focus = word_hi
+        resting = true
     }
     messages.selection = .Some(Selection {
         row: row.key
         message_id: row.message_id
-        version: row.version
+        body_hash: row_text_hash(message.body)
         text_hash: layout.text_hash
         anchor
         focus
         dragging: true
+        resting
+        press_x
+        press_y
         width
     })
     []
@@ -1070,87 +1066,33 @@ priv fn Messages.move_selection(
     client: client.Client,
     key: model.ThreadKey,
     row_key: u64,
-    x: f32,
-    y: f32,
+    point: PressPoint,
     width: u64,
 ) -> Vec<Act> needs { Measure } {
     let .Some(sel) = messages.selection else { return [] }
     if sel.row != row_key || !sel.dragging { return [] }
-    let .Some(row) = messages.row_at_key(row_key) else {
+    let .Some((row, layout)) = messages.selection_with_layout(client.state, key, sel, width) else {
         messages.selection = .None
         return []
     }
-    if row.pending || row.version != sel.version || row.message_id != sel.message_id {
-        messages.selection = .None
+    let (x, y) = press_position(layout, row, point, { text, font => drawn_width(text, font) })
+    if sel.resting && std.f32.abs(x - sel.press_x) < PRESS_SLOP && std.f32.abs(y - sel.press_y) < PRESS_SLOP {
         return []
     }
-    let state = client.state
-    let .Some(message) = resolve_message(state, key, row) else {
-        messages.selection = .None
-        return []
-    }
-    if message.deleted || model.locked(message) {
-        messages.selection = .None
-        return []
-    }
-    let _ = messages.cache.ensure(row.key, message)
-    let .Some(layout) = layout_for_row(messages, state, row, width) else {
-        messages.selection = .None
-        return []
-    }
-    if layout.text_hash != sel.text_hash {
-        messages.selection = .None
-        return []
-    }
-    let hit = hit_for_row(row, layout, x, y, messages.widths)
     let next = sel
-    next.focus = hit
+    next.resting = false
+    next.focus = hit_offset(layout, x, y, { text, font => drawn_width(text, font) })
     next.width = width
     messages.selection = .Some(next)
     []
 }
 
-priv fn Messages.end_selection(
-    mut messages: Messages,
-    client: client.Client,
-    key: model.ThreadKey,
-    row_key: u64,
-) -> Vec<Act> needs { Measure } {
+priv fn Messages.end_selection(mut messages: Messages, row_key: u64, link: str) -> Vec<Act> {
     let .Some(sel) = messages.selection else { return [] }
-    if sel.row != row_key { return [] }
-    let .Some(row) = messages.row_at_key(row_key) else {
-        messages.selection = .None
-        return []
-    }
-    if row.pending || row.version != sel.version || row.message_id != sel.message_id {
-        messages.selection = .None
-        return []
-    }
-    let state = client.state
-    let .Some(message) = resolve_message(state, key, row) else {
-        messages.selection = .None
-        return []
-    }
-    if message.deleted || model.locked(message) {
-        messages.selection = .None
-        return []
-    }
-    let _ = messages.cache.ensure(row.key, message)
-    let .Some(layout) = layout_for_row(messages, state, row, sel.width) else {
-        messages.selection = .None
-        return []
-    }
-    if layout.text_hash != sel.text_hash {
-        messages.selection = .None
-        return []
-    }
+    if sel.row != row_key || !sel.dragging { return [] }
     if sel.lo() == sel.hi() {
-        let url = link_at(layout, sel.anchor)
         messages.selection = .None
-        if !url.is_empty() && safe_url(url) {
-            return [.OpenLink { url }]
-        }
-        return []
+        return if sel.resting && safe_url(link) { [.OpenLink { url: link.clone() }] } else { [] }
     }
     let next = sel
     next.dragging = false
@@ -1164,35 +1106,12 @@ priv fn Messages.copy_selection(
     key: model.ThreadKey,
 ) -> Vec<Act> needs { Measure } {
     let .Some(sel) = messages.selection else { return [] }
-    let .Some(row) = messages.row_at_key(sel.row) else {
-        messages.selection = .None
-        return []
-    }
-    if row.pending || row.version != sel.version || row.message_id != sel.message_id {
-        messages.selection = .None
-        return []
-    }
-    let state = client.state
-    let .Some(message) = resolve_message(state, key, row) else {
-        messages.selection = .None
-        return []
-    }
-    if message.deleted || model.locked(message) {
-        messages.selection = .None
-        return []
-    }
-    let _ = messages.cache.ensure(row.key, message)
-    let .Some(layout) = layout_for_row(messages, state, row, sel.width) else {
-        messages.selection = .None
-        return []
-    }
-    if layout.text_hash != sel.text_hash {
+    let .Some((_, layout)) = messages.selection_with_layout(client.state, key, sel, sel.width) else {
         messages.selection = .None
         return []
     }
     let text = selected_text(layout, sel.lo(), sel.hi())
-    if text.is_empty() { return [] }
-    [.Copy { text }]
+    if text.is_empty() { [] } else { [.Copy { text }] }
 }
 
 priv fn has_row(messages: Messages, row_key: u64) -> bool {
