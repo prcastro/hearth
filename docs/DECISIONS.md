@@ -28,6 +28,7 @@ Modelled on Google Chat's in-line threads.
 - Choosing a conversation closes open dialogs and puts the keyboard in its message box. Browsing communities and servers leaves the keyboard where it is.
 - An answer from the server may open the conversation it was asked for. It never closes a dialog the person opened since, or takes the keyboard from it. It moves the keyboard to the new conversation only when the message box on screen has the keyboard while empty and not composing, or when the answer completes the dialog that asked for it. Otherwise the keyboard stays where it is, or nowhere if that message box is gone, and the person's draft stays where they wrote it.
 - Opening a thread keeps the reader's place in its channel. A channel covered by a thread is not marked read.
+- A conversation is visible for both read marks and message sound only while the window is focused, its server and pane are on screen, no overlay or full-screen picture covers it, and the newest message is at the end. Overlays cover the conversation; sidebar and message menus do not.
 - In a narrow window a thread replaces its channel: the channel is not drawn, takes no text and holds no selection. Closing a dialog returns the keyboard to a message box that is on screen, so a reply cannot reach a conversation the person does not see.
 - An image preview sends to the conversation it was opened for, even if another one has opened since. It names that conversation. If the conversation is gone, the preview stays open and says so.
 
