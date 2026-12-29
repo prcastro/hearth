@@ -598,3 +598,255 @@ test "server refusal punctuation is normalized once" {
         }
     }
 }
+
+test "a confirmed plaintext forward retry cannot leave after its destination turns sealed" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let target = wire.Id { raw: 10 }
+        let open = wire.Channel {
+            id: target
+            community: wire.NONE
+            kind: .Text
+            name: "open"
+            privacy: .Open
+            members: [ALICE, BOB]
+        }
+        p.a.state.channels.insert(target, open.clone())
+        p.a.state.cursor = 19
+        let source = forward_test_source(mut p.a, "copy")
+        let nonce = p.a.forward(target, "copy", source)?
+        let out = p.a.take_outbox()
+        assert out.len() == 1
+        let first = wire.decode_request(out[0])?
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, first.op)
+        let .Sent { message: stored } = answer else {
+            assert false
+            return
+        }
+        p.a.link_down(500)
+        p.a.link_up(2)
+        let out = p.a.take_outbox()
+        assert out.len() == 1
+        let resume = wire.decode_request(out[0])?
+        let _ = p.a.receive_frame(.Reply { n: resume.n, answer: .Done }, 600)
+        let confirmed = p.a.receive_frame(.Event { at: 20, event: .MessageSent { message: stored, nonce: nonce.clone() } }, 700)
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        let _ = p.a.receive_frame(.Event { at: 21, event: .ChannelSet { channel: wire.Channel { privacy: .Sealed, ..open } } }, 800)
+        assert model.channel_is_sealed(p.a.state, target)
+        for frame in p.a.take_outbox() {
+            let request = wire.decode_request(frame)?
+            assert !(request.op is .Send { channel, body, .. } && channel == target && body == "copy")
+        }
+    }
+}
+
+test "a session reply to a private send preserves its attempt so the stored message confirms it" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "head", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_000, nonce) else {
+            assert false
+            return
+        }
+        let .Some(tail) = p.a.enqueue_message(DMKEY, "tail", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, first.op)
+        let .Sent { message: stored } = answer else {
+            assert false
+            return
+        }
+        let session = p.a.state.session.clone()
+        let wrong = feed(mut p.a, .Reply { n: first.n, answer: .Session { session: pair_session(43, 8, "wrong", 500) } })
+        assert p.a.state.session == session
+        assert !wrong.any({ change => change is .SendConfirmed { .. } })
+        assert p.a.state.pending_sends.len() == 2
+        let confirmed = false
+        for attempt in 0..3u64 {
+            assert p.a.retry(nonce)
+            let now = 6_000 + attempt * 100
+            let _ = p.a.tick(now - 1)
+            let .Some(again) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, now, nonce) else {
+                assert false
+                return
+            }
+            let changes = feed(mut p.a, .Reply { n: again.n, answer: .Sent { message: stored.clone() } })
+            if changes.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce }) {
+                confirmed = true
+                break
+            }
+        }
+        assert confirmed
+        assert p.a.state.pending_sends.len() == 1 && p.a.state.pending_sends[0].nonce == tail
+        let .Some(tail_send) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 7_000, tail) else {
+            assert false
+            return
+        }
+        let tail_answer = hub_handle(mut p.hub, ALICE, ADEV, tail_send.op)
+        let done = feed(mut p.a, .Reply { n: tail_send.n, answer: tail_answer })
+        assert done.any({ change => change is .SendConfirmed { nonce: got, .. } && got == tail })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "a delayed confirmation removes a queued private forward retry behind another message" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let source = forward_test_source(mut p.a, "copy")
+        let nonce = p.a.forward(DM, "copy", source)?
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 3_000, nonce) else {
+            assert false
+            return
+        }
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, first.op)
+        let .Sent { message: stored } = answer else {
+            assert false
+            return
+        }
+        let _ = feed(mut p.a, .Reply { n: first.n, answer: .Done })
+        let .Some(other) = p.a.enqueue_message(DMKEY, "other", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(other_send) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_000, other) else {
+            assert false
+            return
+        }
+        assert p.a.retry(nonce)
+        let delayed = feed(mut p.a, .Event { at: 1, event: .MessageSent { message: stored, nonce: nonce.clone() } })
+        assert delayed.filter({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce }).len() == 1
+        let other_answer = hub_handle(mut p.hub, ALICE, ADEV, other_send.op)
+        let done = feed(mut p.a, .Reply { n: other_send.n, answer: other_answer })
+        assert done.any({ change => change is .SendConfirmed { nonce: got, .. } && got == other })
+        for frame in p.a.take_outbox() {
+            let request = wire.decode_request(frame)?
+            assert !(request.op is .Send { nonce: got, .. } && got == nonce)
+        }
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+        assert p.a.retry(nonce) == false
+    }
+}
+
+test "a late rate limit for a removed handed-off message still holds the group" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = rv_group(709, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        rv_install(mut p.a, group)
+        p.a.say(key, "warm", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let _ = p.a.take_changes()
+        let _ = p.a.take_outbox()
+        let .Some(nonce) = p.a.enqueue_message(key, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let sends = take_private_sends(mut p.a, group.id)?
+        assert sends.len() == 1
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        let _ = p.a.receive_frame(.Fault { n: sends[0].n, code: .RateLimited, message: "wait", retry_ms: 60_000 }, 5_000)
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: wire.Channel { epoch: 2, ..group.clone() } } })
+        let .Some(next) = p.a.enqueue_message(key, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        assert next.len() > 0 && next != nonce
+        assert p.a.action_wait(group.id) == .Some(Wait { until_ms: 65_000, reason: .ServerLimit })
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(64_999)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(65_000)
+        assert !p.a.take_outbox().is_empty()
+    }
+}
+
+test "a late success for a removed handed-off message is ignored" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = rv_group(710, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        rv_install(mut p.a, group)
+        p.a.say(key, "warm", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let _ = p.a.take_changes()
+        let _ = p.a.take_outbox()
+        let .Some(nonce) = p.a.enqueue_message(key, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let sends = take_private_sends(mut p.a, group.id)?
+        assert sends.len() == 1
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sends[0].op)
+        let .Sent { message: stored } = answer else {
+            assert false
+            return
+        }
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        let late = feed(mut p.a, .Reply { n: sends[0].n, answer: .Sent { message: stored } })
+        assert !late.any({ change => change is .SendConfirmed { .. } })
+        let _ = feed(mut p.a, .Reply { n: sends[0].n, answer: .Done })
+        let _ = p.a.receive_frame(.Fault { n: sends[0].n, code: .RateLimited, message: "wait", retry_ms: 60_000 }, 5_000)
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: wire.Channel { epoch: 2, ..group.clone() } } })
+        let .Some(next) = p.a.enqueue_message(key, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        assert next.len() > 0 && next != nonce
+        if p.a.action_wait(group.id) is .Some(wait) {
+            assert wait.until_ms == 65_000
+        }
+        assert p.a.action_wait(group.id) is .None
+    }
+}
+
+test "a superseded device lookup left in the outbox is dropped when its chat is removed" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        assert nonce.len() > 0
+        let old: Option<u64> = .None
+        for frame in p.a.outbox {
+            let request = wire.decode_request(frame)?
+            if request.op is .ListDevices { users } && users.contains(BOB) {
+                old = .Some(request.n)
+            }
+        }
+        let .Some(old_n) = old else {
+            assert false
+            return
+        }
+        let _ = feed(mut p.a, .Event { at: 0, event: .DevicesChanged { user: BOB } })
+        assert !p.a.pending_keyring_ops.contains(old_n) && !p.a.state.pending_requests.contains(old_n)
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: DM } })
+        for frame in p.a.take_outbox() {
+            let request = wire.decode_request(frame)?
+            assert request.n != old_n
+        }
+    }
+}
+
+test "a connection loss before the outbox keeps no attempt for an unsent ciphertext" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let _ = p.a.take_changes()
+        let _ = p.a.take_outbox()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        assert p.a.state.pending_sends.any({ pending => pending.nonce == nonce && pending.attempts.len() == 1 })
+        assert !p.a.outbox.is_empty()
+        p.a.link_down(5_000)
+        assert p.a.state.pending_sends.any({ pending => pending.nonce == nonce && pending.attempts.is_empty() })
+    }
+}

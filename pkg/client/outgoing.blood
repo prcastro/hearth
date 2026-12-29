@@ -942,11 +942,39 @@ priv fn retry_stale_head(mut client: Client, index: u64) {
     drop_failed_head(mut client, index, "The channel changed too many times while sealing. Try again.", .NotSent, .StaleEpoch)
 }
 
+priv fn action_nonce_index(client: Client, nonce: str) -> Option<(u64, u64)> {
+    for queue_index in 0..client.outgoing.queues.len() {
+        let at = client.outgoing.queues[queue_index].actions.find_index { action => action.nonce == nonce }
+        if at is .Some(action_index) { return .Some((queue_index, action_index)) }
+    }
+    .None
+}
+
+priv fn forget_pending_send_request(mut client: Client, nonce: str) {
+    let numbers: Vec<u64> = client.state.pending_requests.keys().filter { n =>
+        client.state.pending_requests.get_view(n) is .Some(.Send { nonce: target, .. }) && target == nonce
+    }
+    for n in numbers {
+        let _ = client.state.pending_requests.remove(n)
+        retire_action_number(mut client, n)
+    }
+}
+
 priv fn confirm_send(mut client: Client, nonce: str, message: wire.Id, echo: Option<wire.Message>, order: Option<u64>) needs { Store, std.sys.Random } {
-    let .Some(index) = head_index(client, nonce) else { return }
+    remove_outbox_send_nonce(mut client, nonce)
+    let found = action_nonce_index(client, nonce)
+    let .Some((index, at)) = found else {
+        forget_pending_send_request(mut client, nonce)
+        return
+    }
     let channel = client.outgoing.queues[index].channel
-    let action = client.outgoing.queues[index].actions[0].clone()
-    drop_head(mut client, index)
+    let action = client.outgoing.queues[index].actions[at].clone()
+    if at == 0 {
+        drop_head(mut client, index)
+    } else {
+        let _ = client.outgoing.queues[index].actions.try_remove(at)
+    }
+    forget_pending_send_request(mut client, nonce)
     let .Some(matched_order) = order else { return }
     let .Some(sent) = echo else { return }
     if sent.id != message || message.is_none() { return }
@@ -964,9 +992,10 @@ priv fn reset_sending_after_loss(mut client: Client) {
         match client.outgoing.queues[index].head {
             .Held | .Blocked { .. } => (),
             .Preparing { .. } => set_head(mut client, index, .Preparing {}),
-            .Sent { .. } => {
+            .Sent { n } => {
                 let action = client.outgoing.queues[index].actions[0].clone()
                 if action.work is .Send { .. } {
+                    if outbox_waits(client, n) { model.forget_send_fault(mut client.state, n) }
                     set_head(mut client, index, .Preparing {})
                     let _ = model.restart_sealed_send(mut client.state, action.nonce)
                 } else {
@@ -1039,9 +1068,13 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
             .None => false,
         }
         if lookup {
-            retire_lookup(mut client, n, .Some(channel))
-            tracked_lookups.push(n)
             batch.push_request(n)
+            if outbox_waits(client, n) {
+                batch.push_number(n)
+            } else {
+                retire_lookup(mut client, n, .Some(channel))
+                tracked_lookups.push(n)
+            }
         } else {
             batch.push_number(n)
         }
@@ -1072,7 +1105,15 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
             first = false
         }
         match queue.head {
-            .Sent { n } => if !kept_posts.contains(n) { batch.push_number(n) },
+            .Sent { n } => if !kept_posts.contains(n) {
+                batch.push_request(n)
+                if outbox_waits(client, n) {
+                    batch.push_number(n)
+                } else {
+                    retire_lookup(mut client, n, .Some(channel))
+                    tracked_lookups.push(n)
+                }
+            },
             .Preparing { requests, .. } => for n in requests {
                 if kept_posts.contains(n) || tracked_lookups.contains(n) { continue }
                 batch.push_number(n)
@@ -1186,10 +1227,10 @@ priv fn discard_unavailable_forwards(mut client: Client, mut batch: RemovalBatch
     }
     let removed: Vec<str> = []
     for item in drops {
+        removed.push(item.nonce.clone())
+        if !batch.nonces.contains(item.nonce) { batch.nonces.push(item.nonce.clone()) }
         if batch_report(batch, item.nonce) { continue }
         mark_reported(mut batch, item.nonce)
-        removed.push(item.nonce.clone())
-        batch.nonces.push(item.nonce.clone())
         report_send_failure(mut client, item.channel, item.thread, .Message, item.nonce, model.FaultInfo {
             code: .NotFound
             message: "This destination is no longer available."
@@ -1201,7 +1242,25 @@ priv fn discard_unavailable_forwards(mut client: Client, mut batch: RemovalBatch
     }
 }
 
-priv fn prune_outbox(mut client: Client, batch: RemovalBatch) {
+priv fn remove_outbox_number(mut client: Client, n: u64) {
+    client.outbox = client.outbox.filter { frame =>
+        let .Ok(request) = try wire.decode_request(frame) else { return true }
+        request.n != n
+    }
+}
+
+priv fn remove_outbox_send_nonce(mut client: Client, nonce: str) {
+    if nonce.is_empty() { return }
+    client.outbox = client.outbox.filter { frame =>
+        let .Ok(request) = try wire.decode_request(frame) else { return true }
+        !(request.op is .Send { nonce: target, .. } && target == nonce)
+    }
+}
+
+priv fn prune_outbox(mut client: Client, batch: RemovalBatch, check_safety: bool) {
+    if !check_safety && batch.numbers.is_empty() && batch.requests.is_empty() && batch.nonces.is_empty() && batch.channels.is_empty() {
+        return
+    }
     let queued = client.outbox.filter { frame =>
         let .Ok(request) = try wire.decode_request(frame) else { return true }
         if batch.numbers.contains(request.n) || batch.requests.contains(request.n) { return false }
@@ -1209,6 +1268,7 @@ priv fn prune_outbox(mut client: Client, batch: RemovalBatch) {
         for channel in batch.channels {
             if model.op_for_channel(request.op, channel) { return false }
         }
+        if check_safety && !outgoing_allowed(client, request.op) { return false }
         true
     }
     client.outbox = queued

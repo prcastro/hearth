@@ -11,6 +11,7 @@ priv struct ReceiveProgress {
     kept: Vec<model.Change> = []
     divided_lookup: Option<u64> = .None
     sent_echo: Option<wire.Message> = .None
+    safety_changed: bool = false
 }
 
 priv fn resume_failed_message(message: str) -> str {
@@ -58,6 +59,7 @@ priv fn sent_echo(client: Client, frame: wire.Frame) -> Option<wire.Message> {
 priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut progress: ReceiveProgress) needs { Store, std.sys.Random } {
     let batch = RemovalBatch {}
     let check_forwards = false
+    if changes.any({ change => sealed_may_change(change) }) { progress.safety_changed = true }
     for change in changes {
         match change {
             .NeedsSealing { nonce } => {
@@ -137,8 +139,9 @@ priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut p
     }
     if check_forwards {
         discard_unavailable_forwards(mut client, mut batch)
+        progress.safety_changed = true
     }
-    prune_outbox(mut client, batch)
+    prune_outbox(mut client, batch, progress.safety_changed)
 }
 
 priv fn finish_frame(mut client: Client, mut progress: ReceiveProgress, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
@@ -215,7 +218,7 @@ priv fn apply_login_reply(mut client: Client, pending: PendingLogin, answer: wir
                 let _ = sync_sealed_channels(mut client)
                 let dropped = RemovalBatch {}
                 discard_unavailable_forwards(mut client, mut dropped)
-                prune_outbox(mut client, dropped)
+                prune_outbox(mut client, dropped, true)
                 for request in model.unsent(mut client.state) { client.queue(request) }
                 let progress = ReceiveProgress { new_letter: true, retry_actions: true, installed_session: true }
                 apply_changes_step(mut client, changes, mut progress)
@@ -243,7 +246,7 @@ priv fn apply_login_reply(mut client: Client, pending: PendingLogin, answer: wir
         let changes = model.apply(mut client.state, .Reply { n: pending.n, answer: .Done })
         let dropped = RemovalBatch {}
         discard_unavailable_forwards(mut client, mut dropped)
-        prune_outbox(mut client, dropped)
+        prune_outbox(mut client, dropped, true)
         for request in model.unsent(mut client.state) { client.queue(request) }
         let progress = ReceiveProgress { retry_actions: true, kept: changes }
         return finish_frame(mut client, mut progress, now_ms)
@@ -270,6 +273,12 @@ pub fn Client.receive_frame(mut client: Client, frame: wire.Frame, now_ms: u64) 
             if auth_matches(client, n) is .Some(pending) { return apply_login_reply(mut client, pending, answer, now_ms) }
             if answer is .Session { .. } && !change_in_flight(client, n) {
                 if !client.ready() || !outgoing_request(client, n) { return [] }
+                if client.state.pending_requests.get_view(n) is .Some(.Send { .. }) {
+                    let _ = client.state.pending_requests.remove(n)
+                    let progress = ReceiveProgress { retry_actions: true }
+                    fail_unconfirmed(mut client, n)
+                    return finish_frame(mut client, mut progress, now_ms)
+                }
                 return Client.receive_frame(mut client, .Fault { n, code: .Internal, message: "The server sent an unexpected answer." }, now_ms)
             }
             if answer is .Done && client.state.pending_requests.get_view(n) is .Some(.Logout) && client.ready() {
@@ -325,6 +334,7 @@ pub fn Client.receive_frame(mut client: Client, frame: wire.Frame, now_ms: u64) 
                 return client.take_changes()
             }
         }
+        if frame is .Reply { n, .. } | .Fault { n, .. } { retire_action_number(mut client, n) }
         return []
     }
     if frame is .Fault { n, code: .RateLimited, retry_ms, .. } && defer_limited(mut client, n, retry_ms, now_ms, .None) {
@@ -342,7 +352,9 @@ pub fn Client.receive_frame(mut client: Client, frame: wire.Frame, now_ms: u64) 
     let changes: Vec<model.Change> = model.apply(mut client.state, frame)
     if replayed { changes.retain({ change => !(change is .Incoming { .. }) }) }
     if changes.any({ change => sealed_may_change(change) }) { client.sealed_scan_dirty = true }
+    let was_broken = client.state.sealed_broken
     if client.ready() { let _ = sync_sealed_channels(mut client) }
+    if was_broken != client.state.sealed_broken { progress.safety_changed = true }
     apply_changes_step(mut client, changes, mut progress)
     if frame is .Reply { n, .. } { fail_unconfirmed(mut client, n) }
     finish_frame(mut client, mut progress, now_ms)
