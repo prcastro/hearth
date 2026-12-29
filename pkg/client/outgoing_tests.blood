@@ -21,9 +21,9 @@ test "an edit that cannot be encrypted fails visibly and the next message is sen
         let message = talk(mut p, "before")
         let _ = p.a.take_changes()
         set_disk_full(state, true)
-        p.a.edit(DMKEY, message.id, "after", [])
+        let .Some(edit) = p.a.edit(DMKEY, message.id, "after", []) else { assert false; return }
         let changes = p.a.take_changes()
-        assert failed_nonces(changes).len() == 1
+        assert failed_nonces(changes) == [edit]
         assert changes.any({ change => change is .KeyringProblem { .. } })
         assert !p.a.is_sealing()
         set_disk_full(state, false)
@@ -31,9 +31,23 @@ test "an edit that cannot be encrypted fails visibly and the next message is sen
         let sent = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_000)
         assert sent.any({ change => change is .SendConfirmed { nonce, .. } && nonce == next })
         assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
-        p.a.edit(DMKEY, message.id, "after", [])
+        let .Some(again) = p.a.edit(DMKEY, message.id, "after", []) else { assert false; return }
         let edited = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_100)
-        assert edited.any({ change => change is .ActionDone { .. } })
+        assert edited.any({ change => change is .ActionDone { nonce, .. } && nonce == again })
+    }
+}
+
+test "an edit too large to encrypt fails visibly and leaves the queue" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let message = talk(mut p, "before")
+        let _ = p.a.take_changes()
+        let big: str = "x".repeat(wire.MAX_BODY + 1)
+        let .Some(edit) = p.a.edit(DMKEY, message.id, big, []) else { assert false; return }
+        let changes = p.a.take_changes()
+        assert failed_nonces(changes) == [edit]
+        assert changes.any({ change => change is .KeyringProblem { .. } })
+        assert !p.a.is_sealing()
     }
 }
 
@@ -46,14 +60,41 @@ test "a reaction that cannot be encrypted fails visibly and does not hold back t
         let message = talk(mut p, "react to this")
         let _ = p.a.take_changes()
         set_disk_full(state, true)
-        p.a.react(DMKEY, message.id, "yes", true)
-        assert failed_nonces(p.a.take_changes()).len() == 1
-        assert !p.a.is_sealing()
+        let .Some(reaction) = p.a.react(DMKEY, message.id, "yes", true) else { assert false; return }
+        assert failed_nonces(p.a.take_changes()) == [reaction]
         set_disk_full(state, false)
-        p.a.react(DMKEY, message.id, "yes", true)
+        let .Some(again) = p.a.react(DMKEY, message.id, "yes", true) else { assert false; return }
         let done = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_000)
-        assert done.any({ change => change is .ActionDone { .. } })
+        assert done.any({ change => change is .ActionDone { nonce, .. } && nonce == again })
         assert !p.a.is_sealing()
+    }
+}
+
+test "messages written while the key file cannot be saved stay in order and are sent after a retry" {
+    let state = std.sync.Shared.new_mutex<Trouble>(Trouble { full: false, inner: Map.new() })
+    let shared = state.share()
+    defer std.sync.Shared.release_mutex<Trouble>(move state)
+    provide { std.sys.Random.Live, FullDisk(shared) } {
+        let p = ready_pair()
+        let message = talk(mut p, "before")
+        let _ = p.a.take_changes()
+        set_disk_full(state, true)
+        let .Some(first) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let .Some(second) = p.a.enqueue_message(DMKEY, "two", [], wire.NONE) else { assert false; return }
+        let .Some(edit) = p.a.edit(DMKEY, message.id, "after", []) else { assert false; return }
+        assert failed_nonces(p.a.take_changes()) == [first.clone()]
+        set_disk_full(state, false)
+        p.a.link_down(3_000)
+        assert !p.a.retry(second) && p.a.retry(first)
+        p.a.link_up(3)
+        let n = fixture_snapshot_number(mut p.a)
+        let changes = feed(mut p.a, .Reply { n, answer: .Session { session: pair_session(42, 9, "", 500) } })
+        for change in hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 4_000) { changes.push(change.clone()) }
+        let done: Vec<str> = []
+        for change in changes {
+            if change is .SendConfirmed { nonce, .. } | .ActionDone { nonce, .. } { done.push(nonce.clone()) }
+        }
+        assert done == [first, second, edit]
     }
 }
 
@@ -75,6 +116,25 @@ test "a message held after a failure stays held through a reconnect until the pe
         let _ = p.a.tick(6_200)
         let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 6_200)
         assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "a sent edit with no reply fails after a disconnect and the message behind it is sent" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let message = talk(mut p, "before")
+        let .Some(edit) = p.a.edit(DMKEY, message.id, "after", []) else { assert false; return }
+        assert p.a.take_outbox().len() == 1
+        let .Some(next) = p.a.enqueue_message(DMKEY, "next", [], wire.NONE) else { assert false; return }
+        let _ = p.a.take_changes()
+        p.a.link_down(6_000)
+        assert failed_nonces(p.a.take_changes()) == [edit]
+        p.a.link_up(3)
+        let n = fixture_snapshot_number(mut p.a)
+        let changes = feed(mut p.a, .Reply { n, answer: .Session { session: pair_session(42, 9, "", 500) } })
+        for change in hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 6_100) { changes.push(change.clone()) }
+        assert changes.any({ change => change is .SendConfirmed { nonce, .. } && nonce == next })
+        assert !changes.any({ change => change is .ActionDone { .. } }) && !p.a.is_sealing()
     }
 }
 
