@@ -37,7 +37,7 @@ So tests run the real logic with memory storage and a fixed clock, and a new dat
 | | `ticket`, `config` | Signed fleet tickets; settings |
 | Client | `link` | Network edge: connects, reconnects, limits what a server may queue |
 | | `model` | What the client knows, and how each event changes it. Pure |
-| | `client` | Sign in, resume, send queue, and the gate no plain text may pass in a private chat |
+| | `client` | Sign in, resume, the queue of outgoing messages, edits and reactions (`outgoing.blood`), and the gate no plain text may pass in a private chat (`sealing.blood`) |
 | | `rich`, `timeline`, `theme` | Markdown and code colours; scrolling long histories; colours and sizes |
 | | `fetch`, `video` | Linked images and video, only after a click |
 | Encryption | `vault` | The only package that calls Blood's crypto |
