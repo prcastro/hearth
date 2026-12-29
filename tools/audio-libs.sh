@@ -47,6 +47,7 @@ if [[ -s "$out/libhearth_opus.a" && -s "$out/libhearth_rnnoise.a" && -s "$out/li
       -s "$native/include/opus_types.h" && -s "$native/include/rnnoise.h" &&
       -s "$native/include/vpx/vpx_encoder.h" && -s "$native/include/vpx/vpx_decoder.h" &&
       -s "$native/include/vpx/vp8cx.h" && -s "$native/include/vpx/vp8dx.h" &&
+      -s "$native/include/pipewire/pipewire.h" && -s "$native/include/spa/pod/builder.h" &&
       $(cat "$out/stamp") == "$stamp" ]]; then
     exit 0
 fi
@@ -66,6 +67,7 @@ opus=1.6.1
 rnnoise=70f1d256acd4b34a572f999a05c87bf00b67730d
 model=0a8755f8e2d834eff6a54714ecc7d75f9932e845df35f8b59bc52a7cfe6e8b37
 vpx=1.17.0
+pipewire=1.0.5
 download "opus-$opus.tar.gz" "https://downloads.xiph.org/releases/opus/opus-$opus.tar.gz" \
     6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
 download "rnnoise-${rnnoise:0:8}.tar.gz" "https://codeload.github.com/xiph/rnnoise/tar.gz/$rnnoise" \
@@ -73,6 +75,8 @@ download "rnnoise-${rnnoise:0:8}.tar.gz" "https://codeload.github.com/xiph/rnnoi
 download "rnnoise_data-${model:0:8}.tar.gz" "https://media.xiph.org/rnnoise/models/rnnoise_data-$model.tar.gz" "$model"
 download "libvpx-v$vpx.tar.gz" "https://codeload.github.com/webmproject/libvpx/tar.gz/refs/tags/v$vpx" \
     1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a
+download "pipewire-$pipewire.tar.gz" "https://codeload.github.com/PipeWire/pipewire/tar.gz/refs/tags/$pipewire" \
+    c5a5de26d684a1a84060ad7b6131654fb2835e03fccad85059be92f8e3ffe993
 
 cd "$work"
 tar xzf "$cache/opus-$opus.tar.gz"
@@ -80,6 +84,7 @@ tar xzf "$cache/rnnoise-${rnnoise:0:8}.tar.gz"
 tar xzf "$cache/rnnoise_data-${model:0:8}.tar.gz" -C "rnnoise-$rnnoise" src/rnnoise_data_little.{c,h}
 mv "rnnoise-$rnnoise/src/rnnoise_data_little.h" "rnnoise-$rnnoise/src/rnnoise_data.h"
 tar xzf "$cache/libvpx-v$vpx.tar.gz"
+tar xzf "$cache/pipewire-$pipewire.tar.gz"
 
 echo "Building Opus $opus, RNNoise and libvpx $vpx for $target"
 cmake -S "opus-$opus" -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$cc" \
@@ -111,5 +116,11 @@ mkdir -p "$work/vpx-build"
     make -j4 libvpx.a > build.log 2>&1 || { tail -120 build.log; exit 1; }
 )
 cp "$work/libvpx-$vpx"/vpx/*.h "$native/include/vpx/"
+mkdir -p "$native/include/pipewire"
+cp -R "$work/pipewire-$pipewire/spa/include/spa" "$native/include/"
+cp "$work/pipewire-$pipewire"/src/pipewire/*.h "$native/include/pipewire/"
+sed -e 's/@PIPEWIRE_API_VERSION@/"0.3"/' -e "s/@PIPEWIRE_VERSION_MAJOR@/${pipewire%%.*}/" \
+    -e "s/@PIPEWIRE_VERSION_MINOR@/$(cut -d. -f2 <<<"$pipewire")/" -e "s/@PIPEWIRE_VERSION_MICRO@/${pipewire##*.}/" \
+    "$work/pipewire-$pipewire/src/pipewire/version.h.in" > "$native/include/pipewire/version.h"
 mv "$work/vpx-build/libvpx.a" "$out/libhearth_vpx.a"
 echo "$stamp" > "$out/stamp"

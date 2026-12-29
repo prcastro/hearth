@@ -51,7 +51,7 @@ for person in "${people[@]:1}"; do
 done
 unset WAYLAND_DISPLAY
 export XDG_SESSION_TYPE=x11 SDL_VIDEODRIVER=x11 SDL_RENDER_DRIVER=software LP_NUM_THREADS=2
-clang-19 -std=c23 -Wall -Wextra -Werror "$ROOT/tools/screen-window-test.c" \
+clang-19 -std=c23 -Wall -Wextra -Werror -I"$ROOT/pkg/call/native/include" "$ROOT/tools/screen-window-test.c" \
     "$ROOT/pkg/call/native_screen.c" "$ROOT/pkg/call/native_portal.c" -lxcb -o "$BIN/screen-window-test"
 for person in "${people[@]}"; do
     who=${person%:*}
