@@ -62,6 +62,12 @@ priv enum EncryptionProblem {
     Rejected
 }
 
+@derive(Copy, Eq, Show)
+priv enum FailureMode {
+    Refused
+    Unconfirmed
+}
+
 priv const MAX_KEY_ROUNDS: u64 = 8
 priv const MAX_POST_RECEIPTS: u64 = 512
 
@@ -141,41 +147,79 @@ priv fn action_number_retired(client: Client, n: u64) -> bool {
 priv fn new_nonce() -> str needs { std.sys.Random } fails { model.FaultInfo } {
     vault.new_token() catch {
         vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => {
-            fail model.FaultInfo { code: .Internal, message: "Could not generate a random message nonce." }
+            fail model.FaultInfo { code: .Internal, message: "Could not generate a random message nonce. Try again." }
         }
     }
 }
 
-priv fn report_send_failure(mut client: Client, channel: wire.Id, thread: wire.Id, nonce: str, fault: model.FaultInfo) {
-    let _ = model.fail_pending_send(mut client.state, nonce, fault)
-    client.pending_changes.push(.SendFailed { channel, thread, nonce: nonce.clone(), fault: fault.clone() })
+priv fn action_kind(work: OutgoingWork) -> model.SendAction {
+    match work {
+        .Send { .. } => .Message,
+        .Edit { .. } => .Edit,
+        .React { .. } => .Reaction,
+    }
 }
 
-priv fn drop_failed_head(mut client: Client, index: u64, message: str, code: wire.FaultCode = .Internal) {
+priv fn failure_notice(action: model.SendAction, fault: model.FaultInfo, mode: FailureMode) -> model.FaultInfo {
+    let message: str = match action {
+        .Message => fault.message.clone(),
+        .Edit => match mode {
+            .Unconfirmed => "Your edit wasn’t confirmed. ${fault.message} Check the conversation before you edit the message again.",
+            .Refused => "Your edit wasn’t sent. ${fault.message}",
+        },
+        .Reaction => match mode {
+            .Unconfirmed => "Your reaction wasn’t confirmed. ${fault.message} Check the conversation before you try again.",
+            .Refused => "Your reaction wasn’t sent. ${fault.message}",
+        },
+    }
+    model.FaultInfo { code: fault.code, message, retry_ms: fault.retry_ms }
+}
+
+priv fn report_send_failure(
+    mut client: Client,
+    channel: wire.Id,
+    thread: wire.Id,
+    action: model.SendAction,
+    nonce: str,
+    fault: model.FaultInfo,
+    mode: FailureMode = .Refused,
+) {
+    let _ = model.fail_pending_send(mut client.state, nonce, fault)
+    client.pending_changes.push(.SendFailed {
+        channel,
+        thread,
+        nonce: nonce.clone(),
+        action,
+        fault: failure_notice(action, fault, mode),
+    })
+}
+
+priv fn drop_failed_head(mut client: Client, index: u64, message: str, mode: FailureMode = .Refused, code: wire.FaultCode = .Internal) {
     let channel = client.outgoing.queues[index].channel
     let action = client.outgoing.queues[index].actions[0].clone()
+    let kind = action_kind(action.work)
     drop_head(mut client, index)
-    report_send_failure(mut client, channel, action.thread, action.nonce, model.FaultInfo { code, message: message.clone() })
+    report_send_failure(mut client, channel, action.thread, kind, action.nonce, model.FaultInfo { code, message: message.clone() }, mode)
 }
 
 priv fn edit_problem(problem: EncryptionProblem) -> str {
     match problem {
-        .Storage => "Your edit wasn’t sent because it couldn’t be encrypted. Check disk space and permissions, then edit the message again.",
-        .Server => "Your edit wasn’t sent because the server didn’t provide the encryption keys. Edit the message again later.",
-        .Busy => "Your edit wasn’t sent because too many messages in other chats are waiting. Try those messages again first, then edit the message again.",
-        .NoKeys => "Your edit wasn’t sent because this device has no encryption keys. Sign in again on this device.",
-        .TooLong => "Your edit wasn’t sent because it’s too long. Shorten it and edit the message again.",
-        .Rejected => "Your edit wasn’t sent because it can’t be encrypted in this conversation.",
+        .Storage => "It couldn’t be encrypted. Check disk space and permissions, then edit the message again.",
+        .Server => "The server didn’t provide the encryption keys. Edit the message again later.",
+        .Busy => "Too many messages in other chats are waiting. Try those messages again first, then edit the message again.",
+        .NoKeys => "This device has no encryption keys. Sign in again on this device.",
+        .TooLong => "The message is too long. Shorten it and edit the message again.",
+        .Rejected => "It can’t be encrypted in this conversation. Check the conversation before trying again.",
     }
 }
 
 priv fn reaction_problem(problem: EncryptionProblem) -> str {
     match problem {
-        .Storage => "Your reaction wasn’t sent because it couldn’t be encrypted. Check disk space and permissions, then try again.",
-        .Server => "Your reaction wasn’t sent because the server didn’t provide the encryption keys. Try again later.",
-        .Busy => "Your reaction wasn’t sent because too many messages in other chats are waiting. Try those messages again first, then try again.",
-        .NoKeys => "Your reaction wasn’t sent because this device has no encryption keys. Sign in again on this device.",
-        .TooLong | .Rejected => "Your reaction wasn’t sent because it can’t be encrypted in this conversation.",
+        .Storage => "It couldn’t be encrypted. Check disk space and permissions, then try again.",
+        .Server => "The server didn’t provide the encryption keys. Try again later.",
+        .Busy => "Too many messages in other chats are waiting. Try those messages again first, then try again.",
+        .NoKeys => "This device has no encryption keys. Sign in again on this device.",
+        .TooLong | .Rejected => "It can’t be encrypted in this conversation. Check the conversation before trying again.",
     }
 }
 
@@ -193,12 +237,13 @@ priv fn fail_encryption(mut client: Client, index: u64, problem: EncryptionProbl
     let permanent = !(problem is .Storage || problem is .Server || problem is .Busy)
     if permanent || !hold_head(mut client, index) { drop_head(mut client, index) }
     let code: wire.FaultCode = if permanent && action.work is .Send { forwarded: true, .. } { .BadRequest } else { .Internal }
-    report_send_failure(mut client, channel, action.thread, action.nonce, model.FaultInfo { code, message: message.clone() })
-    match action.work {
-        .Send { .. } => (),
-        .Edit { .. } => report_keyring_problem(mut client, edit_problem(problem)),
-        .React { .. } => report_keyring_problem(mut client, reaction_problem(problem)),
+    let kind = action_kind(action.work)
+    let shown: str = match action.work {
+        .Send { .. } => message.clone(),
+        .Edit { .. } => edit_problem(problem),
+        .React { .. } => reaction_problem(problem),
     }
+    report_send_failure(mut client, channel, action.thread, kind, action.nonce, model.FaultInfo { code, message: shown })
 }
 
 priv fn send_message(
@@ -233,7 +278,7 @@ priv fn send_message(
     }
     model.queue_sealed_send(mut client.state, key.channel, key.thread, nonce, body, mentions, quote, forwarded)
     if !usable && client.lost_clock.is_none() {
-        report_send_failure(mut client, key.channel, key.thread, nonce, keys_unavailable())
+        report_send_failure(mut client, key.channel, key.thread, .Message, nonce, keys_unavailable())
         return nonce
     }
     add_action(mut client, key.channel, OutgoingAction {
@@ -249,8 +294,8 @@ priv fn keys_unavailable() -> model.FaultInfo {
     model.FaultInfo { code: .Internal, message: "Encryption keys are not available for this device." }
 }
 
-priv fn refuse_action(mut client: Client, key: model.ThreadKey, fault: model.FaultInfo) -> Option<str> {
-    client.pending_changes.push(.SendFailed { channel: key.channel, thread: key.thread, nonce: "", fault: fault.clone() })
+priv fn refuse_action(mut client: Client, key: model.ThreadKey, action: model.SendAction, fault: model.FaultInfo) -> Option<str> {
+    report_send_failure(mut client, key.channel, key.thread, action, "", fault)
     .None
 }
 
@@ -262,7 +307,7 @@ pub fn Client.enqueue_message(mut client: Client, key: model.ThreadKey, body: st
     -> Option<str> needs { Store, std.sys.Random } {
     match try send_message(mut client, key, body, mentions, quote) {
         .Ok(nonce) => .Some(nonce),
-        .Err(fault) => refuse_action(mut client, key, fault),
+        .Err(fault) => refuse_action(mut client, key, .Message, fault),
     }
 }
 
@@ -288,7 +333,7 @@ pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, b
     -> Option<str> needs { Store, std.sys.Random } {
     match try edit_message(mut client, key, message, body, mentions) {
         .Ok(nonce) => nonce,
-        .Err(fault) => refuse_action(mut client, key, fault),
+        .Err(fault) => refuse_action(mut client, key, .Edit, fault),
     }
 }
 
@@ -297,7 +342,7 @@ priv fn edit_message(mut client: Client, key: model.ThreadKey, message: wire.Id,
     let safety = action_safety(mut client, key.channel)?
     let shown_thread = message_thread(client, key.channel, message, key.thread)
     if forwarded_edit_target(client, model.ThreadKey { channel: key.channel, thread: shown_thread }, message) {
-        fail model.FaultInfo { code: .Internal, message: "Forwarded messages can't be edited." }
+        fail model.FaultInfo { code: .Internal, message: "Forwarded messages can't be edited. Edit the original message instead." }
     }
     if !safety {
         let op: wire.Op = .Edit { channel: key.channel, message, body: body.clone(), mentions: mentions.clone() }
@@ -306,8 +351,7 @@ priv fn edit_message(mut client: Client, key: model.ThreadKey, message: wire.Id,
         return .None
     }
     if !ensure_keyring(mut client) {
-        report_keyring_problem(mut client, edit_problem(missing_keys_problem(client)))
-        fail keys_unavailable()
+        fail model.FaultInfo { code: .Internal, message: edit_problem(missing_keys_problem(client)) }
     }
     let .Some((thread, quote, origin)) = edit_target(client, key.channel, message) else {
         fail model.FaultInfo { code: .Internal, message: "Open the original message before editing it." }
@@ -326,7 +370,7 @@ pub fn Client.react(mut client: Client, key: model.ThreadKey, message: wire.Id, 
     -> Option<str> needs { Store, std.sys.Random } {
     match try react_to_message(mut client, key, message, emoji, on, image) {
         .Ok(nonce) => nonce,
-        .Err(fault) => refuse_action(mut client, key, fault),
+        .Err(fault) => refuse_action(mut client, key, .Reaction, fault),
     }
 }
 
@@ -340,8 +384,7 @@ priv fn react_to_message(mut client: Client, key: model.ThreadKey, message: wire
         return .None
     }
     if !ensure_keyring(mut client) && on {
-        report_keyring_problem(mut client, reaction_problem(missing_keys_problem(client)))
-        fail keys_unavailable()
+        fail model.FaultInfo { code: .Internal, message: reaction_problem(missing_keys_problem(client)) }
     }
     let nonce = new_nonce()?
     add_action(mut client, key.channel, OutgoingAction {
@@ -482,11 +525,11 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: 
     client.outgoing.queues[index].not_before_ms = 0
     let action = client.outgoing.queues[index].actions[0].clone()
     let .Some(channel) = client.state.channels.get_cloned(channel_id) else {
-        drop_failed_head(mut client, index, "This conversation is no longer available. Your message was not sent.")
+        drop_failed_head(mut client, index, "This conversation is no longer available. Reopen it or choose another.")
         return
     }
     if !direct_pair_matches(client, channel) {
-        drop_failed_head(mut client, index, "This direct conversation’s members changed. Your message was not sent.")
+        drop_failed_head(mut client, index, "This direct conversation’s members changed. Check the conversation before trying again.")
         return
     }
     let usable = ensure_keyring(mut client) && save_post_receipts(mut client)
@@ -495,7 +538,7 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: 
             let op: wire.Op = .React { channel: channel_id, message, emoji: sealed, on: false }
             send_sealed_action(mut client, index, op)
         } else {
-            drop_failed_head(mut client, index, "This device can’t remove that reaction.")
+            drop_failed_head(mut client, index, "This device can’t find that reaction. Check the conversation before trying again.")
         }
         return
     }
@@ -576,7 +619,7 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: 
 
 priv fn send_sealed_action(mut client: Client, index: u64, op: wire.Op) -> bool {
     if !outgoing_allowed(client, op) {
-        drop_failed_head(mut client, index, "Refused to send unsealed content to an encrypted channel.")
+        drop_failed_head(mut client, index, "Refused to send unsealed content to an encrypted channel. Check the conversation before trying again.")
         return false
     }
     if op is .Send { nonce, sealed, .. } && model.send_attempt_full(client.state, nonce, sealed) {
@@ -721,22 +764,28 @@ priv fn handle_action_fault(mut client: Client, n: u64, fault: model.FaultInfo) 
     }
     let channel = client.outgoing.queues[index].channel
     let action = client.outgoing.queues[index].actions[0].clone()
+    let kind = action_kind(action.work)
+    let clean: str = fault.message.trim().clone()
+    let message: str = if clean.is_empty() {
+        "The server refused it. Check the conversation before trying again."
+    } else {
+        "The server refused it: ${clean}. Check the conversation before trying again."
+    }
     drop_head(mut client, index)
-    report_send_failure(mut client, channel, action.thread, action.nonce, fault)
+    report_send_failure(mut client, channel, action.thread, kind, action.nonce, model.FaultInfo { code: fault.code, message, retry_ms: fault.retry_ms })
 }
 
 priv fn fail_unconfirmed(mut client: Client, n: u64) {
     let .Some(index) = sent_index(client, n) else { return }
     let channel = client.outgoing.queues[index].channel
     let action = client.outgoing.queues[index].actions[0].clone()
+    let kind = action_kind(action.work)
     if !hold_head(mut client, index) { drop_head(mut client, index) }
-    let (message, notice): (str, str) = match action.work {
-        .Send { .. } => ("The server didn’t confirm this message.", ""),
-        .Edit { .. } => ("The server didn’t confirm this edit.", "The server didn’t confirm your edit. Check the conversation before you edit the message again."),
-        .React { .. } => ("The server didn’t confirm this reaction.", "The server didn’t confirm your reaction. Check the conversation before you try again."),
+    let message: str = match action.work {
+        .Send { .. } => "The server didn’t confirm this message.",
+        .Edit { .. } | .React { .. } => "The server sent an answer that didn’t confirm it.",
     }
-    report_send_failure(mut client, channel, action.thread, action.nonce, model.FaultInfo { code: .Internal, message })
-    if !notice.is_empty() { report_keyring_problem(mut client, notice) }
+    report_send_failure(mut client, channel, action.thread, kind, action.nonce, model.FaultInfo { code: .Internal, message }, .Unconfirmed)
 }
 
 priv fn handle_send_failure(mut client: Client, nonce: str, fault: model.FaultInfo) -> bool {
@@ -754,7 +803,7 @@ priv fn retry_stale_head(mut client: Client, index: u64) {
     set_head(mut client, index, .Preparing {})
     client.outgoing.queues[index].stale_tries += 1
     if client.outgoing.queues[index].stale_tries < 5 { return }
-    drop_failed_head(mut client, index, "The channel changed too many times while sealing. Try again.", .StaleEpoch)
+    drop_failed_head(mut client, index, "The channel changed too many times while sealing. Try again.", .Refused, .StaleEpoch)
 }
 
 priv fn confirm_send(mut client: Client, nonce: str, message: wire.Id, echo: Option<wire.Message>) needs { Store, std.sys.Random } {
@@ -785,7 +834,7 @@ priv fn reset_sending_after_loss(mut client: Client) {
                     set_head(mut client, index, .Preparing {})
                     let _ = model.restart_sealed_send(mut client.state, action.nonce)
                 } else {
-                    drop_failed_head(mut client, index, "Check the conversation before trying again. The server didn’t confirm your change.")
+                    drop_failed_head(mut client, index, "The connection was lost before the server replied.", .Unconfirmed)
                 }
             },
         }
@@ -818,6 +867,10 @@ priv fn outbox_waits(client: Client, n: u64) -> bool {
 
 priv fn keep_open_post(client: Client, n: u64, pending: PendingKeyring, channel: wire.Id) -> bool {
     pending.op is .PostLetters { .. } && pending.purpose is .Outgoing { channel: asked } && asked == channel && !outbox_waits(client, n)
+}
+
+priv fn conversation_gone() -> model.FaultInfo {
+    model.FaultInfo { code: .NotFound, message: "This conversation is no longer available." }
 }
 
 priv fn drop_channel_sending(mut client: Client, channel: wire.Id) {
@@ -854,20 +907,12 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id) {
     let reported: Vec<str> = []
     for action in actions {
         reported.push(action.nonce.clone())
-        let message: str = match action.work.clone() {
-            .Send { .. } => "This conversation is no longer available. Your message was not sent.",
-            .Edit { .. } => "This conversation is no longer available. Your edit was not sent.",
-            .React { .. } => "This conversation is no longer available. Your reaction was not sent.",
-        }
-        report_send_failure(mut client, channel, action.thread, action.nonce, model.FaultInfo { code: .NotFound, message: message })
+        report_send_failure(mut client, channel, action.thread, action_kind(action.work), action.nonce, conversation_gone())
     }
     let pending_copy = client.state.pending_sends.clone()
     for pending in pending_copy {
         if pending.channel != channel || reported.contains(pending.nonce.clone()) { continue }
-        report_send_failure(mut client, channel, pending.thread, pending.nonce, model.FaultInfo {
-            code: .NotFound
-            message: "This conversation is no longer available. Your message was not sent."
-        })
+        report_send_failure(mut client, channel, pending.thread, .Message, pending.nonce, conversation_gone())
     }
     model.forget_channel_sends(mut client.state, channel)
     let queued = client.outbox.filter { frame =>
@@ -910,7 +955,7 @@ priv fn discard_unavailable_forwards(mut client: Client) {
         if client.state.sealed_broken || channel_safety(client, pending.channel) != .Some(pending.private) {
             removed.push(pending.nonce.clone())
             client.pending_changes.push(.SendFailed {
-                channel: pending.channel, thread: pending.thread, nonce: pending.nonce.clone()
+                channel: pending.channel, thread: pending.thread, nonce: pending.nonce.clone(), action: .Message
                 fault: model.FaultInfo { code: .NotFound, message: "This destination is no longer available." }
             })
         }
