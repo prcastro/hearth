@@ -1,0 +1,596 @@
+namespace client
+
+priv fn rv_count_failures(changes: Vec<model.Change>, nonce: str) -> u64 {
+    let count = 0u64
+    for change in changes {
+        if change is .SendFailed { nonce: got, .. } && got == nonce {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn rv_failure(changes: Vec<model.Change>, nonce: str) -> Option<model.Change> {
+    for change in changes {
+        if change is .SendFailed { nonce: got, .. } && got == nonce {
+            return .Some(change.clone())
+        }
+    }
+    .None
+}
+
+priv fn rv_group(raw: u64, members: Vec<wire.Id>, epoch: u64 = 1) -> wire.Channel {
+    wire.Channel {
+        id: wire.Id { raw }
+        community: wire.NONE
+        kind: .Group
+        name: "Review"
+        privacy: .Sealed
+        members: members.clone()
+        epoch
+    }
+}
+
+priv fn rv_install(mut client: Client, channel: wire.Channel) needs { Store, std.sys.Random } {
+    model.open_timeline(mut client.state, model.ThreadKey { channel: channel.id, thread: wire.NONE })
+    let _ = feed(mut client, .Event { at: 0, event: .ChannelSet { channel: channel.clone() } })
+}
+
+priv fn rv_last_message(hub: TestHub, channel: wire.Id) -> wire.Message {
+    let found = sample_message(channel, ALICE)
+    for event in hub.events {
+        if event is .MessageSent { message, .. } && message.channel == channel {
+            found = message.clone()
+        }
+    }
+    found
+}
+
+priv fn rv_open_post(
+    mut pair: Pair,
+    key: model.ThreadKey,
+    text: str,
+) -> Option<(str, wire.Request)> needs { Store, std.sys.Random } fails { std.json.Bad } {
+    let .Some(nonce) = pair.a.enqueue_message(key, text, [], wire.NONE) else { return .None }
+    let found: Option<wire.Request> = .None
+    for _ in 0..24u64 {
+        let outbox = pair.a.take_outbox()
+        if outbox.is_empty() { break }
+        for frame in outbox {
+            let request = wire.decode_request(frame)?
+            if request.op is .PostLetters {
+                found = .Some(request)
+            } else {
+                let answer = hub_handle(mut pair.hub, ALICE, ADEV, request.op)
+                let _ = feed(mut pair.a, .Reply { n: request.n, answer })
+            }
+        }
+        if found.is_some() { break }
+    }
+    let .Some(post) = found else { return .None }
+    .Some((nonce, post))
+}
+
+test "refused private attempts do not accumulate toward a cap" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "retry", [], wire.NONE) else {
+            assert false
+            return
+        }
+        for attempt in 0..20u64 {
+            let .Some(request) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_000 + attempt, nonce) else {
+                assert false
+                return
+            }
+            let _ = feed(mut p.a, .Fault { n: request.n, code: .Unavailable, message: "busy", retry_ms: 0 })
+            assert p.a.retry(nonce)
+            let _ = p.a.tick(5_100 + attempt)
+        }
+        let .Some(last) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 6_000, nonce) else {
+            assert false
+            return
+        }
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, last.op)
+        let changes = feed(mut p.a, .Reply { n: last.n, answer })
+        assert changes.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "rate limited private attempts do not accumulate toward a cap" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "limited", [], wire.NONE) else {
+            assert false
+            return
+        }
+        for attempt in 0..20u64 {
+            let now = 5_000 + attempt * 200
+            let .Some(request) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, now, nonce) else {
+                assert false
+                return
+            }
+            let _ = p.a.receive_frame(.Fault { n: request.n, code: .RateLimited, message: "wait", retry_ms: 100 }, now)
+            let _ = p.a.tick(now + 100)
+        }
+        let .Some(last) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 10_000, nonce) else {
+            assert false
+            return
+        }
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, last.op)
+        let changes = p.a.receive_frame(.Reply { n: last.n, answer }, 10_000)
+        assert changes.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "a later refused attempt keeps an earlier stored attempt for confirmation" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "stored", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_000, nonce) else {
+            assert false
+            return
+        }
+        let first_answer = hub_handle(mut p.hub, ALICE, ADEV, first.op)
+        let .Sent { message: stored } = first_answer else {
+            assert false
+            return
+        }
+        p.a.link_down(5_000)
+        p.a.link_up(4)
+        let resume = fixture_snapshot_number(mut p.a)
+        let _ = feed(mut p.a, .Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } })
+        let .Some(second) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_100, nonce) else {
+            assert false
+            return
+        }
+        assert second.op is .Send { sealed: second_sealed, .. } && second_sealed != stored.sealed
+        let _ = p.a.receive_frame(.Fault { n: second.n, code: .RateLimited, message: "wait", retry_ms: 100 }, 5_100)
+        let _ = p.a.tick(5_200)
+        let .Some(third) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_200, nonce) else {
+            assert false
+            return
+        }
+        let changes = p.a.receive_frame(.Reply { n: third.n, answer: .Sent { message: stored } }, 5_300)
+        assert changes.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "an unrelated or invalid event leaves the private send and its reply intact" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let first = talk(mut p, "one")
+        let _ = p.a.take_changes()
+        let .Some(two) = p.a.enqueue_message(DMKEY, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let sends = take_private_sends(mut p.a, DM)?
+        assert sends.len() == 1
+        let wrong_author = wire.Message { id: wire.Id { raw: 91_001 }, author: BOB, device: BDEV, ..first.clone() }
+        let wrong_conversation = wire.Message { channel: wire.Id { raw: 9_001 }, ..first.clone() }
+        for event in [wrong_author, wrong_conversation, first.clone()] {
+            let changes = feed(mut p.a, .Event { at: 0, event: .MessageSent { message: event.clone(), nonce: two.clone() } })
+            assert !changes.any({ change => change is .SendConfirmed { .. } || change is .SendFailed { .. } })
+            assert p.a.state.pending_sends.len() == 1
+            assert p.a.state.pending_sends[0].failed.is_none()
+            assert p.a.outgoing.queues.any({ queue => queue.head == .Sent { n: sends[0].n } })
+        }
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sends[0].op)
+        let confirmed = feed(mut p.a, .Reply { n: sends[0].n, answer })
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == two })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "a partial session snapshot drops only what the model removed and reports each once" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = rv_group(701, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        rv_install(mut p.a, group)
+        let .Some(one) = p.a.enqueue_message(key, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, one) else {
+            assert false
+            return
+        }
+        let _ = feed(mut p.a, .Fault { n: first.n, code: .Unavailable, message: "busy", retry_ms: 0 })
+        let .Some(two) = p.a.enqueue_message(key, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        p.a.state.cursor = 19
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let resume = fixture_snapshot_number(mut p.a)
+        let snapshot = pair_session(42, 9, "ta", 500)
+        snapshot.directs = []
+        snapshot.communities = []
+        let changes = feed(mut p.a, .Reply { n: resume, answer: .Session { session: snapshot } })
+        assert p.a.state.channels.is_empty()
+        assert rv_count_failures(changes, one) == 1
+        assert rv_count_failures(changes, two) == 1
+        assert !p.a.outgoing.queues.any({ queue => queue.channel == group.id && !queue.actions.is_empty() })
+        assert !p.a.state.pending_sends.any({ pending => pending.channel == group.id })
+        assert p.a.take_outbox().is_empty()
+    }
+}
+
+test "a reset then a snapshot that lists the chat keeps held and queued actions" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let _ = p.a.take_changes()
+        let .Some(one) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, one) else {
+            assert false
+            return
+        }
+        let _ = feed(mut p.a, .Fault { n: first.n, code: .Unavailable, message: "busy", retry_ms: 0 })
+        let .Some(two) = p.a.enqueue_message(DMKEY, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        p.a.state.cursor = 19
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let resume = fixture_snapshot_number(mut p.a)
+        let changes = feed(mut p.a, .Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } })
+        assert rv_count_failures(changes, one) == 0
+        assert p.a.state.pending_sends.len() == 2
+        assert p.a.outgoing.queues.any({ queue =>
+            queue.channel == DM && queue.actions.len() == 2 && queue.actions[0].nonce == one && queue.actions[1].nonce == two
+        })
+    }
+}
+
+test "a reaction already taken from the outbox is reported unconfirmed when its channel goes away" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = rv_group(702, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        rv_install(mut p.a, group)
+        p.a.say(key, "root", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let root = rv_last_message(p.hub, group.id)
+        let _ = p.a.take_changes()
+        let .Some(nonce) = p.a.react(key, root.id, "yes", true) else {
+            assert false
+            return
+        }
+        let sent = p.a.take_outbox()
+        assert sent.len() == 1
+        let request = wire.decode_request(sent[0])?
+        assert request.op is .React { .. }
+        let changes = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        assert rv_count_failures(changes, nonce) == 1
+        let .Some(change) = rv_failure(changes, nonce) else {
+            assert false
+            return
+        }
+        match change {
+            .SendFailed { action, fault, .. } => {
+                assert action is .Reaction
+                assert fault.message.contains("wasn’t confirmed")
+                assert fault.message.contains("no longer have access")
+                assert !fault.message.contains("wasn’t sent")
+                assert !fault.message.contains("Check the conversation")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "an edit already taken from the outbox is reported unconfirmed when its channel goes away" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = rv_group(703, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        rv_install(mut p.a, group)
+        p.a.say(key, "root", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let root = rv_last_message(p.hub, group.id)
+        let _ = p.a.take_changes()
+        let .Some(nonce) = p.a.edit(key, root.id, "after", []) else {
+            assert false
+            return
+        }
+        let sent = p.a.take_outbox()
+        assert sent.len() == 1
+        let request = wire.decode_request(sent[0])?
+        assert request.op is .Edit { .. }
+        let changes = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        assert rv_count_failures(changes, nonce) == 1
+        let .Some(change) = rv_failure(changes, nonce) else {
+            assert false
+            return
+        }
+        match change {
+            .SendFailed { action, fault, .. } => {
+                assert action is .Edit
+                assert fault.message == "Your edit wasn’t confirmed. You no longer have access to this conversation."
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "a message already handed off is unconfirmed and a queued one behind it is unsent" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = rv_group(704, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        rv_install(mut p.a, group)
+        let .Some(head_nonce) = p.a.enqueue_message(key, "head", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(sent) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, head_nonce) else {
+            assert false
+            return
+        }
+        let .Some(tail_nonce) = p.a.enqueue_message(key, "tail", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let changes = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        assert rv_count_failures(changes, head_nonce) == 1
+        assert rv_count_failures(changes, tail_nonce) == 1
+        let .Some(head_change) = rv_failure(changes, head_nonce) else {
+            assert false
+            return
+        }
+        match head_change {
+            .SendFailed { action, fault, .. } => {
+                assert action is .Message
+                assert fault.message == "The server didn’t confirm this message. The conversation is no longer available."
+            },
+            _ => assert false,
+        }
+        let .Some(tail_change) = rv_failure(changes, tail_nonce) else {
+            assert false
+            return
+        }
+        match tail_change {
+            .SendFailed { action, fault, .. } => {
+                assert action is .Message
+                assert fault.message == "This conversation is no longer available. Your message was not sent."
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "a rate limit on a kept letter post applies after rejoining" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = rv_group(705, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        rv_install(mut p.a, group)
+        let .Some((nonce, post)) = rv_open_post(mut p, key, "one")? else {
+            assert false
+            return
+        }
+        let removal = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        assert rv_count_failures(removal, nonce) == 1
+        let _ = p.a.receive_frame(.Fault { n: post.n, code: .RateLimited, message: "wait", retry_ms: 60_000 }, 5_000)
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: wire.Channel { epoch: 2, ..group.clone() } } })
+        let .Some(next) = p.a.enqueue_message(key, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        assert next.len() > 0
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(64_999)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(65_000)
+        assert !p.a.take_outbox().is_empty()
+    }
+}
+
+test "a rate limit on a letter post before removal still applies after rejoining" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = rv_group(706, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        rv_install(mut p.a, group)
+        let .Some((nonce, post)) = rv_open_post(mut p, key, "one")? else {
+            assert false
+            return
+        }
+        let _ = p.a.receive_frame(.Fault { n: post.n, code: .RateLimited, message: "wait", retry_ms: 60_000 }, 5_000)
+        let removal = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        assert rv_count_failures(removal, nonce) == 1
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: wire.Channel { epoch: 2, ..group.clone() } } })
+        let .Some(next) = p.a.enqueue_message(key, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        assert next.len() > 0
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(64_999)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(65_000)
+        assert !p.a.take_outbox().is_empty()
+    }
+}
+
+test "an open forward already handed off reports one failure when removed" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let target = wire.Id { raw: 10 }
+        let open = wire.Channel {
+            id: target
+            community: wire.NONE
+            kind: .Text
+            name: "open"
+            privacy: .Open
+            members: [ALICE, BOB]
+        }
+        p.a.state.channels.insert(target, open)
+        let source = forward_test_source(mut p.a, "copy")
+        let nonce = p.a.forward(target, "copy", source)?
+        let out = p.a.take_outbox()
+        assert out.len() == 1
+        let changes = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: target } })
+        assert rv_count_failures(changes, nonce) == 1
+        assert !p.a.state.pending_sends.any({ pending => pending.nonce == nonce })
+        for text in p.a.take_outbox() {
+            let request = wire.decode_request(text)?
+            assert !(request.op is .Send { nonce: got, .. } && got == nonce)
+        }
+    }
+}
+
+test "an open forward still in the outbox reports one failure when removed" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let target = wire.Id { raw: 10 }
+        let open = wire.Channel {
+            id: target
+            community: wire.NONE
+            kind: .Text
+            name: "open"
+            privacy: .Open
+            members: [ALICE, BOB]
+        }
+        p.a.state.channels.insert(target, open)
+        let source = forward_test_source(mut p.a, "copy")
+        let nonce = p.a.forward(target, "copy", source)?
+        let changes = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: target } })
+        assert rv_count_failures(changes, nonce) == 1
+        assert !p.a.state.pending_sends.any({ pending => pending.nonce == nonce })
+        for text in p.a.take_outbox() {
+            let request = wire.decode_request(text)?
+            assert !(request.op is .Send { nonce: got, .. } && got == nonce)
+        }
+    }
+}
+
+test "removing a community reports every dropped forward once" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let home = wire.Id { raw: 800 }
+        let one = wire.Id { raw: 10 }
+        let two = wire.Id { raw: 11 }
+        for id in [one, two] {
+            let open = wire.Channel {
+                id
+                community: home
+                kind: .Text
+                name: "open"
+                privacy: .Open
+                members: [ALICE, BOB]
+            }
+            p.a.state.channels.insert(id, open)
+        }
+        let source = forward_test_source(mut p.a, "copy")
+        let first = p.a.forward(one, "copy", source)?
+        let second = p.a.forward(two, "copy", source)?
+        let changes = feed(mut p.a, .Event { at: 0, event: .CommunityRemoved { community: home } })
+        assert rv_count_failures(changes, first) == 1
+        assert rv_count_failures(changes, second) == 1
+        assert !p.a.state.pending_sends.any({ pending => pending.nonce == first || pending.nonce == second })
+    }
+}
+
+test "a private forward removed with its group reports one failure" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = rv_group(707, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        rv_install(mut p.a, group)
+        p.a.say(key, "warm", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let source = forward_test_source(mut p.a, "copy")
+        let nonce = p.a.forward(group.id, "copy", source)?
+        let .Some(request) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 3_000, nonce) else {
+            assert false
+            return
+        }
+        let _ = request
+        let changes = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        assert rv_count_failures(changes, nonce) == 1
+        assert !p.a.state.pending_sends.any({ pending => pending.nonce == nonce })
+    }
+}
+
+test "a late sent reply after retirement eviction does not add a row" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = rv_group(708, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        rv_install(mut p.a, group)
+        let .Some(nonce) = p.a.enqueue_message(key, "late", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(sent) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, nonce) else {
+            assert false
+            return
+        }
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sent.op)
+        let .Sent { message: stored } = answer else {
+            assert false
+            return
+        }
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: wire.Channel { epoch: 2, ..group.clone() } } })
+        model.open_timeline(mut p.a.state, key)
+        for index in 0..512u64 {
+            retire_action_number(mut p.a, 9_000_000 + index)
+        }
+        let changes = feed(mut p.a, .Reply { n: sent.n, answer: .Sent { message: stored.clone() } })
+        assert !changes.any({ change => change is .SendConfirmed { .. } })
+        assert model.message_at(p.a.state, key, stored.seq) is .None
+    }
+}
+
+test "server refusal punctuation is normalized once" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let message = talk(mut p, "edit this")
+        let _ = p.a.take_changes()
+        for (reason, expected) in [
+            ("cannot edit", "Your edit wasn’t sent. The server refused it: cannot edit. Check the conversation before trying again."),
+            ("cannot edit!", "Your edit wasn’t sent. The server refused it: cannot edit! Check the conversation before trying again."),
+            ("cannot edit?", "Your edit wasn’t sent. The server refused it: cannot edit? Check the conversation before trying again."),
+            ("cannot edit.", "Your edit wasn’t sent. The server refused it: cannot edit. Check the conversation before trying again."),
+            ("   ", "Your edit wasn’t sent. The server refused it. Check the conversation before trying again."),
+        ] {
+            let .Some(nonce) = p.a.edit(DMKEY, message.id, "after", []) else {
+                assert false
+                return
+            }
+            let sent = p.a.take_outbox()
+            assert sent.len() == 1
+            let request = wire.decode_request(sent[0])?
+            let changes = p.a.receive_frame(.Fault { n: request.n, code: .Forbidden, message: reason.clone(), retry_ms: 0 }, 6_000)
+            let .Some(change) = rv_failure(changes, nonce) else {
+                assert false
+                return
+            }
+            match change {
+                .SendFailed { fault, .. } => assert fault.message == expected,
+                _ => assert false,
+            }
+        }
+    }
+}

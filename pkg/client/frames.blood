@@ -51,26 +51,26 @@ priv fn sent_echo(client: Client, frame: wire.Frame) -> Option<wire.Message> {
         _ => return .None,
     }
     if nonce.is_empty() || message.sealed.is_empty() || message.edited_at_ms != 0 { return .None }
-    for pending in client.state.pending_sends {
-        if pending.nonce == nonce && pending.channel == message.channel && pending.thread == message.thread
-            && (pending.sealed == message.sealed || pending.attempts.any({ seen => seen == message.sealed })) {
-            return .Some(message)
-        }
-    }
+    if model.pending_send_match(client.state, nonce, message) is .Some(_) { return .Some(message) }
     .None
 }
 
 priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut progress: ReceiveProgress) needs { Store, std.sys.Random } {
+    let batch = RemovalBatch {}
+    let check_forwards = false
     for change in changes {
         match change {
             .NeedsSealing { nonce } => {
                 handle_stale_epoch(mut client, nonce)
                 progress.retry_actions = true
             },
-            .SendConfirmed { nonce, message } => {
-                confirm_send(mut client, nonce, message, progress.sent_echo)
+            .SendConfirmed { nonce, message, order } => {
+                confirm_send(mut client, nonce, message, progress.sent_echo, order)
                 progress.retry_actions = true
                 progress.kept.push(change.clone())
+            },
+            .SendsDropped { channel, sends } => {
+                report_dropped_sends(mut client, channel, sends, mut batch)
             },
             .SendFailed { nonce, fault, .. } => {
                 let advance: bool = handle_send_failure(mut client, nonce, fault)
@@ -94,27 +94,28 @@ priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut p
                 progress.kept.push(change.clone())
             },
             .Channel { channel, removed: false } => {
-                discard_unavailable_forwards(mut client)
+                check_forwards = true
                 progress.kept.push(change.clone())
                 unblock_channels(mut client, .Channel(channel))
                 progress.retry_actions = true
                 push_unique_key(mut progress.timeline_keys, model.ThreadKey { channel, thread: wire.NONE })
             },
             .Channel { channel, removed: true } => {
-                drop_channel_sending(mut client, channel)
-                discard_unavailable_forwards(mut client)
+                check_forwards = true
+                drop_channel_sending(mut client, channel, mut batch)
                 let _ = keyring_call(mut client, .RevokeChannelRecovery { channel })
                 unblock_channels(mut client, .Channel(channel))
                 progress.retry_actions = true
                 progress.kept.push(change.clone())
             },
             .Community { .. } => {
-                drop_missing_channel_sending(mut client)
-                discard_unavailable_forwards(mut client)
+                check_forwards = true
+                drop_missing_channel_sending(mut client, mut batch)
                 progress.kept.push(change.clone())
             },
             .Session { .. } => {
-                drop_missing_channel_sending(mut client)
+                check_forwards = true
+                drop_missing_channel_sending(mut client, mut batch)
                 progress.kept.push(change.clone())
             },
             .Timeline { key } => {
@@ -133,6 +134,10 @@ priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut p
             _ => progress.kept.push(change.clone()),
         }
     }
+    if check_forwards {
+        discard_unavailable_forwards(mut client, mut batch)
+    }
+    prune_outbox(mut client, batch)
 }
 
 priv fn finish_frame(mut client: Client, mut progress: ReceiveProgress, now_ms: u64) -> Vec<model.Change> needs { Store, std.sys.Random } {
@@ -207,7 +212,9 @@ priv fn apply_login_reply(mut client: Client, pending: PendingLogin, answer: wir
                 client.replaying = false
                 let changes = install_session(mut client, move prepared)
                 let _ = sync_sealed_channels(mut client)
-                discard_unavailable_forwards(mut client)
+                let dropped = RemovalBatch {}
+                discard_unavailable_forwards(mut client, mut dropped)
+                prune_outbox(mut client, dropped)
                 for request in model.unsent(mut client.state) { client.queue(request) }
                 let progress = ReceiveProgress { new_letter: true, retry_actions: true, installed_session: true }
                 apply_changes_step(mut client, changes, mut progress)
@@ -233,7 +240,9 @@ priv fn apply_login_reply(mut client: Client, pending: PendingLogin, answer: wir
         if result is .Err(problem) { return stop_login(mut client, problem, "", user) }
         client.replaying = true
         let changes = model.apply(mut client.state, .Reply { n: pending.n, answer: .Done })
-        discard_unavailable_forwards(mut client)
+        let dropped = RemovalBatch {}
+        discard_unavailable_forwards(mut client, mut dropped)
+        prune_outbox(mut client, dropped)
         for request in model.unsent(mut client.state) { client.queue(request) }
         let progress = ReceiveProgress { retry_actions: true, kept: changes }
         return finish_frame(mut client, mut progress, now_ms)

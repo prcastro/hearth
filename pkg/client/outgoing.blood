@@ -28,7 +28,6 @@ priv struct OutgoingQueue {
     actions: Vec<OutgoingAction> = []
     head: HeadState = .Preparing {}
     not_before_ms: u64 = 0
-    sealed_order: Option<u64> = .None
     stale_tries: u64 = 0
 }
 
@@ -66,6 +65,28 @@ priv enum EncryptionProblem {
 priv enum FailureMode {
     Refused
     Unconfirmed
+    Removed
+    RemovedUnconfirmed
+}
+
+priv struct DroppedAction {
+    nonce: str
+    thread: wire.Id
+    action: model.SendAction
+    mode: FailureMode
+}
+
+priv struct RemovalBatch {
+    reported: Vec<str> = []
+    channels: Vec<wire.Id> = []
+    numbers: Vec<u64> = []
+    nonces: Vec<str> = []
+}
+
+priv struct ForwardDrop {
+    channel: wire.Id
+    thread: wire.Id
+    nonce: str
 }
 
 priv const MAX_KEY_ROUNDS: u64 = 8
@@ -130,7 +151,6 @@ priv fn hold_head(mut client: Client, index: u64) -> bool {
 
 priv fn reset_head(mut client: Client, index: u64) {
     set_head(mut client, index, .Preparing {})
-    client.outgoing.queues[index].sealed_order = .None
     client.outgoing.queues[index].stale_tries = 0
 }
 
@@ -152,6 +172,40 @@ priv fn new_nonce() -> str needs { std.sys.Random } fails { model.FaultInfo } {
     }
 }
 
+priv fn server_reason(text: str) -> str {
+    let clean = text.trim()
+    if clean.is_empty() { return "" }
+    let cut = clean.floor_char_boundary(std.num.min(clean.len(), 200u64))
+    let bounded: str = clean[0..cut].clone()
+    let out: str = ""
+    for line in bounded.lines() {
+        let part = line.trim()
+        if part.is_empty() { continue }
+        if out.len() > 0 { out.push(" ") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn sentence_end(text: str) -> str {
+    let clean = text.trim()
+    if clean.is_empty() { return clean.clone() }
+    let last = clean.byte(clean.len() - 1)
+    if last == 46u8 || last == 33u8 || last == 63u8 {
+        return clean.clone()
+    }
+    "${clean}."
+}
+
+priv fn conversation_fault(mode: FailureMode) -> model.FaultInfo {
+    let message: str = if mode is .RemovedUnconfirmed {
+        "The server didn’t confirm this message. The conversation is no longer available."
+    } else {
+        "This conversation is no longer available. Your message was not sent."
+    }
+    model.FaultInfo { code: .NotFound, message }
+}
+
 priv fn action_kind(work: OutgoingWork) -> model.SendAction {
     match work {
         .Send { .. } => .Message,
@@ -166,10 +220,14 @@ priv fn failure_notice(action: model.SendAction, fault: model.FaultInfo, mode: F
         .Edit => match mode {
             .Unconfirmed => "Your edit wasn’t confirmed. ${fault.message} Check the conversation before you edit the message again.",
             .Refused => "Your edit wasn’t sent. ${fault.message}",
+            .Removed => "Your edit wasn’t sent. This conversation is no longer available.",
+            .RemovedUnconfirmed => "Your edit wasn’t confirmed. You no longer have access to this conversation.",
         },
         .Reaction => match mode {
             .Unconfirmed => "Your reaction wasn’t confirmed. ${fault.message} Check the conversation before you try again.",
             .Refused => "Your reaction wasn’t sent. ${fault.message}",
+            .Removed => "Your reaction wasn’t sent. This conversation is no longer available.",
+            .RemovedUnconfirmed => "Your reaction wasn’t confirmed. You no longer have access to this conversation.",
         },
     }
     model.FaultInfo { code: fault.code, message, retry_ms: fault.retry_ms }
@@ -577,9 +635,10 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: 
     match outcome {
         .Ok(.AtCapacity) => crowded.push(index),
         .Ok(.Ready { sealed, epoch, uncovered }) => {
+            let sealed_order: Option<u64> = .None
             let op: wire.Op = match action.work {
                 .Send { mentions, quote, .. } => {
-                    client.outgoing.queues[index].sealed_order = .Some(kr_current_order(mut client, channel_id, action.thread))
+                    sealed_order = .Some(kr_current_order(mut client, channel_id, action.thread))
                     .Send { channel: channel_id, thread: action.thread, nonce: action.nonce.clone(), body: "", sealed: sealed.clone(), epoch, mentions: mentions.clone(), quote }
                 },
                 .Edit { message, mentions, .. } =>
@@ -590,7 +649,7 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: 
                 },
             }
             let is_group = channel.kind is .Group && channel.community.is_none()
-            if send_sealed_action(mut client, index, op) && is_group {
+            if send_sealed_action(mut client, index, op, sealed_order) && is_group {
                 client.pending_changes.push(.GroupDelivery { channel: channel_id, users: uncovered.clone() })
             }
         },
@@ -617,18 +676,14 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: 
     }
 }
 
-priv fn send_sealed_action(mut client: Client, index: u64, op: wire.Op) -> bool {
+priv fn send_sealed_action(mut client: Client, index: u64, op: wire.Op, order: Option<u64> = .None) -> bool {
     if !outgoing_allowed(client, op) {
         drop_failed_head(mut client, index, "Refused to send unsealed content to an encrypted channel. Check the conversation before trying again.")
         return false
     }
-    if op is .Send { nonce, sealed, .. } && model.send_attempt_full(client.state, nonce, sealed) {
-        fail_encryption(mut client, index, .Server, "The server didn’t confirm this message after too many attempts. Try again later.")
-        return false
-    }
     let action = client.outgoing.queues[index].actions[0].clone()
     let body = if action.work is .Send { body, .. } { body.clone() } else { "" }
-    let request = model.begin(mut client.state, op, action.nonce, body)
+    let request = model.begin(mut client.state, op, action.nonce, body, order)
     client.queue(request)
     set_head(mut client, index, .Sent { n: request.n })
     true
@@ -725,6 +780,7 @@ priv fn defer_limited(mut client: Client, n: u64, retry_ms: u64, now_ms: u64) ->
         sent_index(client, n)
     }
     let .Some(index) = limited else { return false }
+    model.forget_send_fault(mut client.state, n)
     let due_ms = std.num.max(retry_due(now_ms, retry_ms), client.outgoing.queues[index].not_before_ms)
     client.outgoing.queues[index].not_before_ms = due_ms
     if sent_index(client, n).is_some() {
@@ -765,11 +821,11 @@ priv fn handle_action_fault(mut client: Client, n: u64, fault: model.FaultInfo) 
     let channel = client.outgoing.queues[index].channel
     let action = client.outgoing.queues[index].actions[0].clone()
     let kind = action_kind(action.work)
-    let clean: str = fault.message.trim().clone()
+    let clean: str = server_reason(fault.message)
     let message: str = if clean.is_empty() {
         "The server refused it. Check the conversation before trying again."
     } else {
-        "The server refused it: ${clean}. Check the conversation before trying again."
+        "The server refused it: ${sentence_end(clean)} Check the conversation before trying again."
     }
     drop_head(mut client, index)
     report_send_failure(mut client, channel, action.thread, kind, action.nonce, model.FaultInfo { code: fault.code, message, retry_ms: fault.retry_ms })
@@ -806,20 +862,19 @@ priv fn retry_stale_head(mut client: Client, index: u64) {
     drop_failed_head(mut client, index, "The channel changed too many times while sealing. Try again.", .Refused, .StaleEpoch)
 }
 
-priv fn confirm_send(mut client: Client, nonce: str, message: wire.Id, echo: Option<wire.Message>) needs { Store, std.sys.Random } {
+priv fn confirm_send(mut client: Client, nonce: str, message: wire.Id, echo: Option<wire.Message>, order: Option<u64>) needs { Store, std.sys.Random } {
     let .Some(index) = head_index(client, nonce) else { return }
     let channel = client.outgoing.queues[index].channel
-    let sealed_order = client.outgoing.queues[index].sealed_order
     let action = client.outgoing.queues[index].actions[0].clone()
     drop_head(mut client, index)
-    let .Some(order) = sealed_order else { return }
+    let .Some(matched_order) = order else { return }
     let .Some(sent) = echo else { return }
     if sent.id != message || message.is_none() { return }
     if action.work is .Send { quote, forwarded, .. } && channel == sent.channel && action.thread == sent.thread {
         if client.sent_sources.len() >= 4096 { client.sent_sources.clear() }
-        client.sent_sources.insert(message, SentSource { channel: sent.channel, thread: sent.thread, quote, order, forwarded })
+        client.sent_sources.insert(message, SentSource { channel: sent.channel, thread: sent.thread, quote, order: matched_order, forwarded })
     }
-    kr_remember_sent_order(mut client, message, order)
+    kr_remember_sent_order(mut client, message, matched_order)
 }
 
 priv fn reset_sending_after_loss(mut client: Client) {
@@ -841,22 +896,6 @@ priv fn reset_sending_after_loss(mut client: Client) {
     }
 }
 
-priv fn op_for_channel(op: wire.Op, channel: wire.Id) -> bool {
-    match op {
-        .Send { channel: target, .. }
-        | .Edit { channel: target, .. }
-        | .Delete { channel: target, .. }
-        | .React { channel: target, .. }
-        | .History { channel: target, .. }
-        | .GetMessage { channel: target, .. }
-        | .MarkRead { channel: target, .. }
-        | .Follow { channel: target, .. }
-        | .Typing { channel: target, .. }
-        | .JoinVoice { channel: target } => target == channel,
-        _ => false,
-    }
-}
-
 priv fn outbox_waits(client: Client, n: u64) -> bool {
     for frame in client.outbox {
         let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
@@ -865,118 +904,210 @@ priv fn outbox_waits(client: Client, n: u64) -> bool {
     false
 }
 
-priv fn keep_open_post(client: Client, n: u64, pending: PendingKeyring, channel: wire.Id) -> bool {
-    pending.op is .PostLetters { .. } && pending.purpose is .Outgoing { channel: asked } && asked == channel && !outbox_waits(client, n)
+priv fn RemovalBatch.push_channel(mut batch: RemovalBatch, channel: wire.Id) {
+    if !batch.channels.contains(channel) { batch.channels.push(channel) }
 }
 
-priv fn conversation_gone() -> model.FaultInfo {
-    model.FaultInfo { code: .NotFound, message: "This conversation is no longer available." }
+priv fn RemovalBatch.push_number(mut batch: RemovalBatch, n: u64) {
+    if !batch.numbers.contains(n) { batch.numbers.push(n) }
 }
 
-priv fn drop_channel_sending(mut client: Client, channel: wire.Id) {
-    let actions: Vec<OutgoingAction> = []
-    let numbers: Vec<u64> = []
-    let forgotten: Vec<u64> = []
+priv fn pending_send_attempted(client: Client, nonce: str) -> bool {
+    for i in 0..client.state.pending_sends.len() {
+        if client.state.pending_sends[i].nonce == nonce && !client.state.pending_sends[i].attempts.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn batch_report(batch: RemovalBatch, nonce: str) -> bool {
+    batch.reported.contains(nonce)
+}
+
+priv fn mark_reported(mut batch: RemovalBatch, nonce: str) {
+    if !batch.reported.contains(nonce) { batch.reported.push(nonce.clone()) }
+}
+
+priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: RemovalBatch) {
     let key_numbers: Vec<u64> = client.pending_keyring_ops.keys().filter { n =>
         client.pending_keyring_ops.get_view(n) is .Some(pending)
             && pending.purpose is .Outgoing { channel: asked } && asked == channel
     }
+    let kept_posts: Vec<u64> = []
+    let dropped_keys: Vec<u64> = []
     for n in key_numbers {
-        let .Some(pending) = client.pending_keyring_ops.get_cloned(n) else { continue }
-        if keep_open_post(client, n, pending, channel) {
-            if !forgotten.contains(n) { forgotten.push(n) }
-            continue
+        let keep = match client.pending_keyring_ops.get_view(n) {
+            .Some(pending) => pending.op is .PostLetters { .. } && !outbox_waits(client, n),
+            .None => false,
         }
-        let _ = client.pending_keyring_ops.remove(n)
-        if !numbers.contains(n) { numbers.push(n) }
+        if keep {
+            kept_posts.push(n)
+        } else {
+            dropped_keys.push(n)
+        }
     }
-    for index in 0..client.outgoing.queues.len() {
+    for n in dropped_keys {
+        let _ = client.pending_keyring_ops.remove(n)
+        batch.push_number(n)
+    }
+    let actions: Vec<DroppedAction> = []
+    let saved_not_before: u64 = 0u64
+    let keep_empty = !kept_posts.is_empty()
+    let queue_index: Option<u64> = client.outgoing.queues.find_index { queue => queue.channel == channel }
+    if queue_index is .Some(index) {
+        saved_not_before = client.outgoing.queues[index].not_before_ms
         let queue: view OutgoingQueue = client.outgoing.queues[index]
-        if queue.channel != channel { continue }
-        for action in queue.actions { actions.push(action.clone()) }
+        let head_uncertain: bool = match queue.head {
+            .Sent { n } => !outbox_waits(client, n),
+            .Preparing { .. } | .Held => queue.actions.get_view(0) is .Some(action)
+                && action.work is .Send { .. } && pending_send_attempted(client, action.nonce),
+            _ => false,
+        }
+        let first = true
+        for action in queue.actions {
+            let mode: FailureMode = if first && head_uncertain { .RemovedUnconfirmed } else { .Removed }
+            actions.push(DroppedAction {
+                nonce: action.nonce.clone()
+                thread: action.thread
+                action: action_kind(action.work)
+                mode
+            })
+            first = false
+        }
         match queue.head {
-            .Sent { n } => if !numbers.contains(n) && !forgotten.contains(n) { numbers.push(n) },
+            .Sent { n } => if !kept_posts.contains(n) { batch.push_number(n) },
             .Preparing { requests, .. } => for n in requests {
-                if forgotten.contains(n) { continue }
-                if !numbers.contains(n) { numbers.push(n) }
+                if !kept_posts.contains(n) { batch.push_number(n) }
             },
             _ => (),
         }
     }
-    client.outgoing.queues.retain { queue => queue.channel != channel }
-    let reported: Vec<str> = []
-    for action in actions {
-        reported.push(action.nonce.clone())
-        report_send_failure(mut client, channel, action.thread, action_kind(action.work), action.nonce, conversation_gone())
+    let keep_queue = keep_empty || saved_not_before > client.state.now_ms
+    if queue_index is .Some(index) {
+        if keep_queue {
+            client.outgoing.queues[index].actions.clear()
+            client.outgoing.queues[index].head = .Preparing {}
+            client.outgoing.queues[index].not_before_ms = saved_not_before
+            client.outgoing.queues[index].stale_tries = 0
+        } else {
+            let _ = client.outgoing.queues.try_remove(index)
+        }
+    } else if keep_queue {
+        client.outgoing.queues.push(OutgoingQueue { channel, not_before_ms: saved_not_before })
     }
-    let pending_copy = client.state.pending_sends.clone()
-    for pending in pending_copy {
-        if pending.channel != channel || reported.contains(pending.nonce.clone()) { continue }
-        report_send_failure(mut client, channel, pending.thread, .Message, pending.nonce, conversation_gone())
+    for record in actions {
+        if batch_report(batch, record.nonce) { continue }
+        mark_reported(mut batch, record.nonce)
+        report_send_failure(mut client, channel, record.thread, record.action, record.nonce, conversation_fault(record.mode), record.mode)
+    }
+    for i in 0..client.state.pending_sends.len() {
+        if client.state.pending_sends[i].channel != channel { continue }
+        let nonce = client.state.pending_sends[i].nonce.clone()
+        if batch_report(batch, nonce) { continue }
+        let thread = client.state.pending_sends[i].thread
+        mark_reported(mut batch, nonce)
+        report_send_failure(mut client, channel, thread, .Message, nonce, conversation_fault(.Removed), .Removed)
     }
     model.forget_channel_sends(mut client.state, channel)
-    let queued = client.outbox.filter { frame =>
-        let .Ok(request) = try wire.decode_request(frame) else { return true }
-        if numbers.contains(request.n) { return false }
-        !op_for_channel(request.op, channel)
+    batch.push_channel(channel)
+    for n in kept_posts {
+        let _ = client.state.pending_requests.remove(n)
     }
-    client.outbox = queued
-    for n in numbers {
+    for n in batch.numbers {
         let _ = client.state.pending_requests.remove(n)
         retire_action_number(mut client, n)
     }
-    for n in forgotten {
-        let _ = client.state.pending_requests.remove(n)
+}
+
+priv fn report_dropped_sends(mut client: Client, channel: wire.Id, sends: Vec<model.DroppedSend>, mut batch: RemovalBatch) {
+    for dropped in sends {
+        if batch_report(batch, dropped.nonce) { continue }
+        mark_reported(mut batch, dropped.nonce)
+        let handed: bool = dropped.request is .Some(n) && !outbox_waits(client, n)
+        let mode: FailureMode = if handed { .RemovedUnconfirmed } else { .Removed }
+        report_send_failure(mut client, channel, dropped.thread, .Message, dropped.nonce, conversation_fault(mode), mode)
     }
 }
 
-priv fn drop_missing_channel_sending(mut client: Client) {
+priv fn drop_missing_channel_sending(mut client: Client, mut batch: RemovalBatch) {
     let channels: Vec<wire.Id> = []
-    for queue in client.outgoing.queues.clone() {
-        if client.state.channels.contains(queue.channel) || channels.contains(queue.channel) { continue }
-        channels.push(queue.channel)
+    for index in 0..client.outgoing.queues.len() {
+        let channel = client.outgoing.queues[index].channel
+        if client.state.channels.contains(channel) || channels.contains(channel) { continue }
+        channels.push(channel)
     }
-    for pending in client.state.pending_sends.clone() {
-        if client.state.channels.contains(pending.channel) || channels.contains(pending.channel) { continue }
-        channels.push(pending.channel)
+    for index in 0..client.state.pending_sends.len() {
+        let channel = client.state.pending_sends[index].channel
+        if client.state.channels.contains(channel) || channels.contains(channel) { continue }
+        channels.push(channel)
     }
     for n in client.pending_keyring_ops.keys() {
         if client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.purpose is .Outgoing { channel } {
             if !client.state.channels.contains(channel) && !channels.contains(channel) { channels.push(channel) }
         }
     }
-    for channel in channels { drop_channel_sending(mut client, channel) }
+    for channel in channels {
+        drop_channel_sending(mut client, channel, mut batch)
+    }
 }
 
-priv fn discard_unavailable_forwards(mut client: Client) {
-    let removed: Vec<str> = []
-    for pending in client.state.pending_sends {
+priv fn discard_unavailable_forwards(mut client: Client, mut batch: RemovalBatch) {
+    let drops: Vec<ForwardDrop> = []
+    for index in 0..client.state.pending_sends.len() {
+        let pending = client.state.pending_sends[index]
         if !pending.message.forwarded { continue }
         if client.state.sealed_broken || channel_safety(client, pending.channel) != .Some(pending.private) {
-            removed.push(pending.nonce.clone())
-            client.pending_changes.push(.SendFailed {
-                channel: pending.channel, thread: pending.thread, nonce: pending.nonce.clone(), action: .Message
-                fault: model.FaultInfo { code: .NotFound, message: "This destination is no longer available." }
-            })
+            let channel = pending.channel
+            let thread = pending.thread
+            let nonce = pending.nonce.clone()
+            if !drops.any({ item => item.nonce == nonce }) {
+                drops.push(ForwardDrop { channel, thread, nonce })
+            }
         }
     }
     for index in 0..client.outgoing.queues.len() {
         let queue: view OutgoingQueue = client.outgoing.queues[index]
         if !client.state.sealed_broken && channel_safety(client, queue.channel) == .Some(true) { continue }
         for action in queue.actions {
-            if action.work is .Send { forwarded: true, .. } { removed.push(action.nonce.clone()) }
+            if action.work is .Send { forwarded: true, .. } {
+                let channel = queue.channel
+                let thread = action.thread
+                let nonce = action.nonce.clone()
+                if !drops.any({ item => item.nonce == nonce }) {
+                    drops.push(ForwardDrop { channel, thread, nonce })
+                }
+            }
         }
         if queue.actions.get_view(0) is .Some(head) && head.work is .Send { forwarded: true, .. } { reset_head(mut client, index) }
         client.outgoing.queues[index].actions.retain { action => !(action.work is .Send { forwarded: true, .. }) }
+    }
+    let removed: Vec<str> = []
+    for item in drops {
+        if batch_report(batch, item.nonce) { continue }
+        mark_reported(mut batch, item.nonce)
+        removed.push(item.nonce.clone())
+        batch.nonces.push(item.nonce.clone())
+        report_send_failure(mut client, item.channel, item.thread, .Message, item.nonce, model.FaultInfo {
+            code: .NotFound
+            message: "This destination is no longer available."
+        })
     }
     if !removed.is_empty() {
         client.state.pending_sends.retain { pending => !removed.contains(pending.nonce) }
         client.state.pending_requests.retain({ _, op => !(op is .Send { nonce, .. } && removed.contains(nonce)) })
     }
+}
+
+priv fn prune_outbox(mut client: Client, batch: RemovalBatch) {
     let queued = client.outbox.filter { frame =>
         let .Ok(request) = try wire.decode_request(frame) else { return true }
-        let .Send { nonce, forwarded, .. } = request.op else { return true }
-        !removed.contains(nonce) && (!forwarded || outgoing_allowed(client, request.op))
+        if batch.numbers.contains(request.n) { return false }
+        if request.op is .Send { nonce, .. } && batch.nonces.contains(nonce) { return false }
+        for channel in batch.channels {
+            if model.op_for_channel(request.op, channel) { return false }
+        }
+        true
     }
     client.outbox = queued
 }

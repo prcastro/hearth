@@ -16,6 +16,7 @@ pub fn apply(mut state: State, frame: wire.Frame) -> Vec<Change> {
             }
         }
         .Fault { n, code, message, retry_ms } => {
+            forget_send_fault(mut state, n)
             let pending: Option<wire.Op> = state.pending_requests.remove(n)
             let fault = FaultInfo { code, message: message.clone(), retry_ms }
             match pending {
@@ -200,14 +201,7 @@ priv fn apply_answer(
     }
 }
 
-@derive(Copy)
-priv enum Confirmation {
-    None
-    Confirmed
-    Rejected
-}
-
-priv fn send_confirmation(state: State, nonce: str, message: wire.Message) -> Confirmation {
+pub fn pending_send_match(state: State, nonce: str, message: wire.Message) -> Option<SendMatch> {
     if nonce.is_empty() { return .None }
     let .Some(index) = find_pending_send(state, nonce) else { return .None }
     let pending = state.pending_sends[index]
@@ -215,30 +209,16 @@ priv fn send_confirmation(state: State, nonce: str, message: wire.Message) -> Co
         if message.id.is_none() || message.sealed.is_empty() || message.author != connected_id(state)
             || message.device != session_device(state) || message.channel != pending.channel
             || message.thread != pending.thread {
-            return .Rejected
+            return .None
         }
-        if !(pending.sealed == message.sealed || pending.attempts.contains(message.sealed.clone())) {
-            return .Rejected
+        for attempt in pending.attempts {
+            if attempt.sealed == message.sealed {
+                return .Some(SendMatch { order: attempt.order })
+            }
         }
+        return .None
     }
-    .Confirmed
-}
-
-priv fn confirm_pending_send(mut state: State, nonce: str, message: wire.Message) -> bool {
-    if !(send_confirmation(state, nonce, message) is .Confirmed) { return false }
-    take_pending_send(mut state, nonce).is_some()
-}
-
-priv fn reject_confirmation(mut state: State, nonce: str, mut changes: Vec<Change>) {
-    for i in 0..state.pending_sends.len() {
-        if state.pending_sends[i].nonce != nonce || state.pending_sends[i].failed.is_some() { continue }
-        let channel = state.pending_sends[i].channel
-        let thread = state.pending_sends[i].thread
-        let fault = FaultInfo { code: .Internal, message: "The server didn’t confirm this message." }
-        state.pending_sends[i].failed = .Some(fault.clone())
-        changes.push(Change.SendFailed { channel, thread, nonce: nonce.clone(), action: .Message, fault })
-        return
-    }
+    .Some(SendMatch {})
 }
 
 priv fn apply_sent_answer(
@@ -252,10 +232,15 @@ priv fn apply_sent_answer(
             if message.channel != channel || message.thread != thread { return }
             nonce.clone()
         },
-        _ => "",
+        _ => return,
     }
-    let confirmed = confirm_pending_send(mut state, nonce, message)
-    if confirmed { changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message.id }) }
+    let matched = pending_send_match(state, nonce, message)
+    let confirmed = matched is .Some(_) && take_pending_send(mut state, nonce).is_some()
+    let order: Option<u64> = match matched {
+        .Some(found) => found.order,
+        .None => .None,
+    }
+    if confirmed { changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message.id, order }) }
     if !confirmed && pending is .Some(.Send { sealed, .. }) && !sealed.is_empty() { return }
     let key = message_key(message)
     let seq: u64 = message.seq
@@ -295,14 +280,15 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
                 store_user(mut state, author)
             }
             let key = message_key(message)
-            let confirmation = send_confirmation(state, nonce, message)
-            if message.id.is_some() {
-                if message_location(state, message.id) is .Some(existing) && !same_message_place(existing, message) {
-                    if confirmation is .Rejected { reject_confirmation(mut state, nonce, mut changes) }
-                    return
-                }
+            let matched = pending_send_match(state, nonce, message)
+            let order: Option<u64> = match matched {
+                .Some(found) => found.order,
+                .None => .None,
             }
-            let confirmed = confirmation is .Confirmed && take_pending_send(mut state, nonce).is_some()
+            if message.id.is_some() {
+                if message_location(state, message.id) is .Some(existing) && !same_message_place(existing, message) { return }
+            }
+            let confirmed = matched is .Some(_) && take_pending_send(mut state, nonce).is_some()
             let seq: u64 = message.seq
             let channel_id: wire.Id = message.channel
             let author: wire.Id = message.author
@@ -327,9 +313,8 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
                 changes.push(Change.Read { key: mark_key })
             }
             clear_typing_user(mut state, key, author, mut changes)
-            if confirmation is .Rejected { reject_confirmation(mut state, nonce, mut changes) }
             if confirmed {
-                changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message_id })
+                changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message_id, order })
             }
             if incoming {
                 changes.push(Change.Incoming { key, id: message_id, author })
@@ -417,9 +402,17 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
         }
         .CommunityRemoved { community } => {
             let removed_previews: Vec<MessageRef> = preview_refs_for_community(state, community)
-            let ids: Vec<wire.Id> = apply_community_removed(mut state, community)
+            let ids: Vec<wire.Id> = channels_of_community(state, community)
+            let dropped: Vec<(wire.Id, Vec<DroppedSend>)> = []
             for channel in ids {
+                dropped.push((channel, dropped_sends_for_channel(state, channel)))
+            }
+            let _ = apply_community_removed(mut state, community)
+            for (channel, sends) in dropped {
                 changes.push(Change.Channel { channel, removed: true })
+                if !sends.is_empty() {
+                    changes.push(Change.SendsDropped { channel, sends: sends.clone() })
+                }
             }
             changes.push(Change.Community { community, removed: true })
             push_preview_changes(removed_previews, mut changes)
@@ -441,9 +434,13 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
         }
         .ChannelRemoved { community, channel } => {
             let removed_previews: Vec<MessageRef> = preview_refs_for_channel(state, channel)
+            let dropped = dropped_sends_for_channel(state, channel)
             remove_channel_from_community(mut state, community, channel)
             remove_channel_data(mut state, channel)
             changes.push(Change.Channel { channel, removed: true })
+            if !dropped.is_empty() {
+                changes.push(Change.SendsDropped { channel, sends: dropped })
+            }
             push_preview_changes(removed_previews, mut changes)
         }
         .RoleSet { role } => {

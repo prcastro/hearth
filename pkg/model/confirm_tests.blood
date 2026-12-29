@@ -16,18 +16,22 @@ test "a private confirmation needs a ciphertext sent for its nonce on both paths
         nonce: NONCE_A,
         sealed: "sent cipher",
         epoch: 1,
-    }, NONCE_A, "secret")
+    }, NONCE_A, "secret", .Some(2))
     let wrong = ct_sealed_message(77, 5, 0, "other cipher")
     let reply_changes: Vec<Change> = apply(mut state, .Reply { n: request.n, answer: .Sent { message: wrong.clone() } })
     assert !reply_changes.any({ change => change is .SendConfirmed { .. } })
     assert state.pending_sends.len() == 1 && state.pending_sends[0].nonce == NONCE_A
+    assert state.pending_sends[0].failed is .None
     let event_changes: Vec<Change> = apply(mut state, .Event { at: 1, event: .MessageSent { message: wrong, nonce: NONCE_A } })
-    assert !event_changes.any({ change => change is .SendConfirmed { .. } })
-    assert event_changes.any({ change => change is .SendFailed { nonce: failed, .. } && failed == NONCE_A })
-    assert state.pending_sends.len() == 1 && state.pending_sends[0].failed.is_some()
+    assert !event_changes.any({ change => change is .SendConfirmed { .. } || change is .SendFailed { .. } })
+    assert state.pending_sends.len() == 1 && state.pending_sends[0].failed is .None
+    let stored = ct_sealed_message(78, 5, 0, "sent cipher")
+    let confirmed: Vec<Change> = apply(mut state, .Event { at: 2, event: .MessageSent { message: stored, nonce: NONCE_A } })
+    assert confirmed.any({ change => change is .SendConfirmed { nonce: got, order, .. } && got == NONCE_A && order == .Some(2) })
+    assert state.pending_sends.is_empty()
 }
 
-test "a private confirmation accepts an earlier attempt ciphertext after resealing" {
+test "a private confirmation accepts an earlier attempt ciphertext and its order after resealing" {
     let state: State = signed_in()
     open_timeline(mut state, key(5, 0))
     queue_sealed_send(mut state, id(5), wire.NONE, NONCE_A, "secret", [], wire.NONE)
@@ -36,45 +40,72 @@ test "a private confirmation accepts an earlier attempt ciphertext after reseali
         nonce: NONCE_A,
         sealed: "first cipher",
         epoch: 1,
-    }, NONCE_A, "secret")
+    }, NONCE_A, "secret", .Some(2))
     assert restart_sealed_send(mut state, NONCE_A)
     let second: wire.Request = begin(mut state, .Send {
         channel: id(5),
         nonce: NONCE_A,
         sealed: "second cipher",
         epoch: 2,
-    }, NONCE_A, "secret")
+    }, NONCE_A, "secret", .Some(3))
     let stored = ct_sealed_message(77, 5, 0, "first cipher")
     let changes: Vec<Change> = apply(mut state, .Reply { n: second.n, answer: .Sent { message: stored } })
-    assert changes.any({ change => change is .SendConfirmed { nonce: got, .. } && got == NONCE_A })
+    assert changes.any({ change => change is .SendConfirmed { nonce: got, order, .. } && got == NONCE_A && order == .Some(2) })
     assert state.pending_sends.is_empty()
 }
 
-test "every tracked private attempt stays confirmable within the bound" {
+test "a refused attempt is forgotten and earlier attempts remain confirmable" {
     let state: State = signed_in()
     open_timeline(mut state, key(5, 0))
     queue_sealed_send(mut state, id(5), wire.NONE, NONCE_A, "secret", [], wire.NONE)
     let _ = begin(mut state, .Send {
         channel: id(5),
         nonce: NONCE_A,
-        sealed: "attempt 0",
+        sealed: "stored cipher",
         epoch: 1,
-    }, NONCE_A, "secret")
-    for index in 1..MAX_SEND_ATTEMPTS {
-        assert restart_sealed_send(mut state, NONCE_A)
-        let _ = begin(mut state, .Send {
+    }, NONCE_A, "secret", .Some(4))
+    disconnected(mut state)
+    let refused: wire.Request = begin(mut state, .Send {
+        channel: id(5),
+        nonce: NONCE_A,
+        sealed: "refused cipher",
+        epoch: 2,
+    }, NONCE_A, "secret", .Some(5))
+    assert state.pending_sends[0].attempts.len() == 2
+    let faulted: Vec<Change> = apply(mut state, .Fault { n: refused.n, code: .RateLimited, message: "wait", retry_ms: 1 })
+    assert faulted.any({ change => change is .SendFailed { nonce: got, .. } && got == NONCE_A })
+    assert state.pending_sends[0].attempts.len() == 1
+    assert state.pending_sends[0].attempts[0].sealed == "stored cipher"
+    let stored = ct_sealed_message(77, 5, 0, "stored cipher")
+    let changes: Vec<Change> = apply(mut state, .Event { at: 1, event: .MessageSent { message: stored, nonce: NONCE_A } })
+    assert changes.any({ change => change is .SendConfirmed { nonce: got, order, .. } && got == NONCE_A && order == .Some(4) })
+    assert state.pending_sends.is_empty()
+}
+
+test "many refused attempts never block the next attempt" {
+    let state: State = signed_in()
+    open_timeline(mut state, key(5, 0))
+    queue_sealed_send(mut state, id(5), wire.NONE, NONCE_A, "secret", [], wire.NONE)
+    for index in 0..40u64 {
+        let request: wire.Request = begin(mut state, .Send {
             channel: id(5),
             nonce: NONCE_A,
-            sealed: "attempt ${index}",
+            sealed: "refused ${index}",
             epoch: 1 + index,
-        }, NONCE_A, "secret")
+        }, NONCE_A, "secret", .Some(index + 1))
+        let _ = apply(mut state, .Fault { n: request.n, code: .Unavailable, message: "busy", retry_ms: 0 })
     }
-    assert state.pending_sends[0].attempts.len() == MAX_SEND_ATTEMPTS
-    assert send_attempt_full(state, NONCE_A, "another attempt")
-    let stored = ct_sealed_message(77, 5, 0, "attempt 0")
-    let changes: Vec<Change> = apply(mut state, .Event { at: 1, event: .MessageSent { message: stored, nonce: NONCE_A } })
-    assert changes.any({ change => change is .SendConfirmed { nonce: got, .. } && got == NONCE_A })
-    assert state.pending_sends.is_empty()
+    assert state.pending_sends[0].attempts.is_empty()
+    let last: wire.Request = begin(mut state, .Send {
+        channel: id(5),
+        nonce: NONCE_A,
+        sealed: "final",
+        epoch: 100,
+    }, NONCE_A, "secret", .Some(100))
+    assert state.pending_sends[0].attempts.len() == 1
+    let stored = ct_sealed_message(77, 5, 0, "final")
+    let changes: Vec<Change> = apply(mut state, .Reply { n: last.n, answer: .Sent { message: stored } })
+    assert changes.any({ change => change is .SendConfirmed { nonce: got, order, .. } && got == NONCE_A && order == .Some(100) })
 }
 
 test "a new state after restart remembers no pending attempt" {
@@ -85,4 +116,13 @@ test "a new state after restart remembers no pending attempt" {
     assert !changes.any({ change => change is .SendConfirmed { .. } })
     assert state.pending_sends.is_empty()
     assert timeline_messages(state, 5, 0).len() == 1
+}
+
+test "a sent reply without a matching pending request is refused" {
+    let state: State = signed_in()
+    open_timeline(mut state, key(5, 0))
+    let stored = ct_sealed_message(77, 5, 0, "old cipher")
+    let changes: Vec<Change> = apply(mut state, .Reply { n: 99, answer: .Sent { message: stored } })
+    assert changes.is_empty()
+    assert timeline_messages(state, 5, 0).is_empty()
 }
