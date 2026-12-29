@@ -63,11 +63,23 @@ Profile photos, community photos and reaction images share one store. `User.avat
 
 `PutImage { data }` takes standard padded base64 of a PNG or JPEG and answers `ImageSaved { hash }`. The server computes the hash itself. It refuses more than 32 KiB of bytes, more than 256 pixels on a side or more than 256 container chunks, and checks these before it allocates. It never decodes pixels. All images together may use 64 MiB and one person's 4 MiB, with each image counted as at least 4 KiB. Past either limit the answer is `Conflict`. An upload costs 5 requests.
 
-`GetImage { hash }` answers `Image { hash, data }`, about 44 KiB at most. A person may read an image that they uploaded in the last hour, that is the photo of someone they may know, or that belongs to a community they are in. A hidden image and a missing one both answer `NotFound` with the same message. A hash that is not 64 lowercase hex characters answers `BadRequest`. `GetImage` has its own limit of 600 a minute with a burst of 120.
+`GetImage { hash }` answers `Image { hash, data }`, about 44 KiB at most. A person may read an image that they uploaded in the last hour, that is the photo of someone they may know, that belongs to a community they are in, or that is referenced by a stored message reaction in a channel they may see. A hidden image and a missing one both answer `NotFound` with the same message. A hash that is not 64 lowercase hex characters answers `BadRequest`. `GetImage` has its own limit of 600 a minute with a burst of 120.
 
 `SetProfile { display, avatar }` keeps the photo when `avatar` is absent, as in clients from before photos. An empty `avatar` removes it. A hash replaces it if the person may read that image, and otherwise answers `NotFound`. `UserChanged` carries the new hash to the same people as a display name change.
 
-An image without a reference is removed one hour after its last upload. An image in use is never removed. A community photo's reference is the community, so every member may read it while it is set.
+An image without a reference is removed one hour after its last upload. An image in use is never removed. A community photo's reference is the community, so every member may read it while it is set. A custom reaction definition or a stored reaction on a message counts as a use.
+
+## Custom reactions
+
+A community can define up to 50 named reactions for its open channels. A definition has a `name` (2 to 32 lowercase letters, digits, dots, dashes or underscores, using the account name rule and normalizing uppercase input) and an `image` hash from the shared small-image store. Images are fetched separately with `GetImage`; frames carry only the hash.
+
+- `ListCustomReactions { community }` answers `CustomReactions { community, reactions }`, sorted by name. Only a member or owner of the community may list them; everyone else gets `NotFound`. The list is capped at 50 entries and is not embedded in `Session` or `Community`, so it never grows the session frame.
+- `CreateCustomReaction { community, name, image }` needs `MANAGE_COMMUNITY` and an image the person may read; it answers `Done` or a fault (`BadRequest` for an invalid name or hash, `Conflict` for a duplicate name or a full library, `Forbidden` without permission, `NotFound` for a nonmember or for an image that is hidden or missing). It publishes `CustomReactionAdded { community, reaction }` to the community.
+- `DeleteCustomReaction { community, name }` needs the same permission and publishes `CustomReactionRemoved { community, name }`. Removing a definition leaves reactions already on messages intact, with their image. People can still join or take back those; the name cannot be added to other messages until it is recreated. Recreating the name with another image creates a distinct reaction because identity includes the image hash.
+
+`Reaction` keeps `emoji` and `users`. A custom reaction has `emoji: ":name:"`, which older clients show as text, and an `image` hash; built-in reactions leave `image` out. `React` adds an optional `image`. Adding `:name:` joins the matching reaction already on the message, or else uses the definition in that community; anything else, or a different `image`, is `BadRequest`. Taking back with an `image` removes that exact reaction. Without one it removes all of the person's reactions with that token, so older clients can take back a reaction whose image was replaced. Custom reactions count toward the limit of 20 different reactions on one message.
+
+Sealed channels take emoji only. `React` with an `image` is refused there, and a client ignores `Reaction.image` on a sealed message.
 
 ## Communities
 

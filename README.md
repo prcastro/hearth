@@ -8,7 +8,7 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 
 ## What works
 
-- **Channels, direct messages and group chats,** with threads, mentions, reactions, quotes, edits and unread marks
+- **Channels, direct messages and group chats,** with threads, mentions, reactions and community custom reactions, quotes, edits and unread marks
 - **Forward and Copy link** in the message’s **…** menu
 - **Rich text:** tables, lists, highlighted code, linked images and video that load only when you click
 - **Select and copy message text:** drag within a message to highlight the words as shown, then press **Ctrl+C** or **Cmd+C**. Table cells copy with tabs and rows with new lines. The message box keeps its own selection.
