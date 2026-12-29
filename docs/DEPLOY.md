@@ -4,7 +4,7 @@
 
 - **A disk that survives restarts,** for `data_dir`.
 - **HTTPS in front of the chat port** (TCP 8080), passing WebSockets through. Without it, listen on loopback only.
-- **One UDP port reachable from the internet** (8443), for voice. HTTP proxies and HTTP tunnels do not carry it.
+- **One UDP port reachable from the internet** (8443), for voice and screen sharing. HTTP proxies and HTTP tunnels do not carry it. Allow for [video bandwidth](research/57-live-screens.md#what-to-bound-and-what-to-measure) on the server's outgoing link.
 
 Run exactly one server per data directory.
 

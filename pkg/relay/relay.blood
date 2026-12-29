@@ -4,6 +4,8 @@ pub const MAX_ROOM_SOURCES: u64 = 25
 pub const MAX_SOURCES: u64 = 4_096
 pub const RATE_PER_SECOND: u64 = 100
 pub const RATE_BURST: u64 = 50
+pub const VIDEO_RATE_PER_SECOND: u64 = 350
+pub const VIDEO_RATE_BURST: u64 = 110
 pub const SILENT_TIMEOUT_MS: u64 = 60_000
 
 priv const SOCKET_TOKEN: u64 = 1
@@ -27,6 +29,7 @@ pub struct Stats {
     pub dropped_rate_limited: u64 = 0
     pub dropped_muted: u64 = 0
     pub dropped_stream: u64 = 0
+    pub dropped_video: u64 = 0
     pub dropped_send_failed: u64 = 0
     pub rejected_room_full: u64 = 0
     pub rejected_total_full: u64 = 0
@@ -40,6 +43,7 @@ pub enum Command {
     Open { source: u32, room: u64, key: [u8; 32] }
     Close { source: u32 }
     Mute { source: u32, muted: bool }
+    Screen { source: u32, screen: u32 }
     Stop
 }
 
@@ -47,6 +51,7 @@ pub enum Command {
 priv struct RateBucket {
     tokens: u64,
     last_ms: u64,
+    credit: u64,
 }
 
 @derive(Copy)
@@ -68,7 +73,9 @@ priv struct Source {
     candidate: Option<Candidate>,
     last_seen_ms: u64,
     muted: bool,
+    screen: u32,
     bucket: RateBucket,
+    video_bucket: RateBucket,
 }
 
 priv struct Room {
@@ -199,23 +206,27 @@ priv fn timer_interval_ms(silent_timeout_ms: u64) -> u64 {
 }
 
 priv fn bucket_full(now_ms: u64) -> RateBucket {
-    RateBucket { tokens: RATE_BURST, last_ms: now_ms }
+    RateBucket { tokens: RATE_BURST, last_ms: now_ms, credit: 0 }
+}
+
+priv fn video_bucket_full(now_ms: u64) -> RateBucket {
+    RateBucket { tokens: VIDEO_RATE_BURST, last_ms: now_ms, credit: 0 }
+}
+
+priv fn video_bucket_take(mut bucket: RateBucket, now_ms: u64) -> bool {
+    take_token(mut bucket, now_ms, VIDEO_RATE_PER_SECOND, VIDEO_RATE_BURST)
 }
 
 priv fn bucket_take(mut bucket: RateBucket, now_ms: u64) -> bool {
-    if now_ms < bucket.last_ms {
-        bucket.last_ms = now_ms
-    }
-    let elapsed: u64 = now_ms - bucket.last_ms
-    let gained: u64 = elapsed / 10
-    if gained > 0 {
-        if gained >= RATE_BURST || bucket.tokens > RATE_BURST - gained {
-            bucket.tokens = RATE_BURST
-        } else {
-            bucket.tokens += gained
-        }
-        bucket.last_ms += gained * 10
-    }
+    take_token(mut bucket, now_ms, RATE_PER_SECOND, RATE_BURST)
+}
+
+priv fn take_token(mut bucket: RateBucket, now_ms: u64, rate: u64, burst: u64) -> bool {
+    let elapsed = now_ms.saturating_sub(bucket.last_ms)
+    let scaled = elapsed.saturating_mul(rate).saturating_add(bucket.credit)
+    bucket.last_ms = now_ms
+    bucket.tokens = std.num.min(burst, bucket.tokens + scaled / 1000)
+    bucket.credit = if bucket.tokens == burst { 0 } else { scaled % 1000 }
     if bucket.tokens == 0 { return false }
     bucket.tokens -= 1
     true
@@ -257,6 +268,7 @@ priv fn drain_commands(mut r: Relay) -> bool {
                 .Open { source, room, key } => open_source(mut r, source, room, key),
                 .Close { source } => close_source(mut r, source),
                 .Mute { source, muted } => set_muted(mut r, source, muted),
+                .Screen { source, screen } => set_screen(mut r, source, screen),
                 .Stop => return true,
             },
             .Err(_) => return false,
@@ -332,6 +344,7 @@ priv fn move_source(mut r: Relay, at: u64, source: u32, room: u64) {
     leave_room(mut r, old_room, source)
     let sources = r.sources.values_mut()
     sources[at].room = room
+    sources[at].screen = 0
 }
 
 priv fn open_source(mut r: Relay, source: u32, room: u64, key: [u8; 32]) {
@@ -374,7 +387,9 @@ priv fn open_source(mut r: Relay, source: u32, room: u64, key: [u8; 32]) {
         candidate: .None
         last_seen_ms: now
         muted: false
+        screen: 0
         bucket: bucket_full(now)
+        video_bucket: video_bucket_full(now)
     })
     let _ = r.source_index.insert(source, source_key)
     let _ = r.key_index.insert(key_fingerprint(key), source)
@@ -399,6 +414,12 @@ priv fn set_muted(mut r: Relay, source: u32, muted: bool) {
     let .Some(at) = source_at(r, source) else { return }
     let sources = r.sources.values_mut()
     sources[at].muted = muted
+}
+
+priv fn set_screen(mut r: Relay, source: u32, screen: u32) {
+    let .Some(at) = source_at(r, source) else { return }
+    let sources = r.sources.values_mut()
+    sources[at].screen = screen
 }
 
 priv fn expire_silent(mut r: Relay, now: u64) {
@@ -562,7 +583,7 @@ priv fn answer_candidate(
     true
 }
 
-priv fn forward_audio(
+priv fn forward_media(
     mut r: Relay,
     speaker_at: u64,
     room_id: u64,
@@ -592,6 +613,23 @@ priv fn forward_audio(
             .Err(_) => r.stats.dropped_send_failed += 1,
         }
     }
+}
+
+priv fn forward_video(
+    mut r: Relay,
+    sender_at: u64,
+    room_id: u64,
+    header: voice.Header,
+    payload: [u8],
+    mut out: [u8],
+) needs { std.sys.Net } {
+    let screen: u32 = voice.video_screen(header, payload)
+    let active_screen: u32 = r.sources.values_view()[sender_at].screen
+    if screen == 0 || active_screen != screen {
+        r.stats.dropped_video += 1
+        return
+    }
+    forward_media(mut r, sender_at, room_id, header, payload, mut out)
 }
 
 priv fn handle_datagram(
@@ -637,7 +675,13 @@ priv fn handle_datagram(
             return
         }
     }
-    if !take_rate(mut sources[at], now) {
+    let video_stream: bool = opened.header.stream is .Video
+    let allowed: bool = if video_stream {
+        video_bucket_take(mut sources[at].video_bucket, now)
+    } else {
+        take_rate(mut sources[at], now)
+    }
+    if !allowed {
         r.stats.dropped_rate_limited += 1
         return
     }
@@ -666,7 +710,7 @@ priv fn handle_datagram(
                 r.stats.dropped_muted += 1
                 return
             }
-            forward_audio(mut r, at, room_id, opened.header, plain[0..opened.len], mut out)
+            forward_media(mut r, at, room_id, opened.header, plain[0..opened.len], mut out)
             return
         }
     }
@@ -695,7 +739,11 @@ priv fn handle_datagram(
             r.stats.dropped_muted += 1
             return
         }
-        forward_audio(mut r, at, room_id, opened.header, plain[0..opened.len], mut out)
+        forward_media(mut r, at, room_id, opened.header, plain[0..opened.len], mut out)
+        return
+    }
+    if opened.header.stream is .Video {
+        forward_video(mut r, at, room_id, opened.header, plain[0..opened.len], mut out)
         return
     }
     r.stats.dropped_stream += 1
