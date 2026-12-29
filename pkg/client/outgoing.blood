@@ -579,6 +579,10 @@ priv fn send_sealed_action(mut client: Client, index: u64, op: wire.Op) -> bool 
         drop_failed_head(mut client, index, "Refused to send unsealed content to an encrypted channel.")
         return false
     }
+    if op is .Send { nonce, sealed, .. } && model.send_attempt_full(client.state, nonce, sealed) {
+        fail_encryption(mut client, index, .Server, "The server didn’t confirm this message after too many attempts. Try again later.")
+        return false
+    }
     let action = client.outgoing.queues[index].actions[0].clone()
     let body = if action.work is .Send { body, .. } { body.clone() } else { "" }
     let request = model.begin(mut client.state, op, action.nonce, body)
@@ -786,6 +790,117 @@ priv fn reset_sending_after_loss(mut client: Client) {
             },
         }
     }
+}
+
+priv fn op_for_channel(op: wire.Op, channel: wire.Id) -> bool {
+    match op {
+        .Send { channel: target, .. }
+        | .Edit { channel: target, .. }
+        | .Delete { channel: target, .. }
+        | .React { channel: target, .. }
+        | .History { channel: target, .. }
+        | .GetMessage { channel: target, .. }
+        | .MarkRead { channel: target, .. }
+        | .Follow { channel: target, .. }
+        | .Typing { channel: target, .. }
+        | .JoinVoice { channel: target } => target == channel,
+        _ => false,
+    }
+}
+
+priv fn outbox_waits(client: Client, n: u64) -> bool {
+    for frame in client.outbox {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+        if decoded is .Some(request) && request.n == n { return true }
+    }
+    false
+}
+
+priv fn keep_open_post(client: Client, n: u64, pending: PendingKeyring, channel: wire.Id) -> bool {
+    pending.op is .PostLetters { .. } && pending.purpose is .Outgoing { channel: asked } && asked == channel && !outbox_waits(client, n)
+}
+
+priv fn drop_channel_sending(mut client: Client, channel: wire.Id) {
+    let actions: Vec<OutgoingAction> = []
+    let numbers: Vec<u64> = []
+    let forgotten: Vec<u64> = []
+    let key_numbers: Vec<u64> = client.pending_keyring_ops.keys().filter { n =>
+        client.pending_keyring_ops.get_view(n) is .Some(pending)
+            && pending.purpose is .Outgoing { channel: asked } && asked == channel
+    }
+    for n in key_numbers {
+        let .Some(pending) = client.pending_keyring_ops.get_cloned(n) else { continue }
+        if keep_open_post(client, n, pending, channel) {
+            if !forgotten.contains(n) { forgotten.push(n) }
+            continue
+        }
+        let _ = client.pending_keyring_ops.remove(n)
+        if !numbers.contains(n) { numbers.push(n) }
+    }
+    for index in 0..client.outgoing.queues.len() {
+        let queue: view OutgoingQueue = client.outgoing.queues[index]
+        if queue.channel != channel { continue }
+        for action in queue.actions { actions.push(action.clone()) }
+        match queue.head {
+            .Sent { n } => if !numbers.contains(n) && !forgotten.contains(n) { numbers.push(n) },
+            .Preparing { requests, .. } => for n in requests {
+                if forgotten.contains(n) { continue }
+                if !numbers.contains(n) { numbers.push(n) }
+            },
+            _ => (),
+        }
+    }
+    client.outgoing.queues.retain { queue => queue.channel != channel }
+    let reported: Vec<str> = []
+    for action in actions {
+        reported.push(action.nonce.clone())
+        let message: str = match action.work.clone() {
+            .Send { .. } => "This conversation is no longer available. Your message was not sent.",
+            .Edit { .. } => "This conversation is no longer available. Your edit was not sent.",
+            .React { .. } => "This conversation is no longer available. Your reaction was not sent.",
+        }
+        report_send_failure(mut client, channel, action.thread, action.nonce, model.FaultInfo { code: .NotFound, message: message })
+    }
+    let pending_copy = client.state.pending_sends.clone()
+    for pending in pending_copy {
+        if pending.channel != channel || reported.contains(pending.nonce.clone()) { continue }
+        report_send_failure(mut client, channel, pending.thread, pending.nonce, model.FaultInfo {
+            code: .NotFound
+            message: "This conversation is no longer available. Your message was not sent."
+        })
+    }
+    model.forget_channel_sends(mut client.state, channel)
+    let queued = client.outbox.filter { frame =>
+        let .Ok(request) = try wire.decode_request(frame) else { return true }
+        if numbers.contains(request.n) { return false }
+        !op_for_channel(request.op, channel)
+    }
+    client.outbox = queued
+    for n in numbers {
+        let _ = client.state.pending_requests.remove(n)
+        retire_action_number(mut client, n)
+    }
+    for n in forgotten {
+        let _ = client.state.pending_requests.remove(n)
+    }
+}
+
+priv fn drop_missing_channel_sending(mut client: Client) {
+    let channels: Vec<wire.Id> = []
+    for queue in client.outgoing.queues.clone() {
+        if client.state.channels.contains(queue.channel) || channels.contains(queue.channel) { continue }
+        channels.push(queue.channel)
+    }
+    for pending in client.state.pending_sends.clone() {
+        if client.state.channels.contains(pending.channel) || channels.contains(pending.channel) { continue }
+        channels.push(pending.channel)
+    }
+    for n in client.pending_keyring_ops.keys() {
+        if client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.purpose is .Outgoing { channel } {
+            if !client.state.channels.contains(channel) && !channels.contains(channel) { channels.push(channel) }
+        }
+    }
+    for channel in channels { drop_channel_sending(mut client, channel) }
 }
 
 priv fn discard_unavailable_forwards(mut client: Client) {

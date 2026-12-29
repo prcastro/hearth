@@ -32,6 +32,8 @@ priv struct Run {
     due_ms: Map<wire.Id, u64> = Map.new()
     last_sent: Map<wire.Id, u64> = Map.new()
     posted: Set<str> = Set.new()
+    attempts: Map<str, Vec<str>> = Map.new()
+    stored: Map<str, wire.Message> = Map.new()
     burst: u64 = 0
     log: Vec<str> = []
     broken: str = ""
@@ -62,10 +64,30 @@ priv fn Run.broke(mut run: Run, rule: str) {
 
 priv fn Run.note(mut run: Run, line: str) { run.log.push("${run.now_ms} ${line}") }
 
+priv fn Run.confirmed_sealed(run: Run, id: wire.Id) -> Option<str> {
+    for event in run.pair.hub.events {
+        if event is .MessageSent { message, .. } && message.id == id {
+            return .Some(message.sealed.clone())
+        }
+    }
+    .None
+}
+
 priv fn Run.hear(mut run: Run, changes: Vec<model.Change>) {
     for change in changes {
         let ended: str = match change {
-            .SendConfirmed { nonce, .. } | .ActionDone { nonce, .. } | .SendFailed { nonce, .. } => nonce.clone(),
+            .SendConfirmed { nonce, message } => {
+                let sealed = run.confirmed_sealed(message) ?? {
+                    run.broke("a confirmation for a message nobody sent")
+                    ""
+                }
+                let sent = run.attempts.get_cloned(nonce.clone()) ?? []
+                if !sealed.is_empty() && !sent.contains(sealed.clone()) {
+                    run.broke("a confirmation by a ciphertext that was not sent for its nonce")
+                }
+                nonce.clone()
+            },
+            .ActionDone { nonce, .. } | .SendFailed { nonce, .. } => nonce.clone(),
             _ => continue,
         }
         for said in mut run.said { if said.nonce == ended { said.ended = true } }
@@ -87,12 +109,27 @@ priv fn Run.check(mut run: Run) {
         if request.op is .PostLetters { letters } {
             for letter in letters { if !run.posted.insert(letter.data.clone()) { run.broke("a letter posted twice") } }
         }
-        if request.op is .Send { nonce, .. } {
+        if request.op is .Send { nonce, sealed, .. } {
             let place = run.said.find_index({ said => said.nonce == nonce }) ?? 0
             if place < (run.last_sent.get_cloned(chat) ?? 0) { run.broke("messages out of order") }
             run.last_sent.insert(chat, place)
+            let seen = run.attempts.get_cloned(nonce.clone()) ?? []
+            if !seen.contains(sealed.clone()) {
+                seen.push(sealed.clone())
+                run.attempts.insert(nonce.clone(), seen)
+            }
         }
         run.open.push(Asked { n: request.n, op: request.op.clone(), chat })
+    }
+    for queue in run.pair.a.outgoing.queues {
+        if !queue.actions.is_empty() && !run.pair.a.state.channels.contains(queue.channel) {
+            run.broke("a waiting action for a channel that is gone")
+        }
+    }
+    for pending in run.pair.a.state.pending_sends {
+        if !run.pair.a.state.channels.contains(pending.channel) {
+            run.broke("a pending send for a channel that is gone")
+        }
     }
     if invariant_broken(run.pair.a) is .Some(why) { run.broke(why) }
     if run.burst > 60 + 20 * run.said.len() { run.broke("too many requests without progress") }
@@ -117,15 +154,29 @@ priv fn Run.wait(mut run: Run, ms: u64) needs { Store, std.sys.Random } {
     run.check()
 }
 
-priv fn Run.wrong_answer(mut run: Run) -> wire.Answer {
-    match run.pick(7) {
+priv fn Run.wrong_answer(mut run: Run, asked: Asked) -> wire.Answer {
+    match run.pick(8) {
         0 => .Done,
         1 => .Session { session: pair_session(43, 8, "wrong", 500) },
         2 => .Devices { devices: [] },
         3 => .Bundles { bundles: [] },
         4 => .Letters { skipped: [] },
         5 => .Letters { skipped: [BDEV, BDEV] },
-        _ => .Sent { message: sample_message(wire.Id { raw: 777 }, BOB) },
+        6 => .Sent { message: sample_message(wire.Id { raw: 777 }, BOB) },
+        _ => {
+            if asked.op is .Send { channel, thread, nonce, .. } {
+                let sent = run.attempts.get_cloned(nonce) ?? []
+                for event in run.pair.hub.events {
+                    if event is .MessageSent { message, .. }
+                        && message.channel == channel && message.thread == thread
+                        && message.author == ALICE && message.device == ADEV
+                        && !sent.contains(message.sealed.clone()) {
+                        return .Sent { message: message.clone() }
+                    }
+                }
+            }
+            .Sent { message: sample_message(wire.Id { raw: 777 }, BOB) }
+        },
     }
 }
 
@@ -149,10 +200,22 @@ priv fn Run.answer(mut run: Run, honest: bool) needs { Store, std.sys.Random } {
     let .Some(asked) = run.open.try_remove(at) else { return }
     let n = asked.n
     let kind = if honest { 9 } else { run.pick(16) }
-    let frame: wire.Frame = if kind < 4 { run.fault(asked) } else if kind < 6 { .Reply { n, answer: run.wrong_answer() } } else {
-        .Reply { n, answer: hub_handle(mut run.pair.hub, ALICE, ADEV, asked.op) }
+    let before = run.pair.hub.events.len()
+    let frame: wire.Frame = if kind < 4 { run.fault(asked) } else if kind < 6 {
+        .Reply { n, answer: run.wrong_answer(asked) }
+    } else {
+        let answer: wire.Answer = if asked.op is .Send { nonce, .. } && run.stored.get_cloned(nonce) is .Some(message) {
+            .Sent { message }
+        } else {
+            let fresh = hub_handle(mut run.pair.hub, ALICE, ADEV, asked.op)
+            if asked.op is .Send { nonce, .. } && fresh is .Sent { message } {
+                run.stored.insert(nonce.clone(), message.clone())
+            }
+            fresh
+        }
+        .Reply { n, answer }
     }
-    if kind == 6 && asked.op is .Send { .. } {
+    if kind == 6 && asked.op is .Send { .. } && run.pair.hub.events.len() > before {
         let echo = run.pair.hub.events[run.pair.hub.events.len() - 1].clone()
         run.happen(echo)
     }
@@ -197,7 +260,7 @@ priv fn Run.help(mut run: Run, cancel: bool) needs { Store, std.sys.Random } {
     run.wait(1)
 }
 
-priv fn Run.reconnect(mut run: Run) needs { Store, std.sys.Random } {
+priv fn Run.reconnect(mut run: Run, omit: Option<u64> = .None) needs { Store, std.sys.Random } {
     run.note("reconnects")
     run.pair.a.link_down(run.now_ms)
     run.open.clear()
@@ -208,11 +271,16 @@ priv fn Run.reconnect(mut run: Run) needs { Store, std.sys.Random } {
     run.pair.a.link_up(run.conn)
     let n = fixture_snapshot_number(mut run.pair.a)
     let epoch = run.epoch
-    run.give(.Reply { n, answer: .Session { session: wire.Session { directs: CHATS.map { id => run_chat(id, epoch) }, ..pair_session(42, 9, "", 500) } } })
+    let directs: Vec<wire.Channel> = []
+    for index in 0..CHATS.len() {
+        if omit == .Some(index) { continue }
+        directs.push(run_chat(CHATS[index], epoch))
+    }
+    run.give(.Reply { n, answer: .Session { session: wire.Session { directs, ..pair_session(42, 9, "", 500) } } })
 }
 
 priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) needs { Store, std.sys.Random } {
-    let kind = run.pick(40)
+    let kind = run.pick(42)
     if kind < 6 { run.speak(); return }
     if kind < 26 { run.answer(false); return }
     match kind {
@@ -230,6 +298,14 @@ priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) n
         },
         38 => { heal(disk); run.reconnect() },
         39 => run.happen(.DevicesChanged { user: BOB }),
+        40 => {
+            let at = run.pick(CHATS.len())
+            let channel = CHATS[at]
+            run.note("removes channel ${channel.raw}")
+            run.happen(.ChannelRemoved { community: wire.NONE, channel })
+            run.happen(.ChannelSet { channel: run_chat(channel, run.epoch) })
+        },
+        41 => { heal(disk); run.reconnect(.Some(run.pick(CHATS.len()))) },
         _ => (),
     }
 }
