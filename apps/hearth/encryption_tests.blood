@@ -1260,6 +1260,198 @@ test "a changed key warning shows the waiting device in full in a small window" 
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum EnChange {
+    Edit
+    Reaction
+}
+
+priv fn en_change_answer(own: wire.Device, ben: wire.Device, request: wire.Request) -> wire.Answer {
+    match request.op {
+        .ListDevices { users } => {
+            let devices: Vec<wire.Device> = Vec.new()
+            if users.contains(own.user) { devices.push(own.clone()) }
+            if users.contains(ben.user) { devices.push(ben.clone()) }
+            .Devices { devices }
+        },
+        .ClaimKeys { devices } => if devices.contains(ben.id) {
+            .Bundles { bundles: [wire.KeyBundle { device: ben.clone(), one_time: .None }] }
+        } else {
+            .Bundles { bundles: [] }
+        },
+        .PostLetters { .. } | .PublishKeys { .. } | .AckLetters { .. } | .Ping => .Done,
+        _ => .Done,
+    }
+}
+
+priv fn en_send_private(mut app: App, own: wire.Device, ben: wire.Device, key: model.ThreadKey, body: str) -> Option<wire.Message>
+    needs { client.Store, std.sys.Random } {
+    let slot = app.shown
+    model.open_timeline(mut app.servers[slot].client.state, key)
+    let sent: Option<wire.Message> = .None
+    let _ = app.servers[slot].client.say(key, body, [], wire.NONE)
+    for _ in 0..8u64 {
+        let requests = en_requests(app.servers[slot].client.take_outbox())
+        if requests.is_empty() { break }
+        for request in requests {
+            if request.op is .Send { sealed, .. } {
+                let message = wire.Message {
+                    id: en_id(2999), channel: key.channel, thread: key.thread, seq: 1, author: own.user,
+                    device: own.id, sent_at_ms: EN_NOW, sealed: sealed.clone(), info: .None,
+                }
+                sent = .Some(message.clone())
+                en_deliver(mut app, .Reply { n: request.n, answer: .Sent { message } })
+            } else {
+                let answer = en_change_answer(own, ben, request)
+                en_deliver(mut app, .Reply { n: request.n, answer })
+            }
+        }
+    }
+    let .Some(message) = sent else { return .None }
+    let opened = model.apply_open_text(mut app.servers[slot].client.state, key, message.id, message.sealed, model.OpenedText {
+        body: body.clone(), sent_at_ms: message.sent_at_ms, order_confirmed: true
+    })
+    assert opened
+    en_refresh(mut app, .Timeline { key })
+    .Some(message)
+}
+
+priv fn en_start_change(mut app: App, own: wire.Device, ben: wire.Device, message: wire.Message, key: model.ThreadKey, kind: EnChange) -> Option<wire.Request>
+    needs { client.Store, std.sys.Random } {
+    let slot = app.shown
+    let _ = match kind {
+        .Edit => app.servers[slot].client.edit(key, message.id, "after", []),
+        .Reaction => app.servers[slot].client.react(key, message.id, "yes", true),
+    }
+    let action: Option<wire.Request> = .None
+    for _ in 0..12u64 {
+        let requests = en_requests(app.servers[slot].client.take_outbox())
+        if requests.is_empty() { break }
+        for request in requests {
+            let is_action: bool = match request.op {
+                .Edit { .. } | .React { .. } => true,
+                _ => false,
+            }
+            if is_action {
+                action = .Some(request.clone())
+                continue
+            }
+            let answer = en_change_answer(own, ben, request)
+            en_deliver(mut app, .Reply { n: request.n, answer })
+        }
+        if action.is_some() { break }
+    }
+    action
+}
+
+priv fn en_reconnect_adopt(mut app: App, slot: u64, session: wire.Session) needs { client.Store, std.sys.Random } {
+    let server_key = app.servers[slot].key
+    let epoch = app.servers[slot].net_epoch
+    assert app.handle_net_event(server_key, epoch, .Up { conn: 2 })
+    let .Some(resume) = en_requests(app.servers[slot].client.take_outbox()).find({ request => request.op is .Resume { .. } }) else { assert false; return }
+    let changes = app.servers[slot].client.receive_frame(.Reply { n: resume.n, answer: .Session { session: session.clone() } }, EN_NOW + 2_000)
+    app.refresh_server(slot, changes)
+}
+
+test "a private edit refused before queueing shows one notice in the window" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = en_app()
+        let key = model.ThreadKey { channel: en_id(200), thread: wire.NONE }
+        app.servers[app.shown].here = key.channel
+        let _ = app.servers[app.shown].client.edit(key, en_id(999), "after", [])
+        let changes = app.servers[app.shown].client.take_changes()
+        assert changes.filter({ change => change is .SendFailed { action: .Edit, .. } }).len() == 1u64
+        assert !changes.any({ change => change is .KeyringProblem { .. } })
+        app.refresh(changes)
+        assert app.servers[app.shown].keyring_problem == "Your edit wasn’t sent. Open the original message before editing it."
+        let w = ui.Scene.open<Msg>(1024, 720.0, 480.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, en_draw)
+        let text = ui.key("root").child("app").child("connection").child("connection_row").child("text")
+        assert w.rect_of(text) is .Some(_)
+        assert w.a11y.speak(text).contains("Open the original message before editing it.")
+    }
+}
+
+test "a private edit or reaction lost on disconnect keeps one notice after reconnect" {
+    for kind in [EnChange.Edit, EnChange.Reaction] {
+        provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+            let ben = en_signed_device(910, en_id(2), "Ben laptop", 41u8, 42u8)
+            let app = en_app_at(EN_SERVER, true, ben)
+            let slot = app.shown
+            let key = model.ThreadKey { channel: en_id(200), thread: wire.NONE }
+            app.servers[slot].here = key.channel
+            let own = app.servers[slot].client.own_device() ?? { assert false; return }
+            let message = en_send_private(mut app, own, ben, key, "before") ?? { assert false; return }
+            let _ = app.servers[slot].client.take_changes()
+            let action = en_start_change(mut app, own, ben, message, key, kind) ?? { assert false; return }
+            assert (kind is .Edit && action.op is .Edit { .. }) || (kind is .Reaction && action.op is .React { .. })
+            let server_key = app.servers[slot].key
+            let epoch = app.servers[slot].net_epoch
+            assert app.handle_net_event(server_key, epoch, .Down { reason: "connection closed" })
+            let changes = app.servers[slot].client.take_changes()
+            assert changes.filter({ change => change is .SendFailed { action, .. } && action != .Message }).len() == 1u64
+            assert !changes.any({ change => change is .KeyringProblem { .. } })
+            app.refresh_server(slot, changes)
+            let expected: str = if kind is .Edit {
+                "Your edit wasn’t confirmed. The connection was lost before the server replied. Check the conversation before you edit the message again."
+            } else {
+                "Your reaction wasn’t confirmed. The connection was lost before the server replied. Check the conversation before you try again."
+            }
+            assert app.servers[slot].keyring_problem == expected
+            app.now_ms = EN_NOW + 2_000
+            en_reconnect_adopt(mut app, slot, en_session())
+            assert app.servers[slot].keyring_problem == expected
+            let w = ui.Scene.open<Msg>(1024, 1100.0, 720.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, en_draw)
+            let text = ui.key("root").child("app").child("connection").child("connection_row").child("text")
+            assert w.rect_of(text) is .Some(_)
+            let spoken = w.a11y.speak(text)
+            assert spoken.contains("The connection was lost before the server replied.")
+            assert spoken.contains(if kind is .Edit { "Check the conversation before you edit the message again." } else { "Check the conversation before you try again." })
+        }
+    }
+}
+
+test "a failed private edit notice stays on its server while another server is shown" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = en_app()
+        let other = app.add_server_at("ws://other-notice/gateway", "")
+        let other_slot = app.server_slot(other) ?? { assert false; return }
+        st_sign_in(mut app, other_slot, "general-other", "ann-other")
+        let key = model.ThreadKey { channel: en_id(200), thread: wire.NONE }
+        let _ = app.servers[0].client.edit(key, en_id(999), "after", [])
+        let changes = app.servers[0].client.take_changes()
+        app.refresh_server(0, changes)
+        app.shown = other_slot
+        assert app.servers[0].keyring_problem.contains("Your edit wasn’t sent")
+        assert app.servers[other_slot].keyring_problem.is_empty()
+        let w = ui.Scene.open<Msg>(1024, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, en_draw)
+        let root = ui.key("root").child("app")
+        assert w.rect_of(root.child("connection")) is .None
+        app.shown = 0
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, en_draw)
+        let text = root.child("connection").child("connection_row").child("text")
+        assert w.rect_of(text) is .Some(_)
+        assert w.a11y.speak(text).contains("Open the original message before editing it.")
+    }
+}
+
+test "a failed private text message does not show the change notice" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = en_app()
+        en_refresh(mut app, .SendFailed {
+            channel: en_id(200), thread: wire.NONE, nonce: "failed-message", action: .Message,
+            fault: model.FaultInfo { code: .Internal, message: "Not delivered." },
+        })
+        assert app.servers[app.shown].keyring_problem.is_empty()
+    }
+}
+
 priv fn en_blocked_button(w: ui.Scene<Msg>, app: App, panel: ui.Id, device: wire.Id, key: str) -> ui.Id {
     let server = app.servers[app.shown]
     let label = blocked_button_key(server, server.blocked_sends[0], device, key)
