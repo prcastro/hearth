@@ -27,8 +27,8 @@ priv fn pre_apply_frame(mut client: Client, frame: wire.Frame) -> ReceiveProgres
     match frame {
         .Reply { n, answer } => {
             if answer is .Bundles { .. } && client.pending_keyring_ops.contains(n) { progress.devices_refreshed = true }
-            if action_request_n_is(client, n) && answer is .Done {
-                complete_request_action(mut client, n)
+            if change_in_flight(client, n) && answer is .Done {
+                complete_change(mut client, n)
                 progress.retry_actions = true
             }
             handle_keyring_reply(mut client, n, answer, mut progress)
@@ -63,17 +63,11 @@ priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut p
     for change in changes {
         match change {
             .NeedsSealing { nonce } => {
-                let failed: Option<model.Change> = handle_stale_epoch(mut client, nonce)
-                if failed is .Some(value) { client.pending_changes.push(value) }
+                handle_stale_epoch(mut client, nonce)
                 progress.retry_actions = true
             },
             .SendConfirmed { nonce, message } => {
-                let attempted_order = client.pending_send_orders.remove(nonce.clone())
-                if attempted_order is .Some(order) && progress.sent_echo is .Some(echo) && echo.id == message {
-                    record_sent_source(mut client, nonce, echo, order)
-                    kr_remember_sent_order(mut client, message, order);
-                }
-                complete_action_by_nonce(mut client, nonce)
+                confirm_send(mut client, nonce, message, progress.sent_echo)
                 progress.retry_actions = true
                 progress.kept.push(change.clone())
             },
@@ -90,8 +84,7 @@ priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut p
                 invalidate_device_lookups(mut client, user)
                 keyring.push_unique_id(mut client.device_refresh, user)
                 keyring.push_unique_id(mut progress.refreshed_users, user)
-                let unblocked: Vec<model.Change> = unblock_channels(mut client, .User(user))
-                for entry in unblocked { client.pending_changes.push(entry.clone()) }
+                unblock_channels(mut client, .User(user))
                 progress.retry_actions = true
                 progress.kept.push(change.clone())
             },
@@ -102,16 +95,14 @@ priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut p
             .Channel { channel, removed: false } => {
                 discard_unavailable_forwards(mut client)
                 progress.kept.push(change.clone())
-                let unblocked: Vec<model.Change> = unblock_channels(mut client, .Channel(channel))
-                for entry in unblocked { client.pending_changes.push(entry.clone()) }
+                unblock_channels(mut client, .Channel(channel))
                 progress.retry_actions = true
                 push_unique_key(mut progress.timeline_keys, model.ThreadKey { channel, thread: wire.NONE })
             },
             .Channel { channel, removed: true } => {
                 discard_unavailable_forwards(mut client)
                 let _ = keyring_call(mut client, .RevokeChannelRecovery { channel })
-                let unblocked = unblock_channels(mut client, .Channel(channel))
-                for entry in unblocked { client.pending_changes.push(entry.clone()) }
+                unblock_channels(mut client, .Channel(channel))
                 progress.retry_actions = true
                 progress.kept.push(change.clone())
             },
@@ -125,8 +116,7 @@ priv fn apply_changes_step(mut client: Client, changes: Vec<model.Change>, mut p
             },
             .Fault { n, fault } => {
                 if progress.divided_lookup == .Some(n) { continue }
-                let parsed: Option<model.Change> = handle_action_fault(mut client, n, fault)
-                if parsed is .Some(value) { client.pending_changes.push(value) }
+                handle_action_fault(mut client, n, fault)
                 progress.retry_actions = true
                 progress.kept.push(change.clone())
             },
@@ -257,7 +247,10 @@ pub fn Client.receive_frame(mut client: Client, frame: wire.Frame, now_ms: u64) 
         .Reset => return reset_for_resume(mut client),
         .Reply { n, answer } => {
             if auth_matches(client, n) is .Some(pending) { return apply_login_reply(mut client, pending, answer, now_ms) }
-            if answer is .Session { .. } { return [] }
+            if answer is .Session { .. } && !change_in_flight(client, n) {
+                if !client.ready() || !outgoing_request(client, n) { return [] }
+                return Client.receive_frame(mut client, .Fault { n, code: .Internal, message: "The server sent an unexpected answer." }, now_ms)
+            }
             if answer is .Done && client.state.pending_requests.get_view(n) is .Some(.Logout) && client.ready() {
                 client.forget_saved_session()
                 return [.Done { n }]
@@ -292,7 +285,7 @@ pub fn Client.receive_frame(mut client: Client, frame: wire.Frame, now_ms: u64) 
     match frame {
         .Reply { n, .. } | .Fault { n, .. } if client.retired_handovers.contains(n) => return [],
         .Reply { n, .. } | .Fault { n, .. } if client.retired_recovery.contains(n) => return [],
-        .Reply { n, .. } | .Fault { n, .. } if client.retired_actions.contains(n) => return [],
+        .Reply { n, .. } | .Fault { n, .. } if action_number_retired(client, n) => return [],
         .Reply { n, answer } if client.handover_reply(n) => {
             handle_handover_reply(mut client, n, answer)
             let progress = ReceiveProgress {}
@@ -309,27 +302,21 @@ pub fn Client.receive_frame(mut client: Client, frame: wire.Frame, now_ms: u64) 
     if frame is .Fault { n, code: .RateLimited, retry_ms, .. } && defer_limited(mut client, n, retry_ms, now_ms) {
         return client.take_changes()
     }
-    if frame is .Reply { n, answer } && !(answer is .Done) && action_request_n_is(client, n) {
-        let _ = client.state.pending_requests.remove(n)
-        let fault = model.FaultInfo { code: .Internal, message: "The server did not confirm the change." }
+    if frame is .Reply { n, answer } && !(answer is .Done) && change_in_flight(client, n) {
         let progress = ReceiveProgress { retry_actions: true }
-        if handle_action_fault(mut client, n, fault) is .Some(change) { progress.kept.push(change) }
+        fail_unconfirmed(mut client, n)
         return finish_frame(mut client, mut progress, now_ms)
     }
-    let private_send_reply: Option<u64> = if frame is .Reply { n, answer: .Sent { .. } }
-        && client.state.pending_requests.get_view(n) is .Some(.Send { sealed, .. }) && !sealed.is_empty() {
-        .Some(n)
-    } else { .None }
     let progress: ReceiveProgress = pre_apply_frame(mut client, frame.clone())
     if !client.ready() { return client.take_changes() }
     let replayed = frame is .Event { at, .. } && at > 0 && client.replaying
     if frame is .Event { at: 0, .. } { client.replaying = false }
     let changes: Vec<model.Change> = model.apply(mut client.state, frame)
     if replayed { changes.retain({ change => !(change is .Incoming { .. }) }) }
-    if private_send_reply is .Some(n) && changes.any({ change => change is .SendConfirmed { .. } }) { retire_action_number(mut client, n) }
     if changes.any({ change => sealed_may_change(change) }) { client.sealed_scan_dirty = true }
     if client.ready() { let _ = sync_sealed_channels(mut client) }
     apply_changes_step(mut client, changes, mut progress)
+    if frame is .Reply { n, .. } { fail_unconfirmed(mut client, n) }
     finish_frame(mut client, mut progress, now_ms)
 }
 
