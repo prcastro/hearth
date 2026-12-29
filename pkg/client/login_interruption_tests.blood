@@ -1,0 +1,158 @@
+namespace client
+
+priv fn fail_login_write(target: str, stage: str) fails { StoreError } {
+    if target == stage { fail StoreError.Storage }
+}
+
+priv layer InterruptedLoginWrite(target: str): Store needs { Store } {
+    fn save_stage(server: str, text: Option<str>) fails { StoreError } {
+        fail_login_write(target, if text.is_some() { "stage" } else { "cleanup" })?
+        Store.save_stage(server, text)?
+    }
+    fn save_keyring(slot: KeySlot, records: Vec<keyring.Record>) fails { StoreError } {
+        fail_login_write(target, "keys")?
+        Store.save_keyring(slot, records)?
+    }
+    fn save_verified(slot: AccountSlot, text: str) fails { StoreError } {
+        fail_login_write(target, "comparison")?
+        Store.save_verified(slot, text)?
+    }
+    fn save_sealed(server: str, text: str) fails { StoreError } {
+        fail_login_write(target, "sealed")?
+        Store.save_sealed(server, text)?
+    }
+    fn save_session(server: str, text: str) fails { StoreError } {
+        fail_login_write(target, "activate")?
+        Store.save_session(server, text)?
+    }
+    ..
+}
+
+priv fn migration_interrupt_at(write: str) needs { Store, std.sys.Random } fails { StoreError, keyring.Error, std.json.Bad } {
+    let address = "ws://interrupted-migration/gateway"
+    let snapshot = pair_session(42, 9, "old-authoritative-token", 500)
+    let legacy = SavedSession { server: address.clone(), user: snapshot.user.clone(), device: ADEV, token: snapshot.token.clone() }
+    let legacy_text = std.json.encode<SavedSession>(legacy)
+    let legacy_slot = KeySlot.legacy(address)
+    Store.save_session(address, legacy_text)?
+    let _ = provide { StoreShelf(legacy_slot.clone()) } { keyring.Keyring.open(ALICE, ADEV)? }
+    let held_records = Store.load_keyring(legacy_slot)?
+    let comparison = "{\"version\":1,\"entries\":[{\"user\":\"43\",\"number\":\"previous comparison\"}]}"
+    Store.save_verified(AccountSlot.legacy(address), comparison)?
+    Store.save_sealed(address, "{\"version\":1,\"channels\":[771]}")?
+    let waiting = Client.new_for_server(address)
+    assert waiting.restore()
+    waiting.link_up(1)
+    let n = fixture_resume_number(mut waiting)
+    let changes = provide { InterruptedLoginWrite(write.clone()) } {
+        waiting.receive_frame(.Reply { n, answer: .Session { session: snapshot.clone() } }, 2_000)
+    }
+    if write == "cleanup" {
+        assert waiting.ready() && changes.any({ change => change is .Session { .. } })
+        assert Store.load_stage(address)?.is_some()
+    } else {
+        assert !waiting.ready() && changes.any({ change => change is .LoginStopped { .. } })
+        assert waiting.take_outbox().is_empty()
+        assert Store.load_session(address)? == .Some(legacy_text.clone())
+    }
+    assert Store.load_keyring(legacy_slot)? == held_records
+    assert Store.load_verified(AccountSlot.legacy(address))? == .Some(comparison.clone())
+    let resumed = Client.new_for_server(address)
+    assert resumed.restore()
+    resumed.link_up(2)
+    let resume = fixture_resume_number(mut resumed)
+    let accepted = resumed.receive_frame(.Reply { n: resume, answer: .Session { session: snapshot } }, 3_000)
+    assert resumed.ready() && accepted.any({ change => change is .Session { .. } })
+    assert resumed.state.sealed_forever.contains(771)
+    assert Store.load_stage(address)?.is_none()
+    let copies = Store.load_keyring(resumed.key_slot())?
+    assert copies.slice(0, held_records.len()) == held_records
+    let saved_comparison = Store.load_verified(resumed.account_slot())? ?? { assert false; return }
+    let file = std.json.decode<VerifiedFile>(saved_comparison)?
+    assert file.user == ALICE && file.device == ADEV && file.entries == [VerifiedContact { user: BOB, number: "previous comparison" }]
+}
+
+test "legacy migration resumes after each write boundary without losing its prior binding" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        for write in ["stage", "keys", "comparison", "sealed", "activate", "cleanup"] {
+            let dir = std.r#test.TempDir.new_in("/tmp", "migration-interruption-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            provide { Store.File(dir.path()) } { migration_interrupt_at(write)? }
+        }
+    }
+}
+
+test "a failed fresh activation keeps the old token and does not select the orphan keys" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let address = "ws://interrupted-fresh/gateway"
+        let client = Client.new_for_server(address)
+        client.link_up(1)
+        let original = pair_session(42, 9, "old-token", 500)
+        let _ = fixture_sign_in(mut client, original.clone(), 1_000)
+        assert client.ready()
+        let verified = VerifiedFile { version: 2, user: ALICE, device: ADEV, entries: [VerifiedContact { user: BOB, number: "previous comparison" }] }
+        Store.save_verified(client.account_slot(), std.json.encode<VerifiedFile>(verified))?
+        let active = Store.load_session(address)?
+        let old_slot = client.key_slot()
+        let records = Store.load_keyring(old_slot)?
+
+        let replacing = Client.new_for_server(address)
+        replacing.link_up(2)
+        let orphan = pair_session(42, 10, "orphan-token", 500)
+        let stopped = provide { InterruptedLoginWrite("activate") } { fixture_sign_in(mut replacing, orphan, 2_000) }
+        assert !replacing.ready() && stopped.any({ change => change is .LoginStopped { .. } })
+        assert replacing.take_outbox().is_empty()
+        let orphan_slot = KeySlot { server: address.clone(), user: ALICE, device: wire.Id { raw: 10 } }
+        assert Store.key_file(orphan_slot)? is .Present
+        assert Store.load_session(address)? == active && Store.load_keyring(old_slot)? == records
+        let comparison = Store.load_verified(client.account_slot())? ?? { assert false; return }
+        let saved = std.json.decode<VerifiedFile>(comparison)?
+        assert saved.device == ADEV && (saved.entries == verified.entries || saved.recheck == verified.entries)
+
+        let resumed = Client.new_for_server(address)
+        assert resumed.restore()
+        resumed.link_up(3)
+        let n = fixture_resume_number(mut resumed)
+        let _ = resumed.receive_frame(.Reply { n, answer: .Session { session: original } }, 3_000)
+        assert resumed.ready() && resumed.key_slot() == old_slot
+    }
+}
+
+test "fleet enter accepts only the requested account and keeps the node bound to its hub" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let node = "ws://node/gateway"
+        let hub = "ws://hub/gateway"
+        let client = Client.new_for_server(node)
+        client.link_up(1)
+        let n = client.enter(hub, ALICE, "ticket", "node device")
+        assert n != 0
+        let requests = client.take_outbox()
+        assert requests.len() == 1 && wire.decode_request(requests[0])?.op is .Enter { ticket: "ticket", .. }
+        let right = pair_session(42, 9, "node-token", 500)
+        right.user.name = "ann-on-node"
+        let _ = client.receive_frame(.Reply { n: n + 1, answer: .Session { session: right.clone() } }, 2_000)
+        assert !client.ready() && Store.load_session(node)?.is_none()
+        let stopped = client.receive_frame(.Reply { n, answer: .Session { session: pair_session(43, 8, "wrong-user", 500) } }, 2_001)
+        assert stopped.any({ change => change is .LoginStopped { .. } })
+        assert Store.load_session(node)?.is_none() && client.take_outbox().is_empty()
+
+        client.link_up(2)
+        let valid = client.enter(hub, ALICE, "second-ticket", "node device")
+        let _ = client.take_outbox()
+        let _ = client.receive_frame(.Reply { n: valid, answer: .Session { session: right } }, 3_000)
+        assert client.ready() && client.key_slot().user == ALICE
+        let saved = Store.load_session(node)?
+        assert saved.is_some() && Store.load_session(hub)?.is_none()
+        let text = saved ?? { assert false; return }
+        let book = std.json.decode<SessionBook>(text)?
+        assert book.profiles == [Profile { name: "ann-on-node", hub: hub.clone(), user: ALICE, device: ADEV }]
+
+        let other = Client.new_for_server(node)
+        other.link_up(3)
+        let mismatched = other.enter("ws://other-hub/gateway", ALICE, "other-ticket", "node device")
+        let _ = other.take_outbox()
+        let stopped = other.receive_frame(.Reply { n: mismatched, answer: .Session { session: pair_session(42, 10, "other-token", 500) } }, 4_000)
+        assert stopped.any({ change => change is .LoginStopped { .. } })
+        assert !other.ready() && other.take_outbox().is_empty() && Store.load_session(node)? == saved
+    }
+}

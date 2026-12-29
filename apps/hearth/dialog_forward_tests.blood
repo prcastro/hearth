@@ -2,6 +2,12 @@ namespace hearth
 
 priv const FW_NOW: u64 = 2_000_000_000_000
 
+priv layer UnreadableForwardKeys: client.Store needs { client.Store } {
+    fn keyring_revision(_slot: client.KeySlot) -> u64 fails { client.StoreError } { std.u64.MAX }
+    fn load_keyring(_slot: client.KeySlot) -> Vec<keyring.Record> fails { client.StoreError } { fail client.StoreError.Storage }
+    ..
+}
+
 priv fn fw_id(raw: u64) -> wire.Id { wire.Id { raw } }
 
 priv fn fw_session() -> wire.Session {
@@ -100,12 +106,7 @@ priv fn fw_app() -> App {
     app.now_ms = FW_NOW
     provide { client.Store.Memory, std.sys.Random.Fixed } {
         app.servers[app.shown].client.link_up(1)
-        let _ = app.servers[app.shown].client.take_outbox()
-        let session = fw_session()
-        let changes = app.servers[app.shown].client.receive(
-            wire.encode_frame(.Reply { n: 0, answer: .Session { session } }),
-            FW_NOW,
-        )
+        let changes = window_fixture_sign_in(mut app.servers[app.shown].client, fw_session(), FW_NOW)
         app.refresh(changes)
         let _ = app.servers[app.shown].client.take_outbox()
     }
@@ -126,9 +127,8 @@ priv fn fw_add_message(mut app: App, key: model.ThreadKey, id: wire.Id, author: 
         quote: wire.NONE
         info: .None
     }
-    let existing = app.servers[app.shown].client.state.timelines.get_cloned(key) ?? model.Timeline.new()
-    existing.messages.push(msg)
-    app.servers[app.shown].client.state.timelines.insert(key, move existing)
+    model.open_timeline(mut app.servers[app.shown].client.state, key)
+    let _ = model.apply(mut app.servers[app.shown].client.state, .Event { at: 0, event: .MessageSent { message: msg, nonce: "" } })
 }
 
 priv fn fw_open(mut app: App, source: model.ThreadKey, message: wire.Id) {
@@ -242,8 +242,9 @@ test "forward picker fits the smallest window, searches, and selects with keyboa
         let key = model.ThreadKey { channel: fw_id(101), thread: wire.NONE }
         let body = "Keep **raw** markdown\nsecond line"
         fw_add_message(mut app, key, fw_id(501), fw_id(2), body)
+        let original = find_message(app.servers[app.shown].client.state, key, fw_id(501)) ?? { assert false; return }
         let options = forward_destinations(app.servers[app.shown].client.state,
-            app.servers[app.shown].client.status, key, body, "")
+            app.servers[app.shown].client.status, key, original, "")
         assert options.len() == 4u64
         let has_design = options.any { option => option.channel == fw_id(102) && option.allowed }
         let has_random = options.any { option => option.channel == fw_id(105) && option.allowed }
@@ -319,10 +320,12 @@ test "a custom direct chat title cannot impersonate the recipient and missing ke
         let _ = app.servers[0].client.state.channels.modify(recipient, |mut channel: wire.Channel| {
             channel.name = "Chiara Rossi"
         })
-        let bare = client.Client.new_for_server(DEFAULT_ADDRESS)
-        bare.state = app.servers[0].client.state.clone()
-        bare.status = .Online
-        app.servers[0].client = bare
+        let n = app.servers[0].client.ask(.ListDevices { users: [fw_id(2)] })
+        let _ = app.servers[0].client.take_outbox()
+        let _ = provide { UnreadableForwardKeys } {
+            app.servers[0].client.receive_frame(.Reply { n, answer: .Devices { devices: [] } }, FW_NOW)
+        }
+        assert app.servers[0].client.authenticated()
         fw_open(mut app, key, fw_id(501))
         let cmds: ui.Cmds<Msg> = ui.Cmds.new()
         fw_update(mut app, .Dialog(.Text("@ben")), mut cmds)
@@ -603,6 +606,7 @@ test "blocked and dropped forwards describe delivery truthfully and can be close
                 channel: fw_id(102)
                 thread: wire.NONE
                 nonce: nonce.clone()
+                users: []
                 devices: []
             }])
         }
@@ -640,8 +644,9 @@ test "image forwards keep the exact body and disable destinations without attach
         let body = "![Image](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==)"
         assert wire.image_url(body) is .Some(_)
         fw_add_message(mut app, key, fw_id(501), fw_id(2), body)
+        let original = find_message(app.servers[app.shown].client.state, key, fw_id(501)) ?? { assert false; return }
         let options = forward_destinations(app.servers[app.shown].client.state,
-            app.servers[app.shown].client.status, key, body, "")
+            app.servers[app.shown].client.status, key, original, "")
         let design = options.find { option => option.channel == fw_id(102) } ?? ForwardDestination {
             channel: wire.NONE, title: "", detail: "", avatar_id: 0, allowed: false, reason: ""
         }
@@ -701,6 +706,27 @@ test "an opened private source keeps its device and order warnings in the forwar
         assert w.a11y.speak(source.child("order_warning").child("line0")).contains("order of these messages")
         let .Some(close) = w.rect_of(fw_panel().child("footer").child("close")) else { assert false; return }
         assert close.y + close.h <= 480.0
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        fw_update(mut app, .Dialog(.ForwardPick { channel: fw_id(102) }), mut cmds)
+        assert fw_destination(app) == fw_id(102)
+        assert fw_requests(mut app).is_empty()
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, fw_draw)
+        let summary = w.a11y.speak(fw_panel().child("body").child("summary"))
+        assert summary.contains("Not encrypted") && summary.contains("the server can read this copy")
+        let .Some(confirm) = w.rect_of(fw_panel().child("footer").child("close")) else { assert false; return }
+        assert confirm.y + confirm.h <= 480.0
+        fw_update(mut app, .Dialog(.ForwardPick { channel: fw_id(201) }), mut cmds)
+        assert fw_destination(app) == fw_id(201)
+        assert fw_requests(mut app).is_empty()
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, fw_draw)
+        assert !w.a11y.speak(fw_panel().child("body").child("summary")).contains("Not encrypted")
+        fw_update(mut app, .Dialog(.ForwardPick { channel: fw_id(102) }), mut cmds)
+        fw_update(mut app, .Dialog(.Confirm), mut cmds)
+        let sent = fw_requests(mut app)
+        assert sent.len() == 1
+        assert sent[0].op is .Send { channel, body: "private source", forwarded: true, .. } && channel == fw_id(102)
     }
 }
 
@@ -749,8 +775,10 @@ test "revoked or deleted sources and timed-out members cannot confirm a stale fo
             community.me = .Some(member)
         }
         timed.servers[timed.shown].client.state.communities.insert(fw_id(100), move community)
+        fw_add_message(mut timed, key, fw_id(501), fw_id(2), body)
+        let original = find_message(timed.servers[timed.shown].client.state, key, fw_id(501)) ?? { assert false; return }
         let options = forward_destinations(timed.servers[timed.shown].client.state,
-            timed.servers[timed.shown].client.status, key, body, "")
+            timed.servers[timed.shown].client.status, key, original, "")
         assert !options.any { option => option.channel == fw_id(102) || option.channel == fw_id(105) }
         assert options.any { option => option.channel == fw_id(200) || option.channel == fw_id(201) }
     }

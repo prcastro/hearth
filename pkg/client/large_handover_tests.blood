@@ -1,0 +1,173 @@
+namespace client
+
+priv fn retained_history_records(count: u64) -> Vec<keyring.Record> {
+    let records: Vec<keyring.Record> = Vec.with_capacity(count)
+    for index in 0..count {
+        let device = if index / 2_048 == 15 { BDEV.raw } else { 700 + index / 2_048 }
+        let record = std.bytes.Bytes.new()
+        record.push_byte(4)
+        record.push_byte(1)
+        record.push_u64_le(DM.raw)
+        record.push_u64_le(device)
+        record.push_u64_le(index + 1)
+        record.push_u64_le(1)
+        record.push_u64_le(1)
+        record.push_u64_le(index + 2)
+        record.push_u64_le(4)
+        record.push_u64_le(7)
+        record.push_u64_le(9)
+        record.push_u64_le(0)
+        records.push(keyring.Record { data: std.bytes.Bytes.into_vec(move record) })
+    }
+    records
+}
+
+priv fn await_handover_part(mut sender: Client, request: wire.Request, now: u64, delay: u64)
+    -> wire.Request needs { Store, std.sys.Random } fails { std.json.Bad } {
+    let _ = sender.tick(now + delay - 1)
+    assert sender.take_outbox().is_empty()
+    let _ = sender.tick(now + delay)
+    let queued = sender.take_outbox()
+    assert queued.len() == 1
+    let repeated = wire.decode_request(queued[0])?
+    assert repeated.n != request.n && repeated.op == request.op
+    repeated
+}
+
+priv fn drain_handover_inbox(mut hub: TestHub, mut receiver: Client, device: wire.Id, mut allowance: base.Bucket, now_ms: u64)
+    needs { Store, std.sys.Random } fails { std.json.Bad } {
+    let now = now_ms + 3_000
+    loop {
+        let waiting = hub.letters.filter { letter => letter.to_device == device }
+        if waiting.is_empty() { return }
+        for letter in waiting.slice(0, std.num.min(11u64, waiting.len())) {
+            let _ = receiver.receive_frame(.Event { at: 0, event: .LetterCame { letter: letter.clone() } }, now)
+        }
+        assert receiver.persist()
+        let outgoing = receiver.take_outbox()
+        assert !outgoing.is_empty()
+        for packet in outgoing {
+            let request = wire.decode_request(packet)?
+            assert allowance.take(now, 1).is_none()
+            let answer = hub_handle(mut hub, ALICE, device, request.op)
+            let _ = receiver.receive_frame(.Reply { n: request.n, answer }, now)
+        }
+        assert hub.letters.filter({ letter => letter.to_device == device }).len() < waiting.len()
+    }
+}
+
+priv fn complete_large_handover(starts: u64, expected_letters: u64) needs { Store, std.sys.Random } fails { StoreError, std.json.Bad } {
+    let pair = ready_pair()
+    Store.append_keyring(pair.a.key_slot(), retained_history_records(starts - 1))?
+    pair.a.link_down(1_200)
+    pair.a.link_up(7)
+    let resume = fixture_snapshot_number(mut pair.a)
+    let _ = pair.a.receive_frame(.Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } }, 1_300)
+    assert pair.a.ready()
+    model.open_timeline(mut pair.a.state, DMKEY)
+    let _ = pair.a.ask(.ListDevices { users: [BOB] })
+    let _ = hub_pump(mut pair.hub, mut pair.a, ALICE, ADEV, 1_500)
+    assert pair.a.is_trusted(BDEV)
+    pair.b.say(DMKEY, "last retained history", [], wire.NONE)
+    let _ = hub_pump(mut pair.hub, mut pair.b, BOB, BDEV, 2_000)
+    let newest = last_sent(pair)
+    assert newest.author == BOB && !newest.sealed.is_empty()
+    hr_honest_letters(mut pair.hub, mut pair.a, ALICE, ADEV, 2_100)
+    let _ = pair.a.receive_frame(.Event { at: 0, event: .MessageSent { message: newest.clone(), nonce: "" } }, 2_200)
+    assert shown(pair.a, newest.seq) == "last retained history"
+
+    let receiver_id = wire.Id { raw: 55 }
+    let receiver = Client.new_for_server("ws://handover-large")
+    receiver.link_up(3)
+    let _ = fixture_sign_in(mut receiver, pair_session(42, 55, "handover-token", 500), 2_300)
+    let _ = hub_pump(mut pair.hub, mut receiver, ALICE, receiver_id, 2_400)
+    let _ = receiver.ask(.ListDevices { users: [ALICE, BOB] })
+    let _ = hub_pump(mut pair.hub, mut receiver, ALICE, receiver_id, 2_500)
+    let old = hub_device(pair.hub, ADEV) ?? { assert false; return }
+    assert receiver.confirm_device(old, device_code(old), .ReceiveHistory)
+    let _ = pair.a.ask(.ListDevices { users: [ALICE] })
+    let _ = hub_pump(mut pair.hub, mut pair.a, ALICE, ADEV, 2_600)
+    let target = hub_device(pair.hub, receiver_id) ?? { assert false; return }
+    assert pair.a.confirm_device(target, device_code(target), .ShareHistory)
+
+    let finished = false
+    let now: u64 = 3_000
+    let allowance = base.Bucket.new(60, 600)
+    let accepted: Set<str> = Set.new()
+    let limited_vouch = false
+    let limited_claim = false
+    let limited_post = false
+    let retried_full = false
+    for _ in 0..160u64 {
+        let requests = pair.a.take_outbox()
+        if requests.is_empty() { break }
+        for text in requests {
+            let outgoing = wire.decode_request(text)?
+            let rate_limited = match outgoing.op {
+                .VouchDevice { .. } if !limited_vouch => { limited_vouch = true; true },
+                .ClaimKeys { .. } if !limited_claim => { limited_claim = true; true },
+                .PostLetters { .. } if !limited_post => { limited_post = true; true },
+                _ => false,
+            }
+            let request = outgoing
+            if rate_limited {
+                for _ in 0..60u64 { if allowance.take(now, 1).is_some() { break } }
+            }
+            if allowance.take(now, 1) is .Some(delay) {
+                let changes = pair.a.receive_frame(.Fault { n: request.n, code: .RateLimited, message: "shared bucket depleted", retry_ms: delay }, now)
+                assert !changes.any({ change => change is .HandoverDone { .. } || change is .HandoverFailed { .. } })
+                request = await_handover_part(mut pair.a, request, now, delay)?
+                now += delay
+                assert allowance.take(now, 1).is_none()
+            }
+            let submission = request.op.clone()
+            if submission is .PostLetters { letters } {
+                assert letters.all({ letter => letter.to_device == receiver_id && letter.data.len() <= 11_092 })
+                for letter in letters { assert !accepted.contains(letter.data) }
+                let needed = letters.filter { letter => !pair.hub.letters.any({ existing => existing.to_device == receiver_id && existing.data == letter.data }) }
+                let count = pair.hub.letters.filter({ letter => letter.to_device == receiver_id }).len()
+                let admitted = std.num.min(needed.len(), 200u64.saturating_sub(count))
+                if admitted < needed.len() {
+                    assert !retried_full
+                    let _ = hub_handle(mut pair.hub, ALICE, ADEV, .PostLetters { letters: needed.slice(0, admitted) })
+                    let changes = pair.a.receive_frame(.Reply { n: request.n, answer: .Letters { skipped: [receiver_id] } }, now)
+                    assert !changes.any({ change => change is .HandoverDone { .. } || change is .HandoverFailed { .. } })
+                    drain_handover_inbox(mut pair.hub, mut receiver, receiver_id, mut allowance, now + 10)?
+                    assert !pair.hub.letters.any({ letter => letter.to_device == receiver_id })
+                    request = await_handover_part(mut pair.a, request, now, 30_000)?
+                    now += 30_000
+                    assert allowance.take(now, 1).is_none()
+                    retried_full = true
+                }
+                let answer = hub_handle(mut pair.hub, ALICE, ADEV, request.op)
+                for letter in letters { assert accepted.insert(letter.data.clone()) }
+                let changes = pair.a.receive_frame(.Reply { n: request.n, answer }, now)
+                assert !changes.any({ change => change is .HandoverFailed { .. } })
+                if changes.any({ change => change is .HandoverDone { device } && device == receiver_id }) {
+                    assert accepted.len() == expected_letters
+                    finished = true
+                }
+            } else {
+                let answer = hub_handle(mut pair.hub, ALICE, ADEV, request.op)
+                let _ = pair.a.receive_frame(.Reply { n: request.n, answer }, now)
+            }
+            now += 10
+        }
+    }
+    assert finished && retried_full && limited_vouch && limited_claim && limited_post
+    assert accepted.len() == expected_letters
+    let page = receiver.ask(.History { channel: DM, thread: wire.NONE, before: 0, after: 0, limit: 10 })
+    let _ = receiver.take_outbox()
+    let _ = receiver.receive_frame(.Reply { n: page, answer: .Page { messages: [newest.clone()], more: false } }, now + 1)
+    assert shown(receiver, newest.seq) != "last retained history"
+    drain_handover_inbox(mut pair.hub, mut receiver, receiver_id, mut allowance, now + 2)?
+    assert shown(receiver, newest.seq) == "last retained history"
+}
+
+test "201 encrypted history letters finish after partial mailbox acceptance" {
+    provide { Store.Memory, std.sys.Random.Live } { complete_large_handover(20_201, 201)? }
+}
+
+test "325 encrypted history letters finish after partial mailbox acceptance" {
+    provide { Store.Memory, std.sys.Random.Live } { complete_large_handover(32_768, 325)? }
+}

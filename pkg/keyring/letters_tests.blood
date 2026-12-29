@@ -1,5 +1,71 @@
 namespace keyring
 
+test "a held letter cannot add its signer to a previously checked device list" {
+    provide { Shelf.Memory, std.sys.Random.Live } {
+        let user = wire.Id { raw: 41 }
+        let local = wire.Id { raw: 11 }
+        let source = wire.Id { raw: 12 }
+        let ring = Keyring.open(user, local)?
+        let local_device = own_device(ring)
+        learn(mut ring, .ListDevices { users: [user] }, .Devices { devices: [local_device.clone()] })?
+        let other_keys = seal.letter.DeviceKeys.new()?
+        let other_device = other_keys.public(source, user, "Phone")
+        let bundle = wire.KeyBundle { device: local_device.clone(), one_time: .None }
+        let plain: Vec<u8> = [RESEND_REQUEST_VERSION]
+        let mail = wire.Letter {
+            id: wire.Id { raw: 99 },
+            from_user: user,
+            from_device: source,
+            to_device: local,
+            data: other_keys.write_letter(bundle, plain.view_of())?,
+        }
+        assert receive(mut ring, mail, other_device)?.ack == mail.id
+        assert held_senders(ring) == [source]
+        assert !current_device(ring, other_device)
+        learn(mut ring, .ListDevices { users: [user] }, .Devices { devices: [local_device.clone(), other_device.clone()] })?
+        assert current_device(ring, other_device)
+    }
+}
+
+test "a full held-history shelf only acknowledges durable letters and admits more after removal" {
+    provide { Shelf.Memory, std.sys.Random.Live } {
+        let me = wire.Id { raw: 41 }
+        let computer = wire.Id { raw: 11 }
+        let phone = wire.Id { raw: 12 }
+        let ring = Keyring.open(me, computer)?
+        let remote_keys = seal.letter.DeviceKeys.new()?
+        let sender = remote_keys.public(phone, me, "Phone")
+        let bundle = wire.KeyBundle { device: own_device(ring), one_time: .None }
+        let plain: Vec<u8> = [RESEND_REQUEST_VERSION]
+        let last = wire.Letter { from_user: me, from_device: phone, to_device: computer, data: "" }
+        for index in 0..512u64 {
+            let id = wire.Id { raw: index + 100 }
+            let data = remote_keys.write_letter(bundle, plain.view_of())?
+            last = wire.Letter { id, data, ..last.clone() }
+            assert receive(mut ring, last, sender)?.ack == id
+        }
+        assert ring.held_letters.len() == 512
+        let before = Shelf.load()?.len()
+        assert receive(mut ring, last, sender)?.ack == last.id
+        assert Shelf.load()?.len() == before
+        let overflow = wire.Letter {
+            id: wire.Id { raw: 999 },
+            data: remote_keys.write_letter(bundle, plain.view_of())?,
+            ..last.clone()
+        }
+        let refused = receive(mut ring, overflow, sender)?
+        assert refused.ack.is_none() && refused.history_full
+        assert Shelf.load()?.len() == before
+        Shelf.replace(snapshot_records(ring)?)?
+        let reopened = Keyring.open(me, computer)?
+        assert reopened.held_letters.len() == 512
+        assert receive(mut reopened, overflow, sender)?.ack.is_none()
+        assert discard_held(mut reopened, phone)?
+        assert receive(mut reopened, overflow, sender)?.ack == overflow.id
+        assert reopened.held_letters.len() == 1
+    }
+}
+
 test "a second device of the same user receives history through hand over" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new_in("/tmp", "hearth-keyring-device-")?
@@ -22,7 +88,9 @@ test "a second device of the same user receives history through hand over" {
         let _ = group.server.handle(published, new_user, new_device_id)
         let .Some(target_device) = group.server.device_of(new_device_id) else { fail Error.Corrupt }
         let old: Keyring = group.open_keyring(0u64)?
-        learn_at(group.paths[0].clone(), mut old, .ListDevices { users: [new_user] }, .Devices { devices: group.server.devices.clone() })?
+        let own_roster = wire.Op.ListDevices { users: [new_user] }
+        let own_answer = group.server.handle(own_roster, new_user, new_device_id)
+        learn_at(group.paths[0].clone(), mut old, own_roster, own_answer)?
         group.keyrings.insert(0u64, old)
         assert group.accept_device(0u64, target_device)?
         let old: Keyring = group.open_keyring(0u64)?
@@ -33,7 +101,7 @@ test "a second device of the same user receives history through hand over" {
         }
         group.keyrings.insert(0u64, old)
         let _ = group.server.handle(wire.Op.VouchDevice { device: new_device_id, vouch }, group.users[0], group.devices[0])
-        learn_at(new_path, mut new_keyring, .ListDevices { users: [new_user] }, .Devices { devices: group.server.devices.clone() })?
+        learn_at(new_path, mut new_keyring, own_roster, own_answer)?
         let claim = group.server.handle(wire.Op.ClaimKeys { devices: [new_device_id] }, new_user, new_device_id)
         let .Bundles { bundles } = claim else { fail Error.Corrupt }
         let bundle = match bundles.get_cloned(0) {
@@ -47,8 +115,17 @@ test "a second device of the same user receives history through hand over" {
         }
         deliver_external(mut group.server, new_path, mut new_keyring, new_device_id)?
         assert group.server.letters.len() == 0u64
+        let old_device = group.server.device_of(group.devices[0]) ?? fail Error.Corrupt
+        assert !is_trusted(new_keyring, old_device.id)
+        assert !(open_at_message(new_path, mut new_keyring, m1)? is Opening.Text { .. })
+        new_keyring = open_at(new_path, new_user, new_device_id)?
+        assert !(open_at_message(new_path, mut new_keyring, m2)? is Opening.Text { .. })
+        learn_at(new_path, mut new_keyring, own_roster, own_answer)?
+        assert provide { Shelf.File(new_path.clone()) } { accept(mut new_keyring, old_device)? }
+        let imported = provide { Shelf.File(new_path.clone()) } { release_history(mut new_keyring, old_device.id)? }
+        assert imported.len() > 0
         let devices_answer = wire.Answer.Devices { devices: group.server.devices.clone() }
-        learn_at(new_path, mut new_keyring, .ListDevices { users: [] }, devices_answer)?
+        learn_at(new_path, mut new_keyring, .ListDevices { users: group.users.clone() }, devices_answer)?
         let opened_one = open_at_message(new_path, mut new_keyring, m1)?
         assert opened_one == Opening.Text {
             note: Note { body: "history one" },
@@ -88,6 +165,7 @@ test "hand over splits more than 101 keys into several 8 KiB letters" {
             .Some(value) => value,
             .None => fail Error.Corrupt,
         }
+        group.learn(0u64, .ListDevices { users: [group.users[0]] }, .Devices { devices: group.server.devices.clone() })?
         assert group.accept_device(0u64, target)?
         let claim = group.server.handle(wire.Op.ClaimKeys { devices: [new_device_id] }, group.users[0], group.devices[0])
         let .Bundles { bundles } = claim else { fail Error.Corrupt }
@@ -106,6 +184,9 @@ test "hand over splits more than 101 keys into several 8 KiB letters" {
             let op: wire.Op = ops[i].clone()
             let _ = group.server.handle(op, group.users[0], group.devices[0])
         }
+        let old_device = group.server.device_of(group.devices[0]) ?? fail Error.Corrupt
+        learn_at(new_path, mut new_keyring, .ListDevices { users: [group.users[0]] }, .Devices { devices: group.server.devices.clone() })?
+        assert accept_at(new_path, mut new_keyring, old_device)?
         deliver_external(mut group.server, new_path, mut new_keyring, new_device_id)?
         assert group.server.letters.len() == 0u64
         for message in kept {
@@ -142,7 +223,7 @@ test "receive acknowledges repeated and unreadable letters but refuses a changed
         let group = Group.new(base, 2u64)?
         let mallory_user = wire.Id { raw: 1501u64 }
         let mallory_device_id = wire.Id { raw: 2501u64 }
-        let channel = direct_channel(1800u64, 1u64, [group.users[0], group.users[1], mallory_user])
+        let channel = direct_channel(1800u64, 1u64, [group.users[0], group.users[1]])
         let stale_key: Option<wire.OneTimeKey> = .None
         for entry in group.server.otks {
             if entry.device == group.devices[1] && entry.key.id == 1u32 {
@@ -158,6 +239,7 @@ test "receive acknowledges repeated and unreadable letters but refuses a changed
         }
         let bob_path: str = group.paths[1].clone()
         let bob_keyring: Keyring = group.open_keyring(1u64)?
+        learn_at(bob_path, mut bob_keyring, .ListDevices { users: [sender_device.user] }, .Devices { devices: [sender_device.clone()] })?
         let first: Received = receive_at(bob_path, mut bob_keyring, first_letter, sender_device)?
         assert first.ack == first_letter.id
         let replay: Received = receive_at(bob_path, mut bob_keyring, first_letter, sender_device)?
@@ -176,6 +258,7 @@ test "receive acknowledges repeated and unreadable letters but refuses a changed
         }
         let mallory_keys = seal.letter.DeviceKeys.new()?
         let mallory_device = mallory_keys.public(mallory_device_id, mallory_user, "mallory")
+        learn_at(bob_path, mut bob_keyring, .ListDevices { users: [mallory_user] }, .Devices { devices: [mallory_device.clone()] })?
         let expired_bundle = wire.KeyBundle { device: bob_device.clone(), one_time: .Some(expired_key) }
         let plain: Vec<u8> = std.bytes.of_str("garbage")
         let stale_data: str = mallory_keys.write_letter(expired_bundle, plain.view_of())?
@@ -261,6 +344,9 @@ test "hand over requires an approved device and a one time key" {
         assert bundle.one_time is .Some(_)
         let before: Result<Vec<wire.Op>, Error> = try group.hand_over_keys(0u64, bundle)
         assert before == Result.Err(Error.UntrustedDevice)
+        let roster = wire.Op.ListDevices { users: [group.users[0]] }
+        let answer = group.server.handle(roster, group.users[0], group.devices[0])
+        group.learn(0u64, roster, answer)?
         assert group.accept_device(0u64, target)?
         let no_key = wire.KeyBundle { device: target.clone(), one_time: .None }
         let without: Result<Vec<wire.Op>, Error> = try group.hand_over_keys(0u64, no_key)
@@ -274,6 +360,9 @@ test "hand over requires an approved device and a one time key" {
             let _ = group.server.handle(op, group.users[0], group.devices[0])
         }
         let new_keyring: Keyring = new_keyring
+        let old_device = group.server.device_of(group.devices[0]) ?? fail Error.Corrupt
+        learn_at(new_path, mut new_keyring, roster, answer)?
+        assert accept_at(new_path, mut new_keyring, old_device)?
         deliver_external(mut group.server, new_path, mut new_keyring, new_device_id)?
         let opened: Opening = open_at_message(new_path, mut new_keyring, message)?
         assert opened is Opening.Text { .. }
@@ -336,6 +425,7 @@ test "a colliding key id from another device does not break reactions" {
             to_device: group.devices[1],
             data,
         }
+        group.learn(1u64, .ListDevices { users: [attacker_device.user] }, .Devices { devices: [attacker_device.clone()] })?
         let received: Received = group.receive_manual(1u64, letter, attacker_device)?
         assert received.ack.is_some()
         let bob: Keyring = group.open_keyring(1u64)?
@@ -345,7 +435,7 @@ test "a colliding key id from another device does not break reactions" {
     }
 }
 
-test "resend requests are answered only for approved current members and at most once a minute" {
+test "resend requests are answered only for entitled current members and at most once a minute" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new_in("/tmp", "hearth-keyring-resend-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -369,7 +459,6 @@ test "resend requests are answered only for approved current members and at most
         let later_device = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 8888u64 }, group.users[1], "later")
         group.learn(0u64, .ListDevices { users: [group.users[1], group.users[2]] }, .Devices { devices: [bob_device.clone(), later_device.clone(), carol_device.clone()] })?
         assert group.accept_device(0u64, later_device.clone())?
-        assert group.accept_device(0u64, bob_device.clone())?
         assert group.accept_device(0u64, carol_device.clone())?
         let alice_path: str = group.paths[0].clone()
         let alice: Keyring = group.open_keyring(0u64)?
@@ -384,33 +473,33 @@ test "resend requests are answered only for approved current members and at most
         assert received.ack.is_some()
         assert received.answer_resend is .Some(device) && device.id == bob_device.id
         let first: Vec<wire.Op> = provide { Shelf.File(alice_path.clone()) } {
-            answer_resend(mut alice, bob_device.clone(), 1_700_000_000_000u64)?
+            recovery_ops(mut alice, bob_device.clone(), channel, 1_700_000_000_000u64)?
         }
         assert first.len() == 1u64 && first[0] is .PostLetters { .. }
         let too_soon: Vec<wire.Op> = provide { Shelf.File(alice_path.clone()) } {
-            answer_resend(mut alice, bob_device.clone(), 1_700_000_001_000u64)?
+            recovery_ops(mut alice, bob_device.clone(), channel, 1_700_000_001_000u64)?
         }
         assert too_soon.len() == 0u64
         let after_minute: Vec<wire.Op> = provide { Shelf.File(alice_path.clone()) } {
-            answer_resend(mut alice, bob_device.clone(), 1_700_000_061_000u64)?
+            recovery_ops(mut alice, bob_device.clone(), channel, 1_700_000_061_000u64)?
         }
         assert after_minute.len() == 1u64
         let stranger: Vec<wire.Op> = provide { Shelf.File(alice_path.clone()) } {
-            answer_resend(mut alice, carol_device, 1_700_000_100_000u64)?
+            recovery_ops(mut alice, carol_device, channel, 1_700_000_100_000u64)?
         }
         assert stranger.len() == 0u64
         let added_later: Vec<wire.Op> = provide { Shelf.File(alice_path.clone()) } {
-            answer_resend(mut alice, later_device, 1_700_000_150_000u64)?
+            recovery_ops(mut alice, later_device, channel, 1_700_000_150_000u64)?
         }
         assert added_later.len() == 0u64
         let changed = seal.letter.DeviceKeys.new()?.public(bob_device.id, group.users[1], "changed")
         let changed_ops: Vec<wire.Op> = provide { Shelf.File(alice_path.clone()) } {
-            answer_resend(mut alice, changed, 1_700_000_200_000u64)?
+            recovery_ops(mut alice, changed, channel, 1_700_000_200_000u64)?
         }
         assert changed_ops.len() == 0u64
         let unapproved = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 9999u64 }, group.users[1], "new")
         let unapproved_ops: Vec<wire.Op> = provide { Shelf.File(alice_path) } {
-            answer_resend(mut alice, unapproved, 1_700_000_300_000u64)?
+            recovery_ops(mut alice, unapproved, channel, 1_700_000_300_000u64)?
         }
         assert unapproved_ops.len() == 0u64
         group.keyrings.insert(0u64, alice)

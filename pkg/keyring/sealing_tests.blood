@@ -148,6 +148,7 @@ test "learn matches the operation and failed restarts a pending share" {
             match sealing_result {
                 .Ready { .. } => break,
                 .Blocked { .. } => break,
+                .NoRecipient { .. } | .AtCapacity => fail Error.Corrupt,
                 .Needs { ops } => {
                     for op in ops {
                         let answer: wire.Answer = group.server.handle(op, user, device)
@@ -310,6 +311,7 @@ test "pending share forgets delivered batches across a restart" {
             match outcome {
                 .Ready { .. } => break,
                 .Blocked { .. } => break,
+                .NoRecipient { .. } | .AtCapacity => fail Error.Corrupt,
                 .Needs { ops } => {
                     if ops[0] is .PostLetters { posted = ops; break }
                     for op in ops {
@@ -328,6 +330,23 @@ test "pending share forgets delivered batches across a restart" {
         let answer: wire.Answer = server.handle(first_op, alice_user, alice_device)
         learn_at(path, mut alice, first_op, answer)?
         let reopened: Keyring = open_at(path, alice_user, alice_device)?
+        let first_after_restart = seal_at(
+            path,
+            mut reopened,
+            channel,
+            wire.NONE,
+            wire.NONE,
+            .Message,
+            Note { body: "batched" },
+            1_700_000_000_001u64,
+        )?
+        let .Needs { ops: refresh } = first_after_restart else { fail Error.Corrupt }
+        assert refresh.len() > 0
+        for list in refresh {
+            assert list is .ListDevices { .. }
+            let current = server.handle(list, alice_user, alice_device)
+            learn_at(path, mut reopened, list, current)?
+        }
         let outcome: Sealing = seal_at(
             path,
             mut reopened,
@@ -415,6 +434,7 @@ test "seal drops a pending share from an older epoch" {
         match outcome {
             .Ready { .. } => (),
             .Blocked { .. } => (),
+            .NoRecipient { .. } | .AtCapacity => fail Error.Corrupt,
             .Needs { ops } => {
                 for op in ops {
                     if op is .PostLetters { letters } {
@@ -559,8 +579,9 @@ test "seal stays blocked when a known device key changes and keeps the old key" 
                 1_700_000_000_500u64,
             )?
             match outcome {
-                .Blocked { devices } => {
-                    assert devices.any({ item => item.id == group.devices[1] })
+                .NoRecipient { users, devices } => {
+                    assert users == [group.users[1]]
+                    assert devices.is_empty()
                     blocked = .Some(outcome)
                 },
                 .Needs { ops } => {
@@ -569,7 +590,7 @@ test "seal stays blocked when a known device key changes and keeps the old key" 
                         learn_at(path, mut mut_keyring, op, answer)?
                     }
                 },
-                .Ready { .. } => fail Error.Corrupt,
+                .Ready { .. } | .Blocked { .. } | .AtCapacity => fail Error.Corrupt,
             }
         }
         assert blocked is .Some(_)
@@ -587,20 +608,23 @@ test "seal stays blocked when a known device key changes and keeps the old key" 
                 1_700_000_001_000u64,
             )?
             match outcome {
-                .Ready { .. } => fail Error.Corrupt,
+                .Ready { .. } | .Blocked { .. } | .AtCapacity => fail Error.Corrupt,
                 .Needs { ops } => {
                     for op in ops {
                         let answer: wire.Answer = mut_server.handle(op, group.users[0], group.devices[0])
                         learn_at(path, mut mut_keyring, op, answer)?
                     }
                 },
-                .Blocked { devices } => {
-                    assert devices.any({ item => item.id == group.devices[1] && item.identity == original.identity })
+                .NoRecipient { users, devices } => {
+                    assert users == [group.users[1]] && devices.is_empty()
                     unblocked = true
                 },
             }
         }
         assert unblocked
+        assert device_by_id(mut_keyring, original.id) == .Some(original.clone())
+        assert notices(mut_keyring)?.any({ notice => notice is .ChangedIdentity { device } && device.id == changed.id })
+        mut_server.put_device(original)
         let missing_answer: Option<Sealing> = .None
         let fresh_channel = direct_channel(3601u64, 1u64, [group.users[0], group.users[1]])
         let probe: Keyring = mut_keyring
@@ -628,11 +652,10 @@ test "seal stays blocked when a known device key changes and keeps the old key" 
                     }
                 },
                 .Blocked { .. } => missing_answer = .Some(outcome),
-                .Ready { .. } => fail Error.Corrupt,
+                .Ready { .. } | .NoRecipient { .. } | .AtCapacity => fail Error.Corrupt,
             }
         }
         assert missing_answer is .Some(_)
-        mut_server.put_device(original)
     }
 }
 
@@ -675,13 +698,14 @@ test "property: seal never repeats the same Needs without progress under hostile
                                     devices: [test_device(wire.Id { raw: 9200u64 + t.uint_span(0u64, 4u64) }, wire.Id { raw: 8200u64 })]
                                 },
                             }
-                            learn(mut mut_keyring, op, answer)?
+                            let result: Result<(), Error> = try learn(mut mut_keyring, op, answer)
+                            if result is .Err(error) && error != Error.Malformed { fail error }
                         }
                     },
                     .Ready { .. } => {
                         previous = .None
                     },
-                    .Blocked { .. } => {
+                    .Blocked { .. } | .NoRecipient { .. } | .AtCapacity => {
                         previous = .None
                     },
                 }
@@ -785,7 +809,7 @@ test "a new epoch drops senders from older epochs of the same channel" {
                                 learn(mut mut_keyring, op, answer)?
                             }
                         },
-                        .Blocked { .. } => fail Error.Corrupt,
+                        .Blocked { .. } | .NoRecipient { .. } | .AtCapacity => fail Error.Corrupt,
                     }
                 }
                 assert done
@@ -853,7 +877,7 @@ test "measure sealing for fifty people with two devices and opening fifty messag
                     }
                 },
                 .Ready { .. } => fail Error.Corrupt,
-                .Blocked { .. } => fail Error.Corrupt,
+                .Blocked { .. } | .NoRecipient { .. } | .AtCapacity => fail Error.Corrupt,
             }
         }
         assert post_ops.len() > 0u64
@@ -920,7 +944,7 @@ test "publish advances only when the server confirms Done" {
     }
 }
 
-test "a skipped or unconfirmed post keeps the pending share" {
+test "an unconfirmed post keeps the pending share and a skipped post records delivery debt" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new_in("/tmp", "hearth-keyring-post-partial-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -936,6 +960,7 @@ test "a skipped or unconfirmed post keeps the pending share" {
             match outcome {
                 .Ready { .. } => break,
                 .Blocked { .. } => break,
+                .NoRecipient { .. } | .AtCapacity => fail Error.Corrupt,
                 .Needs { ops } => {
                     if ops[0] is .PostLetters { posted = ops; break }
                     for op in ops {
@@ -948,11 +973,34 @@ test "a skipped or unconfirmed post keeps the pending share" {
         assert posted.len() == 1u64
         let post = posted[0].clone()
         let .PostLetters { letters } = post.clone() else { fail Error.Corrupt }
-        learn_at(path, mut alice, post.clone(), .Letters { skipped: [group.devices[1]] })?
-        let still = seal_at(path, mut alice, channel, wire.NONE, wire.NONE, .Message, Note { body: "wait" }, 1_700_000_000_001u64)?
-        assert still is .Needs { ops } && match still { .Needs { ops } => ops[0] is .PostLetters { .. }, _ => false }
-        learn_at(path, mut alice, post, .Made { id: wire.Id { raw: 5 } })?
+        learn_at(path, mut alice, post.clone(), .Made { id: wire.Id { raw: 5 } })?
         assert alice.pending_shares.len() == 1u64 && alice.pending_shares[0].letters.len() == letters.len()
+        learn_at(path, mut alice, post, .Letters { skipped: [group.devices[1]] })?
+        assert alice.pending_shares.len() == 1u64 && alice.pending_shares[0].letters.is_empty()
+        let original = StartId { channel: channel.id, key_id: alice.pending_shares[0].key_id }
+        let before = provide { Shelf.File(path.clone()) } { Shelf.load()?.len() }
+        let sealed = seal_at(path, mut alice, channel, wire.NONE, wire.NONE, .Message, Note { body: "wait" }, 1_700_000_000_001u64)?
+        assert sealed is .Ready { .. }
+        let reopened = open_at(path, group.users[0], group.devices[0])?
+        assert owed_devices(reopened) == [group.devices[1]]
+        assert full_mailboxes(reopened) == [group.devices[1]]
+        let records = provide { Shelf.File(path.clone()) } { Shelf.load()? }
+        assert records.len() == before + 4
+        for writes in 0..=4u64 {
+            let interrupted_path = std.path.join(std.r#test.TempDir.path(dir), "first-use-${writes}.log")
+            provide { Shelf.File(interrupted_path.clone()) } { Shelf.replace(records.slice(0, before + writes))? }
+            let restored = open_at(interrupted_path, group.users[0], group.devices[0])?
+            let waiting = seal_at(interrupted_path, mut restored, channel, wire.NONE, wire.NONE, .Message, Note { body: "after restart" }, 1_700_000_000_002u64)?
+            assert waiting is .Needs { ops } && !ops.is_empty() && ops[0] is .ListDevices { .. }
+            let list = wire.Op.ListDevices { users: group.users.clone() }
+            let answer = group.server.handle(list, group.users[0], group.devices[0])
+            learn_at(interrupted_path, mut restored, list, answer)?
+            let next = seal_at(interrupted_path, mut restored, channel, wire.NONE, wire.NONE, .Message, Note { body: "after restart" }, 1_700_000_000_002u64)?
+            assert next is .Ready { .. }
+            assert restored.pending_shares.is_empty()
+            assert restored.recovery_starts.contains(original) == (writes != 1)
+            assert owed_devices(restored) == [group.devices[1]]
+        }
     }
 }
 
@@ -1082,7 +1130,7 @@ test "a forwarded note round-trips inside a sealed message" {
     }
 }
 
-test "one members record covers direct and group channels and survives compaction" {
+test "group additions and direct pairs survive compaction in their respective records" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new_in("/tmp", "hearth-keyring-members-record-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1106,12 +1154,23 @@ test "one members record covers direct and group channels and survives compactio
         let .Ok(added) = group_next else { fail Error.Corrupt }
         assert added == [group.users[2]]
         let snapshot: Vec<Record> = snapshot_records(alice)?
-        let records: u64 = snapshot.filter { record => record.data.len() > 0u64 && record.data.view_of()[0] == 12u8 }.len()
-        assert records == 2u64
+        let pairs = snapshot.filter { record => !record.data.is_empty() && record.data[0] == RECORD_CHANNEL_MEMBERS }
+        let additions = snapshot.filter { record => !record.data.is_empty() && record.data[0] == RECORD_GROUP_ADDITIONS }
+        assert pairs.len() == 1 && additions.len() == 1
         provide { Shelf.File(path.clone()) } { Shelf.replace(snapshot)? }
         let reopened: Keyring = open_at(path.clone(), group.users[0], group.devices[0])?
         assert remembered_members(reopened, wire.Id { raw: 3800u64 }) == .Some([group.users[0], group.users[1]])
         assert remembered_members(reopened, wire.Id { raw: 3801u64 }) == .Some([group.users[0], group.users[1], group.users[2]])
         assert direct_members(reopened, wire.Id { raw: 3801u64 }) is .None
+        assert pending_additions(reopened) == [(g.id, group.users[2])]
+        provide { Shelf.File(path.clone()) } {
+            assert acknowledge_addition(mut reopened, g.id, group.users[2])?
+            let compacted = snapshot_records(reopened)?
+            assert !compacted.any({ record => !record.data.is_empty() && record.data[0] == RECORD_GROUP_ADDITIONS })
+            Shelf.replace(compacted)?
+        }
+        let after = open_at(path, group.users[0], group.devices[0])?
+        assert pending_additions(after).is_empty()
+        assert remembered_members(after, g.id) == .Some([group.users[0], group.users[1], group.users[2]])
     }
 }

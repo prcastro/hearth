@@ -223,6 +223,30 @@ if printf 'password-dave-1\n' | cli --state "$DAVE" register dave "$ONCE" >"$WOR
 fi
 grep -F -q 'no such invite' "$WORK/used.err" || fail "used-up invite error was not clear: $(cat "$WORK/used.err")"
 
+BEN_ID=$(cli --state "$BEN" whoami | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+CHARLIE_ID=$(cli --state "$CHARLIE" whoami | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+GROUP=$(cli --state "$ANN" raw "{\"n\":1,\"op\":{\"t\":\"OpenDirect\",\"users\":[\"$BEN_ID\",\"$CHARLIE_ID\"],\"name\":\"Coverage\"}}" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["answer"]["id"])')
+cli --state "$ANN" send "$GROUP" "all group members" >/dev/null
+cli --state "$CHARLIE" read "$GROUP" --limit 5 | grep -Fq '"body":"all group members"' || fail "charlie cannot read the first group message"
+cli --state "$CHARLIE" raw '{"n":1,"op":{"t":"Logout"}}' >/dev/null
+cli --state "$ANN" send "$GROUP" "confirmed group members" >"$WORK/group-send.json" 2>"$WORK/group-send.err" || {
+    cat "$WORK/group-send.err" >&2
+    fail "a signed-out group member blocked the send"
+}
+python3 - "$WORK/group-send.json" "$WORK/group-send.err" "$GROUP" "$CHARLIE_ID" <<'PY'
+import json, sys
+result, notices, group, charlie = sys.argv[1:]
+with open(result) as f:
+    assert json.load(f)["channel"] == group
+with open(notices) as f:
+    rows = [json.loads(line) for line in f if line.startswith("{")]
+    notice, = (row for row in rows if row["notice"] == "group_no_confirmed_device")
+    assert notice["channel"] == group and notice["users"] == [charlie]
+PY
+cli --state "$BEN" read "$GROUP" --limit 5 | grep -Fq '"body":"confirmed group members"' || fail "ben cannot read the partial group send"
+printf 'e2e: partial private group delivery names the signed-out member\n'
+
 cli --state "$ANN" create-channel Club secret --private >"$WORK/private.json" 2>"$WORK/last.err" || { cat "$WORK/last.err" >&2; fail "create private channel failed"; }
 PRIVATE=$(extract_id "$WORK/private.json")
 [ -n "$PRIVATE" ] || fail "private channel returned no id"
@@ -264,7 +288,11 @@ if command -v Xvfb >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
     sleep 0.2
     xdotool key Return
     sleep 2.5
-    xdotool mousemove 130 213 click 1
+    xdotool key ctrl+k
+    sleep 0.3
+    xdotool type --delay 20 window
+    sleep 0.2
+    xdotool key Return
     sleep 1
     import -window root "$WORK/window-02-channel.png"
 

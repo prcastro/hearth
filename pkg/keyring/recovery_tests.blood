@@ -1,0 +1,200 @@
+namespace keyring
+
+priv fn recovery_ops(mut ring: Keyring, target: wire.Device, channel: wire.Channel, time: u64)
+    -> Vec<wire.Op> needs { Shelf, std.sys.Random } fails { Error } {
+    if answer_resend(mut ring, target, [channel.clone()], time)? is .Some(page) {
+        [.PostLetters { letters: [page.letter.clone()] }]
+    } else { [] }
+}
+
+test "a first contact recovers its original start after sender rotation and reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-keyring-recovery-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let group = Group.new(std.r#test.TempDir.path(dir), 2)?
+        let channel = direct_channel(4800, 1, group.users)
+        let first = group.sender_message(0, channel, wire.NONE, "the earlier start", 1_700_000_000_000)?
+        assert group.server.letters.len() == 1
+        group.server.letters.clear()
+        let current = wire.Channel { epoch: 2, ..channel.clone() }
+        let second = group.sender_message(0, current, wire.NONE, "the later start", 1_700_000_001_000)?
+        group.deliver(1)?
+        assert group.open_message(1, first)? is .Waiting
+        assert group.open_message(1, second)? is .Text { note, .. } && note.body == "the later start"
+        let reader = group.open_keyring(1)?
+        assert missing_start(reader, first).is_some()
+        let raw = vault.base64url_decode(first.sealed) catch { _ => fail Error.Corrupt }
+        raw[raw.len() - 1] = raw[raw.len() - 1] ^ 1u8
+        let corrupted = wire.Message { sealed: vault.base64url_encode(raw.view_of()), ..first.clone() }
+        assert missing_start(reader, corrupted).is_none()
+        group.keyrings.insert(1, reader)
+        let requester = group.server.device_of(group.devices[1]) ?? fail Error.Corrupt
+        let path = group.paths[0].clone()
+        let sender = open_at(path, group.users[0], group.devices[0])?
+        let roster = wire.Op.ListDevices { users: [requester.user] }
+        let answer = group.server.handle(roster, group.users[0], group.devices[0])
+        learn_at(path, mut sender, roster, answer)?
+        assert is_trusted(sender, requester.id) && !is_approved(sender, requester.id)
+        let replies = provide { Shelf.File(path.clone()) } { recovery_ops(mut sender, requester, current, 1_700_000_005_000)? }
+        assert replies.len() == 1
+        for op in replies { let _ = group.server.handle(op, group.users[0], group.devices[0]) }
+        group.deliver(1)?
+        assert group.open_message(1, first)? is .Text { note, .. } && note.body == "the earlier start"
+    }
+}
+
+test "recovery pages advance beyond one hundred and one starts through a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-keyring-recovery-pages-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let group = Group.new(std.r#test.TempDir.path(dir), 2)?
+        let now: u64 = 1_700_000_000_000
+        let channel = direct_channel(4801, 1, group.users)
+        let messages: Vec<wire.Message> = []
+        for epoch in 1..=103u64 {
+            let current = wire.Channel { epoch, ..channel.clone() }
+            messages.push(group.sender_message(0, current, wire.NONE, "start ${epoch}", now + epoch)?)
+            group.server.letters.clear()
+        }
+        let current = wire.Channel { epoch: 103, ..channel.clone() }
+        let requester = group.server.device_of(group.devices[1]) ?? fail Error.Corrupt
+        let scope = wire.Op.ListDevices { users: [requester.user] }
+        let answer = group.server.handle(scope, group.users[0], group.devices[0])
+        let path = group.paths[0].clone()
+        let sender = open_at(path, group.users[0], group.devices[0])?
+        learn_at(path, mut sender, scope, answer)?
+        let first = provide { Shelf.File(path.clone()) } { answer_resend(mut sender, requester, [current.clone()], now + 1_000)? }
+        let .Some(page) = first else { fail Error.Corrupt }
+        assert page.starts.len() == 101
+        let _ = group.server.handle(.PostLetters { letters: [page.letter.clone()] }, group.users[0], group.devices[0])
+        group.deliver(1)?
+        assert group.open_message(1, messages[0])? is .Text { note, .. } && note.body == "start 1"
+        assert group.open_message(1, messages[100])? is .Text { note, .. } && note.body == "start 101"
+        assert group.open_message(1, messages[101])? is .Waiting
+        sender = open_at(path, group.users[0], group.devices[0])?
+        learn_at(path, mut sender, scope, answer)?
+        let early = provide { Shelf.File(path.clone()) } { answer_resend(mut sender, requester, [current.clone()], now + 60_999)? }
+        assert early.is_none()
+        let second = provide { Shelf.File(path.clone()) } { answer_resend(mut sender, requester, [current.clone()], now + 61_000)? }
+        let .Some(page_after) = second else { fail Error.Corrupt }
+        assert !page.starts.contains(page_after.starts[0]) && !page.starts.contains(page_after.starts[1])
+        let ids: Set<StartId> = Set.new()
+        for start in page_after.starts { assert ids.insert(start) }
+        let _ = group.server.handle(.PostLetters { letters: [page_after.letter.clone()] }, group.users[0], group.devices[0])
+        group.deliver(1)?
+        assert group.open_message(1, messages[101])? is .Text { note, .. } && note.body == "start 102"
+        assert group.open_message(1, messages[102])? is .Text { note, .. } && note.body == "start 103"
+    }
+}
+
+test "a resend requires the same private pair and an unrevoked original grant" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-resend-authorization-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let group = Group.new(dir.path(), 2)?
+        let now: u64 = 1_700_000_000_000
+        let pair = direct_channel(4802, 1, group.users)
+        let _ = group.sender_message(0, pair, wire.NONE, "original grant", now)?
+        let target = group.server.device_of(group.devices[1]) ?? fail Error.Corrupt
+        let roster = wire.Op.ListDevices { users: [target.user] }
+        let sender = group.open_keyring(0)?
+        provide { Shelf.File(group.paths[0]) } {
+            let open_channel = wire.Channel { privacy: .Open, ..pair.clone() }
+            let different_pair = wire.Channel { members: [group.users[0], target.user, wire.Id { raw: 909 }], ..pair.clone() }
+            assert answer_resend(mut sender, target, [open_channel], now)?.is_none()
+            assert answer_resend(mut sender, target, [different_pair], now)?.is_none()
+            assert answer_resend(mut sender, target, [pair.clone()], now)?.is_some()
+
+            learn(mut sender, roster, .Devices { devices: [] })?
+            learn(mut sender, roster, .Devices { devices: [target.clone()] })?
+            assert accept(mut sender, target)? && current_device(sender, target) && may_receive_keys(sender, target.id)
+            assert answer_resend(mut sender, target, [pair], now + 60_000)?.is_none()
+        }
+    }
+}
+
+test "a pending mailbox reply cannot settle a grant while the device list is stale" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-mailbox-authorization-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let group = Group.new(dir.path(), 2)?
+        let now: u64 = 1_700_000_000_000
+        let pair = direct_channel(4803, 1, group.users)
+        let _ = group.sender_message(0, pair, wire.NONE, "mailbox delayed", now)?
+        let target = group.server.device_of(group.devices[1]) ?? fail Error.Corrupt
+        let sender = group.open_keyring(0)?
+        let channels: Vec<wire.Channel> = [pair]
+        provide { Shelf.File(group.paths[0]) } {
+            let first = answer_resend(mut sender, target, channels, now)? ?? fail Error.Corrupt
+            let _ = finish_catch_up(mut sender, first, channels, .Full, now)?
+            assert owes_mailbox(sender, target.id)
+            let due = mailbox_due(sender, target.id)
+            let in_flight = next_catch_up(sender, target, channels, due)? ?? fail Error.Corrupt
+            devices_changed(mut sender, target.user)?
+            let _ = finish_catch_up(mut sender, in_flight, channels, .Accepted, due)?
+            assert owes_mailbox(sender, target.id)
+
+            learn(mut sender, .ListDevices { users: [target.user] }, .Devices { devices: [target.clone()] })?
+            let retried = next_catch_up(sender, target, channels, due)? ?? fail Error.Corrupt
+            assert retried.starts == in_flight.starts
+            let _ = finish_catch_up(mut sender, retried, channels, .Accepted, due)?
+            assert !owes_mailbox(sender, target.id)
+        }
+    }
+}
+
+test "a group resend requires a current membership list containing both people once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-group-resend-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let group = Group.new(dir.path(), 2)?
+        let now: u64 = 1_700_000_000_000
+        let channel = wire.Channel { kind: .Group, ..direct_channel(4804, 1, group.users) }
+        let _ = group.sender_message(0, channel, wire.NONE, "group history", now)?
+        let target = group.server.device_of(group.devices[1]) ?? fail Error.Corrupt
+        let sender = group.open_keyring(0)?
+        let without_sender = wire.Channel { members: [target.user], ..channel.clone() }
+        let without_target = wire.Channel { members: [group.users[0]], ..channel.clone() }
+        let repeated_target = wire.Channel { members: [group.users[0], target.user, target.user], ..channel.clone() }
+        provide { Shelf.File(group.paths[0]) } {
+            assert answer_resend(mut sender, target, [without_sender], now)?.is_none()
+            assert answer_resend(mut sender, target, [without_target], now)?.is_none()
+            assert answer_resend(mut sender, target, [repeated_target], now)?.is_none()
+            assert answer_resend(mut sender, target, [channel], now)?.is_some()
+        }
+    }
+}
+
+test "mailbox catch up requires local approval even for a listed own device with a legacy grant" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-legacy-owed-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let group = Group.new(dir.path(), 1)?
+        let user = group.users[0]
+        let own = group.devices[0]
+        let target = seal.letter.DeviceKeys.new()?.public(wire.Id { raw: 4805 }, user, "Other laptop")
+        group.server.put_device(target)
+        let list = wire.Op.ListDevices { users: [user] }
+        let devices = wire.Answer.Devices { devices: group.server.devices.clone() }
+        group.learn(0, list, devices)?
+        assert group.accept_device(0, target)?
+        let now: u64 = 1_700_000_000_000
+        let channel = direct_channel(4806, 1, [user])
+        let _ = group.sender_message(0, channel, wire.NONE, "legacy grant", now)?
+        let sender = group.open_keyring(0)?
+        let channels: Vec<wire.Channel> = [channel]
+        provide { Shelf.File(group.paths[0]) } {
+            let post = answer_resend(mut sender, target, channels, now)? ?? fail Error.Corrupt
+            let _ = finish_catch_up(mut sender, post, channels, .Full, now)?
+            assert owes_mailbox(sender, target.id)
+            Shelf.append([device_upsert_record(target, false, false, false)?])?
+            let restarted = Keyring.open_existing(user, own)?
+            learn(mut restarted, list, devices)?
+            assert current_device(restarted, target) && !is_approved(restarted, target.id) && owes_mailbox(restarted, target.id)
+            let due = mailbox_due(restarted, target.id)
+            assert next_catch_up(restarted, target, channels, due)?.is_none()
+            assert accept(mut restarted, target)?
+            assert next_catch_up(restarted, target, channels, due)?.is_some()
+        }
+    }
+}

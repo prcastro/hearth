@@ -74,6 +74,15 @@ priv struct ReadLine {
     reactions: Vec<wire.Reaction>,
     info: Option<wire.ThreadInfo>,
     order_confirmed: bool,
+    device_confirmed: bool,
+}
+
+@derive(std.Json)
+priv struct OrderNoticeLine {
+    notice: str
+    channel: wire.Id
+    thread: wire.Id
+    message: str
 }
 
 @derive(std.Json)
@@ -84,7 +93,7 @@ priv struct TrustLine {
     code: str,
 }
 
-priv fn read_line(state: model.State, key: model.ThreadKey, message: wire.Message) -> ReadLine {
+priv fn read_line(client: client.Client, key: model.ThreadKey, message: wire.Message) -> ReadLine {
     ReadLine {
         id: message.id
         channel: message.channel
@@ -103,16 +112,9 @@ priv fn read_line(state: model.State, key: model.ThreadKey, message: wire.Messag
         attachments: message.attachments.clone()
         reactions: message.reactions.clone()
         info: message.info.clone()
-        order_confirmed: model.message_order_confirmed(state, key, message.id)
+        order_confirmed: model.message_order_confirmed(client.state, key, message.id)
+        device_confirmed: client.message_device_confirmed(message)
     }
-}
-
-priv fn code_digits(text: str) -> str {
-    let out: str = ""
-    for c in text.chars() {
-        if c >= '0' && c <= '9' { out.push(std.text.from_scalar(c)) }
-    }
-    out
 }
 
 priv fn parse_id(text: str) -> Option<wire.Id> {
@@ -250,6 +252,12 @@ priv fn resolve_user(mut conn: Conn, raw: str) -> wire.Id
     fail Failure.runtime("no person named ${raw}")
 }
 
+priv fn blocked_command(users: Vec<wire.Id>, devices: Vec<wire.Device>) -> str {
+    if users.is_empty() { return "Couldn’t get the device keys. Try again." }
+    if devices.is_empty() { return "Not sent. A member has no confirmed device. Check `devices USER` and try again." }
+    "Not sent. Compare a code for device ${device_ids_text(devices)} with its owner, run `trust DEVICE CODE`, then resubmit the command."
+}
+
 priv fn device_ids_text(devices: Vec<wire.Device>) -> str {
     let out: str = ""
     for device in devices {
@@ -283,85 +291,59 @@ priv fn wait_pending_clear(mut conn: Conn) needs { std.sys.Clock, client.Store, 
     }
 }
 
-priv fn pending_action_request(state: model.State, channel: wire.Id, message: wire.Id) -> Option<u64> {
-    for entry in state.pending_requests.entries() {
-        match entry.1 {
-            .Edit { channel: target_channel, message: target_message, .. } => {
-                if target_channel == channel && target_message == message { return .Some(entry.0) }
-            },
-            .React { channel: target_channel, message: target_message, .. } => {
-                if target_channel == channel && target_message == message { return .Some(entry.0) }
-            },
-            _ => (),
-        }
-    }
-    .None
-}
-
-priv fn wait_action_confirmed(mut conn: Conn, channel: wire.Id, message: wire.Id, action: str)
-    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio }
-    fails { Failure } {
-    let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
-    let action_ns: Vec<u64> = []
+priv fn wait_history_share(mut conn: Conn, target: wire.Id)
+    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    let observed_deadline: Option<u64> = .None
+    let monotonic_deadline = now_ns()
     loop {
-        let extra: Vec<model.Change> = conn.client.tick(wall_ms())
-        for change in extra { conn.changes.push(change.clone()) }
-        if pending_action_request(conn.client.state, channel, message) is .Some(n) {
-            if !action_ns.contains(n) { action_ns.push(n) }
-        }
-        let confirmed: bool = false
-        let deferred_fault: Option<str> = .None
-        let sealing: bool = conn.client.is_sealing()
-        for change in conn.changes.clone() {
+        for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
+        for change in conn.changes {
             match change {
-                .Done { n } => {
-                    if action_ns.contains(n) { confirmed = true }
-                },
-                .SendFailed { channel: failed_channel, fault, .. } => {
-                    if failed_channel == channel {
-                        fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms))
-                    }
-                },
-                .Blocked { channel: blocked_channel, devices, .. } => {
-                    if blocked_channel == channel {
-                        fail Failure.runtime("sealed sharing is blocked for device ${device_ids_text(devices)}; run trust DEVICE")
-                    }
-                },
-                .KeyringProblem { message: problem } => fail Failure.runtime(problem),
-                .ReloginRequired { message: required } => fail Failure.runtime(required),
-                .Reset => fail Failure.runtime("the server reset the session"),
-                .Fault { n, fault } => {
-                    if action_ns.contains(n) && !(fault.code is .StaleEpoch && sealing) {
-                        deferred_fault = .Some(fault_text(fault.code, fault.message, fault.retry_ms))
-                    }
-                },
+                .HandoverDone { device } if device == target => return,
+                .HandoverFailed { device } if device == target => fail Failure.runtime("History couldn’t be sent. Try again."),
                 _ => (),
             }
         }
-        if confirmed { return () }
-        if deferred_fault is .Some(reason) { fail Failure.runtime(reason) }
-        if conn.down is .Some(reason) {
-            fail Failure.runtime("connection closed: ${reason}")
+        let .Some(wall_deadline) = conn.client.handover_deadline(target) else {
+            fail Failure.runtime("History couldn’t be sent. Try again.")
         }
-        if action_ns.is_empty() && !conn.client.is_sealing() {
-            fail Failure.runtime("the server did not confirm the ${action}")
+        if !conn.online { fail Failure.runtime("History couldn’t be sent. Try again.") }
+        let now = now_ns()
+        if observed_deadline != .Some(wall_deadline) {
+            observed_deadline = .Some(wall_deadline)
+            monotonic_deadline = sat_add_ms(now, wall_deadline.saturating_sub(wall_ms()))
         }
-        let now: u64 = now_ns()
-        if now >= deadline { fail Failure.runtime("timed out waiting for the ${action}") }
-        let left_ms: u64 = clamp_pump((deadline - now) / 1_000_000)
-        let _ = pump(mut conn, left_ms)?
+        if now >= monotonic_deadline { fail Failure.runtime("History couldn’t be sent. Try again.") }
+        let _ = pump(mut conn, clamp_pump((monotonic_deadline - now) / 1_000_000))?
     }
 }
 
-priv fn find_sent_message(frames: [wire.Frame]) -> Option<wire.Message> {
-    for frame in frames {
-        match frame {
-            .Reply { answer: .Sent { message }, .. } => return .Some(message.clone()),
-            .Event { event: .MessageSent { message, .. }, .. } => return .Some(message.clone()),
-            _ => (),
-        }
+priv fn run_device_action(mut conn: Conn, device: str, code: str, receive: bool) -> TrustLine
+    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    let id = parse_id(device) ?? fail Failure.runtime("DEVICE must be a device id")
+    let me = model.connected_id(conn.client.state)
+    let known_user = if conn.client.device(id) is .Some(record) { record.user } else { me }
+    let _ = ask_answer(mut conn, .ListDevices { users: [known_user] })?
+    let .Some(shown) = conn.client.device(id) else {
+        fail Failure.runtime("Run `devices USER` for this person, then check the device code and try again.")
     }
-    .None
+    if conn.client.device_key_changed(shown) {
+        fail Failure.runtime("device ${device} changed keys unexpectedly; the server may be dishonest or damaged")
+    }
+    let action: client.DeviceAction = if receive { .ReceiveHistory } else if shown.user == me { .ShareHistory } else { .AcceptContact }
+    if !conn.client.confirm_device(shown, code, action) {
+        if !client.device_code_matches(shown, code) { fail Failure.runtime("These codes don’t match. No device was approved.") }
+        fail Failure.runtime("Could not confirm device ${device}. Check the device list and try again.")
+    }
+    flush_outbox(mut conn)?
+    if action == .ShareHistory { wait_history_share(mut conn, id)? }
+    if action == .ReceiveHistory {
+        wait_pending_clear(mut conn)?
+        for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
+        show_notices(mut conn)
+        std.sys.Stdio.eprintln("To send this device’s history back, run: trust ${id.raw} ${client.device_code(shown)}")
+    }
+    TrustLine { device: id, trusted: true, handed_over: action == .ShareHistory, code: client.device_code(shown) }
 }
 
 priv fn find_timeline_message(state: model.State, key: model.ThreadKey, id: wire.Id) -> Option<wire.Message> {
@@ -378,9 +360,9 @@ priv fn find_timeline_message(state: model.State, key: model.ThreadKey, id: wire
     }
 }
 
-priv fn find_message_thread(mut conn: Conn, channel: wire.Id, message: wire.Id) -> wire.Id
+priv fn find_message_thread(mut conn: Conn, channel: wire.Id, message: wire.Id, load_source: bool = false) -> wire.Id
     needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } {
-    if conn.client.message_thread(channel, message) is .Some(thread) { return thread }
+    if !load_source && conn.client.message_thread(channel, message) is .Some(thread) { return thread }
     let sealed: bool = match conn.client.state.channels.get_view(channel) {
         .Some(_) => model.channel_is_sealed(conn.client.state, channel),
         .None => true,
@@ -431,41 +413,58 @@ priv fn find_message_thread(mut conn: Conn, channel: wire.Id, message: wire.Id) 
     wire.NONE
 }
 
+priv fn find_edit_source(mut conn: Conn, channel: wire.Id, message: wire.Id) -> wire.Message
+    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    if conn.client.edit_source(channel, message) is .Some(source) { return source }
+    let _ = find_message_thread(mut conn, channel, message, true)
+    conn.client.edit_source(channel, message) ?? fail Failure.runtime("Open the original message before editing it.")
+}
+
 priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Message
     needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { Failure } {
     model.open_timeline(mut conn.client.state, key)
     clear_events(mut conn)
-    conn.client.say(key, body, [], wire.NONE)
+    let nonce = conn.client.enqueue_message(key, body, [], wire.NONE)
+    if nonce.is_none() {
+        for change in conn.client.take_changes() {
+            if change is .SendFailed { channel, fault, .. } && channel == key.channel {
+                fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms))
+            }
+        }
+        fail Failure.runtime("could not queue the message")
+    }
     flush_outbox(mut conn)?
+    let message = wait_action(mut conn, key, nonce ?? "")?
+    message ?? fail Failure.runtime("the server did not confirm the message")
+}
+
+priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str, action: Option<(wire.Id, bool)> = .None) -> Option<wire.Message>
+    needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { Failure } {
     let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
     loop {
-        let extra: Vec<model.Change> = conn.client.tick(wall_ms())
-        for change in extra { conn.changes.push(change.clone()) }
-        for change in conn.changes {
+        for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
+        show_notices(mut conn)
+        let changes = std.mem.take(mut conn.changes)
+        for change in changes {
             match change {
-                .SendConfirmed { message: id, .. } => {
-                    match find_timeline_message(conn.client.state, key, id) {
-                        .Some(message) => return message,
-                        .None => match find_sent_message(conn.inbox.view_of()) {
-                            .Some(message) => return message,
-                            .None => return wire.Message {
-                                id: id
-                                channel: key.channel
-                                thread: key.thread
-                                seq: 0
-                                author: model.connected_id(conn.client.state)
-                                sent_at_ms: wall_ms()
-                                body: body.clone()
-                                info: .None
-                            },
-                        },
-                    }
-                }
-                .SendFailed { fault, .. } => fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
-                .Blocked { devices, .. } => fail Failure.runtime("sealed sharing is blocked for device ${device_ids_text(devices)}; run trust DEVICE"),
-                .ReloginRequired { message } => fail Failure.runtime(message),
-                .Fault { fault, .. } => fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
+                .SendConfirmed { nonce: sent, message: id } if !nonce.is_empty() && sent == nonce => {
+                    let message = find_timeline_message(conn.client.state, key, id) ?? fail Failure.runtime("the confirmed message is not available")
+                    return .Some(message)
+                },
+                .ActionDone { channel, message, reaction, .. } if channel == key.channel && action == .Some((message, reaction)) => return .None,
+                .RetryScheduled { channel, nonce: waiting, due_ms } if channel == key.channel && waiting == nonce => {
+                    let remaining = due_ms.saturating_sub(wall_ms())
+                    let extended = sat_add_ms(now_ns(), remaining.saturating_add(IO_TIMEOUT_MS))
+                    deadline = std.num.max(deadline, extended)
+                    std.sys.Stdio.eprintln("The server asked us to wait. We’ll try again automatically.")
+                },
+                .SendFailed { channel, nonce: failed, fault, .. } if channel == key.channel && failed == nonce =>
+                    fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
+                .Blocked { channel, nonce: waiting, users, devices, .. } if channel == key.channel && waiting == nonce =>
+                    fail Failure.runtime(blocked_command(users, devices)),
+                .ReloginRequired { message } => fail Failure.runtime(message.clone()),
                 .Reset => fail Failure.runtime("the server reset the session"),
                 _ => (),
             }
@@ -473,6 +472,7 @@ priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Messa
         if conn.down is .Some(reason) {
             fail Failure.runtime("connection closed: ${reason}")
         }
+        if action.is_some() && !conn.client.is_sealing() { fail Failure.runtime("the server did not confirm the change") }
         let now: u64 = now_ns()
         if now >= deadline {
             fail Failure.runtime("timed out waiting for the message to be confirmed")
@@ -584,31 +584,30 @@ priv fn execute_prepared(
                 password: password.clone()
                 device: device.clone()
             })
+            if n == 0 { fail Failure.runtime("could not start registration; check the account name") }
             let answer: wire.Answer = wait_answer(mut conn, n, IO_TIMEOUT_MS)?
             match answer {
-                .Session { session } => {
-                    if session.token.len() == 0 {
-                        fail Failure.runtime("the server returned no token")
-                    }
-                    emit_user_line(conn, session.user)?
-                }
+                .Session { .. } => {
+                    let current = conn.client.state.session ?? fail Failure.runtime("sign-in was not accepted")
+                    emit_user_line(conn, current.user)?
+                },
                 _ => fail Failure.runtime("unexpected answer to register"),
             }
         }
-        .Login { name, device } => {
+        .Login { name, device, start_fresh } => {
+            if start_fresh is .Some(user) { conn.client.start_fresh(user) }
             let n: u64 = conn.client.ask(.Login {
                 name: name.clone()
                 password: password.clone()
                 device: device.clone()
             })
+            if n == 0 { fail Failure.runtime("could not start sign-in; check the account name") }
             let answer: wire.Answer = wait_answer(mut conn, n, IO_TIMEOUT_MS)?
             match answer {
-                .Session { session } => {
-                    if session.token.len() == 0 {
-                        fail Failure.runtime("the server returned no token")
-                    }
-                    emit_user_line(conn, session.user)?
-                }
+                .Session { .. } => {
+                    let current = conn.client.state.session ?? fail Failure.runtime("sign-in was not accepted")
+                    emit_user_line(conn, current.user)?
+                },
                 _ => fail Failure.runtime("unexpected answer to login"),
             }
         }
@@ -659,20 +658,26 @@ priv fn execute_prepared(
             let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
             let key = model.ThreadKey { channel: channel_id, thread: wire.NONE }
             let answer: wire.Answer = ask_answer(mut conn, .History { channel: channel_id, before: 0, after: 0, limit })?
+            let deadline = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
             wait_pending_clear(mut conn)?
+            while conn.client.has_recovery_for(key) {
+                let now = now_ns()
+                if !conn.online || now >= deadline { break }
+                let _ = pump(mut conn, clamp_pump((deadline - now) / 1_000_000))?
+            }
             match answer {
-                .Page { messages, .. } => {
-                    match conn.client.state.timelines.get_cloned(key) {
-                        .Some(timeline) => {
-                            for message in timeline.messages {
-                                let line = read_line(conn.client.state, key, message)
-                                emit_json<ReadLine>(line)?
+                .Page { .. } => {
+                    if conn.client.state.timelines.get_cloned(key) is .Some(timeline) {
+                        let explained = false
+                        for message in timeline.messages {
+                            let line = read_line(conn.client, key, message)
+                            if !line.order_confirmed && !explained {
+                                let notice = OrderNoticeLine { notice: "order_uncertain", channel: key.channel, thread: key.thread, message: wire.ORDER_WARNING_TEXT }
+                                std.sys.Stdio.eprintln(std.json.encode<OrderNoticeLine>(notice))
+                                explained = true
                             }
-                        },
-                        .None => for message in move messages {
-                            let line = read_line(conn.client.state, key, message)
                             emit_json<ReadLine>(line)?
-                        },
+                        }
                     }
                 }
                 _ => fail Failure.runtime("unexpected answer to read"),
@@ -681,23 +686,33 @@ priv fn execute_prepared(
         .Edit { channel, message, .. } => {
             let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
             let .Some(message_id) = parse_id(message) else { fail Failure.runtime("MESSAGE must be a message id") }
-            let thread: wire.Id = find_message_thread(mut conn, channel_id, message_id)
-            let key = model.ThreadKey { channel: channel_id, thread }
-            clear_events(mut conn)
-            conn.client.edit(key, message_id, body, [])
-            flush_outbox(mut conn)?
-            wait_action_confirmed(mut conn, channel_id, message_id, "edit")?
+            if conn.client.state.channels.contains(channel_id) && !model.channel_is_sealed(conn.client.state, channel_id) {
+                let answer = ask_answer(mut conn, .Edit { channel: channel_id, message: message_id, body: body.clone(), mentions: [] })?
+                if !(answer is .Done) { fail Failure.runtime("the server did not confirm the edit") }
+            } else {
+                let source = find_edit_source(mut conn, channel_id, message_id)?
+                let key = model.ThreadKey { channel: channel_id, thread: source.thread }
+                clear_events(mut conn)
+                conn.client.edit(key, message_id, body.clone(), [])
+                flush_outbox(mut conn)?
+                let _ = wait_action(mut conn, key, "", .Some((message_id, false)))?
+            }
             emit_json<EditedLine>(EditedLine { message: message_id, body: body.clone() })?
         }
         .React { channel, message, emoji } => {
             let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
             let .Some(message_id) = parse_id(message) else { fail Failure.runtime("MESSAGE must be a message id") }
-            let thread: wire.Id = find_message_thread(mut conn, channel_id, message_id)
-            let key = model.ThreadKey { channel: channel_id, thread }
-            clear_events(mut conn)
-            conn.client.react(key, message_id, emoji, true)
-            flush_outbox(mut conn)?
-            wait_action_confirmed(mut conn, channel_id, message_id, "react")?
+            if conn.client.state.channels.contains(channel_id) && !model.channel_is_sealed(conn.client.state, channel_id) {
+                let answer = ask_answer(mut conn, .React { channel: channel_id, message: message_id, emoji: emoji.clone(), on: true })?
+                if !(answer is .Done) { fail Failure.runtime("the server did not confirm the reaction") }
+            } else {
+                let thread = find_message_thread(mut conn, channel_id, message_id)
+                let key = model.ThreadKey { channel: channel_id, thread }
+                clear_events(mut conn)
+                conn.client.react(key, message_id, emoji.clone(), true)
+                flush_outbox(mut conn)?
+                let _ = wait_action(mut conn, key, "", .Some((message_id, true)))?
+            }
             emit_json<ReactionLine>(ReactionLine { message: message_id, emoji: emoji.clone() })?
         }
         .Watch => watch_loop(mut conn)?,
@@ -767,81 +782,15 @@ priv fn execute_prepared(
             let person: wire.Id = resolve_user(mut conn, user)?
             let answer: wire.Answer = ask_answer(mut conn, .ListDevices { users: [person] })?
             match answer {
-                .Devices { devices } => for device in move devices { emit_json<wire.Device>(device)? },
+                .Devices { .. } => for device in conn.client.devices(person) { emit_json<wire.Device>(device)? },
                 _ => fail Failure.runtime("unexpected answer to devices"),
             }
         }
         .Trust { device, code } => {
-            let .Some(device_id) = parse_id(device) else { fail Failure.runtime("DEVICE must be a device id") }
-            let mut_users: Vec<wire.Id> = conn.client.state.users.keys()
-            let me: wire.Id = model.connected_id(conn.client.state)
-            if me.is_some() && !mut_users.contains(me) { mut_users.push(me) }
-            if mut_users.len() > 200 { mut_users.truncate(200) }
-            if conn.client.device(device_id) is .None && mut_users.len() > 0 {
-                let _ = ask_answer(mut conn, .ListDevices { users: mut_users })?
-            }
-            let .Some(device_record) = conn.client.device(device_id) else {
-                fail Failure.runtime("no device with id ${device}")
-            }
-            if conn.client.device_key_changed(device_record) {
-                fail Failure.runtime("device ${device} changed keys unexpectedly; the server may be dishonest or damaged. Log in as a new device")
-            }
-            let typed: str = code_digits(code)
-            let expected: str = code_digits(client.device_code(device_record))
-            if typed != expected {
-                fail Failure.runtime("the device code does not match; compare it on both devices before trusting device ${device}")
-            }
-            let already_approved: bool = conn.client.is_approved(device_id)
-            let trusted: bool = if already_approved { true } else { conn.client.accept(device_record, device_record.identity) }
-            if !trusted { fail Failure.runtime("device ${device} is not waiting for trust") }
-            let handed_over: bool = false
-            if device_record.user == me {
-                let vouch: Option<str> = conn.client.vouch_device(device_record)
-                let .Some(signature) = vouch else { fail Failure.runtime("cannot vouch for device ${device}") }
-                let vouch_n: u64 = conn.client.ask(.VouchDevice { device: device_id, vouch: signature })
-                flush_outbox(mut conn)?
-                let vouch_answer: wire.Answer = wait_answer(mut conn, vouch_n, IO_TIMEOUT_MS)?
-                if !(vouch_answer is .Done) { fail Failure.runtime("the server refused the device vouch") }
-                let answer: wire.Answer = ask_answer(mut conn, .ClaimKeys { devices: [device_id] })?
-                match answer {
-                    .Bundles { bundles } => {
-                        let chosen: Option<wire.KeyBundle> = .None
-                        for bundle in bundles {
-                            if bundle.device.id == device_id { chosen = .Some(bundle.clone()) }
-                        }
-                        let .Some(bundle) = chosen else { fail Failure.runtime("the server has no bundle for device ${device}") }
-                        if bundle.one_time is .None { fail Failure.runtime("the device has no one-time key left; log in on it again") }
-                        if !conn.client.hand_over(bundle) { fail Failure.runtime("cannot hand over keys to device ${device}") }
-                        flush_outbox(mut conn)?
-                        wait_pending_clear(mut conn)?
-                        let failed: bool = false
-                        let done: bool = false
-                        for change in conn.changes {
-                            match change {
-                                .HandoverFailed { device } => if device == device_id { failed = true },
-                                .HandoverDone { device } => if device == device_id { done = true },
-                                _ => (),
-                            }
-                        }
-                        for change in conn.client.take_changes() {
-                            match change {
-                                .HandoverFailed { device } => if device == device_id { failed = true },
-                                .HandoverDone { device } => if device == device_id { done = true },
-                                _ => (),
-                            }
-                        }
-                        if failed || !done { fail Failure.runtime("could not hand over keys to device ${device}") }
-                        handed_over = true
-                    },
-                    _ => fail Failure.runtime("unexpected answer to claim-keys"),
-                }
-            }
-            let _ = conn.client.acknowledge_notice(device_id)
-            let code: str = match conn.client.device(device_id) {
-                .Some(record) => client.device_code(record),
-                .None => "",
-            }
-            emit_json<TrustLine>(TrustLine { device: device_id, trusted: true, handed_over, code })?
+            emit_json<TrustLine>(run_device_action(mut conn, device, code, false)?)?
+        }
+        .ConfirmDevice { device, code } => {
+            emit_json<TrustLine>(run_device_action(mut conn, device, code, true)?)?
         }
         .LeaveGroup { channel } => {
             let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
@@ -860,6 +809,7 @@ priv fn execute_prepared(
         }
         .Raw { json } => {
             clear_events(mut conn)
+            conn.raw_reply = .Some(raw_n)
             if !conn.net.send_text(conn.conn, json) {
                 fail Failure.runtime("connection send queue is full")
             }

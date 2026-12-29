@@ -32,7 +32,7 @@ Sharing requires **Speak** permission. Only the picture is shared; the microphon
 
 ## Share a message
 
-- **Forward** sends a separate copy to another channel or an existing DM or group chat on this server. Choose a destination, check the audience, then select **Forward**. Everyone there can read the copy, even if they can’t see the original. Forwarded copies keep the original formatting and images without sending new mention notifications. You can delete a copy, but you can’t edit it. Later edits and deletions of the original won’t change it.
+- **Forward** sends a separate copy to another channel or an existing DM or group chat on this server. Choose a destination, check the audience, then select **Forward**. A copy of a private message in a community channel is not encrypted: everyone who can read the channel and the server can read it. Private copies follow the same device checks as ordinary messages, and the destination group shows which members were left out. Forwarded copies keep the original formatting and images without sending new mention notifications. You can delete a copy, but you can’t edit it. Later edits and deletions of the original won’t change it.
 - **Copy link** puts a Hearth link on the clipboard. Paste it into a conversation to preview the first link in the draft. When you send it, each reader sees an excerpt only if they can read the original. This works across communities and between servers in the same fleet when the reader is signed in to both with the same account. A link can’t grant access or connect anyone to a server.
 
 ## Small and fast

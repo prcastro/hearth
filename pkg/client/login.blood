@@ -1,0 +1,325 @@
+namespace client
+
+priv enum LoginIntent {
+    Password { name: str, register: bool }
+    Fleet { hub: str, user: wire.Id }
+    Resume { user: wire.Id, device: wire.Id, cursor: u64 }
+}
+
+priv struct PendingLogin {
+    server: str
+    n: u64
+    conn: u64
+    intent: LoginIntent
+    unsent: Option<wire.Op>
+    start_fresh: Option<wire.Id> = .None
+}
+
+priv enum Access {
+    SignedOut
+    Authenticating(PendingLogin)
+    Ready
+    Stopped(LoginProblem)
+}
+
+priv struct PreparedSession {
+    n: u64
+    session: wire.Session
+    saved: SavedSession
+    profile: Profile
+    ring: keyring.Keyring
+    sealed: Vec<SealedAccount>
+    revision: u64
+    fresh: bool
+}
+
+pub fn Client.ready(client: Client) -> bool {
+    client.status == .Online && client.access is .Ready
+}
+
+pub fn Client.login_stopped(client: Client) -> bool { client.access is .Stopped(_) }
+
+pub fn Client.start_fresh(mut client: Client, expected: wire.Id) {
+    client.fresh_expected = if expected.is_some() { .Some(expected) } else { .None }
+}
+
+pub fn Client.enter(mut client: Client, hub: str, user: wire.Id, ticket: str, device: str) -> u64 {
+    if user.is_none() || hub.is_empty() { return 0 }
+    begin_login(mut client, .Enter { ticket: ticket.clone(), device: device.clone() }, .Fleet { hub: hub.clone(), user })
+}
+
+priv fn begin_login(mut client: Client, op: wire.Op, intent: LoginIntent) -> u64 {
+    if client.access is .Authenticating(_) || (client.access is .Stopped(_) && client.status == .Online) { return 0 }
+    client.outbox.clear()
+    model.disconnected(mut client.state)
+    let request = model.begin(mut client.state, op, "", "")
+    let start_fresh: Option<wire.Id> = if intent is .Resume { .. } { .None } else { std.mem.replace(mut client.fresh_expected, .None) }
+    let pending = PendingLogin {
+        server: effective_server(client),
+        n: request.n,
+        conn: if client.status == .Online { client.conn } else { 0 },
+        intent: intent.clone(),
+        unsent: .Some(op.clone()),
+        start_fresh,
+    }
+    client.access = .Authenticating(pending)
+    if client.status == .Online { client.outbox.push(wire.encode_request(request)) }
+    request.n
+}
+
+priv fn begin_resume(mut client: Client, zero: bool) {
+    let .Some(saved) = client.resume_hint else { return }
+    let cursor = if zero || client.state.session.is_none() { 0u64 } else { client.state.cursor }
+    let _ = begin_login(mut client, .Resume { token: saved.token.clone(), cursor }, .Resume {
+        user: saved.user.id,
+        device: saved.device,
+        cursor,
+    })
+}
+
+priv fn auth_matches(client: Client, n: u64) -> Option<PendingLogin> {
+    if client.status != .Online { return .None }
+    let .Authenticating(pending) = client.access else { return .None }
+    if pending.n != n || pending.conn != client.conn || pending.server != effective_server(client) || pending.unsent.is_some() { return .None }
+    .Some(pending.clone())
+}
+
+priv fn login_problem_text(problem: LoginProblem, name: str) -> str {
+    match problem {
+        .UnexpectedAccount => "This server returned a different account for ${name}. Sign-in stopped. Your saved keys haven’t changed.",
+        .UnexpectedDevice => "This login belongs to a different device. Sign in again.",
+        .MissingKeys => "Your key file is missing. Hearth can’t recognize the devices you checked before. Restore the file or start with new keys and check your contacts again.",
+        .AccountBook => "Hearth can’t match your saved login to the account folders. Restore session.json or sign in with --start-fresh USER_ID.",
+        .SealedOwner => "Hearth couldn’t tell which account owns the saved private chats. Sign-in stopped. Your saved chats haven’t changed.",
+        .Storage => "Hearth couldn’t read or save your keys. Check storage and try again.",
+        .InvalidReply => "The server returned an unexpected sign-in reply.",
+    }
+}
+
+priv fn stop_login(mut client: Client, problem: LoginProblem, name: str, expected: wire.Id) -> Vec<model.Change> {
+    let hello = client.state.hello.clone()
+    let next = client.state.next_request
+    reset_session_state(mut client)
+    client.state = model.State.new()
+    client.state.hello = hello
+    client.state.next_request = next
+    client.state.sealed_broken = problem == .Storage || problem == .SealedOwner
+    client.resume_hint = .None
+    client.outbox.clear()
+    client.pending_changes.clear()
+    client.access = .Stopped(problem)
+    client.status = .Connecting
+    client.forget_session = false
+    let recovery: Option<wire.Id> = if problem == .MissingKeys && expected.is_some() { .Some(expected) } else { .None }
+    [.LoginStopped { message: login_problem_text(problem, name), recovery }]
+}
+
+priv fn checked_resume(input: BookInput, pending: PendingLogin) -> (Profile, SavedSession) fails { LoginProblem } {
+    let .Resume { user, device, .. } = pending.intent else { fail LoginProblem.InvalidReply }
+    let saved = input.book.active ?? fail LoginProblem.InvalidReply
+    if saved.user.id != user { fail LoginProblem.UnexpectedAccount }
+    if saved.device != device { fail LoginProblem.UnexpectedDevice }
+    let .Some(index) = input.book.profiles.find_index { profile => profile.user == user && profile.device == device } else {
+        fail LoginProblem.Storage
+    }
+    (input.book.profiles[index].clone(), saved.clone())
+}
+
+priv fn previous_keys(input: BookInput, slot: KeySlot) -> Vec<keyring.Record> needs { Store } fails { StoreError, LoginProblem } {
+    if input.legacy_slot == .Some(slot.clone()) { return input.legacy_records.clone() }
+    match Store.key_file(slot)? {
+        .Absent => [],
+        .Empty => fail LoginProblem.Storage,
+        .Present => {
+            let records = Store.load_keyring(slot)?
+            if records.is_empty() { fail LoginProblem.Storage }
+            records
+        },
+    }
+}
+
+priv fn restore_ring(slot: KeySlot) -> keyring.Keyring needs { Store, std.sys.Random } fails { keyring.Error } {
+    provide { StoreShelf(slot.clone()) } { keyring.Keyring.open_existing(slot.user, slot.device)? }
+}
+
+priv fn recover_previous_keys(account: AccountSlot) -> (wire.Id, Vec<keyring.Record>)
+    needs { Store, std.sys.Random } fails { StoreError, LoginProblem, keyring.Error } {
+    let slots = Store.account_devices(account)?
+    let present: Vec<wire.Id> = []
+    for device in slots {
+        let slot = KeySlot { server: account.server.clone(), user: account.user, device }
+        match Store.key_file(slot)? {
+            .Present => present.push(device),
+            .Empty => fail LoginProblem.Storage,
+            .Absent => (),
+        }
+    }
+    if present.is_empty() { return (wire.NONE, []) }
+    let chosen: Option<(wire.Id, Vec<keyring.Record>)> = .None
+    for device in present {
+        let slot = KeySlot { server: account.server.clone(), user: account.user, device }
+        let records = Store.load_keyring(slot)?
+        if keyring.covers_prior_devices(account.user, device, records, present)? {
+            if chosen.is_some() { fail LoginProblem.AccountBook }
+            chosen = .Some((device, records))
+        }
+    }
+    chosen ?? fail LoginProblem.AccountBook
+}
+
+priv fn prepare_validated(pending: PendingLogin, reply: wire.Session, now_ms: u64) -> PreparedSession
+    needs { Store, std.sys.Random } fails { StoreError, LoginProblem, keyring.Error } {
+    let input = read_book(pending.server, pending.start_fresh.is_some())?
+    let session = reply.clone()
+    if pending.intent is .Resume { cursor, .. } {
+        if cursor != 0 { fail LoginProblem.InvalidReply }
+        let (profile, saved) = checked_resume(input, pending)?
+        if reply.user.id != saved.user.id || reply.user.name != saved.user.name { fail LoginProblem.UnexpectedAccount }
+        if reply.device != saved.device { fail LoginProblem.UnexpectedDevice }
+        let slot = profile_key_slot(pending.server, profile)
+        let records = previous_keys(input, slot)?
+        if records.is_empty() { fail LoginProblem.MissingKeys }
+        keyring.validate_existing(slot.user, slot.device, records)?
+        let sealed = read_sealed_book(pending.server, book_owners(input))?
+        migrate_legacy(input, profile)?
+        let ring = restore_ring(slot)?
+        let revision = Store.keyring_revision(slot)?
+        write_migrated_sealed(pending.server, sealed)?
+        if !(input.source is .Scoped) {
+            activate_book(input.book)?
+        }
+        session.token = saved.token.clone()
+        return PreparedSession { n: pending.n, session, saved, profile, ring, sealed: sealed.accounts.clone(), revision, fresh: false }
+    }
+
+    let (profile, previous) = select_profile(input, pending.intent, reply)?
+    let new_slot = profile_key_slot(pending.server, profile)
+    if !(Store.key_file(new_slot)? is .Absent) { fail LoginProblem.UnexpectedDevice }
+    let account = AccountSlot { server: pending.server.clone(), user: profile.user }
+    let saved_accounts: Vec<wire.Id> = if previous.is_none() && (input.source is .Scoped || input.source is .Rebuild) {
+        Store.account_ids(pending.server)?
+    } else { [] }
+    let needs_binding = saved_accounts.any({ id => !input.book.profiles.any({ stored => stored.user == id }) })
+    let recover = input.source is .Rebuild || needs_binding
+    if recover {
+        if pending.start_fresh.is_none() { fail LoginProblem.AccountBook }
+        if pending.start_fresh != .Some(profile.user) || !saved_accounts.contains(profile.user)
+            || pending.intent is .Password { register: true, .. } { fail LoginProblem.UnexpectedAccount }
+    }
+    let (old_device, old_records): (wire.Id, Vec<keyring.Record>) = if recover {
+        recover_previous_keys(account)?
+    } else if previous is .Some(old) {
+        (old.device, previous_keys(input, profile_key_slot(pending.server, old))?)
+    } else { (wire.NONE, []) }
+    let sealed = read_sealed_book(pending.server, book_owners(input))?
+    let verification = Store.load_verified(account)?
+    let known_use = recover || previous.is_some() || sealed.accounts.any({ account => account.user == profile.user && account.channels.len() > 0 })
+        || verification.is_some()
+    let lost = known_use && old_records.is_empty()
+    if lost && pending.start_fresh != .Some(profile.user) { fail LoginProblem.MissingKeys }
+    if verification is .Some(raw) { validate_verification(raw, profile.user)? }
+    if !old_records.is_empty() {
+        if keyring.login_owner(old_records) != .Some((profile.user, old_device)) { fail LoginProblem.Storage }
+    }
+    let profiles = input.book.profiles.filter { old => old.user != profile.user }
+    if profiles.len() >= MAX_PROFILES { fail LoginProblem.Storage }
+    profiles.push(profile.clone())
+    let saved = SavedSession {
+        server: pending.server.clone(),
+        user: reply.user.clone(),
+        device: reply.device,
+        token: reply.token.clone(),
+        device_added_ms: now_ms,
+    }
+    let book = SessionBook { server: pending.server.clone(), profiles, active: .Some(saved.clone()) }
+    if !valid_book(pending.server, book) || std.json.encode<SessionBook>(book).len() > SESSION_MAX_BYTES { fail LoginProblem.Storage }
+    let records = provide { keyring.Shelf.Memory } {
+        let _ = keyring.Keyring.open_login(new_slot.user, new_slot.device, old_records)?
+        keyring.Shelf.load()?
+    }
+    migrate_legacy(input, profile)?
+    write_migrated_sealed(pending.server, sealed)?
+    Store.save_keyring(new_slot, records)?
+    let ring = restore_ring(new_slot)?
+    let revision = Store.keyring_revision(new_slot)?
+    if Store.load_verified(account)? is .Some(raw) {
+        let file = decode_verified(raw, account.user, old_device)?
+        let users = file.entries.map { entry => entry.user }
+        let _ = retire_comparisons(mut file, users)
+        if file.device.is_none() { file.device = new_slot.device }
+        if lost { Store.save_retired_verified(new_slot, input.verification ?? raw)? }
+        Store.save_verified(account, std.json.encode<VerifiedFile>(file))?
+    }
+    if input.source is .Rebuild { Store.archive_session(pending.server)? }
+    activate_book(book)?
+    PreparedSession { n: pending.n, session, saved, profile, ring, sealed: sealed.accounts.clone(), revision, fresh: true }
+}
+
+priv fn prepare_session(pending: PendingLogin, reply: wire.Session, now_ms: u64) -> Result<PreparedSession, LoginProblem>
+    needs { Store, std.sys.Random } {
+    try {
+        .Ok(prepare_validated(pending, reply, now_ms)?)
+    } catch {
+        LoginProblem.UnexpectedAccount => .Err(LoginProblem.UnexpectedAccount),
+        LoginProblem.UnexpectedDevice | keyring.Error.WrongDevice => .Err(LoginProblem.UnexpectedDevice),
+        LoginProblem.MissingKeys => .Err(LoginProblem.MissingKeys),
+        LoginProblem.AccountBook => .Err(LoginProblem.AccountBook),
+        LoginProblem.SealedOwner => .Err(LoginProblem.SealedOwner),
+        LoginProblem.InvalidReply => .Err(LoginProblem.InvalidReply),
+        _ => .Err(LoginProblem.Storage),
+    }
+}
+
+priv fn resume_existing(mut client: Client, pending: PendingLogin) -> () needs { Store, std.sys.Random }
+    fails { StoreError, LoginProblem, keyring.Error } {
+    let .Resume { cursor, .. } = pending.intent else { fail LoginProblem.InvalidReply }
+    if cursor == 0 || cursor != client.state.cursor { fail LoginProblem.InvalidReply }
+    let .Some(retained) = client.state.session else { fail LoginProblem.InvalidReply }
+    let input = read_book(pending.server)?
+    let (profile, saved) = checked_resume(input, pending)?
+    if saved.user.id != retained.user.id || saved.user.name != retained.user.name || saved.device != retained.device || saved.token != retained.token {
+        fail LoginProblem.UnexpectedAccount
+    }
+    let slot = profile_key_slot(pending.server, profile)
+    match Store.key_file(slot)? {
+        .Absent => fail LoginProblem.MissingKeys,
+        .Empty => fail LoginProblem.Storage,
+        .Present => (),
+    }
+    let revision = Store.keyring_revision(slot)?
+    if revision != client.keyring_revision || client.keyring.is_none() {
+        client.keyring = .Some(restore_ring(slot)?)
+        client.keyring_revision = Store.keyring_revision(slot)?
+    }
+    client.access = .Ready
+}
+
+priv fn install_session(mut client: Client, move prepared: PreparedSession) -> Vec<model.Change> needs { Store } {
+    if prepared.fresh {
+        let had_pending = !client.state.pending_sends.is_empty()
+        let hello = client.state.hello.clone()
+        let next = client.state.next_request
+        reset_session_state(mut client)
+        client.state = model.State.new()
+        client.state.hello = hello
+        client.state.next_request = next
+        if had_pending { report_keyring_problem(mut client, "Your unsent messages were discarded when you signed in again.") }
+    }
+    client.keyring = .Some(move prepared.ring)
+    client.keyring_revision = prepared.revision
+    client.keyring_lost = false
+    client.resume_hint = .Some(prepared.saved.clone())
+    client.device_added_ms = prepared.saved.device_added_ms
+    client.access = .Ready
+    client.forget_session = false
+    client.sealed_loaded = true
+    client.sealed_scan_dirty = true
+    client.state.sealed_broken = false
+    client.sealed_accounts = prepared.sealed.clone()
+    apply_sealed_for(mut client, prepared.profile.user)
+    let changes = model.apply(mut client.state, .Reply { n: prepared.n, answer: .Session { session: prepared.session.clone() } })
+    if !(try Store.save_stage(prepared.saved.server, .None)).is_ok() {
+        report_keyring_problem(mut client, "Could not remove the completed login migration record.")
+    }
+    changes
+}

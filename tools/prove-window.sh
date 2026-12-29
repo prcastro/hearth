@@ -171,34 +171,114 @@ import -window root "$OUT/window-cli.png"
 echo "PASS cli to window sealed dm (screenshot $OUT/window-cli.png)"
 
 kill "$GUI"; sleep 0.6; GUI=""
-TOKEN_BEFORE=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'"$OUT"'/ann/hearth/*/session.json")[0]))["token"])')
+TOKEN_BEFORE=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'"$OUT"'/ann/hearth/*/session.json")[0]))["active"]["token"])')
 start_window
 open_dm
 import -window root "$OUT/window-reopen.png"
-TOKEN_AFTER=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'"$OUT"'/ann/hearth/*/session.json")[0]))["token"])')
+TOKEN_AFTER=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'"$OUT"'/ann/hearth/*/session.json")[0]))["active"]["token"])')
 test "$TOKEN_BEFORE" = "$TOKEN_AFTER"
 run_cli "$OUT/ben" read "$DID" --limit 5 | grep -Fq '"body":"from cli secret"'
 echo "PASS window reopen restored channels, history and dm without login"
 
 kill "$GUI"; sleep 0.6; GUI=""
+run_cli "$OUT/ann" whoami > "$OUT/ann-desktop.json"
+ANN_DEVICE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/ann-desktop.json")
+ANN_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/ann-desktop.json")
+start_window
+open_dm
 run_cli "$OUT/ann2" --password-file "$OUT/pw" login ann --device Phone > "$OUT/phone-login.json"
-PHONE_ID=$(run_cli "$OUT/ann" devices ann | python3 -c 'import sys,json; ds=[json.loads(l) for l in sys.stdin if l.strip()]; print([d["id"] for d in ds if d["name"]=="Phone"][0])')
-PHONE_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/phone-login.json")
-run_cli "$OUT/ann" trust "$PHONE_ID" "$PHONE_CODE" > "$OUT/trust-phone.json"
-grep -Fq '"trusted":true' "$OUT/trust-phone.json"
-run_cli "$OUT/ann2" read "$DID" --limit 5 | grep -Fq '"body":"edited from window secret"'
-run_cli "$OUT/ann2" dm ann "from phone secret" >/dev/null
+PHONE_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/phone-login.json")
+sleep 1.5
+import -window root "$OUT/window-before-device-click.png"
+assert_phone_waiting() {
+  test "$(sqlite3 "$OUT/server/hearth.db" "SELECT vouched_by FROM devices WHERE id=$PHONE_ID;")" = 0
+  test "$(sqlite3 "$OUT/server/hearth.db" "SELECT count(*) FROM letters WHERE to_device_id=$PHONE_ID;")" = 0
+}
+assert_phone_waiting
+xdotool mousemove 160 78 click 1
+sleep 0.6
+import -window root "$OUT/window-misplaced-device-click.png"
+assert_phone_waiting
+xdotool key Escape
+xdotool mousemove 90 71 click 1
+sleep 0.6
+import -window root "$OUT/window-compare-devices.png"
+assert_phone_waiting
+xdotool key Tab Return
+sleep 1.2
+test "$(sqlite3 "$OUT/server/hearth.db" "SELECT vouched_by FROM devices WHERE id=$PHONE_ID;")" = "$ANN_DEVICE"
+test "$(sqlite3 "$OUT/server/hearth.db" "SELECT count(*) FROM letters WHERE to_device_id=$PHONE_ID;")" -gt 0
+import -window root "$OUT/window-history-approved.png"
+echo "PASS misplaced click leaves the device waiting; explicit window confirmation sends history"
+kill "$GUI"; sleep 0.6; GUI=""
+run_cli "$OUT/ann2" send "$DID" "before sending history back" > "$OUT/phone-before-return-send.json"
+run_cli "$OUT/ann2" read "$DID" --limit 5 > "$OUT/phone-before-confirmation.jsonl"
+if grep -Eq '"body":"(edited from window secret|from cli secret)"' "$OUT/phone-before-confirmation.jsonl"; then
+  echo "FAIL phone opened history before confirming the desktop" >&2
+  exit 1
+fi
+run_cli "$OUT/ann2" confirm-device "$ANN_DEVICE" "$ANN_CODE" > "$OUT/confirm-desktop.json" 2> "$OUT/confirm-desktop.err"
+grep -Fq '"handed_over":false' "$OUT/confirm-desktop.json"
+grep -Fq "trust $ANN_DEVICE $ANN_CODE" "$OUT/confirm-desktop.err"
+run_cli "$OUT/ann" read "$DID" --limit 5 > "$OUT/desktop-before-history-back.jsonl"
+if grep -Fq '"body":"before sending history back"' "$OUT/desktop-before-history-back.jsonl"; then
+  echo "FAIL receiving history also sent history back" >&2
+  exit 1
+fi
+run_cli "$OUT/ann2" trust "$ANN_DEVICE" "$ANN_CODE" > "$OUT/send-history-back.json"
+grep -Fq '"handed_over":true' "$OUT/send-history-back.json"
+run_cli "$OUT/ann" read "$DID" --limit 5 > "$OUT/desktop-after-history-back.jsonl"
+grep -Fq '"body":"before sending history back"' "$OUT/desktop-after-history-back.jsonl"
+echo "PASS the desktop can read the phone's earlier message after the separate history transfer back"
+run_cli "$OUT/ann2" read "$DID" --limit 5 > "$OUT/phone-after-confirmation.jsonl"
+grep -Fq '"body":"edited from window secret"' "$OUT/phone-after-confirmation.jsonl"
+grep -Fq '"body":"from cli secret"' "$OUT/phone-after-confirmation.jsonl"
+ORIGINAL_ID=$(python3 - "$OUT/phone-after-confirmation.jsonl" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    rows = {row["body"]: row for row in map(json.loads, f)}
+for body in ("edited from window secret", "from cli secret"):
+    assert rows[body]["device_confirmed"] is True
+    assert rows[body]["order_confirmed"] is True
+print(rows["edited from window secret"]["id"])
+PY
+)
+run_cli "$OUT/ann2" send "$DID" "from phone secret" > "$OUT/phone-send.json"
+run_cli "$OUT/ann2" reply "$DID" "$ORIGINAL_ID" "reply from phone secret" > "$OUT/phone-reply.json"
+python3 - "$OUT/phone-reply.json" "$DID" "$ORIGINAL_ID" "$PHONE_ID" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    reply = json.load(f)
+assert [reply["channel"], reply["thread"], reply["device"]] == sys.argv[2:]
+assert reply["sealed"]
+PY
+run_cli "$OUT/ann2" edit "$DID" "$ORIGINAL_ID" "edited from phone secret" > "$OUT/phone-edit.json"
+run_cli "$OUT/ben" read "$DID" --limit 15 > "$OUT/contact-after-phone-edit.jsonl"
+python3 - "$OUT/contact-after-phone-edit.jsonl" "$ORIGINAL_ID" "$PHONE_ID" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    rows = list(map(json.loads, f))
+edited, = (row for row in rows if row["id"] == sys.argv[2])
+assert edited["body"] == "edited from phone secret"
+sent, = (row for row in rows if row["body"] == "from phone secret")
+for row in (edited, sent):
+    assert row["device"] == sys.argv[3]
+    assert row["device_confirmed"] is True and row["order_confirmed"] is True
+PY
 start_window
 open_dm
 sleep 1
 import -window root "$OUT/window-second-device.png"
-echo "PASS second device approved with code, read history and sent"
+echo "PASS both code checks, readable history, a reply to an old message, and the phone’s send and edit after the contact reopened"
 
 kill "$GUI"; sleep 0.6; GUI=""
 
 run_cli "$OUT/ben2" --password-file "$OUT/pw" login ben --device Tablet > "$OUT/tablet-login.json"
-TABLET_ID=$(run_cli "$OUT/ann" devices ben | python3 -c 'import sys,json; ds=[json.loads(l) for l in sys.stdin if l.strip()]; print([d["id"] for d in ds if d["name"]=="Tablet"][0])')
+TABLET_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/tablet-login.json")
 TABLET_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/tablet-login.json")
+run_cli "$OUT/ben" whoami > "$OUT/ben-desktop.json"
+BEN_DEVICE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/ben-desktop.json")
+BEN_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/ben-desktop.json")
 run_cli "$OUT/ann" send "$DID" "before tablet vouch" >/dev/null 2> "$OUT/ann-waiting.err"
 sleep 1
 if run_cli "$OUT/ben2" read "$DID" --limit 10 | grep -Fq '"body":"before tablet vouch"'; then
@@ -207,7 +287,16 @@ if run_cli "$OUT/ben2" read "$DID" --limit 10 | grep -Fq '"body":"before tablet 
 fi
 echo "PASS unvouched device receives nothing before vouch"
 run_cli "$OUT/ben" trust "$TABLET_ID" "$TABLET_CODE" > "$OUT/trust-tablet.json"
-grep -Fq '"trusted":true' "$OUT/trust-tablet.json"
+grep -Fq '"handed_over":true' "$OUT/trust-tablet.json"
+run_cli "$OUT/ben2" read "$DID" --limit 10 > "$OUT/tablet-before-confirmation.jsonl"
+if grep -Fq '"body":"from cli secret"' "$OUT/tablet-before-confirmation.jsonl"; then
+  echo "FAIL tablet opened history before confirming the desktop" >&2
+  exit 1
+fi
+run_cli "$OUT/ben2" confirm-device "$BEN_DEVICE" "$BEN_CODE" > "$OUT/confirm-ben-desktop.json"
+grep -Fq '"handed_over":false' "$OUT/confirm-ben-desktop.json"
+run_cli "$OUT/ben2" read "$DID" --limit 10 > "$OUT/tablet-after-confirmation.jsonl"
+grep -Fq '"body":"from cli secret"' "$OUT/tablet-after-confirmation.jsonl"
 sleep 1
 run_cli "$OUT/ann" send "$DID" "after tablet vouch" >/dev/null 2> "$OUT/ann-after.err"
 sleep 1
@@ -216,13 +305,15 @@ if grep -Eq '"notice":"(waiting_device|changed_keys)"' "$OUT/ann-after.err"; the
   cat "$OUT/ann-after.err" >&2
   exit 1
 fi
-CONTACT_READ=$(run_cli "$OUT/ann" read "$DID" --limit 10)
-printf '%s' "$CONTACT_READ" | grep -Fq '"body":"after tablet vouch"'
-if printf '%s' "$CONTACT_READ" | grep -Fq "can't be confirmed"; then
-  echo "FAIL contact saw an order warning on an honest run" >&2
-  exit 1
-fi
-run_cli "$OUT/ben2" read "$DID" --limit 10 | grep -Fq '"body":"after tablet vouch"'
+run_cli "$OUT/ann" read "$DID" --limit 10 > "$OUT/ann-after-tablet.jsonl"
+run_cli "$OUT/ben2" read "$DID" --limit 10 > "$OUT/tablet-final.jsonl"
+python3 - "$OUT/ann-after-tablet.jsonl" "$OUT/tablet-final.jsonl" <<'PY'
+import json, sys
+for path in sys.argv[1:]:
+    with open(path) as f:
+        row, = (row for row in map(json.loads, f) if row["body"] == "after tablet vouch")
+    assert row["device_confirmed"] is True and row["order_confirmed"] is True
+PY
 echo "PASS a contact sees an honest vouch with no warning and the new device catches up"
 sleep 2
 kill "$SERVER"; wait "$SERVER" 2>/dev/null || true
@@ -236,7 +327,7 @@ start_window
 open_dm
 sleep 1
 import -window root "$OUT/window-tampered.png"
-run_cli "$OUT/ben" read "$DID" --limit 5 | python3 -c 'import sys,json; ms=[json.loads(l) for l in sys.stdin if l.strip()]; bad=[m for m in ms if m["seq"]=='"$SEQ1"'][0]; assert bad["body"]==""; print("PASS tampered sealed text unreadable (screenshot '"$OUT"'/window-tampered.png)")'
+run_cli "$OUT/ben" read "$DID" --limit 30 | python3 -c 'import sys,json; ms=[json.loads(l) for l in sys.stdin if l.strip()]; bad=[m for m in ms if m["seq"]=='"$SEQ1"'][0]; assert bad["body"]==""; print("PASS tampered sealed text unreadable (screenshot '"$OUT"'/window-tampered.png)")'
 
 start_display "$OUT/emoji-display"
 EMOJI_XVFB=$DISPLAY_PID

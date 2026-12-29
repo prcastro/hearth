@@ -1,7 +1,6 @@
 namespace keyring
 
 priv const RESEND_REQUEST_VERSION: u8 = 2
-priv const RESEND_INTERVAL_MS: u64 = 60_000
 
 priv struct KeyEntry {
     channel: wire.Id
@@ -49,6 +48,15 @@ pub fn receive(
     letter: wire.Letter,
     sender: wire.Device,
 ) -> Received needs { Shelf } fails { Error } {
+    receive_bounded(mut keyring, letter, sender, MAX_HELD_BYTES)?
+}
+
+priv fn receive_bounded(
+    mut keyring: Keyring,
+    letter: wire.Letter,
+    sender: wire.Device,
+    held_budget: u64,
+) -> Received needs { Shelf } fails { Error } {
     check_broken(keyring)?
     let rejected: Received = Received { ack: letter.id, channels: [] }
     let blocked: Received = Received { ack: wire.NONE, channels: [] }
@@ -57,58 +65,79 @@ pub fn receive(
     if sender.id.is_none() || sender.user.is_none() || !seal.letter.verify_device(sender) { return rejected }
     if sender.id == keyring.device { return rejected }
     if blocked_identity(keyring, sender) {
-        let outcome: DeviceOutcome = register_device(mut keyring, sender, false)?
+        let outcome: DeviceOutcome = register_device(mut keyring, sender, false, .Letter)?
         if outcome.records.len() > 0 { commit(mut keyring, outcome.records)? }
         return blocked
     }
-    let otk_before: u64 = keyring.keys.one_time.len()
-    let read_result: Result<seal.letter.Letter, seal.letter.Error> = try keyring.keys.read_letter(sender, letter.data)
-    let content: seal.letter.Letter = match read_result {
-        .Ok(value) => value,
-        .Err(error) => {
-            if error is .UnknownOneTimeKey && keyring.devices.get_view(sender.id.raw) is .Some(_) {
-                return Received { ack: letter.id, channels: [], resend: .Some(sender.clone()) }
-            }
+    if sender.user != keyring.user && !keyring.devices.contains(sender.id.raw) { return blocked }
+    let verified = verified_local_letter(keyring, sender, letter.data) ?? return rejected
+    if held_index(keyring, sender.id, verified.digest) is .Some(_) { return rejected }
+    if keyring.seen_letters.contains(vault.hex_encode(verified.digest)) { return rejected }
+    let changes: Vec<Record> = []
+    if sender.user == keyring.user && !own_history_allowed(keyring, sender.id) {
+        let outcome = register_device(mut keyring, sender, false, .Letter)?
+        changes = outcome.records.clone()
+        if !outcome.usable {
+            if changes.len() > 0 { commit(mut keyring, changes)? }
             return rejected
-        },
-    }
-    let changes: Vec<Record> = Vec.new()
-    if keyring.keys.one_time.len() != otk_before {
-        changes.push(device_keys_record(keyring))
-    }
-    let digest_text: str = vault.hex_encode(content.digest)
-    if keyring.seen_letters.contains(digest_text) {
-        if changes.len() > 0 { commit(mut keyring, changes)? }
+        }
+        if keyring.devices.get_view(sender.id.raw) is .Some(entry) && entry.removed { return rejected }
+        if !hold_fits(keyring, letter.data.len(), held_budget) {
+            if changes.len() > 0 { commit(mut keyring, changes)? }
+            return Received { ack: wire.NONE, channels: [], history_full: true }
+        }
+        let held = HeldLetter { sender: sender.id, digest: verified.digest, data: letter.data.clone() }
+        add_held(mut keyring, held)
+        changes.push(held_add_record(held))
+        commit(mut keyring, changes)?
         return rejected
     }
-    let first_contact: bool = !known_person(keyring, sender.user)
-    let outcome: DeviceOutcome = register_device(mut keyring, sender, first_contact)?
-    extend_records(mut changes, outcome.records)
-    if !outcome.usable {
+    import_letter(mut keyring, letter, sender, verified, false, mut changes)?
+}
+
+priv fn import_letter(
+    mut keyring: Keyring,
+    letter: wire.Letter,
+    sender: wire.Device,
+    verified: seal.letter.VerifiedLetter,
+    held: bool,
+    mut changes: Vec<Record>,
+) -> Received needs { Shelf } fails { Error } {
+    let own = sender.user == keyring.user
+    let consumed_before = keyring.keys.one_time.len()
+    let opened: Result<seal.letter.Letter, seal.letter.Error> = try keyring.keys.read_letter(sender, letter.data)
+    let .Ok(content) = opened else {
+        if held {
+            remove_held(mut keyring, sender.id, verified.digest)
+            changes.push(held_remove_record(sender.id, verified.digest))
+        }
         if changes.len() > 0 { commit(mut keyring, changes)? }
-        return rejected
+        let missing = opened is .Err(seal.letter.Error.UnknownOneTimeKey)
+        let resend: Option<wire.Device> = if missing && (!own || own_history_allowed(keyring, sender.id)) && keyring.devices.get_view(sender.id.raw).is_some() {
+            .Some(sender.clone())
+        } else { .None }
+        return Received { ack: letter.id, channels: [], resend, history_retry: held || (own && missing) }
     }
-    remember_seen(mut keyring, digest_text)
-    changes.push(seen_record(content.digest))
     let request_resend: bool = content.plain.len() == 1 && content.plain.view_of()[0] == RESEND_REQUEST_VERSION
-    if request_resend {
-        if changes.len() > 0 { commit(mut keyring, changes)? }
-        clear_needs(mut keyring)
-        return Received { ack: letter.id, channels: [], answer_resend: .Some(sender.clone()) }
-    }
+    let answer_resend: Option<wire.Device> = if request_resend { .Some(sender.clone()) } else { .None }
+    let history_retry = false
     let accepted_channels: Vec<wire.Id> = Vec.new()
     if decode_key_records(content.plain.view_of()) is .Some(entries) {
-        let same_user: bool = sender.user == keyring.user
         let sender_trusted: bool = may_receive_keys(keyring, sender.id)
         for entry in entries {
-            if entry.channel.is_none() || entry.owner.is_none() || entry.index > seal.ROTATE_MESSAGES { continue }
-            if !same_user && entry.owner != sender.id { continue }
-            if same_user && entry.owner != sender.id && !sender_trusted { continue }
+            if entry.channel.is_none() || entry.owner.is_none() || entry.index > seal.ROTATE_MESSAGES {
+                history_retry = own
+                continue
+            }
+            if !own && entry.owner != sender.id { continue }
+            if own && entry.owner != sender.id && !sender_trusted { continue }
             if find_receiver(keyring, entry.owner, entry.key_id) is .Some(existing) {
                 if existing.channel == entry.channel && existing.epoch == entry.epoch
                     && existing.chain == entry.chain && existing.index == entry.index
                 {
                     push_unique_id(mut accepted_channels, entry.channel)
+                } else {
+                    history_retry = own
                 }
                 continue
             }
@@ -120,14 +149,26 @@ pub fn receive(
                 chain: entry.chain,
                 index: entry.index,
             }
-            let _ = put_receiver(mut keyring, record.clone())
+            if !put_receiver(mut keyring, record.clone()) {
+                history_retry = own
+                continue
+            }
             changes.push(receiver_record(record))
             push_unique_id(mut accepted_channels, entry.channel)
         }
+    } else if !request_resend {
+        history_retry = own
     }
-    if changes.len() > 0 { commit(mut keyring, changes)? }
+    remember_seen(mut keyring, vault.hex_encode(verified.digest))
+    changes.push(seen_record(verified.digest))
+    if keyring.keys.one_time.len() != consumed_before { changes.push(device_keys_record(keyring)) }
+    if held {
+        remove_held(mut keyring, sender.id, verified.digest)
+        changes.push(held_remove_record(sender.id, verified.digest))
+    }
+    commit(mut keyring, changes)?
     clear_needs(mut keyring)
-    Received { ack: letter.id, channels: accepted_channels }
+    Received { ack: letter.id, channels: accepted_channels, answer_resend, history_retry }
 }
 
 /// Hand over history only after the user approved this device and the server supplied its bundle.
@@ -143,7 +184,7 @@ pub fn hand_over(
     }
     if bundle.device.user != keyring.user || bundle.device.id == keyring.device { fail Error.WrongDevice }
     let .Some(trusted) = keyring.devices.get_view(bundle.device.id.raw) else { fail Error.UntrustedDevice }
-    if !trusted.approved || trusted.removed || trusted.device.identity != bundle.device.identity || trusted.device.agreement != bundle.device.agreement {
+    if !trusted.approved || trusted.removed || !same_device_keys(trusted.device, bundle.device) {
         fail Error.UntrustedDevice
     }
     if bundle.one_time is .None { fail Error.Malformed }
@@ -201,47 +242,4 @@ pub fn write_resend_request(keyring: Keyring, target: wire.Device) -> Result<wir
         to_device: target.id,
         data,
     })
-}
-
-priv fn member_of_channel(keyring: Keyring, channel: wire.Id, user: wire.Id) -> bool {
-    match keyring.channel_members.get_view(channel.raw) {
-        .Some(entry) => entry.members.contains(user) && entry.members.contains(keyring.user),
-        .None => false,
-    }
-}
-
-pub fn answer_resend(
-    mut keyring: Keyring,
-    requester: wire.Device,
-    now_ms: u64,
-) -> Vec<wire.Op> needs { std.sys.Random } fails { Error } {
-    let actions: Vec<wire.Op> = Vec.new()
-    check_broken(keyring)?
-    let .Some(trusted) = keyring.devices.get_cloned(requester.id.raw) else { return actions }
-    if !may_receive_keys(keyring, requester.id) || !same_device_keys(trusted.device, requester) { return actions }
-    if requester.user == keyring.user { return actions }
-    if keyring.resend_replies.get_view(requester.id.raw) is .Some(last) {
-        if now_ms >= last && now_ms < last + RESEND_INTERVAL_MS { return actions }
-    }
-    let letters: Vec<wire.Letter> = Vec.new()
-    let bundle: wire.KeyBundle = wire.KeyBundle { device: requester.clone(), one_time: .None }
-    for entry in keyring.senders {
-        if !entry.shared_with.contains(requester.id) || !member_of_channel(keyring, entry.channel, requester.user) { continue }
-        let start: Option<StoredSenderStart> = keyring.sender_starts.find { item => item.channel == entry.channel && item.key_id == entry.key_id }
-        let .Some(origin) = start else { continue }
-        let plain: Vec<u8> = single_record_plain(entry.channel, keyring.device, entry.key_id, entry.epoch, origin.chain, origin.index)
-        let data: str = keyring.keys.write_letter(bundle, plain.view_of()) catch { error => fail map_letter_error(error) }
-        letters.push(wire.Letter {
-            id: wire.NONE,
-            from_user: keyring.user,
-            from_device: keyring.device,
-            to_device: requester.id,
-            data,
-        })
-        if letters.len() >= 16u64 { break }
-    }
-    if letters.len() == 0 { return actions }
-    keyring.resend_replies.insert(requester.id.raw, now_ms)
-    let ops: Vec<wire.Op> = post_ops(letters)
-    ops
 }
