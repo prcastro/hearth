@@ -35,7 +35,7 @@ fi
 tools/build-gui.sh "$out/hearth.exe" --target x86_64-pc-windows-msvc
 blood build hearth_cli.main --release --target x86_64-pc-windows-msvc -o "$out/hearth-cli.exe"
 
-system_dlls='^(kernel32|user32|gdi32|ole32|oleaut32|imm32|dwmapi|dwrite|dcomp|dxgi|d3d12|bcrypt|ws2_32|api-ms-win-(core|crt)-.*)\.dll$'
+system_dlls='^(kernel32|user32|gdi32|ole32|oleaut32|shell32|imm32|dwmapi|dwrite|dcomp|dxgi|d3d12|bcrypt|ws2_32|api-ms-win-(core|crt)-.*)\.dll$'
 for exe in "$out"/hearth.exe "$out"/hearth-cli.exe; do
     imports=$("$sdk/bin/llvm-readobj" --coff-imports "$exe" | sed -n 's/^  Name: //p' | tr 'A-Z' 'a-z')
     if extra=$(grep -Ev "$system_dlls" <<<"$imports"); then
