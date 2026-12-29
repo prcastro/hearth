@@ -6,6 +6,21 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 
 `pkg/voice/packet.blood` defines the media header. For voice, `Audio` (stream 0) carries one 20 ms Opus packet (codec 2), 1–256 bytes. The clock is 48 kHz: the timestamp advances by 960 samples per frame. A jump of more than 24 sequence numbers starts a fresh talk spurt and resets decoder state. Listeners reject other codecs and durations. The relay forwards the compressed payload unchanged. There is no codec negotiation: upgrade everyone in a call together.
 
+## Screen sharing
+
+On `JoinVoice`, the server sends the joining client live `VoiceSet` events for the current callers in that room. `VoiceMember.screen` is zero when idle.
+
+`SetScreen { source, screen }` names the calling connection's current `MediaGrant.source`. A nonzero `screen` is a new publication ID chosen by the client for this call. Zero stops. A local window ID or title never goes into the request. Starting requires `JOIN_VOICE`, `SPEAK` and an available slot (four per voice channel, one per member). A local microphone mute or deafen is independent. The server replies `Done` or `Fault` and announces changes in live `VoiceSet` events. A presenter waits for the matching announcement before starting capture.
+
+Leaving, disconnecting or losing permission ends the publication. The client also stops sharing if its media connection goes back to connecting, even when chat stays online. Reconnecting requires new consent. `LeaveVoice` and `SetScreen` with `screen: 0` remain available when the ordinary request allowance runs out.
+
+`Video` (stream 1), codec `Vp8` (3), flags zero, shares the voice datagram envelope and sending counter. The header identifies the publisher's source. `timestamp` counts frames from 1 within this publication; `sequence` is the zero-based fragment index within the frame. The authenticated payload starts with two big-endian u32s: publication ID and total encoded byte count (1–110,784). Each datagram fits in 1,200 bytes.
+
+1. Send the VP8 frame in up to 96 fragments of 1,154 bytes. Only the last may be shorter.
+2. For two or more fragments, append one 1,154-byte XOR parity fragment per consecutive group of up to eight, padding the last data fragment with zeros for the XOR. The first parity index is the number of data fragments. Recover at most one missing fragment per group.
+3. The relay checks the sender's confirmed address, current publication and fragment shape. It forwards to the other confirmed callers in the room, with separate video and audio rate limits. It never decodes pixels.
+4. Reassemble only announced `(source, screen)` pairs. Ignore duplicate and older pieces. A new frame supersedes incomplete work; a keyframe restarts decoding after loss or a late join. Each picture is 1280×720, including any letterboxing.
+
 ## Order
 - One WebSocket at `/gateway`, JSON text frames. The server handles everything on one thread and sends frames in the order things happened. On one connection, the frame that arrives later is always the newer truth. The client never compares versions: a newly received message, channel or mark replaces the old one.
 - Every `Request` gets exactly one `Reply` or `Fault` with the same `n`. Nothing is acknowledged before it is saved.

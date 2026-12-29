@@ -1,0 +1,221 @@
+namespace voice
+
+priv const VIDEO_PAYLOAD_HEADER: u64 = 8
+priv const VIDEO_PART_BYTES: u64 = MAX_PAYLOAD - VIDEO_PAYLOAD_HEADER
+priv const VIDEO_PARITY_GROUP: u64 = 8
+priv const MAX_VIDEO_DATA_PARTS: u64 = 96
+priv const MAX_VIDEO_PARITY_PARTS: u64 = 12
+pub const MAX_VIDEO_BYTES: u64 = MAX_VIDEO_DATA_PARTS * VIDEO_PART_BYTES
+
+@derive(Copy)
+priv struct VideoMeta {
+    screen: u32
+    size: u64
+    data_parts: u64
+    parity_parts: u64
+    sequence: u64
+    frag_len: u64
+}
+
+pub fn video_parts(size: u64) -> u64 {
+    if size == 0 || size > MAX_VIDEO_BYTES {
+        return 0
+    }
+    let data = data_parts_for(size)
+    data + parity_parts_for(data)
+}
+
+priv fn data_parts_for(size: u64) -> u64 {
+    (size + VIDEO_PART_BYTES - 1) / VIDEO_PART_BYTES
+}
+
+priv fn parity_parts_for(data_parts: u64) -> u64 {
+    if data_parts <= 1 {
+        return 0
+    }
+    (data_parts + VIDEO_PARITY_GROUP - 1) / VIDEO_PARITY_GROUP
+}
+
+priv fn fragment_length(size: u64, index: u64, data_parts: u64) -> u64 {
+    if index >= data_parts { return VIDEO_PART_BYTES }
+    std.num.min(size - index * VIDEO_PART_BYTES, VIDEO_PART_BYTES)
+}
+
+pub fn video_part(screen: u32, frame: [u8], index: u16, mut out: [u8]) -> u64 {
+    if screen == 0 {
+        return 0
+    }
+    let size = frame.len()
+    let total = video_parts(size)
+    if total == 0 {
+        return 0
+    }
+    let data_parts = data_parts_for(size)
+    let idx = index.to_u64()
+    if idx >= total || out.len() < VIDEO_PAYLOAD_HEADER {
+        return 0
+    }
+    let frag_len = fragment_length(size, idx, data_parts)
+    if out.len() < VIDEO_PAYLOAD_HEADER + frag_len {
+        return 0
+    }
+    std.bytes.store_u32_be_slice(mut out, 0, screen)
+    std.bytes.store_u32_be_slice(mut out, 4, size.to_u32())
+    if idx < data_parts {
+        let start = idx * VIDEO_PART_BYTES
+        for i in 0..frag_len {
+            out[VIDEO_PAYLOAD_HEADER + i] = frame[start + i]
+        }
+    } else {
+        let group = idx - data_parts
+        let first = group * VIDEO_PARITY_GROUP
+        let end = std.num.min(first + VIDEO_PARITY_GROUP, data_parts)
+        for byte in 0..VIDEO_PART_BYTES {
+            let value: u8 = 0
+            for part in first..end {
+                let pos = part * VIDEO_PART_BYTES + byte
+                if pos < size {
+                    value ^= frame[pos]
+                }
+            }
+            out[VIDEO_PAYLOAD_HEADER + byte] = value
+        }
+    }
+    VIDEO_PAYLOAD_HEADER + frag_len
+}
+
+priv fn parse_video(header: Header, payload: [u8]) -> Option<VideoMeta> {
+    if header.version != VERSION || header.stream != .Video || header.codec != .Vp8 || header.flags != 0 {
+        return .None
+    }
+    if payload.len() <= VIDEO_PAYLOAD_HEADER || payload.len() > MAX_PAYLOAD {
+        return .None
+    }
+    let screen = std.bytes.load_u32_be(payload, 0)
+    if screen == 0 {
+        return .None
+    }
+    let size = std.bytes.load_u32_be(payload, 4).to_u64()
+    if size == 0 || size > MAX_VIDEO_BYTES { return .None }
+    let data_parts = data_parts_for(size)
+    let parity_parts = parity_parts_for(data_parts)
+    let sequence = header.sequence.to_u64()
+    if sequence >= data_parts + parity_parts {
+        return .None
+    }
+    let frag_len = payload.len() - VIDEO_PAYLOAD_HEADER
+    if frag_len != fragment_length(size, sequence, data_parts) {
+        return .None
+    }
+    .Some(VideoMeta { screen, size, data_parts, parity_parts, sequence, frag_len })
+}
+
+pub fn video_screen(header: Header, payload: [u8]) -> u32 {
+    match parse_video(header, payload) {
+        .Some(meta) => meta.screen
+        .None => 0
+    }
+}
+
+pub struct VideoBuffer {
+    data: [u8; 110784] = [0u8; 110784]
+    parity: [u8; 13848] = [0u8; 13848]
+    seen_data: [bool; 96] = [false; 96]
+    seen_parity: [bool; 12] = [false; 12]
+    active: bool = false
+    frame: u32 = 0
+    screen: u32 = 0
+    size: u64 = 0
+    data_parts: u64 = 0
+    parity_parts: u64 = 0
+}
+
+priv fn start_video_frame(mut buffer: VideoBuffer, frame: u32, meta: VideoMeta) {
+    buffer.active = true
+    buffer.frame = frame
+    buffer.screen = meta.screen
+    buffer.size = meta.size
+    buffer.data_parts = meta.data_parts
+    buffer.parity_parts = meta.parity_parts
+    for i in 0..MAX_VIDEO_DATA_PARTS {
+        buffer.seen_data[i] = false
+    }
+    for i in 0..MAX_VIDEO_PARITY_PARTS {
+        buffer.seen_parity[i] = false
+    }
+}
+
+pub fn VideoBuffer.push(mut buffer: VideoBuffer, header: Header, payload: [u8]) -> Option<Vec<u8>> {
+    let .Some(meta) = parse_video(header, payload) else { return .None }
+    let frame = header.timestamp
+    let delta = frame.wrapping_sub(buffer.frame).to_i32()
+    if buffer.size == 0 || delta > 0 {
+        start_video_frame(mut buffer, frame, meta)
+    } else if delta < 0 || !buffer.active || buffer.size != meta.size || buffer.screen != meta.screen {
+        return .None
+    }
+    let index = meta.sequence
+    if index < buffer.data_parts {
+        if buffer.seen_data[index] {
+            return .None
+        }
+        let base = index * VIDEO_PART_BYTES
+        for i in 0..VIDEO_PART_BYTES {
+            if i < meta.frag_len {
+                buffer.data[base + i] = payload[VIDEO_PAYLOAD_HEADER + i]
+            } else {
+                buffer.data[base + i] = 0
+            }
+        }
+        buffer.seen_data[index] = true
+    } else {
+        let group = index - buffer.data_parts
+        if buffer.seen_parity[group] {
+            return .None
+        }
+        let base = group * VIDEO_PART_BYTES
+        for i in 0..VIDEO_PART_BYTES {
+            buffer.parity[base + i] = payload[VIDEO_PAYLOAD_HEADER + i]
+        }
+        buffer.seen_parity[group] = true
+    }
+    finish_video_frame(mut buffer)
+}
+
+priv fn finish_video_frame(mut buffer: VideoBuffer) -> Option<Vec<u8>> {
+    for group in 0..buffer.parity_parts {
+        let first = group * VIDEO_PARITY_GROUP
+        let end = std.num.min(first + VIDEO_PARITY_GROUP, buffer.data_parts)
+        let missing: u64 = 0
+        let missing_count: u64 = 0
+        for part in first..end {
+            if !buffer.seen_data[part] {
+                missing = part
+                missing_count += 1
+            }
+        }
+        if missing_count != 1 || !buffer.seen_parity[group] {
+            continue
+        }
+        let base = missing * VIDEO_PART_BYTES
+        let parity_base = group * VIDEO_PART_BYTES
+        for byte in 0..VIDEO_PART_BYTES {
+            let value = buffer.parity[parity_base + byte]
+            for part in first..end {
+                if part != missing {
+                    value ^= buffer.data[part * VIDEO_PART_BYTES + byte]
+                }
+            }
+            buffer.data[base + byte] = value
+        }
+        buffer.seen_data[missing] = true
+    }
+    for part in 0..buffer.data_parts {
+        if !buffer.seen_data[part] {
+            return .None
+        }
+    }
+    let out: Vec<u8> = std.slice.to_vec(buffer.data[0..buffer.size])
+    buffer.active = false
+    .Some(out)
+}
