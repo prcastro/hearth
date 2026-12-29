@@ -63,6 +63,8 @@ Checked on Fly on 28 December 2026: chat over `wss://`, and a two-way voice call
 
 A push to `main` deploys after the checks pass, using the `deploy` job in `.github/workflows/check.yml`. It takes a volume snapshot, deploys, then checks `/health`. Deploying restarts the server, which drops calls for a few seconds.
 
+Deploys run one at a time, and a run whose commit is no longer the latest on `main` skips its deploy. Otherwise a slow older run could put back a server that refuses the newer database. If the latest commit fails its checks, nothing deploys until a fix reaches `main`. GitHub's runner builds the image, because Fly's hosted builder sometimes cancels builds halfway.
+
 Create the app, addresses and `HEARTH_PUBLIC_HOST` once by hand as above and deploy once so the volume exists. Then connect the repository:
 
 ```sh
