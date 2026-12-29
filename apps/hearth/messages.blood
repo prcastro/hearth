@@ -105,6 +105,31 @@ pub struct RowSpec {
     priv height_variant: u64 = 0
 }
 
+pub const PRESS_SLOP: f32 = 4.0
+
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub row: u64,
+    pub message_id: wire.Id,
+    pub body_hash: u64,
+    pub text_hash: u64,
+    pub anchor: u64,
+    pub focus: u64,
+    pub dragging: bool,
+    pub resting: bool,
+    pub press_x: f32,
+    pub press_y: f32,
+    pub width: u64,
+}
+
+pub fn Selection.lo(selection: Selection) -> u64 {
+    if selection.anchor < selection.focus { selection.anchor } else { selection.focus }
+}
+
+pub fn Selection.hi(selection: Selection) -> u64 {
+    if selection.anchor > selection.focus { selection.anchor } else { selection.focus }
+}
+
 pub struct Messages {
     key: model.ThreadKey
     has_key: bool
@@ -122,6 +147,8 @@ pub struct Messages {
     new_at: Option<u64>
     new_armed: bool
     metrics: Metrics
+    widths: Widths
+    selection: Option<Selection>
     pub zone_offset: i64
     order_warning: bool = false
 }
@@ -378,7 +405,10 @@ pub fn Server.leave_messages(mut server: Server, side: Side) {
     server.controls = controls
 }
 
-pub fn Server.on_messages(mut server: Server, side: Side, move msg: MessagesMsg) -> Vec<Act> {
+pub fn Server.on_messages(mut server: Server, side: Side, move msg: MessagesMsg) -> Vec<Act> needs { Measure } {
+    if msg is .SelectStart { .. } {
+        if side is .Main { server.side.messages.clear_selection() } else { server.main.messages.clear_selection() }
+    }
     let key = model.ThreadKey { channel: server.here, thread: if side is .Main { wire.NONE } else { server.thread } }
     let controls = server.controls.clone()
     let acts = if side is .Main {
@@ -449,6 +479,11 @@ pub enum MessagesMsg {
     MenuHoverOut { row: u64 }
     MenuEscape
     MenuClose
+    SelectStart { row: u64, point: PressPoint, clicks: u32, extend: bool, width: u64 }
+    SelectMove { row: u64, point: PressPoint, width: u64 }
+    SelectEnd { row: u64, link: str }
+    SelectCancel { row: u64 }
+    CopySelection
     ReadCheck
 }
 
@@ -470,6 +505,8 @@ pub fn Messages.new() -> Messages {
         new_at: .None
         new_armed: false
         metrics: Metrics.empty()
+        widths: Widths.new()
+        selection: .None
         zone_offset: 0
     }
 }
@@ -496,6 +533,7 @@ pub fn Messages.open(mut messages: Messages, mut controls: MessageControls, side
     messages.new_at = first_unread_seq(state, key)
     let loaded = state.timelines.get_view(key) is .Some(tl) && tl.messages.len() > 0
     messages.new_armed = !loaded
+    messages.selection = .None
     messages.sync(client)
     messages.ensure_visible(client)
 }
@@ -548,6 +586,7 @@ pub fn Messages.changed(mut messages: Messages, mut controls: MessageControls, s
         }
         _ => ()
     }
+    messages.validate_selection(client.state, key)
 }
 
 pub fn Messages.on(
@@ -557,7 +596,7 @@ pub fn Messages.on(
     move msg: MessagesMsg,
     client: client.Client,
     key: model.ThreadKey,
-) -> Vec<Act> {
+) -> Vec<Act> needs { Measure } {
     let state = client.state
     if !messages.has_key || key != messages.key {
         if msg is .ReadCheck { return [] }
@@ -570,6 +609,26 @@ pub fn Messages.on(
             if root.is_none() { [] } else { [.OpenThread { channel: key.channel, root }] }
         }
         .Copy { text } => [.Copy { text }]
+        .SelectStart { row, point, clicks, extend, width } => messages.start_selection(
+            mut controls,
+            side,
+            client,
+            key,
+            row,
+            point,
+            clicks,
+            extend,
+            width,
+        ),
+        .SelectMove { row, point, width } => messages.move_selection(client, key, row, point, width),
+        .SelectEnd { row, link } => messages.end_selection(row, link),
+        .SelectCancel { row } => {
+            if messages.selection is .Some(sel) && sel.row == row {
+                messages.selection = .None
+            }
+            []
+        }
+        .CopySelection => messages.copy_selection(client, key),
         .CopyMessage { id, nonce } => {
             controls.close_pane_menu(side, key)
             let body = message_body(state, key, id, nonce)
@@ -625,12 +684,14 @@ pub fn Messages.on(
             let .Some(message) = find_message(state, key, id) else { return [] }
             if !message_actions(state, key, message).edit { return [] }
             if wire.image_url(message.body).is_some() { return [] }
+            messages.clear_selection_for(id)
             [.Edit { key, message: id, body: message.body.clone() }]
         }
         .Delete { id } => {
             controls.close_pane_menu(side, key)
             let .Some(message) = find_message(state, key, id) else { return [] }
             if !message_actions(state, key, message).delete { return [] }
+            messages.clear_selection_for(id)
             if message_row_key(messages, id) is .Some(row_key) {
                 let target = MessageTarget { side, key, row: row_key }
                 controls.close_menu()
@@ -651,6 +712,7 @@ pub fn Messages.on(
                 []
             } else {
                 controls.confirm = .None
+                messages.clear_selection_for(id)
                 [.Ask(.Delete { channel: key.channel, message: id })]
             }
         }
@@ -779,12 +841,14 @@ pub fn Messages.on(
         }
         .Resize { width, height } => {
             messages.apply_size(width, height, client, key)
+            messages.selection_cancelled(messages.width)
             messages.ensure_visible(client)
             []
         }
         .HoverReleased { width, height } => {
             controls.hover_ignored = false
             messages.apply_size(width, height, client, key)
+            messages.selection_cancelled(messages.width)
             messages.ensure_visible(client)
             []
         }
@@ -792,6 +856,7 @@ pub fn Messages.on(
             controls.close_pane_menu(side, key)
             controls.hover_ignored = true
             messages.apply_size(width, height, client, key)
+            messages.selection_cancelled(messages.width)
             messages.timeline.scroll_by(delta)
             messages.after_scroll(client, key)
         }
@@ -800,6 +865,7 @@ pub fn Messages.on(
             controls.hover_ignored = true
             let (w, h) = messages.page_size(width, height)
             messages.apply_size(w, h, client, key)
+            messages.selection_cancelled(messages.width)
             let page = std.num.min(messages.viewport, 1_000_000).to_i64()
             messages.timeline.scroll_by(0 - page)
             messages.after_scroll(client, key)
@@ -809,6 +875,7 @@ pub fn Messages.on(
             controls.hover_ignored = true
             let (w, h) = messages.page_size(width, height)
             messages.apply_size(w, h, client, key)
+            messages.selection_cancelled(messages.width)
             let page = std.num.min(messages.viewport, 1_000_000).to_i64()
             messages.timeline.scroll_by(page)
             messages.after_scroll(client, key)
@@ -816,6 +883,7 @@ pub fn Messages.on(
         .Home => {
             controls.close_pane_menu(side, key)
             controls.hover_ignored = true
+            messages.selection_cancelled(messages.width)
             if messages.rows.len() > 0 {
                 let first = messages.rows[0].clone()
                 let _ = messages.timeline.scroll_to_key(first.key)
@@ -827,18 +895,223 @@ pub fn Messages.on(
         .End | .JumpLatest => {
             controls.close_pane_menu(side, key)
             controls.hover_ignored = true
+            messages.selection_cancelled(messages.width)
             messages.timeline.jump_to_end()
             messages.after_scroll(client, key)
         }
         .JumpUnread => {
             controls.close_pane_menu(side, key)
             controls.hover_ignored = true
+            messages.selection_cancelled(messages.width)
             messages.jump_unread()
             messages.ensure_visible(client)
             messages.mark_read_if_end(state, key, [])
         }
         .ReadCheck => messages.mark_read_if_end(state, key, [])
     }
+}
+
+pub fn Messages.clear_selection(mut messages: Messages) {
+    messages.selection = .None
+}
+
+pub fn Server.clear_selections(mut server: Server) -> bool {
+    let had = server.main.messages.has_selection() || server.side.messages.has_selection()
+    server.main.messages.clear_selection()
+    server.side.messages.clear_selection()
+    had
+}
+
+pub fn Messages.has_selection(messages: Messages) -> bool {
+    messages.selection is .Some(_)
+}
+
+priv fn Messages.selection_cancelled(mut messages: Messages, width: u64) {
+    if messages.selection is .Some(sel) {
+        let next = sel
+        next.dragging = false
+        if width > 0 { next.width = width }
+        messages.selection = .Some(next)
+    }
+}
+
+priv fn Messages.clear_selection_for(mut messages: Messages, id: wire.Id) {
+    if id.is_none() { return }
+    if messages.selection is .Some(sel) && sel.message_id == id {
+        messages.selection = .None
+    }
+}
+
+priv fn Messages.validate_selection(mut messages: Messages, state: model.State, key: model.ThreadKey) {
+    let .Some(sel) = messages.selection else { return }
+    if messages.selected_row(state, key, sel) is .None { messages.selection = .None }
+}
+
+priv fn Messages.row_at_key(messages: Messages, row_key: u64) -> Option<RowSpec> {
+    for row in messages.rows {
+        if row.key == row_key { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn selectable_message(state: model.State, key: model.ThreadKey, row: RowSpec) -> Option<wire.Message> {
+    if row.preview.standalone { return .None }
+    let .Some(message) = resolve_message(state, key, row) else { return .None }
+    if message.deleted || model.locked(message) { return .None }
+    .Some(message)
+}
+
+priv fn Messages.selected_row(
+    messages: Messages,
+    state: model.State,
+    key: model.ThreadKey,
+    sel: Selection,
+) -> Option<(RowSpec, wire.Message)> {
+    let .Some(row) = messages.row_at_key(sel.row) else { return .None }
+    if row.message_id != sel.message_id { return .None }
+    let .Some(message) = selectable_message(state, key, row) else { return .None }
+    if row_text_hash(message.body) != sel.body_hash { return .None }
+    .Some((row, message))
+}
+
+priv fn Messages.selection_layout(
+    mut messages: Messages,
+    state: model.State,
+    row: RowSpec,
+    message: wire.Message,
+    width: u64,
+) -> DocLayout needs { Measure } {
+    let _ = messages.cache.ensure(row.key, message)
+    let .Some(parsed) = messages.cache.get(row.key) else { return DocLayout.empty() }
+    layout_doc(parsed.doc.blocks.view_of(), state, body_width(width), messages.widths, { text, font => drawn_width(text, font) })
+}
+
+priv fn Messages.selection_with_layout(
+    mut messages: Messages,
+    state: model.State,
+    key: model.ThreadKey,
+    sel: Selection,
+    width: u64,
+) -> Option<(RowSpec, DocLayout)> needs { Measure } {
+    let .Some((row, message)) = messages.selected_row(state, key, sel) else { return .None }
+    let layout = messages.selection_layout(state, row, message, width)
+    if layout.text_hash != sel.text_hash { return .None }
+    .Some((row, layout))
+}
+
+priv fn drawn_width(text: str, font: ui.Font) -> f32 needs { Measure } {
+    Measure.width(text, font.effective_pt(), font.face)
+}
+
+priv fn Messages.start_selection(
+    mut messages: Messages,
+    mut controls: MessageControls,
+    side: Side,
+    client: client.Client,
+    key: model.ThreadKey,
+    row_key: u64,
+    point: PressPoint,
+    clicks: u32,
+    extend: bool,
+    width: u64,
+) -> Vec<Act> needs { Measure } {
+    controls.close_menu()
+    let target = if has_row(messages, row_key) {
+        MessageTarget { side, key, row: row_key }
+    } else {
+        MessageTarget.none()
+    }
+    controls.active = target
+    controls.hover_ignored = true
+    if controls.confirm is .Some(confirm) && !confirm.target.matches(side, key, target.row) {
+        controls.confirm = .None
+    }
+    let previous = messages.selection
+    messages.selection = .None
+    let .Some(row) = messages.row_at_key(row_key) else { return [] }
+    let state = client.state
+    let .Some(message) = selectable_message(state, key, row) else { return [] }
+    let layout = messages.selection_layout(state, row, message, width)
+    let (press_x, press_y) = press_position(layout, row, point, { text, font => drawn_width(text, font) })
+    let focus = hit_offset(layout, press_x, press_y, { text, font => drawn_width(text, font) })
+    let anchor = focus
+    let resting = point is .Link { .. }
+    if extend && previous is .Some(prev) && prev.row == row.key && prev.text_hash == layout.text_hash {
+        anchor = prev.anchor
+        resting = false
+    } else if clicks >= 2 && press_y >= 0.0 && press_y < layout.height {
+        let (word_lo, word_hi) = word_at(layout.text, focus)
+        anchor = word_lo
+        focus = word_hi
+        resting = true
+    }
+    messages.selection = .Some(Selection {
+        row: row.key
+        message_id: row.message_id
+        body_hash: row_text_hash(message.body)
+        text_hash: layout.text_hash
+        anchor
+        focus
+        dragging: true
+        resting
+        press_x
+        press_y
+        width
+    })
+    []
+}
+
+priv fn Messages.move_selection(
+    mut messages: Messages,
+    client: client.Client,
+    key: model.ThreadKey,
+    row_key: u64,
+    point: PressPoint,
+    width: u64,
+) -> Vec<Act> needs { Measure } {
+    let .Some(sel) = messages.selection else { return [] }
+    if sel.row != row_key || !sel.dragging { return [] }
+    let .Some((row, layout)) = messages.selection_with_layout(client.state, key, sel, width) else {
+        messages.selection = .None
+        return []
+    }
+    let (x, y) = press_position(layout, row, point, { text, font => drawn_width(text, font) })
+    if sel.resting && std.f32.abs(x - sel.press_x) < PRESS_SLOP && std.f32.abs(y - sel.press_y) < PRESS_SLOP {
+        return []
+    }
+    let next = sel
+    next.resting = false
+    next.focus = hit_offset(layout, x, y, { text, font => drawn_width(text, font) })
+    next.width = width
+    messages.selection = .Some(next)
+    []
+}
+
+priv fn Messages.end_selection(mut messages: Messages, row_key: u64, link: str) -> Vec<Act> {
+    let .Some(sel) = messages.selection else { return [] }
+    if sel.row != row_key || !sel.dragging { return [] }
+    if sel.lo() == sel.hi() {
+        messages.selection = .None
+        return if sel.resting && safe_url(link) { [.OpenLink { url: link.clone() }] } else { [] }
+    }
+    let next = sel
+    next.dragging = false
+    messages.selection = .Some(next)
+    []
+}
+
+priv fn Messages.copy_selection(
+    mut messages: Messages,
+    client: client.Client,
+    key: model.ThreadKey,
+) -> Vec<Act> needs { Measure } {
+    let .Some(sel) = messages.selection else { return [] }
+    let .Some((_, layout)) = messages.selection_with_layout(client.state, key, sel, sel.width) else {
+        messages.selection = .None
+        return []
+    }
+    let text = selected_text(layout, sel.lo(), sel.hi())
+    if text.is_empty() { [] } else { [.Copy { text }] }
 }
 
 priv fn has_row(messages: Messages, row_key: u64) -> bool {
@@ -1150,9 +1423,9 @@ pub fn Messages.draw(messages: Messages, app: App, side: Side, mut v: ui.View<Ms
                     let .Some(message) = message else { continue }
                     let meta = live_row_meta(row, app.servers[app.shown].client, layout_w)
                     let height = draw_height(messages, app, row, message, meta, mut v)
-                    app.heights.store(row, layout_w, height.to_u64(), meta.warnings)
+                    if !v.has_pending_measure() { app.heights.store(row, layout_w, height.to_u64(), meta.warnings) }
                     let parsed = messages.cache.get(row.key)
-                    draw_row(app, side, row, message, parsed, meta, height, layout_w, layout_h, mut v)
+                    draw_row(app, side, row, message, parsed, meta, height, layout_w, layout_h, messages.selection, mut v)
                 }
             }
             v.on_input({ move event => messages_input(move event, side, messages.width, messages.viewport, controls.hover_ignored) })
@@ -1606,6 +1879,7 @@ pub fn Messages.clear_new(mut messages: Messages, client: client.Client) {
 
 pub fn Messages.leave(mut messages: Messages, mut controls: MessageControls, side: Side) {
     controls.clear_side(side)
+    messages.selection = .None
     messages.new_at = .None
     messages.new_armed = false
     messages.has_key = false
@@ -1620,6 +1894,7 @@ pub fn Messages.refresh(mut messages: Messages, mut controls: MessageControls, s
     let key = messages.key
     messages.reconcile_actions(mut controls, side, client.state, key)
     messages.sync(client)
+    messages.validate_selection(client.state, key)
     for i in 0..messages.rows.len() {
         if messages.rows[i].sealed || messages.rows[i].forwarded || messages.rows[i].preview.link.is_some() {
             messages.ensure_height(i, client, messages.key)

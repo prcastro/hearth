@@ -81,6 +81,7 @@ Window: one thread for drawing and state, one network thread per server, microph
 - `app.blood`: the state, `Msg` and `Act`. `server.blood`: everything that belongs to one server.
 - `actions.blood`: what the person did. `events.blood`: what a server said.
 - `frame.blood`, `sidebar.blood`, `messages.blood`, `composer.blood`, `dialog*.blood`: the parts on screen.
+- `message_layout.blood`: shared rich-text layout for drawing, text selection hit testing and copied text.
 - `encryption.blood`: notices, safety numbers, approving devices.
 - `servers_*.blood`: the server list and entering a server through the hub.
 - `main.blood`: the event loop and all adapters. `platform.blood`: what differs per operating system.
