@@ -32,8 +32,6 @@ def main(argv):
     source = argv[1]
     output = argv[2]
     names = sorted(os.listdir(source))
-    if names != sorted(names):
-        fail("unstable directory order")
     entries = []
     seen = set()
     for name in names:

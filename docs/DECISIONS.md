@@ -49,7 +49,10 @@ Modelled on Google Chat's in-line threads.
 
 ## Color emoji
 - Messages, quotes, code, reactions and the reaction picker draw Twemoji 72×72 PNGs embedded in the desktop binary, because Blood's text stack rasterizes only single-color coverage masks. Twemoji artwork is CC BY 4.0, attributed in the repository, release packages and the app's Profile screen.
-- Emoji images live in a per-window LRU cache capped at 128, inside Blood's 256 shared image slots. A new emoji evicts the least recently used one not used in the current frame, never one on screen; when no slot is free the existing single-color Noto Emoji font draws the glyph. The composed text stays UTF-8, so wrapping, heights, copying and accessibility labels continue to work from the text.
+- The artwork adds 4.4 MB to the desktop program (11.1 to 15.5 MB). We keep the original PNGs. Sharing compression across groups of 16 saved 0.7 MB, and 48 px images reduced to 64 colours saved 0.8 MB but lost detail. Compressing the whole set with xz saved 1.8 MB but would unpack 25 MB before the first emoji.
+- Emoji drawn at 36 device pixels or less use a filtered half-size copy, because Blood samples images without mipmaps and shrinking 72 px artwork directly looks jagged.
+- Emoji images live in a per-window cache of at most 128. A new emoji evicts the least recently used one that the current frame has not drawn. When no slot is free, the single-color Noto Emoji font draws the glyph. Text stays UTF-8, so wrapping, row heights, copying and accessibility labels do not depend on the images.
+- Blood gives each window 256 image slots: 128 for emoji, 48 for chat images and the rest for shared screens and photos. Loading another chat image unloads the one shown least recently.
 
 ## Voice and streams
 - Voice is encrypted between each person and the server, not end to end: the relay decrypts every packet and encrypts it again for each listener, so whoever runs the server can listen to calls. It does not decode or mix the sound. End-to-end calls come later. Every packet names its stream type and codec.
