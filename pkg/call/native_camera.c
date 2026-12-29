@@ -36,14 +36,20 @@
 #define CAMERA_MAX_SOURCES 64u
 #define CAMERA_MAX_DIM 4096u
 #define CAMERA_MAX_SOURCE_BYTES (64ull * 1024ull * 1024ull)
-#define CAMERA_MAX_BUFFERS 4u
+#define CAMERA_BUFFERS 4u
+#define CAMERA_MAX_BUFFERS 32u
 #define CAMERA_TEST_ID 0x5445535400000001ull
 #define CAMERA_LIST_BYTES 16384u
 
 static atomic_int camera_open_handles = 0;
 
 #ifdef _WIN32
-static int camera_mf_ready(void);
+typedef struct CameraReader CameraReader;
+
+typedef struct {
+    int com;
+    int started;
+} CameraSession;
 #endif
 
 typedef struct {
@@ -55,14 +61,14 @@ typedef struct {
 #ifndef _WIN32
     int fd;
     uint32_t bytesperline;
-    uint32_t sizeimage;
     uint32_t buffer_count;
     void *buffers[CAMERA_MAX_BUFFERS];
     size_t buffer_lengths[CAMERA_MAX_BUFFERS];
-    uint32_t pixelformat;
 #else
+    CameraSession session;
     IMFSourceReader *reader;
     IMFMediaSource *source;
+    CameraReader *callback;
     int32_t default_stride;
 #endif
 } CameraCapture;
@@ -96,6 +102,16 @@ static void put_u64_le(uint8_t *out, uint64_t value)
 {
     put_u32_le(out, (uint32_t)(value & 0xffffffffu));
     put_u32_le(out + 4, (uint32_t)(value >> 32));
+}
+
+static uint64_t camera_hash(uint64_t hash, const void *data, size_t length)
+{
+    const uint8_t *bytes = (const uint8_t *)data;
+    for (size_t i = 0; i < length; i++) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ull;
+    }
+    return hash;
 }
 
 static int append_source(uint8_t *out, uint64_t capacity, uint64_t *offset, uint64_t *count, uint64_t id, const char *name, size_t name_len)
@@ -371,6 +387,139 @@ static void synthetic_fill(CameraCapture *capture, uint8_t *rgba, uint64_t rgba_
     }
 }
 
+#ifndef _WIN32
+static int camera_ioctl(int fd, unsigned long request, void *argument)
+{
+    int result;
+    do {
+        result = ioctl(fd, request, argument);
+    } while (result != 0 && errno == EINTR);
+    return result;
+}
+
+static int camera_open_node(uint32_t index, struct v4l2_capability *cap)
+{
+    char path[32];
+    snprintf(path, sizeof(path), "/dev/video%u", index);
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    memset(cap, 0, sizeof(*cap));
+    if (camera_ioctl(fd, VIDIOC_QUERYCAP, cap) == 0) {
+        uint32_t caps = (cap->capabilities & V4L2_CAP_DEVICE_CAPS) != 0 ? cap->device_caps : cap->capabilities;
+        if ((caps & V4L2_CAP_VIDEO_CAPTURE) != 0 && (caps & V4L2_CAP_STREAMING) != 0) return fd;
+    }
+    close(fd);
+    return -1;
+}
+
+static uint64_t camera_node_id(uint32_t index, const struct v4l2_capability *cap)
+{
+    uint64_t hash = 14695981039346656037ull;
+    hash = camera_hash(hash, cap->driver, strnlen((const char *)cap->driver, sizeof(cap->driver)));
+    hash = camera_hash(hash, cap->card, strnlen((const char *)cap->card, sizeof(cap->card)));
+    hash = camera_hash(hash, cap->bus_info, strnlen((const char *)cap->bus_info, sizeof(cap->bus_info)));
+    return ((hash & 0xffffffffull) << 8) | (index + 1u);
+}
+#else
+static struct {
+    HRESULT(WINAPI *startup)(ULONG, DWORD);
+    HRESULT(WINAPI *shutdown)(void);
+    HRESULT(WINAPI *attributes)(IMFAttributes **, UINT32);
+    HRESULT(WINAPI *media_type)(IMFMediaType **);
+    HRESULT(WINAPI *stride)(DWORD, DWORD, LONG *);
+    HRESULT(WINAPI *devices)(IMFAttributes *, IMFActivate ***, UINT32 *);
+    HRESULT(WINAPI *reader)(IMFMediaSource *, IMFAttributes *, IMFSourceReader **);
+    int ready;
+} camera_mf;
+
+static INIT_ONCE camera_mf_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK camera_mf_load(PINIT_ONCE once, PVOID parameter, PVOID *context)
+{
+    (void)once;
+    (void)parameter;
+    (void)context;
+    HMODULE platform = LoadLibraryExW(L"mfplat.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE capture = LoadLibraryExW(L"mf.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE reading = LoadLibraryExW(L"mfreadwrite.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!platform || !capture || !reading) return TRUE;
+    camera_mf.startup = (HRESULT(WINAPI *)(ULONG, DWORD))(void *)GetProcAddress(platform, "MFStartup");
+    camera_mf.shutdown = (HRESULT(WINAPI *)(void))(void *)GetProcAddress(platform, "MFShutdown");
+    camera_mf.attributes = (HRESULT(WINAPI *)(IMFAttributes **, UINT32))(void *)GetProcAddress(platform, "MFCreateAttributes");
+    camera_mf.media_type = (HRESULT(WINAPI *)(IMFMediaType **))(void *)GetProcAddress(platform, "MFCreateMediaType");
+    camera_mf.stride = (HRESULT(WINAPI *)(DWORD, DWORD, LONG *))(void *)GetProcAddress(platform, "MFGetStrideForBitmapInfoHeader");
+    camera_mf.devices = (HRESULT(WINAPI *)(IMFAttributes *, IMFActivate ***, UINT32 *))(void *)GetProcAddress(capture, "MFEnumDeviceSources");
+    camera_mf.reader = (HRESULT(WINAPI *)(IMFMediaSource *, IMFAttributes *, IMFSourceReader **))(void *)GetProcAddress(reading, "MFCreateSourceReaderFromMediaSource");
+    camera_mf.ready = camera_mf.startup && camera_mf.shutdown && camera_mf.attributes && camera_mf.media_type && camera_mf.devices && camera_mf.reader;
+    return TRUE;
+}
+
+static void camera_session_end(CameraSession *session)
+{
+    if (session->started) camera_mf.shutdown();
+    if (session->com) CoUninitialize();
+    session->started = 0;
+    session->com = 0;
+}
+
+static int camera_session_begin(CameraSession *session)
+{
+    session->com = 0;
+    session->started = 0;
+    if (!InitOnceExecuteOnce(&camera_mf_once, camera_mf_load, NULL, NULL) || !camera_mf.ready) return 0;
+    session->com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
+    session->started = SUCCEEDED(camera_mf.startup(MF_VERSION, MFSTARTUP_FULL));
+    if (session->started) return 1;
+    camera_session_end(session);
+    return 0;
+}
+
+static void camera_devices_free(IMFActivate **devices, UINT32 count)
+{
+    if (!devices) return;
+    for (UINT32 i = 0; i < count; i++) devices[i]->lpVtbl->Release(devices[i]);
+    CoTaskMemFree(devices);
+}
+
+static IMFActivate **camera_devices(UINT32 *count)
+{
+    IMFAttributes *attributes = NULL;
+    IMFActivate **devices = NULL;
+    *count = 0;
+    if (FAILED(camera_mf.attributes(&attributes, 1)) || !attributes) return NULL;
+    HRESULT hr = attributes->lpVtbl->SetGUID(attributes, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+    if (SUCCEEDED(hr)) hr = camera_mf.devices(attributes, &devices, count);
+    attributes->lpVtbl->Release(attributes);
+    if (SUCCEEDED(hr)) return devices;
+    *count = 0;
+    return NULL;
+}
+
+static uint64_t camera_device_id(IMFActivate *device)
+{
+    LPWSTR link = NULL;
+    UINT32 length = 0;
+    if (FAILED(device->lpVtbl->GetAllocatedString(device, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &link, &length)) || !link) return 0u;
+    uint64_t id = length == 0 ? 0u : camera_hash(14695981039346656037ull, link, (size_t)length * sizeof(WCHAR));
+    CoTaskMemFree(link);
+    return id == CAMERA_TEST_ID ? 0u : id;
+}
+
+static size_t camera_device_name(IMFActivate *device, char *name, size_t capacity)
+{
+    LPWSTR wide = NULL;
+    UINT32 length = 0;
+    size_t written = 0;
+    if (FAILED(device->lpVtbl->GetAllocatedString(device, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &wide, &length)) || !wide) return 0;
+    if (length > CAMERA_MAX_NAME) length = CAMERA_MAX_NAME;
+    char utf8[CAMERA_MAX_NAME * 4 + 1];
+    int bytes = length == 0 ? 0 : WideCharToMultiByte(CP_UTF8, 0, wide, (int)length, utf8, (int)sizeof(utf8), NULL, NULL);
+    if (bytes > 0) written = clean_name((const uint8_t *)utf8, (size_t)bytes, name, capacity);
+    CoTaskMemFree(wide);
+    return written;
+}
+#endif
+
 uint64_t hearth_camera_list(uint8_t *out, uint64_t len, int32_t test_mode)
 {
     if (!out || len < 12u) return 0u;
@@ -383,76 +532,136 @@ uint64_t hearth_camera_list(uint8_t *out, uint64_t len, int32_t test_mode)
     }
 #ifndef _WIN32
     for (uint32_t index = 0; index < CAMERA_MAX_SOURCES; index++) {
-        char path[32];
-        snprintf(path, sizeof(path), "/dev/video%u", index);
-        int fd = open(path, O_RDWR | O_NONBLOCK);
-        if (fd < 0) continue;
         struct v4l2_capability cap;
-        memset(&cap, 0, sizeof(cap));
-        if (ioctl(fd, VIDIOC_QUERYCAP, &cap) != 0) {
-            close(fd);
-            continue;
-        }
-        uint32_t caps = cap.capabilities;
-        if ((caps & V4L2_CAP_DEVICE_CAPS) != 0) caps = cap.device_caps;
-        if ((caps & V4L2_CAP_VIDEO_CAPTURE) == 0 || (caps & V4L2_CAP_STREAMING) == 0) {
-            close(fd);
-            continue;
-        }
-        char name[CAMERA_MAX_NAME + 1];
-        size_t raw_len = 0;
-        while (raw_len < sizeof(cap.card) && cap.card[raw_len] != 0) raw_len += 1;
-        size_t name_len = clean_name(cap.card, raw_len, name, sizeof(name));
-        if (name_len == 0) {
-            snprintf(name, sizeof(name), "Camera %u", index + 1u);
-            name_len = strlen(name);
-        }
-        append_source(out, len, &offset, &count, (uint64_t)index + 1u, name, name_len);
+        int fd = camera_open_node(index, &cap);
+        if (fd < 0) continue;
         close(fd);
+        char name[CAMERA_MAX_NAME + 1];
+        size_t name_len = clean_name(cap.card, strnlen((const char *)cap.card, sizeof(cap.card)), name, sizeof(name));
+        if (name_len == 0) name_len = (size_t)snprintf(name, sizeof(name), "Camera %u", index + 1u);
+        append_source(out, len, &offset, &count, camera_node_id(index, &cap), name, name_len);
     }
 #else
-    IMFAttributes *attributes = NULL;
-    IMFActivate **activates = NULL;
-    UINT32 activate_count = 0;
-    if (camera_mf_ready()) {
-        if (SUCCEEDED(MFCreateAttributes(&attributes, 1))) {
-            if (SUCCEEDED(attributes->lpVtbl->SetGUID(attributes, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID))) {
-                if (SUCCEEDED(MFEnumDeviceSources(attributes, &activates, &activate_count))) {
-                    for (UINT32 i = 0; i < activate_count && count < CAMERA_MAX_SOURCES; i++) {
-                        LPWSTR wide = NULL;
-                        UINT32 wide_len = 0;
-                        HRESULT hr = activates[i]->lpVtbl->GetAllocatedString(activates[i], &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &wide, &wide_len);
-                        if (FAILED(hr)) {
-                            hr = activates[i]->lpVtbl->GetAllocatedString(activates[i], &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &wide, &wide_len);
-                        }
-                        char name[CAMERA_MAX_NAME + 1];
-                        size_t name_len = 0;
-                        if (SUCCEEDED(hr) && wide && wide_len > 0) {
-                            char utf8[CAMERA_MAX_NAME * 4 + 1];
-                            int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, (int)wide_len, utf8, (int)sizeof(utf8), NULL, NULL);
-                            if (bytes > 0) {
-                                name_len = clean_name((const uint8_t *)utf8, (size_t)bytes, name, sizeof(name));
-                            }
-                            CoTaskMemFree(wide);
-                        }
-                        if (name_len == 0) {
-                            snprintf(name, sizeof(name), "Camera %u", i + 1u);
-                            name_len = strlen(name);
-                        }
-                        append_source(out, len, &offset, &count, (uint64_t)i + 1u, name, name_len);
-                    }
-                }
-            }
-            attributes->lpVtbl->Release(attributes);
+    CameraSession session;
+    if (camera_session_begin(&session)) {
+        UINT32 device_count = 0;
+        IMFActivate **devices = camera_devices(&device_count);
+        for (UINT32 i = 0; devices && i < device_count; i++) {
+            char name[CAMERA_MAX_NAME + 1];
+            size_t name_len = camera_device_name(devices[i], name, sizeof(name));
+            if (name_len == 0) name_len = (size_t)snprintf(name, sizeof(name), "Camera %u", i + 1u);
+            append_source(out, len, &offset, &count, camera_device_id(devices[i]), name, name_len);
         }
-        if (activates) {
-            for (UINT32 i = 0; i < activate_count; i++) activates[i]->lpVtbl->Release(activates[i]);
-            CoTaskMemFree(activates);
-        }
+        camera_devices_free(devices, device_count);
+        camera_session_end(&session);
     }
 #endif
     return offset;
 }
+
+#ifdef _WIN32
+struct CameraReader {
+    IMFSourceReaderCallback callback;
+    atomic_long references;
+    SRWLOCK lock;
+    IMFSample *sample;
+    int waiting;
+    int failed;
+    int closed;
+    int type_changed;
+};
+
+static HRESULT STDMETHODCALLTYPE camera_reader_query(IMFSourceReaderCallback *self, REFIID id, void **object)
+{
+    if (!object) return E_POINTER;
+    *object = NULL;
+    if (!IsEqualIID(id, &IID_IUnknown) && !IsEqualIID(id, &IID_IMFSourceReaderCallback)) return E_NOINTERFACE;
+    self->lpVtbl->AddRef(self);
+    *object = self;
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE camera_reader_retain(IMFSourceReaderCallback *self)
+{
+    CameraReader *reader = (CameraReader *)self;
+    return (ULONG)(atomic_fetch_add_explicit(&reader->references, 1, memory_order_relaxed) + 1);
+}
+
+static ULONG STDMETHODCALLTYPE camera_reader_release(IMFSourceReaderCallback *self)
+{
+    CameraReader *reader = (CameraReader *)self;
+    long left = atomic_fetch_sub_explicit(&reader->references, 1, memory_order_acq_rel) - 1;
+    if (left == 0) {
+        if (reader->sample) reader->sample->lpVtbl->Release(reader->sample);
+        free(reader);
+    }
+    return (ULONG)left;
+}
+
+static HRESULT STDMETHODCALLTYPE camera_reader_sample(IMFSourceReaderCallback *self, HRESULT status, DWORD stream, DWORD flags, LONGLONG timestamp, IMFSample *sample)
+{
+    (void)stream;
+    (void)timestamp;
+    CameraReader *reader = (CameraReader *)self;
+    IMFSample *previous = NULL;
+    AcquireSRWLockExclusive(&reader->lock);
+    reader->waiting = 0;
+    if (FAILED(status) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)) != 0) reader->failed = 1;
+    if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) reader->type_changed = 1;
+    if (sample && !reader->closed && !reader->failed) {
+        previous = reader->sample;
+        reader->sample = sample;
+        sample->lpVtbl->AddRef(sample);
+    }
+    ReleaseSRWLockExclusive(&reader->lock);
+    if (previous) previous->lpVtbl->Release(previous);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE camera_reader_flush(IMFSourceReaderCallback *self, DWORD stream)
+{
+    (void)self;
+    (void)stream;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE camera_reader_event(IMFSourceReaderCallback *self, DWORD stream, IMFMediaEvent *event)
+{
+    (void)self;
+    (void)stream;
+    (void)event;
+    return S_OK;
+}
+
+static IMFSourceReaderCallbackVtbl camera_reader_methods = {
+    .QueryInterface = camera_reader_query,
+    .AddRef = camera_reader_retain,
+    .Release = camera_reader_release,
+    .OnReadSample = camera_reader_sample,
+    .OnFlush = camera_reader_flush,
+    .OnEvent = camera_reader_event,
+};
+
+static CameraReader *camera_reader_new(void)
+{
+    CameraReader *reader = (CameraReader *)calloc(1u, sizeof(*reader));
+    if (!reader) return NULL;
+    reader->callback.lpVtbl = &camera_reader_methods;
+    atomic_init(&reader->references, 1);
+    InitializeSRWLock(&reader->lock);
+    return reader;
+}
+
+static void camera_reader_close(CameraReader *reader)
+{
+    AcquireSRWLockExclusive(&reader->lock);
+    IMFSample *sample = reader->sample;
+    reader->sample = NULL;
+    reader->closed = 1;
+    ReleaseSRWLockExclusive(&reader->lock);
+    if (sample) sample->lpVtbl->Release(sample);
+}
+#endif
 
 static void camera_capture_free(CameraCapture *capture)
 {
@@ -468,17 +677,19 @@ static void camera_capture_free(CameraCapture *capture)
 #ifndef _WIN32
     uint32_t type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (capture->fd >= 0) {
-        ioctl(capture->fd, VIDIOC_STREAMOFF, &type);
+        camera_ioctl(capture->fd, VIDIOC_STREAMOFF, &type);
         for (uint32_t i = 0; i < capture->buffer_count && i < CAMERA_MAX_BUFFERS; i++) {
-            if (capture->buffers[i] && capture->buffers[i] != MAP_FAILED) {
-                munmap(capture->buffers[i], capture->buffer_lengths[i]);
-            }
+            if (capture->buffers[i]) munmap(capture->buffers[i], capture->buffer_lengths[i]);
         }
         close(capture->fd);
     }
 #else
+    if (capture->callback) camera_reader_close(capture->callback);
+    if (capture->source) capture->source->lpVtbl->Shutdown(capture->source);
     if (capture->reader) capture->reader->lpVtbl->Release(capture->reader);
     if (capture->source) capture->source->lpVtbl->Release(capture->source);
+    if (capture->callback) capture->callback->callback.lpVtbl->Release(&capture->callback->callback);
+    camera_session_end(&capture->session);
 #endif
     free(capture);
 }
@@ -502,6 +713,69 @@ static uint64_t camera_register(CameraCapture *capture)
 }
 
 #ifndef _WIN32
+static int camera_format(CameraCapture *capture)
+{
+    static const uint32_t sizes[2][2] = {{CAMERA_WIDTH, CAMERA_HEIGHT}, {640u, 480u}};
+    struct v4l2_format fmt;
+    int found = 0;
+    for (size_t i = 0; i < 2 && !found; i++) {
+        memset(&fmt, 0, sizeof(fmt));
+        fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        fmt.fmt.pix.width = sizes[i][0];
+        fmt.fmt.pix.height = sizes[i][1];
+        fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+        fmt.fmt.pix.field = V4L2_FIELD_ANY;
+        found = camera_ioctl(capture->fd, VIDIOC_S_FMT, &fmt) == 0 && fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV;
+    }
+    if (!found) return 0;
+    uint32_t width = fmt.fmt.pix.width;
+    uint32_t height = fmt.fmt.pix.height;
+    if (width == 0 || height == 0 || width > CAMERA_MAX_DIM || height > CAMERA_MAX_DIM || (width & 1u) != 0) return 0;
+    uint32_t stride = fmt.fmt.pix.bytesperline == 0 ? width * 2u : fmt.fmt.pix.bytesperline;
+    if (stride < width * 2u || stride > CAMERA_MAX_SOURCE_BYTES / height) return 0;
+    capture->width = width;
+    capture->height = height;
+    capture->bytesperline = stride;
+    return 1;
+}
+
+static int camera_queue(int fd, uint32_t index)
+{
+    struct v4l2_buffer buffer;
+    memset(&buffer, 0, sizeof(buffer));
+    buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buffer.memory = V4L2_MEMORY_MMAP;
+    buffer.index = index;
+    return camera_ioctl(fd, VIDIOC_QBUF, &buffer) == 0;
+}
+
+static int camera_stream(CameraCapture *capture)
+{
+    struct v4l2_requestbuffers req;
+    memset(&req, 0, sizeof(req));
+    req.count = CAMERA_BUFFERS;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (camera_ioctl(capture->fd, VIDIOC_REQBUFS, &req) != 0 || req.count == 0 || req.count > CAMERA_MAX_BUFFERS) return 0;
+    capture->buffer_count = req.count;
+    for (uint32_t i = 0; i < capture->buffer_count; i++) {
+        struct v4l2_buffer buffer;
+        memset(&buffer, 0, sizeof(buffer));
+        buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buffer.memory = V4L2_MEMORY_MMAP;
+        buffer.index = i;
+        if (camera_ioctl(capture->fd, VIDIOC_QUERYBUF, &buffer) != 0) return 0;
+        if (buffer.length < (uint64_t)capture->bytesperline * capture->height || buffer.length > CAMERA_MAX_SOURCE_BYTES) return 0;
+        void *mapped = mmap(NULL, buffer.length, PROT_READ | PROT_WRITE, MAP_SHARED, capture->fd, (off_t)buffer.m.offset);
+        if (mapped == MAP_FAILED) return 0;
+        capture->buffers[i] = mapped;
+        capture->buffer_lengths[i] = buffer.length;
+        if (!camera_queue(capture->fd, i)) return 0;
+    }
+    uint32_t type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    return camera_ioctl(capture->fd, VIDIOC_STREAMON, &type) == 0;
+}
+
 static uint64_t camera_open_linux(uint64_t id, int32_t test_mode)
 {
     int mode = test_test_mode(test_mode);
@@ -516,128 +790,22 @@ static uint64_t camera_open_linux(uint64_t id, int32_t test_mode)
         if (marker >= 0) capture->fd = marker;
         return camera_register(capture);
     }
-    if (id == 0 || id > CAMERA_MAX_SOURCES) return 0u;
-    char path[32];
-    snprintf(path, sizeof(path), "/dev/video%llu", (unsigned long long)(id - 1u));
-    int fd = open(path, O_RDWR | O_NONBLOCK);
-    if (fd < 0) return 0u;
+    uint32_t number = (uint32_t)(id & 0xffu);
+    if (number == 0 || number > CAMERA_MAX_SOURCES) return 0u;
     struct v4l2_capability cap;
-    memset(&cap, 0, sizeof(cap));
-    if (ioctl(fd, VIDIOC_QUERYCAP, &cap) != 0) {
-        close(fd);
-        return 0u;
-    }
-    uint32_t caps = cap.capabilities;
-    if ((caps & V4L2_CAP_DEVICE_CAPS) != 0) caps = cap.device_caps;
-    if ((caps & V4L2_CAP_VIDEO_CAPTURE) == 0 || (caps & V4L2_CAP_STREAMING) == 0) {
-        close(fd);
-        return 0u;
-    }
-    struct v4l2_format fmt;
-    memset(&fmt, 0, sizeof(fmt));
-    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    fmt.fmt.pix.width = CAMERA_WIDTH;
-    fmt.fmt.pix.height = CAMERA_HEIGHT;
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
-    fmt.fmt.pix.field = V4L2_FIELD_ANY;
-    int format_ok = ioctl(fd, VIDIOC_S_FMT, &fmt) == 0
-        && fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV
-        && fmt.fmt.pix.width >= 2u && fmt.fmt.pix.height >= 1u;
-    if (!format_ok) {
-        memset(&fmt, 0, sizeof(fmt));
-        fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        fmt.fmt.pix.width = 640u;
-        fmt.fmt.pix.height = 480u;
-        fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
-        fmt.fmt.pix.field = V4L2_FIELD_ANY;
-        format_ok = ioctl(fd, VIDIOC_S_FMT, &fmt) == 0 && fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV;
-    }
-    if (!format_ok) {
-        close(fd);
-        return 0u;
-    }
-    uint32_t width = fmt.fmt.pix.width;
-    uint32_t height = fmt.fmt.pix.height;
-    uint32_t bytesperline = fmt.fmt.pix.bytesperline;
-    uint32_t sizeimage = fmt.fmt.pix.sizeimage;
-    if (width == 0 || height == 0 || width > CAMERA_MAX_DIM || height > CAMERA_MAX_DIM || (width & 1u) != 0) {
-        close(fd);
-        return 0u;
-    }
-    if (bytesperline == 0) bytesperline = width * 2u;
-    if (sizeimage == 0) sizeimage = (uint32_t)((uint64_t)width * 2u * height);
-    uint64_t min_stride = (uint64_t)width * 2u;
-    if (bytesperline < min_stride || bytesperline > CAMERA_MAX_SOURCE_BYTES) {
-        close(fd);
-        return 0u;
-    }
-    if ((uint64_t)height > CAMERA_MAX_SOURCE_BYTES / bytesperline) {
-        close(fd);
-        return 0u;
-    }
-    if (sizeimage < (uint64_t)bytesperline * height || sizeimage > CAMERA_MAX_SOURCE_BYTES) {
-        close(fd);
-        return 0u;
-    }
-    struct v4l2_requestbuffers req;
-    memset(&req, 0, sizeof(req));
-    req.count = CAMERA_MAX_BUFFERS;
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    req.memory = V4L2_MEMORY_MMAP;
-    if (ioctl(fd, VIDIOC_REQBUFS, &req) != 0 || req.count == 0 || req.count > CAMERA_MAX_BUFFERS) {
-        close(fd);
-        return 0u;
-    }
+    int fd = camera_open_node(number - 1u, &cap);
+    if (fd < 0) return 0u;
     CameraCapture *capture = (CameraCapture *)calloc(1u, sizeof(*capture));
     if (!capture) {
         close(fd);
         return 0u;
     }
-    capture->synthetic = 0;
     capture->fd = fd;
-    capture->width = width;
-    capture->height = height;
-    capture->bytesperline = bytesperline;
-    capture->sizeimage = sizeimage;
-    capture->pixelformat = fmt.fmt.pix.pixelformat;
-    capture->buffer_count = req.count;
-    for (uint32_t i = 0; i < capture->buffer_count; i++) {
-        struct v4l2_buffer buffer;
-        memset(&buffer, 0, sizeof(buffer));
-        buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buffer.memory = V4L2_MEMORY_MMAP;
-        buffer.index = i;
-        if (ioctl(fd, VIDIOC_QUERYBUF, &buffer) != 0 || buffer.length == 0 || buffer.length > CAMERA_MAX_SOURCE_BYTES) {
-            camera_capture_free(capture);
-            return 0u;
-        }
-        void *mapped = mmap(NULL, buffer.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)buffer.m.offset);
-        if (mapped == MAP_FAILED) {
-            camera_capture_free(capture);
-            return 0u;
-        }
-        capture->buffers[i] = mapped;
-        capture->buffer_lengths[i] = buffer.length;
-    }
-    for (uint32_t i = 0; i < capture->buffer_count; i++) {
-        struct v4l2_buffer buffer;
-        memset(&buffer, 0, sizeof(buffer));
-        buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buffer.memory = V4L2_MEMORY_MMAP;
-        buffer.index = i;
-        if (ioctl(fd, VIDIOC_QBUF, &buffer) != 0) {
-            camera_capture_free(capture);
-            return 0u;
-        }
-    }
-    uint32_t type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) {
+    if (camera_node_id(number - 1u, &cap) != id || !camera_format(capture) || !camera_stream(capture)) {
         camera_capture_free(capture);
         return 0u;
     }
-    uint64_t handle = camera_register(capture);
-    if (handle == 0u) return 0u;
-    return handle;
+    return camera_register(capture);
 }
 
 static int32_t camera_grab_linux(CameraCapture *capture, uint8_t *rgba, uint64_t rgba_len)
@@ -656,54 +824,37 @@ static int32_t camera_grab_linux(CameraCapture *capture, uint8_t *rgba, uint64_t
     if (ready == 0) return -1;
     if (ready < 0) return errno == EINTR ? -1 : 0;
     if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return 0;
-    struct v4l2_buffer buffer;
-    memset(&buffer, 0, sizeof(buffer));
-    buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    buffer.memory = V4L2_MEMORY_MMAP;
-    if (ioctl(capture->fd, VIDIOC_DQBUF, &buffer) != 0) {
-        if (errno == EAGAIN || errno == EINTR) return -1;
-        return 0;
-    }
-    uint32_t index = buffer.index;
-    if (index >= capture->buffer_count || !capture->buffers[index] || buffer.bytesused > capture->buffer_lengths[index]) {
-        return 0;
-    }
-    int result = 0;
-    if ((buffer.flags & V4L2_BUF_FLAG_ERROR) != 0) {
-        result = -1;
-    } else if (buffer.bytesused >= (uint64_t)capture->bytesperline * capture->height) {
-        const uint8_t *source = (const uint8_t *)capture->buffers[index];
-        if (convert_yuyv_scaled(source, buffer.bytesused, capture->width, capture->height, capture->bytesperline, rgba, rgba_len)) {
-            result = 1;
-        }
-    }
-    struct v4l2_buffer requeue;
-    memset(&requeue, 0, sizeof(requeue));
-    requeue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    requeue.memory = V4L2_MEMORY_MMAP;
-    requeue.index = index;
-    if (ioctl(capture->fd, VIDIOC_QBUF, &requeue) != 0) return 0;
-    return result;
-}
-#else
-static int camera_mf_ready(void)
-{
-    static atomic_int state = 0;
-    if (atomic_load_explicit(&state, memory_order_acquire) == 2) return 1;
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    int expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
-        if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) {
-            atomic_store_explicit(&state, 0, memory_order_release);
+    uint64_t frame_bytes = (uint64_t)capture->bytesperline * capture->height;
+    int newest = -1;
+    uint32_t newest_bytes = 0;
+    for (uint32_t i = 0; i < capture->buffer_count; i++) {
+        struct v4l2_buffer buffer;
+        memset(&buffer, 0, sizeof(buffer));
+        buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buffer.memory = V4L2_MEMORY_MMAP;
+        if (camera_ioctl(capture->fd, VIDIOC_DQBUF, &buffer) != 0) {
+            if (errno == EAGAIN) break;
             return 0;
         }
-        atomic_store_explicit(&state, 2, memory_order_release);
-        return 1;
+        if (buffer.index >= capture->buffer_count || buffer.bytesused > capture->buffer_lengths[buffer.index]) return 0;
+        int usable = (buffer.flags & V4L2_BUF_FLAG_ERROR) == 0 && buffer.bytesused >= frame_bytes;
+        uint32_t spare = buffer.index;
+        if (usable) {
+            uint32_t previous = (uint32_t)newest;
+            int had_previous = newest >= 0;
+            newest = (int)buffer.index;
+            newest_bytes = buffer.bytesused;
+            if (!had_previous) continue;
+            spare = previous;
+        }
+        if (!camera_queue(capture->fd, spare)) return 0;
     }
-    while (atomic_load_explicit(&state, memory_order_acquire) == 1) Sleep(0);
-    return atomic_load_explicit(&state, memory_order_acquire) == 2;
+    if (newest < 0) return -1;
+    int converted = convert_yuyv_scaled((const uint8_t *)capture->buffers[newest], newest_bytes, capture->width, capture->height, capture->bytesperline, rgba, rgba_len);
+    if (!camera_queue(capture->fd, (uint32_t)newest)) return 0;
+    return converted;
 }
-
+#else
 static int camera_mf_dimensions(CameraCapture *capture)
 {
     IMFMediaType *type = NULL;
@@ -722,162 +873,126 @@ static int camera_mf_dimensions(CameraCapture *capture)
     if (width == 0 || height == 0 || width > CAMERA_MAX_DIM || height > CAMERA_MAX_DIM) return 0;
     capture->width = width;
     capture->height = height;
-    capture->default_stride = SUCCEEDED(stride_hr) ? (int32_t)stored_stride : (int32_t)(width * 4u);
+    LONG stride = (LONG)(width * 4u);
+    if (SUCCEEDED(stride_hr)) {
+        stride = (LONG)stored_stride;
+    } else if (camera_mf.stride) {
+        camera_mf.stride(MFVideoFormat_RGB32.Data1, width, &stride);
+    }
+    capture->default_stride = (int32_t)stride;
     return 1;
+}
+
+static int camera_reader_type(IMFSourceReader *reader, int sized)
+{
+    IMFMediaType *type = NULL;
+    if (FAILED(camera_mf.media_type(&type)) || !type) return 0;
+    HRESULT hr = type->lpVtbl->SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    if (SUCCEEDED(hr)) hr = type->lpVtbl->SetGUID(type, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+    if (SUCCEEDED(hr) && sized) hr = type->lpVtbl->SetUINT64(type, &MF_MT_FRAME_SIZE, ((UINT64)CAMERA_WIDTH << 32) | CAMERA_HEIGHT);
+    if (SUCCEEDED(hr)) hr = reader->lpVtbl->SetCurrentMediaType(reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, type);
+    type->lpVtbl->Release(type);
+    return SUCCEEDED(hr);
+}
+
+static int camera_activate(CameraCapture *capture, uint64_t id)
+{
+    UINT32 count = 0;
+    IMFActivate **devices = camera_devices(&count);
+    for (UINT32 i = 0; devices && i < count; i++) {
+        if (camera_device_id(devices[i]) != id) continue;
+        if (FAILED(devices[i]->lpVtbl->ActivateObject(devices[i], &IID_IMFMediaSource, (void **)&capture->source))) capture->source = NULL;
+        break;
+    }
+    camera_devices_free(devices, count);
+    return capture->source != NULL;
+}
+
+static int camera_start_reader(CameraCapture *capture)
+{
+    capture->callback = camera_reader_new();
+    IMFAttributes *attributes = NULL;
+    if (!capture->callback || FAILED(camera_mf.attributes(&attributes, 2)) || !attributes) return 0;
+    HRESULT hr = attributes->lpVtbl->SetUINT32(attributes, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    if (SUCCEEDED(hr)) hr = attributes->lpVtbl->SetUnknown(attributes, &MF_SOURCE_READER_ASYNC_CALLBACK, (IUnknown *)&capture->callback->callback);
+    if (SUCCEEDED(hr)) hr = camera_mf.reader(capture->source, attributes, &capture->reader);
+    attributes->lpVtbl->Release(attributes);
+    if (FAILED(hr) || !capture->reader) return 0;
+    if (!camera_reader_type(capture->reader, 1) && !camera_reader_type(capture->reader, 0)) return 0;
+    return camera_mf_dimensions(capture);
 }
 
 static uint64_t camera_open_windows(uint64_t id, int32_t test_mode)
 {
     int mode = test_test_mode(test_mode);
+    CameraCapture *capture = (CameraCapture *)calloc(1u, sizeof(*capture));
+    if (!capture) return 0u;
     if (id == CAMERA_TEST_ID && mode != 0) {
-        CameraCapture *capture = (CameraCapture *)calloc(1u, sizeof(*capture));
-        if (!capture) return 0u;
         capture->synthetic = 1;
         capture->test_start_ns = camera_now_ns();
         capture->test_palette = mode;
         return camera_register(capture);
     }
-    if (id == 0 || id > CAMERA_MAX_SOURCES) return 0u;
-    if (!camera_mf_ready()) return 0u;
-    IMFAttributes *attributes = NULL;
-    IMFActivate **activates = NULL;
-    UINT32 activate_count = 0;
-    if (FAILED(MFCreateAttributes(&attributes, 1)) || !attributes) return 0u;
-    HRESULT hr = attributes->lpVtbl->SetGUID(attributes, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
-    if (SUCCEEDED(hr)) {
-        hr = MFEnumDeviceSources(attributes, &activates, &activate_count);
-    }
-    attributes->lpVtbl->Release(attributes);
-    if (FAILED(hr) || !activates || id > activate_count) {
-        if (activates) {
-            for (UINT32 i = 0; i < activate_count; i++) activates[i]->lpVtbl->Release(activates[i]);
-            CoTaskMemFree(activates);
-        }
-        return 0u;
-    }
-    IMFActivate *chosen = activates[id - 1u];
-    chosen->lpVtbl->AddRef(chosen);
-    for (UINT32 i = 0; i < activate_count; i++) activates[i]->lpVtbl->Release(activates[i]);
-    CoTaskMemFree(activates);
-    IMFMediaSource *source = NULL;
-    hr = chosen->lpVtbl->ActivateObject(chosen, &IID_IMFMediaSource, (void **)&source);
-    chosen->lpVtbl->Release(chosen);
-    if (FAILED(hr) || !source) return 0u;
-    IMFAttributes *reader_attributes = NULL;
-    if (FAILED(MFCreateAttributes(&reader_attributes, 1)) || !reader_attributes) {
-        source->lpVtbl->Release(source);
-        return 0u;
-    }
-    reader_attributes->lpVtbl->SetUINT32(reader_attributes, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-    IMFSourceReader *reader = NULL;
-    hr = MFCreateSourceReaderFromMediaSource(source, reader_attributes, &reader);
-    reader_attributes->lpVtbl->Release(reader_attributes);
-    if (FAILED(hr) || !reader) {
-        source->lpVtbl->Release(source);
-        return 0u;
-    }
-    IMFMediaType *media_type = NULL;
-    hr = MFCreateMediaType(&media_type);
-    if (SUCCEEDED(hr) && media_type) {
-        media_type->lpVtbl->SetGUID(media_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-        media_type->lpVtbl->SetGUID(media_type, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
-        UINT64 frame_size = ((UINT64)CAMERA_WIDTH << 32) | CAMERA_HEIGHT;
-        media_type->lpVtbl->SetUINT64(media_type, &MF_MT_FRAME_SIZE, frame_size);
-        hr = reader->lpVtbl->SetCurrentMediaType(reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, media_type);
-        if (FAILED(hr)) {
-            media_type->lpVtbl->Release(media_type);
-            media_type = NULL;
-            if (SUCCEEDED(MFCreateMediaType(&media_type)) && media_type) {
-                media_type->lpVtbl->SetGUID(media_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-                media_type->lpVtbl->SetGUID(media_type, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
-                hr = reader->lpVtbl->SetCurrentMediaType(reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, media_type);
-            }
-        }
-        if (media_type) media_type->lpVtbl->Release(media_type);
-    }
-    if (FAILED(hr)) {
-        reader->lpVtbl->Release(reader);
-        source->lpVtbl->Release(source);
-        return 0u;
-    }
-    CameraCapture *capture = (CameraCapture *)calloc(1u, sizeof(*capture));
-    if (!capture) {
-        reader->lpVtbl->Release(reader);
-        source->lpVtbl->Release(source);
-        return 0u;
-    }
-    capture->synthetic = 0;
-    capture->reader = reader;
-    capture->source = source;
-    if (!camera_mf_dimensions(capture)) {
+    if (id == 0 || !camera_session_begin(&capture->session) || !camera_activate(capture, id) || !camera_start_reader(capture)) {
         camera_capture_free(capture);
         return 0u;
     }
     return camera_register(capture);
 }
 
-static int32_t camera_grab_windows(CameraCapture *capture, uint8_t *rgba, uint64_t rgba_len)
+static int32_t camera_convert_sample(CameraCapture *capture, IMFSample *sample, uint8_t *rgba, uint64_t rgba_len)
 {
-    if (capture->synthetic) {
-        if (!rgba || rgba_len != CAMERA_RGBA_BYTES) return 0;
-        synthetic_fill(capture, rgba, rgba_len);
-        return 1;
-    }
-    if (!rgba || rgba_len != CAMERA_RGBA_BYTES || !capture->reader) return 0;
-    DWORD stream_index = 0;
-    DWORD sample_flags = 0;
-    LONGLONG timestamp = 0;
-    IMFSample *sample = NULL;
-    HRESULT hr = capture->reader->lpVtbl->ReadSample(capture->reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &stream_index, &sample_flags, &timestamp, &sample);
-    if (FAILED(hr)) {
-        if (sample) sample->lpVtbl->Release(sample);
-        return 0;
-    }
-    if ((sample_flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
-        if (sample) sample->lpVtbl->Release(sample);
-        return 0;
-    }
-    if ((sample_flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
-        if (!camera_mf_dimensions(capture)) {
-            if (sample) sample->lpVtbl->Release(sample);
-            return 0;
-        }
-    }
-    if (!sample) return -1;
     IMFMediaBuffer *buffer = NULL;
-    hr = sample->lpVtbl->GetBufferByIndex(sample, 0, &buffer);
-    if (FAILED(hr) || !buffer) {
-        sample->lpVtbl->Release(sample);
-        return 0;
-    }
+    if (FAILED(sample->lpVtbl->GetBufferByIndex(sample, 0, &buffer)) || !buffer) return 0;
     int32_t result = 0;
-    IMF2DBuffer *buffer2d = NULL;
-    if (SUCCEEDED(buffer->lpVtbl->QueryInterface(buffer, &IID_IMF2DBuffer, (void **)&buffer2d)) && buffer2d) {
-        BYTE *scanline = NULL;
+    IMF2DBuffer *planar = NULL;
+    BYTE *data = NULL;
+    if (SUCCEEDED(buffer->lpVtbl->QueryInterface(buffer, &IID_IMF2DBuffer, (void **)&planar)) && planar) {
         LONG pitch = 0;
-        if (SUCCEEDED(buffer2d->lpVtbl->Lock2D(buffer2d, &scanline, &pitch)) && scanline) {
-            if (convert_rgb32_scaled(scanline, capture->width, capture->height, pitch, rgba, rgba_len)) result = 1;
-            buffer2d->lpVtbl->Unlock2D(buffer2d);
+        DWORD picture = 0;
+        if (SUCCEEDED(planar->lpVtbl->GetContiguousLength(planar, &picture)) && picture >= (uint64_t)capture->width * capture->height * 4u
+            && SUCCEEDED(planar->lpVtbl->Lock2D(planar, &data, &pitch))) {
+            result = convert_rgb32_scaled(data, capture->width, capture->height, pitch, rgba, rgba_len);
+            planar->lpVtbl->Unlock2D(planar);
         }
-        buffer2d->lpVtbl->Release(buffer2d);
+        planar->lpVtbl->Release(planar);
     } else {
-        BYTE *data = NULL;
-        DWORD max_length = 0;
-        DWORD current_length = 0;
-        if (SUCCEEDED(buffer->lpVtbl->Lock(buffer, &data, &max_length, &current_length)) && data) {
+        DWORD length = 0;
+        if (SUCCEEDED(buffer->lpVtbl->Lock(buffer, &data, NULL, &length))) {
             int32_t pitch = capture->default_stride;
-            uint64_t abs_pitch = pitch < 0 ? (uint64_t)(-(int64_t)pitch) : (uint64_t)pitch;
-            uint64_t needed = abs_pitch * capture->height;
-            if (current_length >= needed && max_length >= needed) {
-                const uint8_t *scanline = data;
-                if (pitch < 0) scanline = data + (uint64_t)(-(int64_t)pitch) * (capture->height - 1u);
-                if (convert_rgb32_scaled(scanline, capture->width, capture->height, pitch, rgba, rgba_len)) result = 1;
+            uint64_t row = pitch < 0 ? (uint64_t)(-(int64_t)pitch) : (uint64_t)pitch;
+            if (data && length >= row * capture->height) {
+                const uint8_t *first = pitch < 0 ? data + row * (capture->height - 1u) : data;
+                result = convert_rgb32_scaled(first, capture->width, capture->height, pitch, rgba, rgba_len);
             }
             buffer->lpVtbl->Unlock(buffer);
         }
     }
     buffer->lpVtbl->Release(buffer);
-    sample->lpVtbl->Release(sample);
+    return result;
+}
+
+static int32_t camera_grab_windows(CameraCapture *capture, uint8_t *rgba, uint64_t rgba_len)
+{
+    if (!rgba || rgba_len != CAMERA_RGBA_BYTES) return 0;
+    if (capture->synthetic) {
+        synthetic_fill(capture, rgba, rgba_len);
+        return 1;
+    }
+    CameraReader *reader = capture->callback;
+    AcquireSRWLockExclusive(&reader->lock);
+    IMFSample *sample = reader->sample;
+    reader->sample = NULL;
+    int failed = reader->failed;
+    int changed = reader->type_changed;
+    int request = !failed && !reader->waiting;
+    reader->type_changed = 0;
+    if (request) reader->waiting = 1;
+    ReleaseSRWLockExclusive(&reader->lock);
+    int32_t result = failed || (changed && !camera_mf_dimensions(capture)) ? 0 : -1;
+    if (result != 0 && request && FAILED(capture->reader->lpVtbl->ReadSample(capture->reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, NULL, NULL, NULL))) result = 0;
+    if (result != 0 && sample) result = camera_convert_sample(capture, sample, rgba, rgba_len);
+    if (sample) sample->lpVtbl->Release(sample);
     return result;
 }
 #endif

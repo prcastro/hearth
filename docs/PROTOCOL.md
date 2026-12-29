@@ -20,7 +20,7 @@ Older clients ignore the unknown `camera` field and drop unannounced camera pack
 
 1. Send the VP8 frame in up to 96 fragments of 1,154 bytes. Only the last may be shorter.
 2. For two or more fragments, append one 1,154-byte XOR parity fragment per consecutive group of up to eight, padding the last data fragment with zeros for the XOR. The first parity index is the number of data fragments. Recover at most one missing fragment per group.
-3. The relay checks the sender's confirmed address, current publication and fragment shape. The publication ID must match the source's active screen or active camera. It forwards to the other confirmed callers in the room, with separate video and audio rate limits; the video bucket is 800 packets per second with a burst of 240, sized for two simultaneous tracks from one source. It never decodes pixels.
+3. The relay checks the sender's confirmed address, current publication and fragment shape. The publication ID must match the source's active screen or active camera. It forwards to the other confirmed callers in the room, with separate video and audio rate limits; the screen and the camera each have their own bucket of 350 packets per second with a burst of 110, so one publication cannot use the allowance of the other. It never decodes pixels.
 4. Reassemble only announced `(source, publication)` pairs, whether screen or camera. Ignore duplicate and older pieces. A new frame supersedes incomplete work; a keyframe restarts decoding after loss or a late join. Each picture is 1280×720, including any letterboxing.
 
 ## Order
