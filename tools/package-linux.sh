@@ -81,6 +81,7 @@ if [ -f "$ROOT/tools/Caddyfile.example" ]; then
 fi
 mkdir -p "$stage/share/applications" "$stage/share/icons/hicolor/scalable/apps"
 cp "$ROOT/tools/hearth.desktop" "$stage/share/applications/hearth.desktop"
+cp "$ROOT/tools/install-desktop.sh" "$stage/install-desktop.sh"
 for size in 16 24 32 48 64 128 256 512; do
     mkdir -p "$stage/share/icons/hicolor/${size}x${size}/apps"
     cp "$ROOT/assets/icon/hicolor/${size}x${size}/apps/hearth.png" \

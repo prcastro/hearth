@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <xcb/xcb.h>
 
+enum { ICON_HOST_WORDS = 64, ICON_HOST_BYTES = ICON_HOST_WORDS * 4 };
+
 static xcb_atom_t icon_atom(xcb_connection_t *conn, const char *name) {
     xcb_intern_atom_cookie_t cookie = xcb_intern_atom(conn, 0, (uint16_t)strlen(name), name);
     xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(conn, cookie, NULL);
@@ -27,7 +29,23 @@ static uint32_t icon_window_pid(xcb_connection_t *conn, xcb_window_t window, xcb
     return pid;
 }
 
-static xcb_window_t icon_find_window(xcb_connection_t *conn, xcb_window_t parent, xcb_atom_t pid_atom, uint32_t pid, int depth) {
+static int icon_window_on_host(xcb_connection_t *conn, xcb_window_t window, const char *host) {
+    size_t host_len = strlen(host);
+    xcb_get_property_cookie_t cookie = xcb_get_property(conn, 0, window, XCB_ATOM_WM_CLIENT_MACHINE, XCB_ATOM_STRING, 0, ICON_HOST_WORDS);
+    xcb_get_property_reply_t *reply = xcb_get_property_reply(conn, cookie, NULL);
+    if (!reply) return 0;
+    int same = host_len > 0
+        && (size_t)xcb_get_property_value_length(reply) == host_len
+        && memcmp(xcb_get_property_value(reply), host, host_len) == 0;
+    free(reply);
+    return same;
+}
+
+static int icon_window_is_ours(xcb_connection_t *conn, xcb_window_t window, xcb_atom_t pid_atom, const char *host) {
+    return icon_window_pid(conn, window, pid_atom) == (uint32_t)getpid() && icon_window_on_host(conn, window, host);
+}
+
+static xcb_window_t icon_find_window(xcb_connection_t *conn, xcb_window_t parent, xcb_atom_t pid_atom, const char *host, int depth) {
     if (depth <= 0) return XCB_WINDOW_NONE;
     xcb_query_tree_cookie_t cookie = xcb_query_tree(conn, parent);
     xcb_query_tree_reply_t *reply = xcb_query_tree_reply(conn, cookie, NULL);
@@ -37,17 +55,17 @@ static xcb_window_t icon_find_window(xcb_connection_t *conn, xcb_window_t parent
     xcb_window_t found = XCB_WINDOW_NONE;
     for (int i = 0; i < count && found == XCB_WINDOW_NONE; i++) {
         xcb_window_t child = children[i];
-        if (icon_window_pid(conn, child, pid_atom) == pid) {
+        if (icon_window_is_ours(conn, child, pid_atom, host)) {
             found = child;
         } else {
-            found = icon_find_window(conn, child, pid_atom, pid, depth - 1);
+            found = icon_find_window(conn, child, pid_atom, host, depth - 1);
         }
     }
     free(reply);
     return found;
 }
 
-static xcb_window_t icon_pid_window(xcb_connection_t *conn, xcb_window_t root, xcb_atom_t client_list, xcb_atom_t pid_atom, uint32_t pid) {
+static xcb_window_t icon_own_window(xcb_connection_t *conn, xcb_window_t root, xcb_atom_t client_list, xcb_atom_t pid_atom, const char *host) {
     xcb_get_property_cookie_t cookie = xcb_get_property(conn, 0, root, client_list, XCB_ATOM_WINDOW, 0, 4096);
     xcb_get_property_reply_t *reply = xcb_get_property_reply(conn, cookie, NULL);
     xcb_window_t found = XCB_WINDOW_NONE;
@@ -56,7 +74,7 @@ static xcb_window_t icon_pid_window(xcb_connection_t *conn, xcb_window_t root, x
         if (count > 0) {
             xcb_window_t *windows = (xcb_window_t *)xcb_get_property_value(reply);
             for (int i = 0; i < count; i++) {
-                if (icon_window_pid(conn, windows[i], pid_atom) == pid) {
+                if (icon_window_is_ours(conn, windows[i], pid_atom, host)) {
                     found = windows[i];
                     break;
                 }
@@ -65,7 +83,7 @@ static xcb_window_t icon_pid_window(xcb_connection_t *conn, xcb_window_t root, x
         free(reply);
     }
     if (found == XCB_WINDOW_NONE) {
-        found = icon_find_window(conn, root, pid_atom, pid, 3);
+        found = icon_find_window(conn, root, pid_atom, host, 3);
     }
     return found;
 }
@@ -102,6 +120,8 @@ uint64_t hearth_set_window_icon(const uint32_t *words, size_t count) {
     if (!words || count == 0 || !icon_stream_valid(words, count)) return 0;
     const char *display = getenv("DISPLAY");
     if (!display || display[0] == '\0') return 0;
+    char host[ICON_HOST_BYTES] = {0};
+    if (gethostname(host, sizeof(host) - 1) != 0) return 0;
     int screen_number = 0;
     xcb_connection_t *conn = xcb_connect(display, &screen_number);
     if (!conn || xcb_connection_has_error(conn)) {
@@ -112,7 +132,7 @@ uint64_t hearth_set_window_icon(const uint32_t *words, size_t count) {
     for (int i = 0; i < screen_number && iterator.rem > 0; i++) {
         xcb_screen_next(&iterator);
     }
-    if (!iterator.data) {
+    if (iterator.rem <= 0) {
         xcb_disconnect(conn);
         return 0;
     }
@@ -124,7 +144,7 @@ uint64_t hearth_set_window_icon(const uint32_t *words, size_t count) {
         xcb_disconnect(conn);
         return 0;
     }
-    xcb_window_t window = icon_pid_window(conn, root, client_list, pid_atom, (uint32_t)getpid());
+    xcb_window_t window = icon_own_window(conn, root, client_list, pid_atom, host);
     if (window == XCB_WINDOW_NONE) {
         xcb_disconnect(conn);
         return 0;
@@ -143,13 +163,8 @@ uint64_t hearth_set_window_icon(const uint32_t *words, size_t count) {
         conn, XCB_PROP_MODE_REPLACE, window, icon, XCB_ATOM_CARDINAL, 32, (uint32_t)limit, words
     );
     xcb_generic_error_t *error = xcb_request_check(conn, cookie);
-    int ok = 0;
-    if (!error) {
-        xcb_flush(conn);
-        ok = 1;
-    } else {
-        free(error);
-    }
+    uint64_t applied = !error && !xcb_connection_has_error(conn);
+    free(error);
     xcb_disconnect(conn);
-    return ok ? 1u : 0u;
+    return applied;
 }

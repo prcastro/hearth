@@ -29,12 +29,14 @@ static xcb_atom_t make_atom(xcb_connection_t *conn, const char *name) {
     return atom;
 }
 
-static xcb_window_t test_window(xcb_connection_t *conn, xcb_screen_t *screen, uint32_t pid, const char *wm_class) {
+static xcb_window_t test_window(xcb_connection_t *conn, xcb_screen_t *screen, uint32_t pid, const char *machine, const char *wm_class) {
     xcb_window_t window = xcb_generate_id(conn);
     xcb_create_window(conn, XCB_COPY_FROM_PARENT, window, screen->root, 0, 0, 20, 20, 0,
         XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, 0, NULL);
     xcb_atom_t pid_atom = make_atom(conn, "_NET_WM_PID");
     xcb_change_property(conn, XCB_PROP_MODE_REPLACE, window, pid_atom, XCB_ATOM_CARDINAL, 32, 1, &pid);
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_CLIENT_MACHINE, XCB_ATOM_STRING, 8,
+        (uint32_t)strlen(machine), machine);
     if (wm_class) {
         size_t first = strlen(wm_class);
         size_t total = first + 1u + strlen(wm_class + first + 1u) + 1u;
@@ -104,7 +106,7 @@ static int query_window(uint32_t pid) {
     }
     xcb_screen_iterator_t iterator = xcb_setup_roots_iterator(xcb_get_setup(conn));
     for (int i = 0; i < screen_number && iterator.rem > 0; i++) xcb_screen_next(&iterator);
-    if (!iterator.data) {
+    if (iterator.rem <= 0) {
         xcb_disconnect(conn);
         return 1;
     }
@@ -178,13 +180,23 @@ static int run_tests(void) {
     xcb_screen_t *screen = iterator.data;
     uint32_t me = (uint32_t)getpid();
     uint32_t other = me + 7777u;
-    xcb_window_t decoy = test_window(conn, screen, other, "hearth\0Hearth\0");
+    char host[256] = {0};
+    if (gethostname(host, sizeof(host) - 1) != 0) {
+        printf("not ok read the host name\n");
+        xcb_disconnect(conn);
+        free(display_copy);
+        return 1;
+    }
+    xcb_window_t decoy = test_window(conn, screen, other, host, "hearth\0Hearth\0");
+    xcb_window_t remote = test_window(conn, screen, me, "another-machine", "hearth\0Hearth\0");
     xcb_flush(conn);
 
     check(hearth_set_window_icon(small, 6) == 0, "another process window is not matched");
     check(property_missing(conn, decoy), "decoy window has no icon");
 
-    xcb_window_t own = test_window(conn, screen, me, "hearth\0Hearth\0");
+    check(property_missing(conn, remote), "same pid on another machine has no icon");
+
+    xcb_window_t own = test_window(conn, screen, me, host, "hearth\0Hearth\0");
     xcb_flush(conn);
     check(hearth_set_window_icon(small, 6) == 1, "window with this pid receives the icon");
     check(property_equals(conn, own, small, 6), "property matches the packed words");
@@ -199,12 +211,13 @@ static int run_tests(void) {
     check(property_equals(conn, own, small, 6), "rejected input leaves the icon unchanged");
 
     xcb_atom_t client_list = make_atom(conn, "_NET_CLIENT_LIST");
-    xcb_window_t listed[] = {decoy, own};
-    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, screen->root, client_list, XCB_ATOM_WINDOW, 32, 2, listed);
+    xcb_window_t listed[] = {decoy, remote, own};
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, screen->root, client_list, XCB_ATOM_WINDOW, 32, 3, listed);
     xcb_flush(conn);
     check(hearth_set_window_icon(tiny, 3) == 1, "client list lookup finds this pid window");
     check(property_equals(conn, own, tiny, 3), "client list path updates the icon");
     check(property_missing(conn, decoy), "client list path leaves the decoy alone");
+    check(property_missing(conn, remote), "client list path leaves another machine alone");
 
     const size_t small_span = 2u + 16u * 16u;
     const size_t huge_pixels = 2048u * 2048u;
@@ -246,6 +259,13 @@ static int run_tests(void) {
     free(expected);
     free(buffer);
     xcb_destroy_window(conn, own);
+    xcb_flush(conn);
+    check(hearth_set_window_icon(small, 6) == 0, "closed window still in the client list fails cleanly");
+    check(property_missing(conn, remote), "closing the window does not move the icon to another one");
+    setenv("DISPLAY", ":65000", 1);
+    check(hearth_set_window_icon(small, 6) == 0, "missing X server fails cleanly");
+    if (display_copy) setenv("DISPLAY", display_copy, 1);
+    xcb_destroy_window(conn, remote);
     xcb_destroy_window(conn, decoy);
     xcb_flush(conn);
     xcb_disconnect(conn);
