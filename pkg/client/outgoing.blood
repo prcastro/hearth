@@ -16,8 +16,8 @@ priv struct OutgoingAction {
 
 @derive(Eq, Show)
 priv enum HeadState {
-    Preparing { requests: Vec<u64> = [], not_before_ms: u64 = 0, rounds: u64 = 0 }
-    Blocked { users: Vec<wire.Id>, devices: Vec<wire.Device>, not_before_ms: u64 = 0 }
+    Preparing { requests: Vec<u64> = [], rounds: u64 = 0 }
+    Blocked { users: Vec<wire.Id>, devices: Vec<wire.Device> }
     Sent { n: u64 }
     Held
 }
@@ -27,6 +27,7 @@ priv struct OutgoingQueue {
     channel: wire.Id
     actions: Vec<OutgoingAction> = []
     head: HeadState = .Preparing {}
+    not_before_ms: u64 = 0
     sealed_order: Option<u64> = .None
     stale_tries: u64 = 0
 }
@@ -392,7 +393,7 @@ pub fn Client.is_sealing(client: Client) -> bool {
 
 pub fn Client.retry_scheduled(client: Client, channel: wire.Id) -> bool {
     let .Some(index) = queue_index(client, channel) else { return false }
-    client.outgoing.queues[index].head is .Preparing { not_before_ms, .. } && not_before_ms != 0
+    client.outgoing.queues[index].head is .Preparing { .. } && client.outgoing.queues[index].not_before_ms != 0
 }
 
 priv fn outgoing_needs_tick(client: Client) -> bool {
@@ -436,15 +437,49 @@ pub fn Client.refresh_blocked(mut client: Client, channel: wire.Id, nonce: str) 
 
 priv fn drive_actions(mut client: Client, now_ms: u64) needs { Store, std.sys.Random } {
     if !client.ready() { return }
-    for index in 0..client.outgoing.queues.len() { drive_channel(mut client, now_ms, index) }
+    let crowded: Vec<u64> = []
+    for index in 0..client.outgoing.queues.len() { drive_channel(mut client, now_ms, index, mut crowded) }
+    if !crowded.is_empty() { free_shares(mut client, crowded) }
 }
 
-priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store, std.sys.Random } {
+priv fn free_shares(mut client: Client, crowded: Vec<u64>) needs { Store, std.sys.Random } {
+    let owned: Vec<wire.Id> = []
+    let sending = false
+    for index in 0..client.outgoing.queues.len() {
+        let queue: view OutgoingQueue = client.outgoing.queues[index]
+        if queue.actions.is_empty() { continue }
+        owned.push(queue.channel)
+        if !crowded.contains(index) && (queue.head is .Preparing { .. } || queue.head is .Sent { .. }) { sending = true }
+    }
+    let reclaimed = keyring_call(mut client, .ReclaimShares { owned })
+    if reclaimed is .Ok(.Flag { value: true }) || (reclaimed.is_ok() && sending) { return }
+    for index in crowded {
+        if reclaimed.is_ok() {
+            fail_encryption(mut client, index, .Busy, "Too many messages in other chats are waiting. Try those messages again first.")
+        } else {
+            fail_encryption(mut client, index, .Storage, "Could not save the encryption keys on this device.")
+        }
+    }
+}
+
+priv fn open_posts(client: Client, channel: wire.Id) -> Vec<u64> {
+    client.pending_keyring_ops.keys().filter { n =>
+        client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.op is .PostLetters { .. }
+            && pending.purpose is .Outgoing { channel: asked } && asked == channel
+    }
+}
+
+priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: Vec<u64>) needs { Store, std.sys.Random } {
     if client.status != .Online || client.outgoing.queues[index].actions.is_empty() { return }
-    let .Preparing { requests, not_before_ms, rounds } = client.outgoing.queues[index].head else { return }
-    if !requests.is_empty() || now_ms < not_before_ms { return }
-    set_head(mut client, index, .Preparing { rounds })
+    let .Preparing { requests, rounds } = client.outgoing.queues[index].head else { return }
+    if !requests.is_empty() || now_ms < client.outgoing.queues[index].not_before_ms { return }
     let channel_id = client.outgoing.queues[index].channel
+    let open = open_posts(client, channel_id)
+    if !open.is_empty() {
+        set_head(mut client, index, .Preparing { requests: open })
+        return
+    }
+    client.outgoing.queues[index].not_before_ms = 0
     let action = client.outgoing.queues[index].actions[0].clone()
     let .Some(channel) = client.state.channels.get_cloned(channel_id) else {
         drop_failed_head(mut client, index, "This conversation is no longer available. Your message was not sent.")
@@ -497,19 +532,7 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
         .React { message, emoji, .. } => kr_seal_reaction(mut client, channel, action.thread, message, emoji, now_ms),
     }
     match outcome {
-        .Ok(.AtCapacity) => {
-            let owned: Vec<wire.Id> = []
-            for queue in client.outgoing.queues {
-                if !queue.actions.is_empty() { owned.push(queue.channel) }
-            }
-            match keyring_call(mut client, .ReclaimShares { owned }) {
-                .Ok(.Flag { value: true }) => (),
-                .Ok(_) => if !share_may_free(client, now_ms) {
-                    fail_encryption(mut client, index, .Busy, "Too many messages in other chats are waiting. Try those messages again first.")
-                },
-                .Err(_) => fail_encryption(mut client, index, .Storage, "Could not save the encryption keys on this device."),
-            }
-        },
+        .Ok(.AtCapacity) => crowded.push(index),
         .Ok(.Ready { sealed, epoch, uncovered }) => {
             let op: wire.Op = match action.work {
                 .Send { mentions, quote, .. } => {
@@ -529,17 +552,12 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             }
         },
         .Ok(.Needs { ops }) => {
-            let open = open_posts(client, ops)
-            if !open.is_empty() {
-                set_head(mut client, index, .Preparing { requests: open })
-                return
-            }
             if rounds >= MAX_KEY_ROUNDS {
                 fail_encryption(mut client, index, .Server, "Could not get the encryption keys from the server.")
                 return
             }
             let numbers: Vec<u64> = []
-            for op in ops { numbers.push(send_keyring_op(mut client, op, .Outgoing)) }
+            for op in ops { numbers.push(send_keyring_op(mut client, op, .Outgoing { channel: channel_id })) }
             set_head(mut client, index, .Preparing { requests: numbers, rounds: rounds + 1 })
         },
         .Ok(.Blocked { .. }) => block_head(mut client, index, [], []),
@@ -553,27 +571,6 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             }
             fail_encryption(mut client, index, problem, message)
         },
-    }
-}
-
-priv fn share_may_free(client: Client, now_ms: u64) -> bool {
-    client.outgoing.queues.any { queue =>
-        match queue.head {
-            .Sent { .. } => true,
-            .Preparing { requests, not_before_ms, .. } => !queue.actions.is_empty() && (!requests.is_empty() || not_before_ms > now_ms),
-            .Blocked { .. } | .Held => false,
-        }
-    }
-}
-
-priv fn open_posts(client: Client, ops: Vec<wire.Op>) -> Vec<u64> {
-    let data: Set<str> = Set.new()
-    for op in ops {
-        if op is .PostLetters { letters } { for letter in letters { let _ = data.insert(letter.data.clone()) } }
-    }
-    client.pending_keyring_ops.keys().filter { n =>
-        client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.purpose is .Outgoing
-            && pending.op is .PostLetters { letters } && letters.any({ letter => data.contains(letter.data) })
     }
 }
 
@@ -591,8 +588,8 @@ priv fn send_sealed_action(mut client: Client, index: u64, op: wire.Op) -> bool 
 }
 
 priv fn block_head(mut client: Client, index: u64, users: Vec<wire.Id>, devices: Vec<wire.Device>) {
-    let .Preparing { not_before_ms, .. } = client.outgoing.queues[index].head else { return }
-    set_head(mut client, index, .Blocked { users: users.clone(), devices: devices.clone(), not_before_ms })
+    if !(client.outgoing.queues[index].head is .Preparing { .. }) { return }
+    set_head(mut client, index, .Blocked { users: users.clone(), devices: devices.clone() })
     let queue: view OutgoingQueue = client.outgoing.queues[index]
     let action: view OutgoingAction = queue.actions[0]
     let change = model.Change.Blocked { channel: queue.channel, thread: action.thread, nonce: action.nonce.clone(), users: users.clone(), devices: devices.clone() }
@@ -610,7 +607,7 @@ priv fn unblock_channels(mut client: Client, target: BlockMatch) {
     for index in 0..client.outgoing.queues.len() {
         let queue: view OutgoingQueue = client.outgoing.queues[index]
         let .Some(action) = queue.actions.get_view(0) else { continue }
-        let .Blocked { users, devices, not_before_ms } = queue.head else { continue }
+        let .Blocked { users, devices } = queue.head else { continue }
         let matches: bool = match target {
             .User(user) => users.contains(user) || devices.any({ device => device.user == user }),
             .Channel(channel) => queue.channel == channel,
@@ -618,9 +615,8 @@ priv fn unblock_channels(mut client: Client, target: BlockMatch) {
         }
         if !matches { continue }
         let change = model.Change.Unblocked { channel: queue.channel, nonce: action.nonce.clone() }
-        let head = HeadState.Preparing { not_before_ms }
         client.pending_changes.push(change)
-        set_head(mut client, index, head)
+        set_head(mut client, index, .Preparing {})
     }
 }
 
@@ -634,20 +630,20 @@ priv fn key_request_wanted(client: Client, n: u64) -> bool {
 
 priv fn split_key_request(mut client: Client, n: u64, parts: Vec<u64>) -> bool {
     let .Some(index) = asking_index(client, n) else { return false }
-    let .Preparing { requests, not_before_ms, rounds } = client.outgoing.queues[index].head else { return false }
+    let .Preparing { requests, rounds } = client.outgoing.queues[index].head else { return false }
     let left = requests.filter { waiting => waiting != n }
     for part in parts { left.push(part) }
-    set_head(mut client, index, .Preparing { requests: left, not_before_ms, rounds })
+    set_head(mut client, index, .Preparing { requests: left, rounds })
     true
 }
 
 priv fn settle_key_request(mut client: Client, n: u64, outcome: KeyOutcome) {
     let .Some(index) = asking_index(client, n) else { return }
-    let .Preparing { requests, not_before_ms, rounds } = client.outgoing.queues[index].head else { return }
+    let .Preparing { requests, rounds } = client.outgoing.queues[index].head else { return }
     let left = requests.filter { waiting => waiting != n }
     match outcome {
-        .Learned | .Refused => set_head(mut client, index, .Preparing { requests: left, not_before_ms, rounds }),
-        .Superseded => set_head(mut client, index, .Preparing { requests: left, not_before_ms }),
+        .Learned | .Refused => set_head(mut client, index, .Preparing { requests: left, rounds }),
+        .Superseded => set_head(mut client, index, .Preparing { requests: left }),
         .Unsaved => fail_encryption(mut client, index, .Storage, "Could not save the encryption keys on this device."),
         .Unlisted => block_head(mut client, index, [], []),
     }
@@ -672,35 +668,33 @@ priv fn sent_index(client: Client, n: u64) -> Option<u64> {
 }
 
 priv fn outgoing_request(client: Client, n: u64) -> bool {
-    sent_index(client, n).is_some() || (client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.purpose is .Outgoing)
+    sent_index(client, n).is_some() || (client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.purpose is .Outgoing { .. })
 }
 
 priv fn defer_limited(mut client: Client, n: u64, retry_ms: u64, now_ms: u64) -> bool {
-    let .Some(op) = client.state.pending_requests.get_cloned(n) else { return false }
-    let due = retry_due(now_ms, retry_ms)
-    if client.pending_keyring_ops.get_cloned(n) is .Some(work) {
-        let .Some(index) = asking_index(client, n) else { return false }
-        let .Preparing { requests, not_before_ms, .. } = client.outgoing.queues[index].head else { return false }
-        if work.op != op { return false }
-        let deadline = std.num.max(due, not_before_ms)
-        set_head(mut client, index, .Preparing { requests: requests.filter { waiting => waiting != n }, not_before_ms: deadline })
-        let _ = client.pending_keyring_ops.remove(n)
-        finish_deferral(mut client, index, n, deadline)
-        return true
+    let limited = if client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.purpose is .Outgoing { channel } {
+        client.outgoing.queues.find_index { queue => queue.channel == channel }
+    } else {
+        sent_index(client, n)
     }
-    let .Some(index) = client.outgoing.queues.find_index({ queue => queue.head == HeadState.Sent { n } }) else { return false }
-    set_head(mut client, index, .Preparing { not_before_ms: due })
-    let _ = model.restart_sealed_send(mut client.state, client.outgoing.queues[index].actions[0].nonce)
-    finish_deferral(mut client, index, n, due)
-    true
-}
-
-priv fn finish_deferral(mut client: Client, index: u64, n: u64, due_ms: u64) {
+    let .Some(index) = limited else { return false }
+    let due_ms = std.num.max(retry_due(now_ms, retry_ms), client.outgoing.queues[index].not_before_ms)
+    client.outgoing.queues[index].not_before_ms = due_ms
+    if sent_index(client, n).is_some() {
+        set_head(mut client, index, .Preparing {})
+        let _ = model.restart_sealed_send(mut client.state, client.outgoing.queues[index].actions[0].nonce)
+    } else if client.outgoing.queues[index].head is .Preparing { requests, .. } {
+        set_head(mut client, index, .Preparing { requests: requests.filter { waiting => waiting != n } })
+    }
+    let _ = client.pending_keyring_ops.remove(n)
     let _ = client.state.pending_requests.remove(n)
     retire_action_number(mut client, n)
     let queue: view OutgoingQueue = client.outgoing.queues[index]
-    let change = model.Change.RetryScheduled { channel: queue.channel, nonce: queue.actions[0].nonce.clone(), due_ms }
-    client.pending_changes.push(change)
+    if queue.head is .Preparing { .. } && queue.actions.get_view(0) is .Some(action) {
+        let change = model.Change.RetryScheduled { channel: queue.channel, nonce: action.nonce.clone(), due_ms }
+        client.pending_changes.push(change)
+    }
+    true
 }
 
 priv fn change_in_flight(client: Client, n: u64) -> bool {
@@ -780,7 +774,7 @@ priv fn reset_sending_after_loss(mut client: Client) {
         if client.outgoing.queues[index].actions.is_empty() { continue }
         match client.outgoing.queues[index].head {
             .Held | .Blocked { .. } => (),
-            .Preparing { not_before_ms, .. } => set_head(mut client, index, .Preparing { not_before_ms }),
+            .Preparing { .. } => set_head(mut client, index, .Preparing {}),
             .Sent { .. } => {
                 let action = client.outgoing.queues[index].actions[0].clone()
                 if action.work is .Send { .. } {

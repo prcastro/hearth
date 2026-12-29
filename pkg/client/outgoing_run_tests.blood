@@ -1,0 +1,276 @@
+namespace client
+
+priv layer Dice: std.sys.Random {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(1)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(calls.with_mutex({ mut count: u64 => count += 1; count }), n)
+    }
+}
+
+priv struct Asked {
+    n: u64
+    op: wire.Op
+    chat: wire.Id
+}
+
+priv struct Said {
+    nonce: str
+    ended: bool = false
+}
+
+priv struct Run {
+    pair: Pair
+    seed: u64
+    draw: u64
+    now_ms: u64 = 10_000
+    epoch: u64 = 1
+    conn: u64 = 10
+    open: Vec<Asked> = []
+    past: Vec<wire.Frame> = []
+    said: Vec<Said> = []
+    due_ms: Map<wire.Id, u64> = Map.new()
+    last_sent: Map<wire.Id, u64> = Map.new()
+    posted: Set<str> = Set.new()
+    burst: u64 = 0
+    log: Vec<str> = []
+    broken: str = ""
+}
+
+priv const CHATS: Vec<wire.Id> = [DM, wire.Id { raw: 601 }, wire.Id { raw: 602 }, wire.Id { raw: 603 }]
+priv const SECRET: str = "secret words"
+
+priv fn run_chat(id: wire.Id, epoch: u64) -> wire.Channel {
+    if id == DM { return dm_channel(epoch) }
+    wire.Channel { id, kind: .Group, members: [ALICE, BOB, wire.Id { raw: id.raw + 100 }], ..dm_channel(epoch) }
+}
+
+priv fn heal(disk: std.sync.Shared<std.sync.Mutex<Trouble>>) {
+    disk.with_mutex { mut s: Trouble => s.full = false; s.fail_write = 0 }
+}
+
+priv fn Run.pick(mut run: Run, limit: u64) -> u64 {
+    run.draw = run.draw * 48_271 % 2_147_483_647
+    run.draw / 7 % limit
+}
+
+priv fn Run.broke(mut run: Run, rule: str) {
+    if !run.broken.is_empty() { return }
+    run.broken = "${rule}, seed ${run.seed}"
+    for line in run.log.slice(run.log.len().saturating_sub(40), run.log.len()) { run.broken = "${run.broken}\n${line}" }
+}
+
+priv fn Run.note(mut run: Run, line: str) { run.log.push("${run.now_ms} ${line}") }
+
+priv fn Run.hear(mut run: Run, changes: Vec<model.Change>) {
+    for change in changes {
+        let ended: str = match change {
+            .SendConfirmed { nonce, .. } | .ActionDone { nonce, .. } | .SendFailed { nonce, .. } => nonce.clone(),
+            _ => continue,
+        }
+        for said in mut run.said { if said.nonce == ended { said.ended = true } }
+    }
+}
+
+priv fn Run.check(mut run: Run) {
+    run.hear(run.pair.a.take_changes())
+    for text in run.pair.a.take_outbox() {
+        if text.contains(SECRET) { run.broke("plain text left the client") }
+        let .Ok(request) = try wire.decode_request(text) else { run.broke("an unreadable request"); continue }
+        let chat: wire.Id = match request.op {
+            .Send { channel, .. } | .Edit { channel, .. } | .React { channel, .. } => channel,
+            _ => if asking_index(run.pair.a, request.n) is .Some(index) { run.pair.a.outgoing.queues[index].channel } else { wire.NONE },
+        }
+        run.note("asks ${request.n} for ${chat.raw}: ${std.json.encode(request.op)[0..20]}")
+        run.burst += 1
+        if !chat.is_none() && run.now_ms < (run.due_ms.get_cloned(chat) ?? 0) { run.broke("a request before its deadline") }
+        if request.op is .PostLetters { letters } {
+            for letter in letters { if !run.posted.insert(letter.data.clone()) { run.broke("a letter posted twice") } }
+        }
+        if request.op is .Send { nonce, .. } {
+            let place = run.said.find_index({ said => said.nonce == nonce }) ?? 0
+            if place < (run.last_sent.get_cloned(chat) ?? 0) { run.broke("messages out of order") }
+            run.last_sent.insert(chat, place)
+        }
+        run.open.push(Asked { n: request.n, op: request.op.clone(), chat })
+    }
+    if invariant_broken(run.pair.a) is .Some(why) { run.broke(why) }
+    if run.burst > 60 + 20 * run.said.len() { run.broke("too many requests without progress") }
+}
+
+priv fn Run.give(mut run: Run, frame: wire.Frame) needs { Store, std.sys.Random } {
+    let text = wire.encode_frame(frame)
+    run.note("gets ${text[0..text.floor_char_boundary(std.num.min(90u64, text.len()))]}")
+    run.hear(run.pair.a.receive_frame(frame, run.now_ms))
+    run.check()
+}
+
+priv fn Run.happen(mut run: Run, event: wire.Event) needs { Store, std.sys.Random } {
+    run.burst = 0
+    run.give(.Event { at: 0, event: event.clone() })
+}
+
+priv fn Run.wait(mut run: Run, ms: u64) needs { Store, std.sys.Random } {
+    run.now_ms += ms
+    run.burst = 0
+    run.hear(run.pair.a.tick(run.now_ms))
+    run.check()
+}
+
+priv fn Run.wrong_answer(mut run: Run) -> wire.Answer {
+    match run.pick(7) {
+        0 => .Done,
+        1 => .Session { session: pair_session(43, 8, "wrong", 500) },
+        2 => .Devices { devices: [] },
+        3 => .Bundles { bundles: [] },
+        4 => .Letters { skipped: [] },
+        5 => .Letters { skipped: [BDEV, BDEV] },
+        _ => .Sent { message: sample_message(wire.Id { raw: 777 }, BOB) },
+    }
+}
+
+priv fn Run.fault(mut run: Run, asked: Asked) -> wire.Frame {
+    if run.pick(2) == 0 {
+        let codes: Vec<wire.FaultCode> = [.Internal, .Unavailable, .NotFound, .Forbidden, .StaleEpoch, .BadRequest]
+        let at = run.pick(codes.len())
+        return .Fault { n: asked.n, code: codes[at], message: "no" }
+    }
+    let retry_ms = 1 + run.pick(5_000)
+    let lookup = asked.op is .ListDevices { .. } | .ClaimKeys { .. }
+    if !lookup || run.pair.a.pending_keyring_ops.contains(asked.n) {
+        run.due_ms.insert(asked.chat, std.num.max(run.due_ms.get_cloned(asked.chat) ?? 0, run.now_ms + retry_ms))
+    }
+    .Fault { n: asked.n, code: .RateLimited, message: "wait", retry_ms }
+}
+
+priv fn Run.answer(mut run: Run, honest: bool) needs { Store, std.sys.Random } {
+    if run.open.is_empty() { return }
+    let at = run.pick(run.open.len())
+    let .Some(asked) = run.open.try_remove(at) else { return }
+    let n = asked.n
+    let kind = if honest { 9 } else { run.pick(16) }
+    let frame: wire.Frame = if kind < 4 { run.fault(asked) } else if kind < 6 { .Reply { n, answer: run.wrong_answer() } } else {
+        .Reply { n, answer: hub_handle(mut run.pair.hub, ALICE, ADEV, asked.op) }
+    }
+    if kind == 6 && asked.op is .Send { .. } {
+        let echo = run.pair.hub.events[run.pair.hub.events.len() - 1].clone()
+        run.happen(echo)
+    }
+    let accepted = frame is .Reply { answer, .. } && (answer is .Done || answer is .Letters { skipped } && skipped.is_empty())
+    if !accepted && asked.op is .PostLetters { letters } { for letter in letters { let _ = run.posted.remove(letter.data) } }
+    run.past.push(frame.clone())
+    run.give(frame)
+}
+
+priv fn Run.speak(mut run: Run) needs { Store, std.sys.Random } {
+    let at = run.pick(CHATS.len())
+    let key = model.ThreadKey { channel: CHATS[at], thread: wire.NONE }
+    let mine = wire.NONE
+    for event in run.pair.hub.events { if event is .MessageSent { message, .. } && message.channel == key.channel { mine = message.id } }
+    let started: Option<str> = match run.pick(4) {
+        0 => run.pair.a.react(key, wire.Id { raw: 333 }, SECRET, true),
+        1 if !mine.is_none() => run.pair.a.edit(key, mine, SECRET, []),
+        _ => run.pair.a.enqueue_message(key, SECRET, [], wire.NONE),
+    }
+    run.note("speaks in ${key.channel.raw}: ${started.is_some()}")
+    if started is .Some(nonce) { run.said.push(Said { nonce }) }
+    run.burst = 0
+    run.check()
+}
+
+priv fn Run.help(mut run: Run, cancel: bool) needs { Store, std.sys.Random } {
+    for queue in run.pair.a.outgoing.queues.clone() {
+        let .Some(action) = queue.actions.get_cloned(0) else { continue }
+        run.burst = 0
+        if queue.head is .Held && !cancel && !run.pair.a.retry(action.nonce) { run.broke("a held message that cannot be retried") }
+        if queue.head is .Blocked { devices, .. } && run.pair.a.outgoing.queues.any({ now => now == queue }) {
+            if cancel {
+                run.hear([.SendFailed { channel: queue.channel, thread: action.thread, nonce: action.nonce.clone(), fault: keys_unavailable() }])
+                let _ = run.pair.a.cancel_blocked(queue.channel, action.nonce)
+            } else if !devices.any({ device => run.pair.a.confirm_device(device, device_code(device), .AcceptContact) }) {
+                if !run.pair.a.refresh_blocked(queue.channel, action.nonce) { run.broke("a blocked chat that cannot be refreshed") }
+            }
+        }
+        run.note("helps ${queue.channel.raw}: ${cancel}")
+        run.check()
+    }
+    run.wait(1)
+}
+
+priv fn Run.reconnect(mut run: Run) needs { Store, std.sys.Random } {
+    run.note("reconnects")
+    run.pair.a.link_down(run.now_ms)
+    run.open.clear()
+    run.past.clear()
+    run.posted.clear()
+    run.burst = 0
+    run.conn += 1
+    run.pair.a.link_up(run.conn)
+    let n = fixture_snapshot_number(mut run.pair.a)
+    let epoch = run.epoch
+    run.give(.Reply { n, answer: .Session { session: wire.Session { directs: CHATS.map { id => run_chat(id, epoch) }, ..pair_session(42, 9, "", 500) } } })
+}
+
+priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) needs { Store, std.sys.Random } {
+    let kind = run.pick(40)
+    if kind < 6 { run.speak(); return }
+    if kind < 26 { run.answer(false); return }
+    match kind {
+        26 | 27 | 28 => { let ms = 1 + run.pick(3_000); run.wait(ms) },
+        29 | 30 => run.help(false),
+        31 => run.help(true),
+        32 => { run.note("disk full"); set_disk_full(disk, true) },
+        33 => { run.note("disk works"); heal(disk) },
+        34 => { run.note("next write fails"); disk.with_mutex { mut s: Trouble => s.fail_write = s.writes + 1 } },
+        35 | 36 if !run.past.is_empty() => { let at = run.pick(run.past.len()); run.give(run.past[at].clone()) },
+        37 => {
+            run.epoch += 1
+            let at = run.pick(CHATS.len())
+            run.happen(.ChannelSet { channel: run_chat(CHATS[at], run.epoch) })
+        },
+        38 => { heal(disk); run.reconnect() },
+        39 => run.happen(.DevicesChanged { user: BOB }),
+        _ => (),
+    }
+}
+
+priv fn Run.settle(mut run: Run) needs { Store, std.sys.Random } {
+    for _ in 0..4u64 {
+        for _ in 0..400u64 { if run.open.is_empty() { break }; run.answer(true) }
+        run.wait(6_000)
+    }
+}
+
+priv fn Run.finish(mut run: Run) needs { Store, std.sys.Random } {
+    run.settle()
+    if run.pair.a.outgoing.queues.any({ queue => !queue.actions.is_empty() && !(queue.head is .Held | .Blocked { .. }) }) { run.broke("an action that waits for nothing") }
+    for _ in 0..4 + 2 * run.said.len() {
+        if !run.broken.is_empty() || !run.pair.a.is_sealing() { break }
+        run.help(false)
+        run.settle()
+    }
+    if run.pair.a.is_sealing() { run.broke("an action that never ends") }
+    if run.said.any({ said => !said.ended }) { run.broke("an action that ends without a result") }
+}
+
+priv fn play(seed: u64, steps: u64) -> str fails { seal.letter.Error } {
+    let state = std.sync.Shared.new_mutex<Trouble>(Trouble { full: false, inner: Map.new() })
+    let shared = state.share()
+    defer std.sync.Shared.release_mutex<Trouble>(move state)
+    provide { Dice, FullDisk(shared) } {
+        let run = Run { pair: ready_pair(), seed, draw: seed }
+        for id in CHATS {
+            let keys = seal.letter.DeviceKeys.new()?
+            if id != DM { hub_put_device(mut run.pair.hub, test_device(id.raw + 200, wire.Id { raw: id.raw + 100 }, keys)) }
+            run.happen(.ChannelSet { channel: run_chat(id, 1) })
+        }
+        for _ in 0..steps { if run.broken.is_empty() { run.step(state) } }
+        heal(state)
+        if run.broken.is_empty() { run.finish() }
+        run.broken.clone()
+    }
+}
+
+test "random answers, failures and retries never break the sending rules" {
+    for seed in 1..9u64 { assert play(seed, 100)? == "" }
+}
