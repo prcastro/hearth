@@ -74,6 +74,7 @@ for person in ann:440 ben:880 cam:660; do
     fi
     camera_mode=1
     if [[ $who == ben ]]; then camera_mode=2; fi
+    keep_test_tones "$OUT/$who/config"
     XDG_DATA_HOME="$OUT/$who" XDG_CONFIG_HOME="$OUT/$who/config" HEARTH_VOICE_BACKEND=File \
         HEARTH_VOICE_CAPTURE="$OUT/$who.in" HEARTH_VOICE_PLAYBACK="$OUT/$who.out" \
         HEARTH_CAMERA_TEST="$camera_mode" \
