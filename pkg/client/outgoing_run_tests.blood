@@ -37,14 +37,29 @@ priv struct Run {
     burst: u64 = 0
     log: Vec<str> = []
     broken: str = ""
+    open_sealed: bool = false
+    open_epoch: u64 = 1
 }
 
 priv const CHATS: Vec<wire.Id> = [DM, wire.Id { raw: 601 }, wire.Id { raw: 602 }, wire.Id { raw: 603 }]
+priv const OPEN_CHAT: wire.Id = wire.Id { raw: 604 }
 priv const SECRET: str = "secret words"
 
 priv fn run_chat(id: wire.Id, epoch: u64) -> wire.Channel {
     if id == DM { return dm_channel(epoch) }
     wire.Channel { id, kind: .Group, members: [ALICE, BOB, wire.Id { raw: id.raw + 100 }], ..dm_channel(epoch) }
+}
+
+priv fn run_open_chat(epoch: u64, privacy: wire.Privacy) -> wire.Channel {
+    wire.Channel {
+        id: OPEN_CHAT
+        community: wire.NONE
+        kind: .Text
+        name: "open"
+        privacy
+        members: [ALICE, BOB]
+        epoch
+    }
 }
 
 priv fn heal(disk: std.sync.Shared<std.sync.Mutex<Trouble>>) {
@@ -75,7 +90,7 @@ priv fn Run.confirmed_sealed(run: Run, id: wire.Id) -> Option<str> {
 
 priv fn Run.hear(mut run: Run, changes: Vec<model.Change>) {
     for change in changes {
-        let ended: str = match change {
+        let (ended, failed): (str, bool) = match change {
             .SendConfirmed { nonce, message } => {
                 let sealed = run.confirmed_sealed(message) ?? {
                     run.broke("a confirmation for a message nobody sent")
@@ -85,12 +100,23 @@ priv fn Run.hear(mut run: Run, changes: Vec<model.Change>) {
                 if !sealed.is_empty() && !sent.contains(sealed.clone()) {
                     run.broke("a confirmation by a ciphertext that was not sent for its nonce")
                 }
-                nonce.clone()
+                (nonce.clone(), false)
             },
-            .ActionDone { nonce, .. } | .SendFailed { nonce, .. } => nonce.clone(),
+            .ActionDone { nonce, .. } => (nonce.clone(), false),
+            .SendFailed { nonce, .. } => (nonce.clone(), true),
             _ => continue,
         }
-        for said in mut run.said { if said.nonce == ended { said.ended = true } }
+        if ended.is_empty() { continue }
+        let still_queued = run.pair.a.outgoing.queues.any({ queue => queue.actions.any({ action => action.nonce == ended }) })
+        if failed && still_queued { continue }
+        let repeated = false
+        for said in mut run.said {
+            if said.nonce == ended {
+                if said.ended { repeated = true }
+                said.ended = true
+            }
+        }
+        if repeated { run.broke("an action ended more than once") }
     }
 }
 
@@ -132,6 +158,28 @@ priv fn Run.check(mut run: Run) {
     for pending in run.pair.a.state.pending_sends {
         if !run.pair.a.state.channels.contains(pending.channel) {
             run.broke("a pending send for a channel that is gone")
+        }
+    }
+    for said in run.said {
+        if said.ended { continue }
+        let queued = run.pair.a.outgoing.queues.any({ queue => queue.actions.any({ action => action.nonce == said.nonce }) })
+        let pending = run.pair.a.state.pending_sends.any({ item => item.nonce == said.nonce })
+        if !queued && !pending { run.broke("an action vanished without a result") }
+    }
+    for queue in run.pair.a.outgoing.queues {
+        let .Some(action) = queue.actions.get_view(0) else { continue }
+        if queue.head is .Sent { n } && !run.open.any({ asked => asked.n == n }) {
+            run.broke("a sent action has no encoded frame or outstanding handoff")
+        }
+        if queue.head is .Held && !(action.work is .Send { forwarded: false, .. }) {
+            run.broke("a held action has no way forward")
+        }
+    }
+    for n in run.pair.a.state.pending_requests.keys() {
+        if run.pair.a.state.pending_requests.get_view(n) is .Some(.Send { .. }) {
+            if !run.open.any({ asked => asked.n == n }) {
+                run.broke("a send request has no encoded frame or outstanding handoff")
+            }
         }
     }
     if invariant_broken(run.pair.a) is .Some(why) { run.broke(why) }
@@ -250,8 +298,8 @@ priv fn Run.help(mut run: Run, cancel: bool) needs { Store, std.sys.Random } {
         if queue.head is .Held && !cancel && !run.pair.a.retry(action.nonce) { run.broke("a held message that cannot be retried") }
         if queue.head is .Blocked { devices, .. } && run.pair.a.outgoing.queues.any({ now => now == queue }) {
             if cancel {
-                run.hear([.SendFailed { channel: queue.channel, thread: action.thread, nonce: action.nonce.clone(), action: .Message, fault: keys_unavailable(), delivery: .NotSent }])
                 let _ = run.pair.a.cancel_blocked(queue.channel, action.nonce)
+                run.hear([.SendFailed { channel: queue.channel, thread: action.thread, nonce: action.nonce.clone(), action: .Message, fault: keys_unavailable(), delivery: .NotSent }])
             } else if !devices.any({ device => run.pair.a.confirm_device(device, device_code(device), .AcceptContact) }) {
                 if !run.pair.a.refresh_blocked(queue.channel, action.nonce) { run.broke("a blocked chat that cannot be refreshed") }
             }
@@ -278,11 +326,13 @@ priv fn Run.reconnect(mut run: Run, omit: Option<u64> = .None) needs { Store, st
         if omit == .Some(index) { continue }
         directs.push(run_chat(CHATS[index], epoch))
     }
+    let privacy: wire.Privacy = if run.open_sealed { .Sealed } else { .Open }
+    directs.push(run_open_chat(run.open_epoch, privacy))
     run.give(.Reply { n, answer: .Session { session: wire.Session { directs, ..pair_session(42, 9, "", 500) } } })
 }
 
 priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) needs { Store, std.sys.Random } {
-    let kind = run.pick(42)
+    let kind = run.pick(43)
     if kind < 6 {
         run.speak()
         return
@@ -320,6 +370,27 @@ priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) n
             heal(disk)
             run.reconnect(.Some(run.pick(CHATS.len())))
         },
+        42 => {
+            if !run.open_sealed {
+                run.open_sealed = true
+                run.open_epoch += 1
+                let key = model.ThreadKey { channel: OPEN_CHAT, thread: wire.NONE }
+                if run.pick(2) == 0 {
+                    let started = run.pair.a.enqueue_message(key, SECRET, [], wire.NONE)
+                    if started is .Some(nonce) {
+                        run.said.push(Said { nonce: nonce.clone() })
+                    }
+                } else {
+                    let _ = run.pair.a.ask(.Edit { channel: OPEN_CHAT, message: wire.Id { raw: 333 }, body: SECRET.clone(), mentions: [] })
+                    let _ = run.pair.a.ask(.React { channel: OPEN_CHAT, message: wire.Id { raw: 333 }, emoji: SECRET.clone(), on: true })
+                }
+                run.burst = 0
+                run.happen(.ChannelSet { channel: run_open_chat(run.open_epoch, .Sealed) })
+            } else {
+                let ms = 1 + run.pick(3_000)
+                run.wait(ms)
+            }
+        },
         _ => (),
     }
 }
@@ -339,6 +410,9 @@ priv fn Run.finish(mut run: Run) needs { Store, std.sys.Random } {
         run.help(false)
         run.settle()
     }
+    if run.pair.a.outgoing.queues.any({ queue => queue.head is .Blocked { .. } && !queue.actions.is_empty() }) {
+        run.broke("a chat stayed blocked after the server recovered")
+    }
     if run.pair.a.is_sealing() { run.broke("an action that never ends") }
     if run.said.any({ said => !said.ended }) { run.broke("an action that ends without a result") }
 }
@@ -354,6 +428,7 @@ priv fn play(seed: u64, steps: u64) -> str fails { seal.letter.Error } {
             if id != DM { hub_put_device(mut run.pair.hub, test_device(id.raw + 200, wire.Id { raw: id.raw + 100 }, keys)) }
             run.happen(.ChannelSet { channel: run_chat(id, 1) })
         }
+        run.happen(.ChannelSet { channel: run_open_chat(1, .Open) })
         for _ in 0..steps { if run.broken.is_empty() { run.step(state) } }
         heal(state)
         if run.broken.is_empty() { run.finish() }

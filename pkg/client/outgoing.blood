@@ -88,6 +88,7 @@ priv struct ForwardDrop {
     channel: wire.Id
     thread: wire.Id
     nonce: str
+    settled: bool = false
 }
 
 priv const MAX_KEY_ROUNDS: u64 = 8
@@ -231,6 +232,66 @@ priv fn action_kind(work: OutgoingWork) -> model.SendAction {
         .Edit { .. } => .Edit,
         .React { .. } => .Reaction,
     }
+}
+
+priv fn delivery_from_attempts(attempts: u64) -> model.Delivery {
+    if attempts > 0 { .Unconfirmed } else { .NotSent }
+}
+
+priv fn pending_send_delivery(client: Client, nonce: str, discard_unsent: bool) -> model.Delivery {
+    for pending in client.state.pending_sends {
+        if pending.nonce != nonce { continue }
+        let count = pending.attempts.len()
+        let left = if discard_unsent && count > 0 { count - 1 } else { count }
+        return delivery_from_attempts(left)
+    }
+    .NotSent
+}
+
+priv fn outbox_request_for_nonce(client: Client, nonce: str) -> Option<u64> {
+    for n in client.state.pending_requests.keys() {
+        if client.state.pending_requests.get_view(n) is .Some(.Send { nonce: target, .. })
+            && target == nonce && outbox_waits(client, n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn pending_send_live_delivery(client: Client, nonce: str) -> model.Delivery {
+    pending_send_delivery(client, nonce, outbox_request_for_nonce(client, nonce).is_some())
+}
+
+priv fn dropped_send_delivery(client: Client, dropped: model.DroppedSend) -> model.Delivery {
+    let discard = dropped.request is .Some(n) && outbox_waits(client, n)
+    let left = if discard && dropped.attempts > 0 { dropped.attempts - 1 } else { dropped.attempts }
+    delivery_from_attempts(left)
+}
+
+priv fn safety_fault(client: Client, channel: wire.Id, op: wire.Op, permanent: bool) -> model.FaultInfo {
+    let unsealed: bool = match op {
+        .Send { sealed, .. } | .Edit { sealed, .. } => sealed.is_empty(),
+        .React { emoji, .. } => !looks_sealed(emoji),
+        _ => false,
+    }
+    let current = client.state.channels.get_view(channel)
+    let missing = current is .None
+    let pair_changed = match current {
+        .Some(found) => !direct_pair_matches(client, found),
+        .None => false,
+    }
+    let message: str = if client.state.sealed_broken {
+        "This device can’t read its encryption state. Check storage and permissions, then try again."
+    } else if missing {
+        "This conversation is no longer available. Reopen it or choose another."
+    } else if pair_changed {
+        "This direct conversation’s members changed. Check the conversation before trying again."
+    } else if unsealed {
+        "Refused to send unsealed content to an encrypted channel. Check the conversation before trying again."
+    } else {
+        "This conversation changed. Check the conversation before trying again."
+    }
+    model.FaultInfo { code: if permanent { .BadRequest } else { .Internal }, message }
 }
 
 priv fn failure_notice(action: model.SendAction, fault: model.FaultInfo, delivery: model.Delivery, gone: bool) -> model.FaultInfo {
@@ -950,6 +1011,10 @@ priv fn action_nonce_index(client: Client, nonce: str) -> Option<(u64, u64)> {
     .None
 }
 
+priv fn send_already_settled(client: Client, nonce: str, failed: bool) -> bool {
+    failed && action_nonce_index(client, nonce) is .None
+}
+
 priv fn forget_pending_send_request(mut client: Client, nonce: str) {
     let numbers: Vec<u64> = client.state.pending_requests.keys().filter { n =>
         client.state.pending_requests.get_view(n) is .Some(.Send { nonce: target, .. }) && target == nonce
@@ -999,7 +1064,13 @@ priv fn reset_sending_after_loss(mut client: Client) {
                     set_head(mut client, index, .Preparing {})
                     let _ = model.restart_sealed_send(mut client.state, action.nonce)
                 } else {
-                    drop_failed_head(mut client, index, "The connection was lost before the server replied.", .Unconfirmed)
+                    let delivery: model.Delivery = if outbox_waits(client, n) { .NotSent } else { .Unconfirmed }
+                    let message: str = if delivery is .NotSent {
+                        "The connection was lost before the change was sent."
+                    } else {
+                        "The connection was lost before the server replied."
+                    }
+                    drop_failed_head(mut client, index, message, delivery)
                 }
             },
         }
@@ -1024,15 +1095,6 @@ priv fn RemovalBatch.push_number(mut batch: RemovalBatch, n: u64) {
 
 priv fn RemovalBatch.push_request(mut batch: RemovalBatch, n: u64) {
     if !batch.requests.contains(n) { batch.requests.push(n) }
-}
-
-priv fn pending_send_attempted(client: Client, nonce: str) -> bool {
-    for i in 0..client.state.pending_sends.len() {
-        if client.state.pending_sends[i].nonce == nonce && !client.state.pending_sends[i].attempts.is_empty() {
-            return true
-        }
-    }
-    false
 }
 
 priv fn batch_report(batch: RemovalBatch, nonce: str) -> bool {
@@ -1087,15 +1149,22 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
     if queue_index is .Some(index) {
         saved_not_before = client.outgoing.queues[index].not_before_ms
         let queue: view OutgoingQueue = client.outgoing.queues[index]
-        let head_uncertain: bool = match queue.head {
-            .Sent { n } => !outbox_waits(client, n),
-            .Preparing { .. } | .Held => queue.actions.get_view(0) is .Some(action)
-                && action.work is .Send { .. } && pending_send_attempted(client, action.nonce),
-            _ => false,
-        }
         let first = true
         for action in queue.actions {
-            let delivery: model.Delivery = if first && head_uncertain { .Unconfirmed } else { .NotSent }
+            let delivery: model.Delivery = if first {
+                if action.work is .Send { .. } {
+                    pending_send_live_delivery(client, action.nonce)
+                } else if match queue.head {
+                    .Sent { n } => !outbox_waits(client, n),
+                    _ => false,
+                } {
+                    .Unconfirmed
+                } else {
+                    .NotSent
+                }
+            } else {
+                .NotSent
+            }
             actions.push(DroppedAction {
                 nonce: action.nonce.clone()
                 thread: action.thread
@@ -1145,8 +1214,11 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
         let nonce = client.state.pending_sends[i].nonce.clone()
         if batch_report(batch, nonce) { continue }
         let thread = client.state.pending_sends[i].thread
+        let failed = client.state.pending_sends[i].failed.is_some()
+        if send_already_settled(client, nonce, failed) { continue }
+        let delivery = pending_send_live_delivery(client, nonce)
         mark_reported(mut batch, nonce)
-        report_send_failure(mut client, channel, thread, .Message, nonce, conversation_fault(.NotSent), .NotSent, true)
+        report_send_failure(mut client, channel, thread, .Message, nonce, conversation_fault(delivery), delivery, true)
     }
     model.forget_channel_sends(mut client.state, channel)
     let _ = keyring_call(mut client, .ForgetNeeds { channel })
@@ -1166,9 +1238,9 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
 priv fn report_dropped_sends(mut client: Client, channel: wire.Id, sends: Vec<model.DroppedSend>, mut batch: RemovalBatch) {
     for dropped in sends {
         if batch_report(batch, dropped.nonce) { continue }
+        if send_already_settled(client, dropped.nonce, dropped.failed) { continue }
         mark_reported(mut batch, dropped.nonce)
-        let handed: bool = dropped.request is .Some(n) && !outbox_waits(client, n)
-        let delivery: model.Delivery = if handed { .Unconfirmed } else { .NotSent }
+        let delivery = dropped_send_delivery(client, dropped)
         report_send_failure(mut client, channel, dropped.thread, .Message, dropped.nonce, conversation_fault(delivery), delivery, true)
     }
 }
@@ -1204,8 +1276,12 @@ priv fn discard_unavailable_forwards(mut client: Client, mut batch: RemovalBatch
             let channel = pending.channel
             let thread = pending.thread
             let nonce = pending.nonce.clone()
+            let settled = send_already_settled(client, nonce, pending.failed.is_some())
             if !drops.any({ item => item.nonce == nonce }) {
-                drops.push(ForwardDrop { channel, thread, nonce })
+                drops.push(ForwardDrop { channel, thread, nonce, settled })
+            } else if !settled {
+                let at = drops.find_index { item => item.nonce == nonce }
+                if at is .Some(index) { drops[index].settled = false }
             }
         }
     }
@@ -1218,7 +1294,7 @@ priv fn discard_unavailable_forwards(mut client: Client, mut batch: RemovalBatch
                 let thread = action.thread
                 let nonce = action.nonce.clone()
                 if !drops.any({ item => item.nonce == nonce }) {
-                    drops.push(ForwardDrop { channel, thread, nonce })
+                    drops.push(ForwardDrop { channel, thread, nonce, settled: false })
                 }
             }
         }
@@ -1229,7 +1305,7 @@ priv fn discard_unavailable_forwards(mut client: Client, mut batch: RemovalBatch
     for item in drops {
         removed.push(item.nonce.clone())
         if !batch.nonces.contains(item.nonce) { batch.nonces.push(item.nonce.clone()) }
-        if batch_report(batch, item.nonce) { continue }
+        if item.settled || batch_report(batch, item.nonce) { continue }
         mark_reported(mut batch, item.nonce)
         report_send_failure(mut client, item.channel, item.thread, .Message, item.nonce, model.FaultInfo {
             code: .NotFound
@@ -1240,6 +1316,54 @@ priv fn discard_unavailable_forwards(mut client: Client, mut batch: RemovalBatch
         client.state.pending_sends.retain { pending => !removed.contains(pending.nonce) }
         client.state.pending_requests.retain({ _, op => !(op is .Send { nonce, .. } && removed.contains(nonce)) })
     }
+}
+
+priv fn settle_unsafe_request(mut client: Client, request: wire.Request) {
+    let n = request.n
+    if sent_index(client, n) is .Some(index) {
+        let channel = client.outgoing.queues[index].channel
+        let action = client.outgoing.queues[index].actions[0].clone()
+        let nonce = action.nonce.clone()
+        let kind = action_kind(action.work)
+        let delivery: model.Delivery = if action.work is .Send { .. } {
+            pending_send_delivery(client, nonce, true)
+        } else {
+            .NotSent
+        }
+        let fault = safety_fault(client, channel, request.op, false)
+        model.forget_send_fault(mut client.state, n)
+        if action.work is .Send { forwarded: false, .. } {
+            let _ = hold_head(mut client, index)
+        } else {
+            drop_head(mut client, index)
+        }
+        let _ = client.state.pending_requests.remove(n)
+        retire_action_number(mut client, n)
+        report_send_failure(mut client, channel, action.thread, kind, nonce, fault, delivery)
+        return
+    }
+    let pending: Option<wire.Op> = client.state.pending_requests.get_cloned(n)
+    let .Some(op) = pending else { return }
+    let channel: wire.Id = match op {
+        .Send { channel, .. } | .Edit { channel, .. } | .React { channel, .. } => channel,
+        _ => return,
+    }
+    let (thread, action, nonce): (wire.Id, model.SendAction, str) = match op {
+        .Send { thread, nonce, .. } => (thread, .Message, nonce.clone()),
+        .Edit { .. } => (wire.NONE, .Edit, ""),
+        .React { .. } => (wire.NONE, .Reaction, ""),
+        _ => return,
+    }
+    let delivery: model.Delivery = if action is .Message {
+        pending_send_delivery(client, nonce, true)
+    } else {
+        .NotSent
+    }
+    let fault = safety_fault(client, channel, op, true)
+    if action is .Message { model.forget_send_fault(mut client.state, n) }
+    let _ = client.state.pending_requests.remove(n)
+    retire_action_number(mut client, n)
+    report_send_failure(mut client, channel, thread, action, nonce, fault, delivery)
 }
 
 priv fn remove_outbox_number(mut client: Client, n: u64) {
@@ -1261,15 +1385,24 @@ priv fn prune_outbox(mut client: Client, batch: RemovalBatch, check_safety: bool
     if !check_safety && batch.numbers.is_empty() && batch.requests.is_empty() && batch.nonces.is_empty() && batch.channels.is_empty() {
         return
     }
-    let queued = client.outbox.filter { frame =>
-        let .Ok(request) = try wire.decode_request(frame) else { return true }
-        if batch.numbers.contains(request.n) || batch.requests.contains(request.n) { return false }
-        if request.op is .Send { nonce, .. } && batch.nonces.contains(nonce) { return false }
-        for channel in batch.channels {
-            if model.op_for_channel(request.op, channel) { return false }
+    let frames: Vec<str> = std.mem.take(mut client.outbox)
+    let kept: Vec<str> = Vec.new()
+    for frame in frames {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(request) = decoded else {
+            kept.push(frame.clone())
+            continue
         }
-        if check_safety && !outgoing_allowed(client, request.op) { return false }
-        true
+        let owned_frame = frame.clone()
+        if batch.numbers.contains(request.n) || batch.requests.contains(request.n) { continue }
+        if request.op is .Send { nonce, .. } && batch.nonces.contains(nonce) { continue }
+        let removed_channel = batch.channels.any({ channel => model.op_for_channel(request.op, channel) })
+        if removed_channel { continue }
+        if check_safety && !outgoing_allowed(client, request.op) {
+            settle_unsafe_request(mut client, request)
+            continue
+        }
+        kept.push(owned_frame)
     }
-    client.outbox = queued
+    client.outbox = kept
 }
