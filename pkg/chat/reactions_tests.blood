@@ -1,0 +1,332 @@
+namespace chat
+
+priv fn rx_clear_rate(mut world: World) {
+    world.engine.buckets.clear()
+}
+
+priv fn rx_create(
+    mut world: World, peer: Peer, community: wire.Id, name: str, image: str,
+) -> Result<(), wire.FaultCode> needs { Ports } {
+    rx_clear_rate(mut world)
+    let frame = world.ask(peer, .CreateCustomReaction { community, name: name.clone(), image: image.clone() }) catch {
+        _ => return Result.Err(.Internal)
+    }
+    match frame {
+        .Reply { answer, .. } => if answer is .Done { Result.Ok(()) } else { Result.Err(.Internal) },
+        .Fault { code, .. } => Result.Err(code),
+        _ => Result.Err(.Internal),
+    }
+}
+
+priv fn rx_list(mut world: World, peer: Peer, community: wire.Id) -> Result<Vec<wire.CustomReaction>, wire.FaultCode> needs { Ports } {
+    let frame = world.ask(peer, .ListCustomReactions { community }) catch {
+        _ => return Result.Err(.Internal)
+    }
+    match frame {
+        .Reply { answer: .CustomReactions { community: got, reactions }, .. } if got == community => Result.Ok(reactions),
+        .Reply { .. } => Result.Err(.Internal),
+        .Fault { code, .. } => Result.Err(code),
+        _ => Result.Err(.Internal),
+    }
+}
+
+test "custom reactions need MANAGE_COMMUNITY and stay hidden from nonmembers" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let cat = world.person("cat")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone(), cat.clone()])?
+        let hash = img_upload(mut world, ann, img_png(2, 2)?.view_of())?
+        let _ = world.take(ben.conn)
+        let _ = world.take(cat.conn)
+        let _ = world.take(eve.conn)
+        assert rx_create(mut world, ben, community.id, "party", hash.clone()) == Result.Err(.Forbidden)
+        assert rx_create(mut world, eve, community.id, "party", hash.clone()) == Result.Err(.NotFound)
+        assert rx_list(mut world, eve, community.id) == Result.Err(.NotFound)
+        let role = world.made(ann, .CreateRole {
+            community: community.id
+            name: "party crew"
+            allow: wire.Id { raw: access.DEFAULT_EVERYONE | access.MANAGE_COMMUNITY }
+        })?
+        let _ = world.answer(ann, .GrantRole { user: cat.user, role })?;
+        assert rx_create(mut world, cat, community.id, "party", hash.clone()) == Result.Err(.NotFound)
+        assert img_upload(mut world, cat, img_png(2, 2)?.view_of())? == hash
+        assert rx_create(mut world, cat, community.id, "party", hash.clone()) == Result.Ok(())
+        assert rx_create(mut world, ann, community.id, "cake", hash.clone()) == Result.Ok(())
+        let ben_events = world.events(ben.conn)
+        assert ben_events.any({ event => event is .CustomReactionAdded { community: added, reaction } && added == community.id && reaction.name == "party" })
+        assert rx_list(mut world, ben, community.id) == Result.Ok([
+            wire.CustomReaction { name: "cake", image: hash.clone() },
+            wire.CustomReaction { name: "party", image: hash.clone() },
+        ])
+        assert world.events(eve.conn).is_empty()
+        let frame = world.answer(ben, .ListCustomReactions { community: community.id })?
+        assert wire.encode_frame(.Reply { n: 1, answer: frame }).len() <= wire.MAX_FRAME
+        let loaded = Engine.load(world.engine.settings.clone(), wire.NONE, START_MS)?
+        let saved: Vec<wire.CustomReaction> = loaded.custom_reactions.get_cloned(community.id) ?? []
+        assert saved == [
+            wire.CustomReaction { name: "cake", image: hash.clone() },
+            wire.CustomReaction { name: "party", image: hash.clone() },
+        ]
+    }
+}
+
+test "custom reaction names images and the fifty entry limit are enforced" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let _ = world.person("ben")?
+        let community = world.community([ann.clone()])?
+        let hash = img_upload(mut world, ann, img_png(2, 2)?.view_of())?
+        assert rx_create(mut world, ann, community.id, "a", hash.clone()) == Result.Err(.BadRequest)
+        assert rx_create(mut world, ann, community.id, "bad name", hash.clone()) == Result.Err(.BadRequest)
+        assert rx_create(mut world, ann, community.id, "party", "") == Result.Err(.BadRequest)
+        assert rx_create(mut world, ann, community.id, "party", "not-a-hash") == Result.Err(.BadRequest)
+        assert rx_create(mut world, ann, community.id, "party", msg_repeated("0", 64)) == Result.Err(.NotFound)
+        assert rx_create(mut world, ann, community.id, "Party", hash.clone()) == Result.Ok(())
+        let listed = rx_list(mut world, ann, community.id)?
+        assert listed.len() == 1u64 && listed[0].name == "party"
+        assert rx_create(mut world, ann, community.id, "party", hash.clone()) == Result.Err(.Conflict)
+        for i in 1..50u64 {
+            let name = "r"
+            std.text.push_u64(mut name, i)
+            assert rx_create(mut world, ann, community.id, name, hash) == Result.Ok(())
+        }
+        let full = rx_list(mut world, ann, community.id)?
+        assert full.len() == 50u64
+        assert rx_create(mut world, ann, community.id, "one_more", hash.clone()) == Result.Err(.Conflict)
+        let frame = wire.Frame.Reply { n: 1, answer: .CustomReactions { community: community.id, reactions: full } }
+        assert wire.encode_frame(frame).len() <= wire.MAX_FRAME
+    }
+}
+
+test "messages carry the custom reaction image and old clients resolve the token" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let hash = img_upload(mut world, ann, img_png(2, 2)?.view_of())?
+        let other = img_upload(mut world, ann, img_png(3, 2)?.view_of())?
+        assert rx_create(mut world, ann, community.id, "party", hash.clone()) == Result.Ok(())
+        let message = msg_send(mut world, ann, channel, wire.NONE, "react here", "cr1")?
+        assert world.refusal(ben, .React { channel, message: message.id, emoji: ":party:", image: other.clone() })? == .BadRequest
+        assert world.refusal(ben, .React { channel, message: message.id, emoji: ":missing:" })? == .BadRequest
+        assert world.refusal(ben, .React { channel, message: message.id, emoji: "ok", image: hash.clone() })? == .BadRequest
+        assert world.answer(ben, .React { channel, message: message.id, emoji: ":party:", image: hash.clone() })? == .Done
+        let saved = store.Messages.get(channel, message.id)?
+        let .Some(row) = saved else { fail Problem.Broken { reason: "missing message" } }
+        assert row.reactions == [wire.Reaction {
+            emoji: ":party:"
+            users: [ben.user]
+            image: hash.clone()
+        }]
+        assert world.answer(ann, .React { channel, message: message.id, emoji: ":party:" })? == .Done
+        let found = store.Messages.get(channel, message.id)?
+        let .Some(with_ann) = found else { fail Problem.Broken { reason: "missing message" } }
+        assert with_ann.reactions.len() == 1u64
+        assert with_ann.reactions[0].users == [ann.user, ben.user]
+        assert with_ann.reactions[0].image == hash
+        assert rx_create(mut world, ann, community.id, "cake", other.clone()) == Result.Ok(())
+        let second = msg_send(mut world, ann, channel, wire.NONE, "cap", "cr2")?
+        world.engine.buckets.clear()
+        assert world.answer(ben, .React { channel, message: second.id, emoji: ":cake:", image: other.clone() })? == .Done
+        for i in 0..19u64 {
+            let emoji = "e"
+            std.text.push_u64(mut emoji, i)
+            assert world.answer(ben, .React { channel, message: second.id, emoji })? == .Done
+        }
+        assert world.refusal(ben, .React { channel, message: second.id, emoji: "extra" })? == .BadRequest
+    }
+}
+
+test "removing a custom reaction definition keeps existing reactions and allows taking them back" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let cat = world.person("cat")?
+        let community = world.community([ann.clone(), ben.clone(), cat.clone()])?
+        let channel = community.channels[0].id
+        let hash1 = img_upload(mut world, ann, img_png(2, 2)?.view_of())?
+        let hash2 = img_upload(mut world, ann, img_png(3, 2)?.view_of())?
+        assert rx_create(mut world, ann, community.id, "party", hash1.clone()) == Result.Ok(())
+        let message = msg_send(mut world, ann, channel, wire.NONE, "react here", "rm1")?
+        assert world.answer(ann, .React { channel, message: message.id, emoji: ":party:", image: hash1.clone() })? == .Done
+        assert world.answer(ben, .React { channel, message: message.id, emoji: ":party:", image: hash1.clone() })? == .Done
+        assert world.answer(cat, .React { channel, message: message.id, emoji: ":party:", image: hash1.clone() })? == .Done
+        let _ = world.take(ben.conn)
+        let _ = world.take(cat.conn)
+        rx_clear_rate(mut world)
+        assert world.answer(ann, .DeleteCustomReaction { community: community.id, name: "party" })? == .Done
+        assert world.events(ben.conn).any({ event => event is .CustomReactionRemoved { community: removed, name } && removed == community.id && name == "party" })
+        assert rx_list(mut world, ben, community.id) == Result.Ok([])
+        assert rx_create(mut world, ben, community.id, "party", hash1.clone()) == Result.Err(.Forbidden)
+        assert world.answer(ann, .React { channel, message: message.id, emoji: ":party:", on: false })? == .Done
+        assert world.answer(ann, .React { channel, message: message.id, emoji: ":party:" })? == .Done
+        let bare = msg_send(mut world, ann, channel, wire.NONE, "nothing here", "rm2")?
+        assert world.refusal(ann, .React { channel, message: bare.id, emoji: ":party:", image: hash1.clone() })? == .BadRequest
+        let kept = store.Messages.get(channel, message.id)?
+        let .Some(still) = kept else { fail Problem.Broken { reason: "missing message" } }
+        assert still.reactions.len() == 1u64
+        assert still.reactions[0].emoji == ":party:" && still.reactions[0].image == hash1
+        assert still.reactions[0].users == [ann.user, ben.user, cat.user]
+        assert world.answer(ben, .React { channel, message: message.id, emoji: ":party:", image: hash1.clone(), on: false })? == .Done
+        assert world.answer(ann, .React { channel, message: message.id, emoji: ":party:", on: false })? == .Done
+        let after = store.Messages.get(channel, message.id)?
+        let .Some(left) = after else { fail Problem.Broken { reason: "missing message" } }
+        assert left.reactions.len() == 1u64 && left.reactions[0].users == [cat.user]
+        assert rx_create(mut world, ann, community.id, "party", hash2.clone()) == Result.Ok(())
+        assert world.answer(ben, .React { channel, message: message.id, emoji: ":party:", image: hash2.clone() })? == .Done
+        let two = store.Messages.get(channel, message.id)?
+        let .Some(distinct) = two else { fail Problem.Broken { reason: "missing message" } }
+        assert distinct.reactions.len() == 2u64
+        assert distinct.reactions.any({ reaction => reaction.image == hash1 && reaction.users == [cat.user] })
+        assert distinct.reactions.any({ reaction => reaction.image == hash2 && reaction.users == [ben.user] })
+        assert world.answer(cat, .React { channel, message: message.id, emoji: ":party:", image: hash1.clone(), on: false })? == .Done
+        let one = store.Messages.get(channel, message.id)?
+        let .Some(remaining) = one else { fail Problem.Broken { reason: "missing message" } }
+        assert remaining.reactions.len() == 1u64 && remaining.reactions[0].image == hash2
+        let loaded = Engine.load(world.engine.settings.clone(), wire.NONE, START_MS)?
+        let reloaded: Vec<wire.CustomReaction> = loaded.custom_reactions.get_cloned(community.id) ?? []
+        assert reloaded.len() == 1u64
+    }
+}
+
+test "custom reaction images stay fetchable and protected while definitions or message reactions use them" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let eve = world.person("eve")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let hash = img_upload(mut world, ann, img_png(2, 2)?.view_of())?
+        assert rx_create(mut world, ann, community.id, "party", hash.clone()) == Result.Ok(())
+        assert world.answer(ben, .GetImage { hash: hash.clone() })? == .Image { hash: hash.clone(), data: img_data(img_png(2, 2)?.view_of()) }
+        assert world.refusal(eve, .GetImage { hash: hash.clone() })? == .NotFound
+        assert world.answer(ben, .GetImage { hash: hash.clone() })? is .Image { .. }
+        let message = msg_send(mut world, ann, channel, wire.NONE, "react here", "img1")?
+        assert world.answer(ben, .React { channel, message: message.id, emoji: ":party:", image: hash.clone() })? == .Done
+        rx_clear_rate(mut world)
+        assert world.answer(ann, .DeleteCustomReaction { community: community.id, name: "party" })? == .Done
+        assert world.answer(ben, .GetImage { hash: hash.clone() })? is .Image { .. }
+        assert world.refusal(eve, .GetImage { hash: hash.clone() })? == .NotFound
+        let future = START_MS + 2 * 3_600_000
+        assert store.Images.prune_unreferenced(future)? == 0u64
+        assert store.Images.has(hash.clone())?
+        assert world.answer(ben, .React { channel, message: message.id, emoji: ":party:", image: hash.clone(), on: false })? == .Done
+        assert store.Images.prune_unreferenced(future)? == 1u64
+        assert !store.Images.has(hash.clone())?
+    }
+}
+
+test "sealed channels carry ciphertext reactions only and reject an image field" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let dm = msg_sealed_direct(mut world, [ann.clone(), ben.clone()], 1)?
+        let answer = world.answer(ann, .Send { channel: dm.id, body: "", sealed: "cipher", epoch: 1, nonce: "s1" })?
+        let .Sent { message } = answer else { fail Problem.Broken { reason: "send failed" } }
+        let raw: Vec<u8> = Vec.filled(134u64, 1u8)
+        let sealed: str = vault.base64url_encode(raw.view_of())
+        let hash = img_upload(mut world, ann, img_png(2, 2)?.view_of())?
+        assert world.refusal(ann, .React { channel: dm.id, message: message.id, emoji: sealed.clone(), image: hash })? == .BadRequest
+        assert world.answer(ann, .React { channel: dm.id, message: message.id, emoji: sealed })? == .Done
+    }
+}
+
+priv fn rx_refusal(mut world: World, peer: Peer, op: wire.Op) -> str needs { Ports } fails { Problem } {
+    rx_clear_rate(mut world)
+    match world.ask(peer, op)? {
+        .Fault { code, message, .. } => "${code} ${message}",
+        _ => "accepted",
+    }
+}
+
+test "a manager cannot use an image they may not see and learns nothing about it" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let eve = world.person("eve")?
+        let mine = world.community([ann.clone()])?
+        let hidden = img_upload(mut world, eve, img_png(2, 2)?.view_of())?
+        let missing = msg_repeated("0", 64)
+        let refused = rx_refusal(mut world, ann, .CreateCustomReaction { community: mine.id, name: "party", image: hidden.clone() })?
+        assert refused == rx_refusal(mut world, ann, .CreateCustomReaction { community: mine.id, name: "party", image: missing })?
+        assert refused != "accepted"
+        assert rx_list(mut world, ann, mine.id) == Result.Ok([])
+        assert rx_refusal(mut world, ann, .GetImage { hash: hidden.clone() })? != "accepted"
+        assert store.Images.refs(hidden)?.is_empty()
+    }
+}
+
+test "an older client takes back a reaction whose image was replaced and joins the one it sees" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let first = img_upload(mut world, ann, img_png(2, 2)?.view_of())?
+        let second = img_upload(mut world, ann, img_png(3, 2)?.view_of())?
+        assert rx_create(mut world, ann, community.id, "party", first.clone()) == Result.Ok(())
+        let message = msg_send(mut world, ann, channel, wire.NONE, "hello", "old1")?
+        assert world.answer(ben, .React { channel, message: message.id, emoji: ":party:" })? == .Done
+        assert world.answer(ann, .DeleteCustomReaction { community: community.id, name: "party" })? == .Done
+        assert rx_create(mut world, ann, community.id, "party", second) == Result.Ok(())
+        assert world.answer(ann, .React { channel, message: message.id, emoji: ":party:" })? == .Done
+        let .Some(joined) = store.Messages.get(channel, message.id)? else { assert false; return }
+        assert joined.reactions == [wire.Reaction { emoji: ":party:", users: [ann.user, ben.user], image: first }]
+        assert world.answer(ben, .React { channel, message: message.id, emoji: ":party:", on: false })? == .Done
+        let .Some(left) = store.Messages.get(channel, message.id)? else { assert false; return }
+        assert left.reactions.len() == 1u64 && left.reactions[0].users == [ann.user]
+    }
+}
+
+test "a reaction from another community is refused" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let home = world.community([ann.clone()])?
+        let away = world.community([ann.clone()])?
+        let hash = img_upload(mut world, ann, img_png(2, 2)?.view_of())?
+        assert rx_create(mut world, ann, away.id, "party", hash.clone()) == Result.Ok(())
+        let channel = home.channels[0].id
+        let message = msg_send(mut world, ann, channel, wire.NONE, "hello", "away")?
+        assert world.refusal(ann, .React { channel, message: message.id, emoji: ":party:", image: hash })? == .BadRequest
+        assert world.refusal(ann, .React { channel, message: message.id, emoji: ":party:" })? == .BadRequest
+    }
+}
+
+test "deleting the last message or channel that uses a removed reaction frees its image" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let community = world.community([ann.clone()])?
+        let spare = world.made(ann, .CreateChannel { community: community.id, name: "spare" })?
+        let future = START_MS + 2 * 3_600_000
+        for whole_channel in [false, true] {
+            rx_clear_rate(mut world)
+            let hash = img_upload(mut world, ann, img_png(2, 2)?.view_of())?
+            assert rx_create(mut world, ann, community.id, "party", hash.clone()) == Result.Ok(())
+            let message = msg_send(mut world, ann, spare, wire.NONE, "hello", "free${whole_channel}")?
+            assert world.answer(ann, .React { channel: spare, message: message.id, emoji: ":party:" })? == .Done
+            assert world.answer(ann, .DeleteCustomReaction { community: community.id, name: "party" })? == .Done
+            let _ = store.Images.prune_unreferenced(future)?
+            assert store.Images.has(hash)?
+            if whole_channel {
+                assert world.answer(ann, .DeleteChannel { channel: spare })? == .Done
+                while store.Spaces.drain_dropped(100u32)? {}
+            } else {
+                assert world.answer(ann, .Delete { channel: spare, message: message.id })? == .Done
+            }
+            let _ = store.Images.prune_unreferenced(future)?
+            assert !store.Images.has(hash)?
+        }
+    }
+}
