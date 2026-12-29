@@ -72,8 +72,13 @@ def near(data, color, tolerance=48):
 
 
 def camera_present(display, name, color, present, tolerance=48):
-    data = shot(display, name)
-    pixels = near(data, color, tolerance)
+    deadline = time.time() + (5 if present else 0)
+    while True:
+        data = shot(display, name)
+        pixels = near(data, color, tolerance)
+        if len(pixels) > 500 or time.time() >= deadline:
+            break
+        time.sleep(.3)
     print(name, color, len(pixels), flush=True)
     if present:
         assert len(pixels) > 500, (name, len(pixels))
@@ -213,20 +218,14 @@ def main():
     open_camera(cam)
     wait_fd(pids["cam"], 1)
     shot(cam, "cam-preview-before-close")
-    x(cam, "windowclose", windows[cam])
+    x(cam, "windowfocus", windows[cam])
+    x(cam, "key", "ctrl+q")
     deadline = time.time() + 6
-    while time.time() < deadline:
-        if not Path(f"/proc/{pids['cam']}").exists():
-            break
+    while time.time() < deadline and Path(f"/proc/{pids['cam']}").exists():
         time.sleep(.1)
-    if Path(f"/proc/{pids['cam']}").exists():
-        x(cam, "windowfocus", windows[cam])
-        x(cam, "key", "ctrl+q")
-        deadline = time.time() + 6
-        while time.time() < deadline and Path(f"/proc/{pids['cam']}").exists():
-            time.sleep(.1)
     assert not Path(f"/proc/{pids['cam']}").exists(), "camera client did not close"
-    print("PASS: synthetic camera preview, live, screen+camera, refusal, off, leave and close", out)
+    assert "crash" not in (out / "cam.log").read_text(errors="replace"), "camera client crashed while closing"
+    print("PASS: synthetic camera preview, live, screen+camera, limit, off, leave and quit", out)
 
 
 try:

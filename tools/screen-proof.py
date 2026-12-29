@@ -152,7 +152,7 @@ def prove_four():
     choose(eve, "eve")
     click(eve, 700, 552)
     time.sleep(2.5)
-    tile_row(ann, "new-presenter", titles[1:] + ["Sky"])
+    tile_row(ann, "new-presenter", titles[1:] + ["Sky"], 34)
     print("PASS: four live screens with voice, late join and presenter change", out)
 
 
