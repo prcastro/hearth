@@ -10,6 +10,8 @@ Run `tools/prove-screens.sh` on Linux with Xvfb, xdotool, ImageMagick, Python 3,
 
 The proof first checks that closing a selected X11 window and reusing its ID cannot redirect a share. Three release clients then join a local server on separate X displays. Two share different windows with changing colours and clocks. The proof checks the third display before confirmation, checks that both pictures change, and measures the two microphone tones in the third client's speaker output during that interval. It then checks stopping one share while still speaking, and leaving the call with the other share active. The MP4 is silent. `tools/prove-voice.sh` separately exercises packet loss, reordering and address changes.
 
+Run `tools/prove-screens.sh --four` to test the limit. A fifth client joins after four presenters start. The test checks all four moving pictures and microphone tones, tries to start a fifth share, then checks that the new caller can take a slot when a presenter stops. This mode saves screenshots without recording a video.
+
 ## Share the machine
 
 - Work in your own git worktree, and keep scratch files in your own folder under `/tmp/opencode`.
