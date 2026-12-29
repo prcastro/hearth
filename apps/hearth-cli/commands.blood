@@ -274,7 +274,7 @@ priv fn device_ids_text(devices: Vec<wire.Device>) -> str {
 }
 
 priv fn wait_channel(mut conn: Conn, channel: wire.Id) -> () needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
-    let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
+    let deadline: u64 = bounded_deadline(conn.command_started_ns, now_ns(), IO_TIMEOUT_MS)
     while conn.client.state.channels.get_view(channel) is .None {
         let now: u64 = now_ns()
         if now >= deadline { fail Failure.runtime("timed out waiting for the channel") }
@@ -283,7 +283,7 @@ priv fn wait_channel(mut conn: Conn, channel: wire.Id) -> () needs { std.sys.Clo
 }
 
 priv fn wait_pending_clear(mut conn: Conn) needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
-    let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
+    let deadline: u64 = bounded_deadline(conn.command_started_ns, now_ns(), IO_TIMEOUT_MS)
     while conn.client.state.pending_requests.len() > 0 {
         if conn.down is .Some(reason) {
             fail Failure.runtime("connection closed: ${reason}")
@@ -301,6 +301,7 @@ priv fn wait_history_share(mut conn: Conn, target: wire.Id)
     needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
     let observed_deadline: Option<u64> = .None
     let monotonic_deadline = now_ns()
+    let announced: bool = false
     loop {
         for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
         for change in conn.changes {
@@ -317,7 +318,20 @@ priv fn wait_history_share(mut conn: Conn, target: wire.Id)
         let now = now_ns()
         if observed_deadline != .Some(wall_deadline) {
             observed_deadline = .Some(wall_deadline)
-            monotonic_deadline = sat_add_ms(now, wall_deadline.saturating_sub(wall_ms()))
+            if conn.client.handover_limited_ms(target) is .Some(retry_ms) {
+                let wait_ms: u64 = std.num.max(1u64, retry_ms)
+                let extended = extended_wait_deadline(conn.command_started_ns, now, monotonic_deadline, wait_ms)
+                let .Some(next_deadline) = extended else {
+                    fail Failure.runtime(fault_text(.RateLimited, "The server is limiting requests.", wait_ms))
+                }
+                monotonic_deadline = next_deadline
+                if !announced {
+                    std.sys.Stdio.eprintln("The server asked us to wait. We’ll try again automatically.")
+                    announced = true
+                }
+            } else {
+                monotonic_deadline = bounded_deadline(conn.command_started_ns, now, wall_deadline.saturating_sub(wall_ms()))
+            }
         }
         if now >= monotonic_deadline { fail Failure.runtime("History couldn’t be sent. Try again.") }
         let _ = pump(mut conn, clamp_pump((monotonic_deadline - now) / 1_000_000))?
@@ -448,7 +462,8 @@ priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Messa
 priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str) -> Option<wire.Message>
     needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { Failure } {
-    let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
+    let deadline: u64 = bounded_deadline(conn.command_started_ns, now_ns(), IO_TIMEOUT_MS)
+    let announced: bool = false
     loop {
         for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
         show_notices(mut conn)
@@ -461,10 +476,17 @@ priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str) -> Option<
                 },
                 .ActionDone { channel, nonce: done } if channel == key.channel && done == nonce => return .None,
                 .RetryScheduled { channel, nonce: waiting, due_ms } if channel == key.channel && waiting == nonce => {
-                    let remaining = due_ms.saturating_sub(wall_ms())
-                    let extended = sat_add_ms(now_ns(), remaining.saturating_add(IO_TIMEOUT_MS))
-                    deadline = std.num.max(deadline, extended)
-                    std.sys.Stdio.eprintln("The server asked us to wait. We’ll try again automatically.")
+                    let remaining: u64 = due_ms.saturating_sub(wall_ms())
+                    let extended = extended_wait_deadline(conn.command_started_ns, now_ns(), deadline, remaining)
+                    let .Some(next_deadline) = extended else {
+                        let wait_ms: u64 = std.num.max(1u64, remaining)
+                        fail Failure.runtime(fault_text(.RateLimited, "The server is limiting requests.", wait_ms))
+                    }
+                    deadline = next_deadline
+                    if !announced {
+                        std.sys.Stdio.eprintln("The server asked us to wait. We’ll try again automatically.")
+                        announced = true
+                    }
                 },
                 .SendFailed { channel, nonce: failed, fault, .. } if channel == key.channel && failed == nonce =>
                     fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
@@ -664,7 +686,7 @@ priv fn execute_prepared(
             let channel_id: wire.Id = resolve_channel(conn.client.state, channel)?
             let key = model.ThreadKey { channel: channel_id, thread: wire.NONE }
             let answer: wire.Answer = ask_answer(mut conn, .History { channel: channel_id, before: 0, after: 0, limit })?
-            let deadline = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
+            let deadline = bounded_deadline(conn.command_started_ns, now_ns(), IO_TIMEOUT_MS)
             wait_pending_clear(mut conn)?
             while conn.client.has_recovery_for(key) {
                 let now = now_ns()
@@ -984,6 +1006,7 @@ priv fn run_client(command: Command, root: str) -> Result<(), Failure>
             down: .None
             inbox: []
             changes: []
+            command_started_ns: now_ns()
         }
         let config: link.Config = link.Config {
             url: command.url.clone()
