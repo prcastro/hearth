@@ -40,7 +40,7 @@ Sharing requires **Speak** permission. Only the picture is shared; the microphon
 | | |
 |---|---|
 | Server program | 7.7 MB |
-| Desktop app, with its emoji font, Opus, RNNoise and libvpx | 10.6 MB |
+| Desktop app, with its emoji font, Twemoji artwork, Opus, RNNoise and libvpx | 15.5 MB |
 | Server memory, 1,000 people connected | 23 MB |
 | Server memory, 10,000 people connected | 111 MB |
 | Delivery to 10,000 people at 20 messages a second | half within about 9 ms, 99% within about 15 to 27 ms |
@@ -120,4 +120,4 @@ tools/test-update.sh     # exercises download, retry, replacement and restart of
 
 ## Licences
 
-Hearth is licensed under the [MIT License](LICENSE). The bundled [Noto Emoji font](assets/fonts/NotoEmoji-OFL.txt) is licensed separately under the SIL Open Font License 1.1. The desktop app includes [Opus](licenses/Opus-COPYING.txt) and [RNNoise](licenses/RNNoise-COPYING.txt) under BSD licences.
+Hearth is licensed under the [MIT License](LICENSE). The bundled [Noto Emoji font](assets/fonts/NotoEmoji-OFL.txt) is licensed separately under the SIL Open Font License 1.1. Color emoji artwork comes from [Twemoji](https://github.com/jdecked/twemoji) by Twitter and contributors, licensed under [CC BY 4.0](assets/emoji/LICENSE-GRAPHICS.txt); version, source and checksum are in [assets/emoji/README.md](assets/emoji/README.md). The desktop app includes [Opus](licenses/Opus-COPYING.txt) and [RNNoise](licenses/RNNoise-COPYING.txt) under BSD licences.

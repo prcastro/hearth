@@ -1,0 +1,197 @@
+namespace hearth
+
+pub const EMOJI_IMAGE_CAP: u64 = 128
+pub const EMOJI_IMAGE_SIDE: u32 = 72
+const MAX_EMOJI_PNG_BYTES: u64 = 16_384
+
+pub shareable extern service EmojiPackNative {
+    fn len() -> u64 = "hearth_emoji_pack_len";
+    fn count() -> u64 = "hearth_emoji_pack_count";
+    fn lookup(key: [u8]) -> u64 = "hearth_emoji_lookup";
+    fn copy(off: u64, @ptr mut dst: [u8], n: u64) -> u64 = "hearth_emoji_pack_copy";
+}
+
+pub fn emoji_pack_png(emoji: str) -> Option<Vec<u8>> needs { EmojiPackNative } {
+    let key = emoji_pack_key(emoji)
+    if key.is_empty() || key.len() > 255u64 { return .None }
+    let key_bytes = std.bytes.of_str(key)
+    let packed = EmojiPackNative.lookup(key_bytes.view_of())
+    if packed == std.u64.MAX { return .None }
+    let off = packed >> 32
+    let len = packed & 0xFFFF_FFFFu64
+    if len < 8u64 || len > MAX_EMOJI_PNG_BYTES { return .None }
+    let bytes: Vec<u8> = std.Vec.filled<u8>(len, 0u8)
+    if EmojiPackNative.copy(off, mut bytes, len) != len { return .None }
+    let signature: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    for i in 0..8u64 {
+        if bytes[i] != signature[i] { return .None }
+    }
+    .Some(bytes)
+}
+
+pub fn emoji_pack_lookup(emoji: str) -> Option<Vec<u8>> needs { EmojiPackNative } {
+    let .Some(bytes) = emoji_pack_png(emoji) else { return .None }
+    let caps = image.Caps { max_pixels: 16_384u64, max_chunks: 64u64 }
+    let decoded: image.Image = try {
+        image.decode(bytes.view_of(), caps)?
+    } catch {
+        image.Error.Malformed => return .None,
+        image.Error.Unsupported => return .None,
+        image.Error.PixelLimit { .. } => return .None,
+    }
+    if decoded.w != EMOJI_IMAGE_SIDE || decoded.h != EMOJI_IMAGE_SIDE { return .None }
+    .Some(decoded.pixels)
+}
+
+@derive(Copy)
+pub struct EmojiImageEntry {
+    pub id: ui.ImageId
+    pub last_frame: u64
+    pub stamp: u64
+}
+
+@derive(Copy)
+pub enum EmojiReserve {
+    Slot
+    Evict(ui.ImageId)
+    Full
+}
+
+pub struct EmojiImageCache {
+    entries: Map<str, EmojiImageEntry>
+    frame: u64
+    stamp: u64
+}
+
+pub fn EmojiImageCache.new() -> EmojiImageCache {
+    EmojiImageCache { entries: Map.new(), frame: 0u64, stamp: 0u64 }
+}
+
+pub fn EmojiImageCache.begin_frame(mut cache: EmojiImageCache) {
+    cache.frame += 1u64
+}
+
+pub fn EmojiImageCache.frame(cache: EmojiImageCache) -> u64 { cache.frame }
+
+pub fn EmojiImageCache.size(cache: EmojiImageCache) -> u64 { cache.entries.len() }
+
+pub fn EmojiImageCache.lookup(mut cache: EmojiImageCache, key: str) -> Option<ui.ImageId> {
+    let .Some(entry) = cache.entries.lookup(key) else { return .None }
+    cache.stamp += 1u64
+    cache.entries.insert(
+        key.clone(),
+        EmojiImageEntry { id: entry.id, last_frame: cache.frame, stamp: cache.stamp },
+    )
+    .Some(entry.id)
+}
+
+pub fn EmojiImageCache.store(mut cache: EmojiImageCache, key: str, id: ui.ImageId) {
+    cache.stamp += 1u64
+    cache.entries.insert(
+        key.clone(),
+        EmojiImageEntry { id, last_frame: cache.frame, stamp: cache.stamp },
+    )
+}
+
+pub fn EmojiImageCache.reserve(mut cache: EmojiImageCache) -> EmojiReserve {
+    if cache.size() < EMOJI_IMAGE_CAP { return .Slot }
+    let keys = cache.entries.keys()
+    let victim: Option<str> = .None
+    let victim_id = ui.ImageId.none()
+    let victim_stamp = std.u64.MAX
+    let floor = cache.frame.saturating_sub(1u64)
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if cache.entries.lookup(key.clone()) is .Some(entry) {
+            if entry.last_frame < floor && (victim.is_none() || entry.stamp < victim_stamp) {
+                victim = .Some(key)
+                victim_id = entry.id
+                victim_stamp = entry.stamp
+            }
+        }
+    }
+    let .Some(key) = victim else { return .Full }
+    let _ = cache.entries.shift_remove(key)
+    .Evict(victim_id)
+}
+
+pub fn EmojiImageCache.take_all(mut cache: EmojiImageCache) -> Vec<ui.ImageId> {
+    let ids: Vec<ui.ImageId> = []
+    let keys = cache.entries.keys()
+    for i in 0..keys.len() {
+        if cache.entries.lookup(keys[i]) is .Some(entry) { ids.push(entry.id) }
+    }
+    cache.entries.clear()
+    ids
+}
+
+pub service EmojiImages default EmojiImages.None {
+    fn begin_frame();
+    fn image(emoji: str) -> Option<ui.ImageId>;
+    fn release();
+}
+
+pub layer EmojiImages.None: EmojiImages {
+    fn begin_frame() {}
+    fn image(emoji: str) -> Option<ui.ImageId> {
+        let _ = emoji
+        .None
+    }
+    fn release() {}
+}
+
+pub layer EmojiImages.Fixed(images: Map<str, ui.ImageId>): EmojiImages {
+    fn begin_frame() {}
+    fn image(emoji: str) -> Option<ui.ImageId> {
+        images.lookup(emoji_pack_key(emoji))
+    }
+    fn release() {}
+}
+
+pub layer EmojiImages.Window(
+    handle_slot: std.sync.Shared<std.sync.Mutex<u64>>,
+    cache: std.sync.Shared<std.sync.Mutex<EmojiImageCache>>,
+): EmojiImages needs { ui.WindowHost, EmojiPackNative } {
+    fn begin_frame() {
+        cache.with_mutex { mut state: EmojiImageCache => state.begin_frame() }
+    }
+
+    fn image(emoji: str) -> Option<ui.ImageId> {
+        let key = emoji_pack_key(emoji)
+        if key.is_empty() { return .None }
+        let hit = cache.with_mutex { mut state: EmojiImageCache => state.lookup(key.clone()) }
+        if hit is .Some(id) { return .Some(id) }
+        let handle = std.sync.Shared.with_mutex<u64, u64>(handle_slot, |mut value: u64| -> u64 { value })
+        if handle == 0u64 { return .None }
+        let .Some(pixels) = emoji_pack_lookup(emoji) else { return .None }
+        let reserved = cache.with_mutex { mut state: EmojiImageCache => state.reserve() }
+        match reserved {
+            .Full => return .None,
+            .Evict(victim) => {
+                if !victim.is_none() { let _ = ui.WindowHost.release_image(handle, victim.raw.to_u64()) }
+            }
+            .Slot => ()
+        }
+        let raw = ui.WindowHost.image(
+            handle,
+            0u64,
+            pixels.view_of(),
+            EMOJI_IMAGE_SIDE.to_u64(),
+            EMOJI_IMAGE_SIDE.to_u64(),
+        )
+        if raw == 0u64 { return .None }
+        let id = ui.ImageId { raw: raw.to_u32() }
+        cache.with_mutex { mut state: EmojiImageCache => state.store(key.clone(), id) }
+        .Some(id)
+    }
+
+    fn release() {
+        let handle = std.sync.Shared.with_mutex<u64, u64>(handle_slot, |mut value: u64| -> u64 { value })
+        let ids = cache.with_mutex { mut state: EmojiImageCache => state.take_all() }
+        if handle != 0u64 {
+            for id in ids {
+                if !id.is_none() { let _ = ui.WindowHost.release_image(handle, id.raw.to_u64()) }
+            }
+        }
+    }
+}
