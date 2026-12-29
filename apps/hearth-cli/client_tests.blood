@@ -383,6 +383,7 @@ priv fn handle_fake_connection(
     close_after_limits: bool = false,
     handover_limit_ms: u64 = 0,
     device_churn_events: u64 = 0,
+    handover_wait_churn: bool = false,
 ) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
@@ -394,6 +395,7 @@ priv fn handle_fake_connection(
     let limited_sends: u64 = 0
     let awaiting_retry: bool = false
     let churn_sent: u64 = 0
+    let mixed_vouched: bool = false
     let last_n: u64 = 0
     let last_sent_at: u64 = 0
     let last_wait_ms: u64 = 0
@@ -427,8 +429,21 @@ priv fn handle_fake_connection(
                             std.sys.Clock.sleep(std.time.millis(50))
                             return ""
                         }
+                        let mixed_handled: bool = false
+                        if handover_wait_churn && request.op is .VouchDevice { .. } {
+                            if !mixed_vouched {
+                                mixed_vouched = true
+                                write_server_frame(mut sock, deadline, .Fault { n: request.n, code: .RateLimited, message: "wait", retry_ms: 300 })?
+                            } else {
+                                for _ in 0..2u64 {
+                                    write_server_frame(mut sock, deadline, .Event { at: 0, event: .DevicesChanged { user: fake_id(42) } })?
+                                }
+                                write_server_frame(mut sock, deadline, .Reply { n: request.n, answer: .Done })?
+                            }
+                            mixed_handled = true
+                        }
                         let churn_handled: bool = false
-                        if device_churn_events > 0 && churn_sent < device_churn_events {
+                        if !mixed_handled && device_churn_events > 0 && churn_sent < device_churn_events {
                             let lookup: bool = match request.op {
                                 .ListDevices { users } => users.contains(fake_id(43)),
                                 .ClaimKeys { devices } => devices.contains(fake_id(11)),
@@ -445,7 +460,7 @@ priv fn handle_fake_connection(
                                 churn_handled = true
                             }
                         }
-                        if !churn_handled {
+                        if !churn_handled && !mixed_handled {
                             if device_bundle.is_some() {
                                 match request.op {
                                     .VouchDevice { .. } | .ClaimKeys { .. } | .PostLetters { .. } | .ListDevices { .. } =>
@@ -507,6 +522,7 @@ priv fn fake_server(
     close_after_limits: bool = false,
     handover_vouch_limit_ms: u64 = 0,
     device_churn_events: u64 = 0,
+    handover_wait_churn: bool = false,
 ) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let deadline: u64 = http.read_deadline(std.sys.Clock.now(), if private_send_limits.len() > 0 { 25_000 } else { 10_000 })
@@ -527,6 +543,7 @@ priv fn fake_server(
                 close_after_limits,
                 handover_vouch_limit_ms,
                 device_churn_events,
+                handover_wait_churn,
             )?
             if outcome.len() > 0 { return outcome }
         }
@@ -1049,6 +1066,51 @@ test "rapid device changes wait for the client instead of timing out the CLI" {
             assert !err.contains("RateLimited") && !err.contains("server")
             let notices = err.lines().filter { line => line.contains("Waiting for a fresh device list.") }
             assert notices.len() == 1
+        }
+    }
+}
+
+test "a mixed history hand-over window counts server limits and device changes together" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        std.sys.Env.Test.set(WAIT_WINDOW_ENV, "1000")
+        defer std.sys.Env.Test.unset(WAIT_WINDOW_ENV)
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-mixed-wait")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "ws://127.0.0.1:${port}/gateway"
+        let bundle = fake_own_device_bundle()? ?? { assert false; return }
+        let id = bundle.device.id
+        let code = client.device_code(bundle.device)
+        seed_saved_session(state_path.clone(), url.clone(), "ann", "tok-ann")?
+        scope {
+            let server_task = fork { fake_server(listener, 1, "x", .Some(bundle.clone()), [], false, 0, 0, true) }
+            defer { assert std.tasks.Task.join_ok<str>(move server_task).is_empty() }
+            let started = now_ns()
+            let status = run([url.clone(), "--state", state_path.clone(), "trust", "${id.raw}", code.clone()])
+            let elapsed_ms = (now_ns() - started) / 1_000_000
+            assert status == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("The server asked us to wait.")
+            assert err.contains("This chat's devices keep changing.")
+            assert !err.contains("History couldn’t be sent.")
+            assert elapsed_ms < 5_000
         }
     }
 }
