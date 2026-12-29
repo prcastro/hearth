@@ -4,6 +4,8 @@ namespace hearth
 pub const OVERSCAN_SCREENS: u64 = 1
 pub const MAX_PENDING_ROWS: u64 = 64
 pub const HISTORY_LIMIT: u32 = 50
+priv const MAX_PANE: u64 = 4_000
+priv const MISSING_ROW_HEIGHT: f32 = 60.0
 
 @derive(Copy, Eq, Hash)
 priv struct TokenKey {
@@ -56,6 +58,12 @@ pub fn HeightTable.lookup(table: HeightTable, key: u64) -> Option<u64> {
     .None
 }
 
+@derive(Copy, Eq, Show)
+priv struct QuoteSource {
+    key: model.ThreadKey
+    seq: u64
+}
+
 @derive(Eq, Show)
 pub struct RowSpec {
     pub key: u64
@@ -70,14 +78,12 @@ pub struct RowSpec {
     pub sent_at_ms: u64
     pub author: wire.Id
     pub version: u64
-    pub quote_author: str
-    pub quote_body: str
     pub quote: wire.Id = wire.NONE
+    priv quote_source: Option<QuoteSource> = .None
     pub order_warning: bool = false
     pub sealed: bool = false
     pub device: wire.Id = wire.NONE
     pub forwarded: bool = false
-    priv preview: RowPreview = RowPreview {}
     pub content: RowContent = RowContent {}
     priv layout_id: u64 = 0
 }
@@ -126,10 +132,8 @@ pub struct Messages {
     metrics: Metrics
     widths: Widths
     selection: Option<Selection>
-    quoted: Map<u64, u64>
     pub zone_offset: i64
     order_warning: bool = false
-    append_only: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -399,11 +403,6 @@ pub fn Server.on_messages(mut server: Server, side: Side, move msg: MessagesMsg)
     acts
 }
 
-pub fn Server.mark_message_append(mut server: Server, key: model.ThreadKey, allowed: bool) {
-    server.main.messages.append_only = allowed && server.main.messages.key == key
-    server.side.messages.append_only = allowed && server.side.messages.key == key
-}
-
 pub fn Server.changed_messages(mut server: Server, side: Side, change: model.Change, key: model.ThreadKey) {
     let controls = server.controls.clone()
     if side is .Main {
@@ -491,7 +490,6 @@ pub fn Messages.new() -> Messages {
         metrics: Metrics.empty()
         widths: Widths.new()
         selection: .None
-        quoted: Map.new()
         zone_offset: 0
     }
 }
@@ -511,7 +509,6 @@ pub fn Messages.open(mut messages: Messages, mut controls: MessageControls, side
     messages.rows = []
     messages.cache.clear()
     messages.tokens.clear()
-    messages.quoted.clear()
     messages.next_key = 1
     messages.older_pending = false
     messages.requested_before = 0
@@ -521,7 +518,6 @@ pub fn Messages.open(mut messages: Messages, mut controls: MessageControls, side
     messages.new_armed = !loaded
     messages.selection = .None
     messages.sync(client)
-    messages.ensure_visible(client)
 }
 
 pub fn Messages.changed(mut messages: Messages, mut controls: MessageControls, side: Side, change: model.Change, client: client.Client, key: model.ThreadKey) {
@@ -539,38 +535,32 @@ pub fn Messages.changed(mut messages: Messages, mut controls: MessageControls, s
                 }
                 messages.older_pending = false
                 messages.sync(client)
-                messages.ensure_visible(client)
             } else if changed.channel == key.channel {
-                messages.refresh_quotes(client, changed)
+                messages.sync(client)
             }
         }
         .Read { key: changed } => {
             if changed == key {
                 messages.sync(client)
-                messages.ensure_visible(client)
             }
         }
         .SendFailed { channel, thread, .. } => {
             if channel == key.channel && thread == key.thread {
                 messages.sync(client)
-                messages.ensure_visible(client)
             }
         }
         .SendConfirmed { .. } | .NeedsSealing { .. } => {
             messages.sync(client)
-            messages.ensure_visible(client)
         }
         .Fault { .. } => {
             messages.older_pending = false
             messages.requested_before = 0
             messages.sync(client)
-            messages.ensure_visible(client)
         }
         .Reset => {
             messages.older_pending = false
             messages.requested_before = 0
             messages.sync(client)
-            messages.ensure_visible(client)
         }
         _ => ()
     }
@@ -830,14 +820,12 @@ pub fn Messages.on(
         .Resize { width, height } => {
             messages.apply_size(width, height, client, key)
             messages.selection_cancelled(messages.width)
-            messages.ensure_visible(client)
             []
         }
         .HoverReleased { width, height } => {
             controls.hover_ignored = false
             messages.apply_size(width, height, client, key)
             messages.selection_cancelled(messages.width)
-            messages.ensure_visible(client)
             []
         }
         .Scroll { delta, width, height } => {
@@ -892,7 +880,7 @@ pub fn Messages.on(
             controls.hover_ignored = true
             messages.selection_cancelled(messages.width)
             messages.jump_unread()
-            messages.ensure_visible(client)
+            messages.prepare_window(client)
             messages.mark_read_if_end(state, key, [])
         }
         .ReadCheck => messages.mark_read_if_end(state, key, [])
@@ -944,7 +932,7 @@ priv fn Messages.row_at_key(messages: Messages, row_key: u64) -> Option<RowSpec>
 
 priv fn selectable_message(state: model.State, key: model.ThreadKey, row: RowSpec) -> Option<wire.Message> {
     let .Some(message) = resolve_message(state, key, row) else { return .None }
-    if message.deleted || model.locked(message) || preview_info(message).standalone { return .None }
+    if message.deleted || model.locked(message) || standalone_message_link(message.body) { return .None }
     .Some(message)
 }
 
@@ -1303,98 +1291,90 @@ pub fn Messages.draw(messages: Messages, app: App, side: Side, mut v: ui.View<Ms
             let pinned = messages.timeline.pinned()
             let layout_h = list_layout_height(messages, pane_h)
             let layout_w = pane_w
-            let (first, end, top, list_height) = visible_window(messages, app, state, key, layout_w, layout_h, mut v)
+            let window = visible_window(messages, app, state, key, layout_w, layout_h, mut v)
             let root_id = v.scope_id()
             let message_list_id = ui.Id.child(root_id, "message_list")
             let action_rows_id = ui.Id.child(root_id, "actions_layer")
-            let target = find_action_row(messages, controls, app, side, state, key, first, end, message_list_id, action_rows_id, mut v)
-            let lead = if pinned { pane_h.to_f32() - list_height } else { 0.0 }
-            let target_ix = target
-            if target_ix is .Some(ix) {
-                let row = messages.rows[ix].clone()
-                if resolve_message(state, key, row) is .Some(message) {
-                    let mut_y = top
-                    for i in first..ix {
-                        let earlier = messages.rows[i].clone()
-                        if resolve_message(state, key, earlier) is .Some(value) {
-                            let parts = live_parts(earlier, value, app.servers[app.shown].client, layout_w)
-                            mut_y += draw_height(messages, app, earlier, value, parts, .None, .None, mut v)
-                        }
+            let target = find_action_row(controls, app, side, state, key, window.rows.view_of(), message_list_id, action_rows_id, mut v)
+            let lead = if pinned { pane_h.to_f32() - window.height } else { 0.0 }
+            if target is .Some(ix) {
+                let row = window.rows[ix].row
+                let message = window.rows[ix].message
+                let mut_y = window.top
+                for i in 0..ix { mut_y += window.rows[i].height }
+                let access = message_actions(state, key, message)
+                let items = secondary_actions(access)
+                let confirm = message.id.is_some() && controls.confirm is .Some(found)
+                    && found.message == message.id && found.target.matches(side, key, row.key) && access.delete
+                let menu_open = false
+                let menu_index = 0u64
+                if controls.menu_at(side, key, row.key) is .Some(menu) && !confirm && items.len() > 0 {
+                    menu_open = true
+                    menu_index = menu.index
+                }
+                let mode: ActionMode = if confirm { .Confirm } else { .Normal }
+                let action = action_layout(mut v, side, access, mode, layout_w)
+                let wanted_y = lead + mut_y + 11.0 - action.height
+                let clamped_y = std.num.clamp(wanted_y, 0.0, std.num.max(pane_h.to_f32() - action.height, 0.0))
+                let layer_y = std.num.min(lead, 0.0)
+                let toolbar_y = clamped_y - layer_y
+                let layer_style = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: false
+                    bg: .Some(ui.Color.clear())
+                    pad: ui.Insets { left: 0.0, top: toolbar_y, right: 0.0, bottom: 0.0 }
+                })
+                v.col_at("actions_layer", row.key, ui.Box { style: layer_style, w: .Fill, h: .Fixed { pt: 0.0 } }) { mut v =>
+                    v.row_at("actions_pos", row.key, ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: action.height }
+                        justify: .End
+                        align: .Start
+                        pad: ui.Insets { left: 0.0, top: 0.0, right: theme.SPACE_8, bottom: 0.0 }
+                    }) { mut v =>
+                        draw_actions(app, side, row, message, access, action, if menu_open { .Some(menu_index) } else { .None }, mut v)
                     }
-                    let access = message_actions(state, key, message)
-                    let items = secondary_actions(access)
-                    let confirm = message.id.is_some() && controls.confirm is .Some(found)
-                        && found.message == message.id && found.target.matches(side, key, row.key) && access.delete
-                    let menu_open = false
-                    let menu_index = 0u64
-                    if controls.menu_at(side, key, row.key) is .Some(menu) && !confirm && items.len() > 0 {
-                        menu_open = true
-                        menu_index = menu.index
-                    }
-                    let mode: ActionMode = if confirm { .Confirm } else { .Normal }
-                    let action = action_layout(mut v, side, access, mode, layout_w)
-                    let wanted_y = lead + mut_y + 11.0 - action.height
-                    let clamped_y = std.num.clamp(wanted_y, 0.0, std.num.max(pane_h.to_f32() - action.height, 0.0))
-                    let layer_y = std.num.min(lead, 0.0)
-                    let toolbar_y = clamped_y - layer_y
-                    let layer_style = v.style(ui.Style {
-                        overlay: true
-                        blocks_input: false
-                        bg: .Some(ui.Color.clear())
-                        pad: ui.Insets { left: 0.0, top: toolbar_y, right: 0.0, bottom: 0.0 }
-                    })
-                    v.col_at("actions_layer", row.key, ui.Box { style: layer_style, w: .Fill, h: .Fixed { pt: 0.0 } }) { mut v =>
-                        v.row_at("actions_pos", row.key, ui.Box {
-                            w: .Fill
-                            h: .Fixed { pt: action.height }
-                            justify: .End
-                            align: .Start
-                            pad: ui.Insets { left: 0.0, top: 0.0, right: theme.SPACE_8, bottom: 0.0 }
-                        }) { mut v =>
-                            draw_actions(app, side, row, message, access, action, if menu_open { .Some(menu_index) } else { .None }, mut v)
-                        }
-                    }
-                    let actions_grid_id = ui.Id.child(
-                        ui.Id.index(
-                            ui.Id.child(
-                                ui.Id.index(
-                                    ui.Id.child(ui.Id.index(action_rows_id, row.key), "actions_pos"),
-                                    row.key,
-                                ),
-                                "actions",
+                }
+                let actions_grid_id = ui.Id.child(
+                    ui.Id.index(
+                        ui.Id.child(
+                            ui.Id.index(
+                                ui.Id.child(ui.Id.index(action_rows_id, row.key), "actions_pos"),
+                                row.key,
                             ),
-                            row.key,
+                            "actions",
                         ),
-                        "grid",
+                        row.key,
+                    ),
+                    "grid",
+                )
+                let reply_id = actions_grid_id.child("reply")
+                let react_id = actions_grid_id.child("react")
+                if access.reply && !confirm && v.hover_within(reply_id) {
+                    let bar_left = std.num.max(layout_w.to_f32() - theme.SPACE_8 - action.width, 0.0)
+                    let tip = action_tooltip_place(bar_left + theme.SPACE_4, layout_w, pane_h, clamped_y, action.height)
+                    draw_action_tooltip("reply", row.key, tip.0, tip.1 - layer_y, pane_h.to_f32(), "Reply in thread", mut v)
+                }
+                if access.react && !confirm && v.hover_within(react_id) {
+                    let bar_left = std.num.max(layout_w.to_f32() - theme.SPACE_8 - action.width, 0.0)
+                    let tip = action_tooltip_place(
+                        bar_left + theme.SPACE_4 + if access.reply { ICON_BUTTON + theme.SPACE_2 } else { 0.0 },
+                        layout_w,
+                        pane_h,
+                        clamped_y,
+                        action.height,
                     )
-                    let reply_id = actions_grid_id.child("reply")
-                    let react_id = actions_grid_id.child("react")
-                    if access.reply && !confirm && v.hover_within(reply_id) {
-                        let bar_left = std.num.max(layout_w.to_f32() - theme.SPACE_8 - action.width, 0.0)
-                        let tip = action_tooltip_place(bar_left + theme.SPACE_4, layout_w, pane_h, clamped_y, action.height)
-                        draw_action_tooltip("reply", row.key, tip.0, tip.1 - layer_y, pane_h.to_f32(), "Reply in thread", mut v)
-                    }
-                    if access.react && !confirm && v.hover_within(react_id) {
-                        let bar_left = std.num.max(layout_w.to_f32() - theme.SPACE_8 - action.width, 0.0)
-                        let tip = action_tooltip_place(
-                            bar_left + theme.SPACE_4 + if access.reply { ICON_BUTTON + theme.SPACE_2 } else { 0.0 },
-                            layout_w,
-                            pane_h,
-                            clamped_y,
-                            action.height,
-                        )
-                        draw_action_tooltip("react", row.key, tip.0, tip.1 - layer_y, pane_h.to_f32(), "Add reaction", mut v)
-                    }
-                    if menu_open {
-                        draw_action_menu(app, side, row, message, items.view_of(), menu_index, toolbar_y, pane_h.to_f32(), layer_y, action.height, mut v)
-                    }
+                    draw_action_tooltip("react", row.key, tip.0, tip.1 - layer_y, pane_h.to_f32(), "Add reaction", mut v)
+                }
+                if menu_open {
+                    draw_action_menu(app, side, row, message, items.view_of(), menu_index, toolbar_y, pane_h.to_f32(), layer_y, action.height, mut v)
                 }
             }
             let at = ui.ListAt {
-                first
-                end
-                anchor: first
-                top
+                first: window.first
+                end: window.end
+                anchor: window.first
+                top: window.top
                 sticky: Option<ui.Sticky>.None
                 count: messages.rows.len()
             }
@@ -1402,27 +1382,10 @@ pub fn Messages.draw(messages: Messages, app: App, side: Side, mut v: ui.View<Ms
                 v.spacer("pin_gap", .Fill, .Fixed { pt: lead })
             }
             let list_style = v.style(ui.Style { clip_children: true })
-            let list_height: ui.Sizing = if pinned { .Hug } else { .Fill }
-            v.list("message_list", ui.Box { style: list_style, w: .Fill, h: list_height }, at) { mut v =>
-                for ix in first..end {
-                    let row = messages.rows[ix].clone()
-                    let message = resolve_message(state, key, row)
-                    let .Some(message) = message else { continue }
-                    let parts = live_parts(row, message, app.servers[app.shown].client, layout_w)
-                    let cached = messages.cache.get(row.key)
-                    let parsed: Option<view Parsed> = if cached is .Some(entry) && entry.version == row.version {
-                        .Some(entry)
-                    } else {
-                        .None
-                    }
-                    let fallback: Option<rich.Doc> = if parsed.is_none() && parts.body is .Text {
-                        .Some(rich.parse(message.body))
-                    } else {
-                        .None
-                    }
-                    let height = draw_height(messages, app, row, message, parts, parsed, fallback, mut v)
-                    if !v.has_pending_measure() { app.heights.store(layout_id(row, parts), height.to_u64()) }
-                    draw_row(app, side, row, message, parsed, fallback, parts, height, layout_w, layout_h, messages.selection, mut v)
+            let list_sizing: ui.Sizing = if pinned { .Hug } else { .Fill }
+            v.list("message_list", ui.Box { style: list_style, w: .Fill, h: list_sizing }, at) { mut v =>
+                for shown in window.rows {
+                    draw_row(app, side, shown, messages.document(shown), layout_w, layout_h, messages.selection, mut v)
                 }
             }
             v.on_input({ move event => messages_input(move event, side, messages.width, messages.viewport, controls.hover_ignored) })
@@ -1441,27 +1404,25 @@ pub fn Messages.draw(messages: Messages, app: App, side: Side, mut v: ui.View<Ms
 }
 
 priv fn find_action_row(
-    messages: Messages,
     controls: MessageControls,
     app: App,
     side: Side,
     state: model.State,
     key: model.ThreadKey,
-    first: u64,
-    end: u64,
+    rows: [ShownRow],
     message_list_id: ui.Id,
     action_rows_id: ui.Id,
     mut v: ui.View<Msg>,
 ) -> Option<u64> {
-    if pinned_action_row(messages, controls, side, state, key, first, end) is .Some(ix) { return .Some(ix) }
+    if pinned_action_row(controls, side, state, key, rows) is .Some(ix) { return .Some(ix) }
     let other_side: Side = if side is .Main { .Thread } else { .Main }
     if other_pane_holds_controls(app, controls, other_side, mut v) { return .None }
     if !controls.hover_ignored && v.hover_within(messages_pane_id(other_side)) { return .None }
     let hovered: Option<u64> = .None
     let active: Option<u64> = .None
-    for ix in first..end {
-        let row = messages.rows[ix].clone()
-        let .Some(message) = resolve_message(state, key, row) else { continue }
+    for ix in 0..rows.len() {
+        let row = rows[ix].row
+        let message = rows[ix].message
         if message.deleted { continue }
         let row_id = ui.Id.index(ui.Id.child(message_list_id, "message"), row.key)
         let action_id = ui.Id.index(ui.Id.child(ui.Id.index(action_rows_id, row.key), "actions_pos"), row.key)
@@ -1477,13 +1438,11 @@ priv fn find_action_row(
 }
 
 priv fn pinned_action_row(
-    messages: Messages,
     controls: MessageControls,
     side: Side,
     state: model.State,
     key: model.ThreadKey,
-    first: u64,
-    end: u64,
+    rows: [ShownRow],
 ) -> Option<u64> {
     let target = if controls.confirm_in(side, key) is .Some(confirm) {
         confirm.target
@@ -1492,10 +1451,9 @@ priv fn pinned_action_row(
     } else {
         return .None
     }
-    for ix in first..end {
-        let row = messages.rows[ix]
-        if row.key != target.row { continue }
-        let .Some(message) = resolve_message(state, key, row) else { return .None }
+    for ix in 0..rows.len() {
+        if rows[ix].row.key != target.row { continue }
+        let message = rows[ix].message
         if message.deleted { return .None }
         let actions = message_actions(state, key, message)
         let usable = if controls.confirm is .Some(confirm) {
@@ -1518,8 +1476,8 @@ priv fn other_pane_holds_controls(app: App, controls: MessageControls, side: Sid
     let state = app.servers[app.shown].client.state
     let (width, pane_h) = pane_size(messages, app, side, view_w, v.height())
     let height = list_layout_height(messages, pane_h)
-    let (first, end, _, _) = visible_window(messages, app, state, key, width, height, mut v)
-    pinned_action_row(messages, controls, side, state, key, first, end) is .Some(_)
+    let window = visible_window(messages, app, state, key, width, height, mut v)
+    pinned_action_row(controls, side, state, key, window.rows.view_of()) is .Some(_)
 }
 
 priv fn pane_size(messages: Messages, app: App, side: Side, view_w: f32, view_h: f32) -> (u64, u64) {
@@ -1618,6 +1576,23 @@ priv fn draw_messages_empty(app: App, mut v: ui.View<Msg>) {
     }
 }
 
+priv struct ShownRow {
+    index: u64
+    row: RowSpec
+    message: wire.Message
+    parts: RowParts
+    height: f32
+    unprepared: Option<Parsed>
+}
+
+priv struct Window {
+    first: u64
+    end: u64
+    top: f32
+    height: f32
+    rows: Vec<ShownRow>
+}
+
 priv fn visible_window(
     messages: Messages,
     app: App,
@@ -1626,78 +1601,70 @@ priv fn visible_window(
     width: u64,
     height: u64,
     mut v: ui.View<Msg>,
-) -> (u64, u64, f32, f32) {
-    let total_rows = messages.rows.len()
-    if messages.timeline.pinned() {
-        let overscan = height.saturating_mul(OVERSCAN_SCREENS)
-        let target = height + overscan
-        let sum = 0.0
-        let first = total_rows
-        while first > 0 {
-            let row = messages.rows[first - 1].clone()
-            let message = resolve_message(state, key, row)
-            if message is .Some(value) {
-                let parts = live_parts(row, value, app.servers[app.shown].client, width)
-                sum += draw_height(messages, app, row, value, parts, .None, .None, mut v)
-            } else {
-                sum += 60.0
-            }
-            first -= 1
-            if sum >= target.to_f32() { break }
-        }
-        return (first, total_rows, 0.0, sum)
+) -> Window {
+    let rows: Vec<ShownRow> = []
+    let (first, end, above) = messages.window_range(height, { index =>
+        let .Some(shown) = messages.shown_row(app, state, key, index, width, mut v) else { return MISSING_ROW_HEIGHT }
+        let drawn = shown.height
+        rows.push(shown)
+        drawn
+    })
+    rows.sort_by({ a, b => a.index.cmp(b.index) })
+    let top = match messages.timeline.anchor() {
+        .Row { offset, .. } => 0.0 - offset.to_f32() - above
+        .End => 0.0
     }
-    let anchor = messages.timeline.anchor()
-    let viewport = std.num.max(height, 1)
-    let vis = messages.timeline.visible(viewport)
-    let .Some(anchor_index) = find_anchor_row(messages, anchor, vis.first, vis.end) else {
-        return (std.num.min(vis.first,
-                total_rows), std.num.max(std.num.min(vis.end, total_rows), 0), vis.offset.to_f32(), 0.0)
-    }
-    let offset = match anchor {
-        .Row { offset: value, .. } => value
-        .End => 0i64
-    }
-    let overscan = height.saturating_mul(OVERSCAN_SCREENS)
-    let target = (height + overscan).to_f32()
-    let before = 0.0
-    let first = anchor_index
-    while first > 0 && before < target {
-        first -= 1
-        let row = messages.rows[first].clone()
-        if resolve_message(state, key, row) is .Some(value) {
-            let parts = live_parts(row, value, app.servers[app.shown].client, width)
-            before += draw_height(messages, app, row, value, parts, .None, .None, mut v)
-        } else {
-            before += 60.0
-        }
-    }
-    let after = 0.0
-    let end = anchor_index
-    while end < total_rows && after < target {
-        let row = messages.rows[end].clone()
-        if resolve_message(state, key, row) is .Some(value) {
-            let parts = live_parts(row, value, app.servers[app.shown].client, width)
-            after += draw_height(messages, app, row, value, parts, .None, .None, mut v)
-        } else {
-            after += 60.0
-        }
-        end += 1
-    }
-    let top = 0.0 - offset.to_f32() - before
-    (first, end, top, 0.0)
+    Window { first, end, top, height: above, rows }
 }
 
-priv fn find_anchor_row(messages: Messages, anchor: timeline.Anchor, from: u64, to: u64) -> Option<u64> {
-    let .Row { key, .. } = anchor else { return .None }
-    let end = std.num.min(to, messages.rows.len())
-    for i in from..end {
-        if messages.rows[i].key == key { return .Some(i) }
+priv fn Messages.window_range(messages: Messages, height: u64, row_height: |u64| -> f32) -> (u64, u64, f32) {
+    let count = messages.rows.len()
+    let reach = height.saturating_mul(1 + OVERSCAN_SCREENS).to_f32()
+    let (start, offset): (u64, f32) = match messages.timeline.anchor() {
+        .Row { key, offset } => (messages.rows.find_index({ row => row.key == key }) ?? count, offset.to_f32())
+        .End => (count, 0.0)
     }
-    for i in 0..messages.rows.len() {
-        if messages.rows[i].key == key { return .Some(i) }
+    let first = start
+    let above = 0.0
+    while first > 0 && above < reach {
+        first -= 1
+        above += row_height(first)
     }
-    .None
+    let end = start
+    let below = 0.0
+    while end < count && below < reach {
+        below += row_height(end)
+        if end == start { below = std.num.max(below - offset, 0.0) }
+        end += 1
+    }
+    (first, end, above)
+}
+
+priv fn Messages.shown_row(
+    messages: Messages, app: App, state: model.State, key: model.ThreadKey, index: u64, width: u64, mut v: ui.View<Msg>,
+) -> Option<ShownRow> {
+    let stored = messages.rows[index]
+    let .Some(message) = resolve_message(state, key, stored) else { return .None }
+    let row = current_row(state, key, stored, message)
+    let parts = live_parts(row, app.servers[app.shown].client, width)
+    let id = layout_id(row, parts)
+    let prepared = !(parts.body is .Text) || messages.cache.holds(row.key, row.version)
+    let unprepared: Option<Parsed> = if prepared { .None } else { .Some(parse_message(message, row.version)) }
+    let shown = ShownRow { index, row, message, parts, height: 0.0, unprepared }
+    if app.heights.lookup(id) is .Some(height) {
+        shown.height = height.to_f32()
+        return .Some(shown)
+    }
+    let height = parts.measure(messages.document(shown), app.widths, { text, font => settled_width(mut v, text, font) })
+    if !v.has_pending_measure() { app.heights.store(id, height) }
+    shown.height = height.to_f32()
+    .Some(shown)
+}
+
+priv fn Messages.document(messages: Messages, shown: ShownRow) -> Option<view Parsed> {
+    if !(shown.parts.body is .Text) { return .None }
+    if shown.unprepared is .Some(parsed) { return .Some(parsed) }
+    messages.cache.get(shown.row.key)
 }
 
 priv fn resolve_message(state: model.State, key: model.ThreadKey, row: RowSpec) -> Option<wire.Message> {
@@ -1739,63 +1706,9 @@ priv fn live_row_warnings(row: RowSpec, client: client.Client) -> MessageWarning
     }
 }
 
-priv fn live_parts_flags(
-    row: RowSpec, deleted: bool, locked: bool, client: client.Client, width: u64,
-) -> RowParts {
+priv fn live_parts(row: RowSpec, client: client.Client, width: u64) -> RowParts {
     let delivery: Delivery = if !row.pending { .Sent } else if pending_failed(client.state, row.nonce) { .Failed } else { .Sending }
-    let parts = row_parts(row, width, delivery, live_row_warnings(row, client))
-    if deleted || locked {
-        parts.body = if deleted { .Deleted } else { .Locked }
-        parts.link_card = false
-        parts.quote = false
-        parts.reactions = false
-        parts.thread_bar = false
-    }
-    parts
-}
-
-priv fn live_parts(row: RowSpec, message: wire.Message, client: client.Client, width: u64) -> RowParts {
-    live_parts_flags(row, message.deleted, model.locked(message), client, width)
-}
-
-priv fn Messages.add_quote(mut messages: Messages, quote: wire.Id) {
-    if quote.is_none() { return }
-    let count = messages.quoted.lookup(quote.raw) ?? 0
-    messages.quoted.insert(quote.raw, count + 1)
-}
-
-priv fn Messages.remove_quote(mut messages: Messages, quote: wire.Id) {
-    if quote.is_none() { return }
-    let count = messages.quoted.lookup(quote.raw) ?? 0
-    if count <= 1 {
-        let _ = messages.quoted.remove(quote.raw)
-    } else {
-        messages.quoted.insert(quote.raw, count - 1)
-    }
-}
-
-priv fn Messages.refresh_quotes(mut messages: Messages, client: client.Client, changed: model.ThreadKey) {
-    if messages.quoted.len() == 0 { return }
-    let state = client.state
-    let .Some(tl) = state.timelines.get_view(changed) else { return }
-    let matched: Set<u64> = Set.new()
-    for message in tl.messages {
-        if message.id.is_some() && messages.quoted.contains(message.id.raw) {
-            let _ = matched.insert(message.id.raw)
-        }
-    }
-    if matched.len() == 0 { return }
-    for i in 0..messages.rows.len() {
-        let row = messages.rows[i]
-        if row.quote.is_none() || !matched.contains(row.quote.raw) { continue }
-        let .Some(message) = resolve_message(state, messages.key, row) else { continue }
-        let (author, body) = quote_preview(state, message)
-        if author != row.quote_author || body != row.quote_body {
-            messages.rows[i].quote_author = author
-            messages.rows[i].quote_body = body
-            messages.ensure_height(i, client, messages.key)
-        }
-    }
+    row_parts(row, width, delivery, live_row_warnings(row, client))
 }
 
 priv fn pending_failed(state: model.State, nonce: str) -> bool {
@@ -1807,48 +1720,13 @@ priv fn pending_failed(state: model.State, nonce: str) -> bool {
     false
 }
 
-priv fn draw_height(
-    messages: Messages,
-    app: App,
-    row: RowSpec,
-    message: wire.Message,
-    parts: RowParts,
-    parsed: Option<view Parsed>,
-    fallback: Option<rich.Doc>,
-    mut v: ui.View<Msg>,
-) -> f32 {
-    if app.heights.lookup(layout_id(row, parts)) is .Some(cached) { return cached.to_f32() }
-    if parsed is .Some(entry) && entry.version == row.version && parts.body is .Text {
-        return parts.measure(entry.doc, app.widths, { text, font => settled_width(mut v, text, font) }).to_f32()
-    }
-    if fallback is .Some(doc) {
-        return parts.measure(doc, app.widths, { text, font => settled_width(mut v, text, font) }).to_f32()
-    }
-    if parts.body is .Text {
-        let parsed_now = messages.cache.get(row.key)
-        if parsed_now is .Some(entry) && entry.version == row.version {
-            return parts.measure(entry.doc, app.widths, { text, font => settled_width(mut v, text, font) }).to_f32()
-        }
-        let doc = rich.parse(message.body)
-        return parts.measure(doc, app.widths, { text, font => settled_width(mut v, text, font) }).to_f32()
-    }
-    let empty = rich.Doc { blocks: [] }
-    parts.measure(empty, app.widths, { text, font => settled_width(mut v, text, font) }).to_f32()
-}
-
-priv fn initial_height(messages: Messages, mut row: RowSpec, message: wire.Message, client: client.Client) -> u64 {
-    let parts = live_parts(row, message, client, messages.width)
-    row.layout_id = layout_id(row, parts)
-    parts.estimate(message.body, messages.metrics)
-}
-
 pub fn Messages.adopt_heights(mut messages: Messages, heights: HeightTable, client: client.Client) {
     if !messages.has_key || messages.width == 0 || messages.rows.len() == 0 { return }
     for i in 0..messages.rows.len() {
         let row = messages.rows[i]
         let live = row.sealed || row.pending
         let id = if live {
-            layout_id(row, live_parts_flags(row, false, false, client, messages.width))
+            layout_id(row, live_parts(row, client, messages.width))
         } else {
             row.layout_id
         }
@@ -1868,19 +1746,13 @@ priv fn Messages.set_height(mut messages: Messages, index: u64, id: u64, height:
     messages.rows[index].layout_id = id
 }
 
-priv fn Messages.update_estimate(
-    mut messages: Messages, index: u64, client: client.Client, key: model.ThreadKey, id: u64, parts: RowParts,
-) {
-    let .Some(message) = resolve_message(client.state, key, messages.rows[index]) else { return }
-    messages.set_height(index, id, parts.estimate(message.body, messages.metrics))
-}
-
 priv fn Messages.ensure_height(mut messages: Messages, index: u64, client: client.Client, key: model.ThreadKey) {
     let row = messages.rows[index]
-    let .Some(message) = resolve_message(client.state, key, row) else { return }
-    let parts = live_parts(row, message, client, messages.width)
+    let parts = live_parts(row, client, messages.width)
     let id = layout_id(row, parts)
-    if row.layout_id != id { messages.update_estimate(index, client, key, id, parts) }
+    if row.layout_id == id { return }
+    let .Some(message) = resolve_message(client.state, key, row) else { return }
+    messages.set_height(index, id, parts.estimate(message.body, messages.metrics))
 }
 
 pub fn Messages.apply_size(mut messages: Messages, width: u64, height: u64, client: client.Client, key: model.ThreadKey) {
@@ -1895,7 +1767,7 @@ pub fn Messages.apply_size(mut messages: Messages, width: u64, height: u64, clie
         messages.relayout_all(client, key)
     }
     if width_changed || height_changed {
-        messages.ensure_visible(client)
+        messages.prepare_window(client)
     }
 }
 
@@ -1927,7 +1799,6 @@ pub fn Messages.clear_new(mut messages: Messages, client: client.Client) {
     messages.new_at = .None
     messages.new_armed = false
     messages.sync(client)
-    messages.ensure_visible(client)
 }
 
 pub fn Messages.leave(mut messages: Messages, mut controls: MessageControls, side: Side) {
@@ -1938,7 +1809,6 @@ pub fn Messages.leave(mut messages: Messages, mut controls: MessageControls, sid
     messages.has_key = false
     messages.order_warning = false
     messages.rows = []
-    messages.quoted.clear()
     messages.older_pending = false
     messages.requested_before = 0
 }
@@ -1952,12 +1822,11 @@ pub fn Messages.refresh(mut messages: Messages, mut controls: MessageControls, s
     for i in 0..messages.rows.len() {
         if messages.rows[i].sealed { messages.ensure_height(i, client, messages.key) }
     }
-    messages.ensure_visible(client)
 }
 
 pub fn Messages.after_scroll(mut messages: Messages, client: client.Client, key: model.ThreadKey) -> Vec<Act> {
     let state = client.state
-    messages.ensure_visible(client)
+    messages.prepare_window(client)
     let acts: Vec<Act> = []
     if messages.timeline.needs_older() && !messages.older_pending {
         if state.timelines.get_view(key) is .Some(tl) && tl.has_older {
@@ -2023,26 +1892,24 @@ priv fn Messages.jump_unread(mut messages: Messages) {
     messages.timeline.jump_to_end()
 }
 
-priv fn Messages.ensure_visible(mut messages: Messages, client: client.Client) {
-    let n = messages.rows.len()
-    if n == 0 { return }
-    let viewport = std.num.max(messages.viewport, 1)
-    let overscan = std.num.max(viewport, 60)
-    let vis = messages.timeline.visible(viewport + overscan)
-    let first = std.num.min(vis.first, n)
-    let end = std.num.max(std.num.min(vis.end, n), first)
-    let start = if messages.timeline.pinned() { std.num.min(first, end.saturating_sub(64)) } else { first }
-    for i in start..end {
-        messages.measure_row_parsed(client, i)
+priv fn Messages.prepare_window(mut messages: Messages, client: client.Client) {
+    let viewport = if messages.viewport == 0 { MAX_PANE } else { messages.viewport }
+    let width = messages.width
+    let (first, end, _) = messages.window_range(
+        list_layout_height(messages, viewport),
+        { index => row_parts(messages.rows[index], width).least_height() },
+    )
+    for i in first..end {
+        let row = messages.rows[i]
+        if !(row.content.body is .Text) || messages.cache.holds(row.key, row.version) { continue }
+        let .Some(message) = resolve_message(client.state, messages.key, row) else { continue }
+        let _ = messages.cache.ensure(row.key, message)
     }
-}
-
-priv fn Messages.measure_row_parsed(mut messages: Messages, client: client.Client, index: u64) {
-    if index >= messages.rows.len() { return }
-    let row = messages.rows[index]
-    let .Some(message) = resolve_message(client.state, messages.key, row) else { return }
-    let _ = messages.cache.ensure(row.key, message)
-    messages.ensure_height(index, client, messages.key)
+    if messages.cache.len() > MAX_CACHE {
+        let kept: Set<u64> = Set.with_capacity(end - first)
+        for i in first..end { let _ = kept.insert(messages.rows[i].key) }
+        messages.cache.keep(kept)
+    }
 }
 
 priv fn find_message(state: model.State, key: model.ThreadKey, id: wire.Id) -> Option<view wire.Message> from { state } {
@@ -2145,95 +2012,44 @@ priv fn Messages.key_for(mut messages: Messages, token: TokenKey) -> u64 {
     assigned
 }
 
-@derive(Eq, Show)
-priv struct RowPreview {
-    link: Option<MessageLink> = .None
-    standalone: bool = false
-    key: u64 = 0
-}
-
-priv fn preview_info(message: wire.Message) -> RowPreview {
-    if !message.deleted && !model.locked(message) && first_message_link(message.body) is .Some((link, standalone)) {
-        return RowPreview { link: .Some(link), standalone, key: row_text_hash(message.body) }
-    }
-    RowPreview {}
-}
-
-priv fn Messages.append_tail(mut messages: Messages, client: client.Client, key: model.ThreadKey) -> bool {
-    let state = client.state
-    if count_pending(state, key) > 0 { return false }
-    let .Some(tl) = state.timelines.get_view(key) else { return false }
-    let total = tl.messages.len()
-    if total == 0 || total > timeline.MAX_ROWS { return false }
-    let old_len = messages.rows.len()
-    if old_len == 0 || old_len + 1 != total { return false }
-    let last = messages.rows[old_len - 1].clone()
-    let previous = tl.messages[old_len - 1]
-    let previous_preview = preview_info(previous)
-    if last.pending
-        || last.message_seq != previous.seq
-        || last.message_id != previous.id || last.version != message_version(previous)
-        || last.sealed != !previous.sealed.is_empty() || last.device != previous.device
-        || last.forwarded != previous.forwarded
-        || last.preview != previous_preview
-        || last.content != row_content(previous, key, previous_preview.standalone) { return false }
-    let message = tl.messages[old_len]
-    if message.seq <= previous.seq { return false }
-    let day = day_index_at(message.sent_at_ms, messages.zone_offset)
-    let previous_day = day_index_at(previous.sent_at_ms, messages.zone_offset)
-    let (quote_author, quote_body) = quote_preview(state, message)
-    let preview = preview_info(message)
-    let row = RowSpec {
-        key: messages.key_for(token_key_for_message(message))
-        channel: key.channel
-        message_seq: message.seq
-        message_id: message.id
-        pending: false
-        nonce: ""
-        show_day: day != previous_day
-        show_new: messages.new_at is .Some(seq) && seq == message.seq
-        continuation: day == previous_day
-            && can_group(previous.author,
-                previous.sent_at_ms, previous.deleted, previous_day, message, messages.zone_offset)
-        sent_at_ms: message.sent_at_ms
-        author: message.author
-        version: message_version(message)
-        quote_author
-        quote_body
-        quote: message.quote
-        sealed: !message.sealed.is_empty()
-        device: message.device
-        preview
-        content: row_content(message, key, preview.standalone)
-        forwarded: message.forwarded
-    }
-    let height = initial_height(messages, mut row, message, client)
-    let _ = messages.timeline.append(row.key, height)
-    messages.rows.push(row)
-    messages.add_quote(message.quote)
-    true
-}
-
 priv fn preview_text(body: str) -> str {
     if wire.image_url(body).is_some() { "Image" } else { body.clone() }
 }
 
-priv fn quote_preview(state: model.State, message: wire.Message) -> (str, str) {
-    if message.quote.is_none() { return ("", "") }
-    for entry in state.timelines.entries() {
-        for candidate in entry.1.messages {
-            if candidate.id == message.quote {
-                let author = if state.users.get_view(candidate.author) is .Some(user) {
-                    user.display.clone()
-                } else { "Unknown" }
-                if candidate.deleted {
-                    return (author, "Original message was deleted")
-                }
-                return (author, preview_text(candidate.body))
+priv fn quote_sources(state: model.State, key: model.ThreadKey) -> Map<u64, QuoteSource> {
+    let sources: Map<u64, QuoteSource> = Map.new()
+    let wanted: Set<u64> = Set.new()
+    if state.timelines.get_view(key) is .Some(tl) {
+        for message in tl.messages {
+            if message.quote.is_some() { let _ = wanted.insert(message.quote.raw) }
+        }
+    }
+    for pending in state.pending_sends {
+        if pending.message.quote.is_some() { let _ = wanted.insert(pending.message.quote.raw) }
+    }
+    if wanted.len() == 0 { return sources }
+    for place in state.timelines.keys_view() {
+        if place.channel != key.channel { continue }
+        let .Some(tl) = state.timelines.get_view(place) else { continue }
+        for message in tl.messages {
+            if wanted.contains(message.id.raw) && !sources.contains(message.id.raw) {
+                sources.insert(message.id.raw, QuoteSource { key: place, seq: message.seq })
             }
         }
     }
-    ("", "")
+    sources
+}
+
+priv fn quoted_message(state: model.State, row: RowSpec) -> Option<wire.Message> {
+    let .Some(source) = row.quote_source else { return .None }
+    let .Some(message) = model.message_at(state, source.key, source.seq) else { return .None }
+    if message.id == row.quote { .Some(message) } else { .None }
+}
+
+priv fn quote_preview(state: model.State, row: RowSpec) -> (str, str) {
+    let .Some(message) = quoted_message(state, row) else { return ("", "") }
+    let author = display_name_of(state, message.author)
+    if message.deleted { (author, "Original message was deleted") } else { (author, preview_text(message.body)) }
 }
 
 priv fn message_order_uncertain(state: model.State, key: model.ThreadKey, message: wire.Message) -> bool {
@@ -2246,107 +2062,108 @@ priv fn has_order_warning(state: model.State, key: model.ThreadKey) -> bool {
     timeline.messages.any({ message => message_order_uncertain(state, key, message) })
 }
 
-priv fn Messages.build_desired(mut messages: Messages, state: model.State, key: model.ThreadKey) -> Vec<RowSpec> {
-    let out: Vec<RowSpec> = []
-    let unread = messages.new_at
-    let pending_count = count_pending(state, key)
-    let keep_pending = std.num.min(pending_count, MAX_PENDING_ROWS)
-    let message_total = if state.timelines.get_view(key) is .Some(tl) { tl.messages.len() } else { 0 }
-    let max_messages = timeline.MAX_ROWS.saturating_sub(keep_pending)
-    let start = if message_total > max_messages { message_total - max_messages } else { 0 }
-    let previous_present = false
-    let previous_author = wire.NONE
-    let previous_sent = 0u64
-    let previous_deleted = false
-    let previous_day = 0u64
-    if message_total > start {
-        let .Some(tl) = state.timelines.get_view(key) else { return out }
-        for message in tl.messages.view_of()[start..] {
-            let day = day_index_at(message.sent_at_ms, messages.zone_offset)
-            let first = !previous_present
-            let day_changed = first || day != previous_day
-            let continuation = !day_changed
-                && can_group(previous_author,
-                    previous_sent, previous_deleted, previous_day, message, messages.zone_offset)
-            let show_new = unread is .Some(seq) && seq == message.seq
-            let token = token_key_for_message(message)
-            let row_key = messages.key_for(token)
-            let (quote_author, quote_body) = quote_preview(state, message)
-            let preview = preview_info(message)
-            out.push(RowSpec {
-                key: row_key
-                channel: key.channel
-                message_seq: message.seq
-                message_id: message.id
-                pending: false
-                nonce: ""
-                show_day: day_changed
-                show_new
-                continuation
-                sent_at_ms: message.sent_at_ms
-                author: message.author
-                version: message_version(message)
-                order_warning: message_order_uncertain(state, key, message)
-                quote_author
-                quote_body
-                quote: message.quote
-                sealed: !message.sealed.is_empty()
-                device: message.device
-                preview
-                content: row_content(message, key, preview.standalone)
-                forwarded: message.forwarded
-            })
-            previous_present = true
-            previous_author = message.author
-            previous_sent = message.sent_at_ms
-            previous_deleted = message.deleted
-            previous_day = day
-        }
+@derive(Copy)
+priv struct Neighbour {
+    author: wire.Id
+    sent_at_ms: u64
+    deleted: bool
+    day: u64
+}
+
+priv struct RowWalk {
+    key: model.ThreadKey
+    sources: Map<u64, QuoteSource>
+    order_warning: bool
+    unread: Option<u64>
+    zone_offset: i64
+    previous: Option<Neighbour> = .None
+}
+
+priv fn RowWalk.describe(
+    mut walk: RowWalk, state: model.State, row_key: u64, message: wire.Message, nonce: str, known: Option<view RowSpec>,
+) -> RowSpec {
+    let day = day_index_at(message.sent_at_ms, walk.zone_offset)
+    let show_day = true
+    let continuation = false
+    if walk.previous is .Some(before) {
+        show_day = day != before.day
+        continuation = !show_day && can_group(before.author, before.sent_at_ms, before.deleted, before.day, message, walk.zone_offset)
     }
-    let kept = 0u64
-    for pending in state.pending_sends {
-        if pending.channel != key.channel || pending.thread != key.thread { continue }
-        if kept >= keep_pending { break }
-        kept += 1
-        let message = pending.message.clone()
-        let day = day_index_at(message.sent_at_ms, messages.zone_offset)
-        let first = !previous_present
-        let day_changed = first || day != previous_day
-        let continuation = !day_changed
-            && can_group(previous_author, previous_sent, previous_deleted, previous_day, message, messages.zone_offset)
-        let token = TokenKey { kind: 2, raw: row_text_hash(pending.nonce) }
-        let row_key = messages.key_for(token)
-        let (quote_author, quote_body) = quote_preview(state, message)
-        let preview = preview_info(message)
-        out.push(RowSpec {
-            key: row_key
-            channel: key.channel
-            message_seq: 0
-            message_id: wire.NONE
-            pending: true
-            nonce: pending.nonce.clone()
-            show_day: day_changed
-            show_new: false
-            continuation
-            sent_at_ms: message.sent_at_ms
-            author: message.author
-            version: message_version(message)
-            quote_author
-            quote_body
-            quote: message.quote
-            sealed: !message.sealed.is_empty()
-            device: message.device
-            preview
-            content: row_content(message, key, preview.standalone)
-            forwarded: message.forwarded
-        })
-        previous_present = true
-        previous_author = message.author
-        previous_sent = message.sent_at_ms
-        previous_deleted = false
-        previous_day = day
+    walk.previous = .Some(Neighbour { author: message.author, sent_at_ms: message.sent_at_ms, deleted: message.deleted, day })
+    let place = RowPlace {
+        key: row_key
+        show_day
+        show_new: nonce.is_empty() && walk.unread is .Some(seq) && seq == message.seq
+        continuation
+        order_warning: walk.order_warning && message_order_uncertain(state, walk.key, message)
+        quote_source: if message.quote.is_none() { .None } else { walk.sources.lookup(message.quote.raw) }
     }
-    out
+    describe_row(place, walk.key, message, nonce, known)
+}
+
+@derive(Copy)
+priv struct RowPlace {
+    key: u64
+    show_day: bool
+    show_new: bool
+    continuation: bool
+    order_warning: bool
+    quote_source: Option<QuoteSource>
+}
+
+priv fn describe_row(
+    place: RowPlace, key: model.ThreadKey, message: wire.Message, nonce: str, known: Option<view RowSpec>,
+) -> RowSpec {
+    let version = message_version(message)
+    let link = if known is .Some(row) && row.version == version { row.content.link } else { link_place(message.body) }
+    RowSpec {
+        key: place.key
+        channel: key.channel
+        message_seq: message.seq
+        message_id: message.id
+        pending: !nonce.is_empty()
+        nonce: nonce.clone()
+        show_day: place.show_day
+        show_new: place.show_new
+        continuation: place.continuation
+        sent_at_ms: message.sent_at_ms
+        author: message.author
+        version
+        order_warning: place.order_warning
+        quote: message.quote
+        quote_source: place.quote_source
+        sealed: !message.sealed.is_empty()
+        device: message.device
+        content: row_content(message, key, link)
+        forwarded: message.forwarded
+    }
+}
+
+priv fn current_row(state: model.State, key: model.ThreadKey, stored: RowSpec, message: wire.Message) -> RowSpec {
+    let place = RowPlace {
+        key: stored.key
+        show_day: stored.show_day
+        show_new: stored.show_new
+        continuation: stored.continuation
+        order_warning: message_order_uncertain(state, key, message)
+        quote_source: if message.quote == stored.quote && quoted_message(state, stored).is_some() { stored.quote_source } else { .None }
+    }
+    describe_row(place, key, message, stored.nonce, .Some(stored))
+}
+
+priv fn row_token(message: wire.Message, nonce: str) -> TokenKey {
+    if nonce.is_empty() { token_key_for_message(message) } else { TokenKey { kind: 2, raw: row_text_hash(nonce) } }
+}
+
+priv fn RowSpec.shows(row: RowSpec, message: wire.Message, nonce: str) -> bool {
+    if row.pending || !nonce.is_empty() { return row.pending && row.nonce == nonce }
+    if message.id.is_some() { row.message_id == message.id } else { row.message_id.is_none() && row.message_seq == message.seq }
+}
+
+priv fn shown_messages(state: model.State, key: model.ThreadKey) -> Option<[wire.Message]> from { state } {
+    let .Some(tl) = state.timelines.get_view(key) else { return .None }
+    let room = timeline.MAX_ROWS - std.num.min(count_pending(state, key), MAX_PENDING_ROWS)
+    .Some(tl.messages.view_of()[tl.messages.len().saturating_sub(room)..])
 }
 
 priv fn can_group(
@@ -2374,191 +2191,132 @@ priv fn count_pending(state: model.State, key: model.ThreadKey) -> u64 {
 
 priv fn Messages.sync(mut messages: Messages, client: client.Client) {
     let state = client.state
+    let sources = quote_sources(state, messages.key)
+    messages.order_warning = has_order_warning(state, messages.key)
+    if !messages.update_rows(client, sources) {
+        let aligned = messages.align_rows(client, sources) && messages.update_rows(client, sources)
+        if !aligned { messages.rebuild_rows(client, sources) }
+    }
+    messages.prepare_window(client)
+}
+
+priv fn Messages.walk(messages: Messages, sources: Map<u64, QuoteSource>) -> RowWalk {
+    RowWalk {
+        key: messages.key
+        sources: sources.clone()
+        order_warning: messages.order_warning
+        unread: messages.new_at
+        zone_offset: messages.zone_offset
+    }
+}
+
+priv fn Messages.update_rows(mut messages: Messages, client: client.Client, sources: Map<u64, QuoteSource>) -> bool {
+    let state = client.state
     let key = messages.key
-    let had_warning = messages.order_warning
-    let append_only = messages.append_only
-    messages.append_only = false
-    messages.order_warning = has_order_warning(state, key)
-    if !had_warning && !messages.order_warning && append_only && messages.append_tail(client, key) { return }
-    let desired = messages.build_desired(state, key)
-    let old_len = messages.rows.len()
-    let new_len = desired.len()
-    if old_len == 0 && new_len == 0 {
-        messages.rows = desired
-        return
-    }
-    if old_len == 0 {
-        messages.full_rebuild(move desired, client, key)
-        return
-    }
-    let prefix = 0u64
-    while prefix < old_len && prefix < new_len && messages.rows[prefix].key == desired[prefix].key {
-        prefix += 1
-    }
-    let suffix = 0u64
-    while suffix < old_len - prefix && suffix < new_len - prefix
-        && messages.rows[old_len - 1 - suffix].key == desired[new_len - 1 - suffix].key
-    {
-        suffix += 1
-    }
-    if prefix == old_len && prefix == new_len {
-        messages.update_existing(desired.view_of(), client, 0, new_len)
-        return
-    }
-    if prefix == old_len && new_len > old_len {
-        messages.update_existing(desired.view_of(), client, 0, old_len)
-        messages.append_range(desired.view_of(), old_len, new_len, client, key)
-        return
-    }
-    if suffix == old_len && new_len > old_len {
-        let added = new_len - old_len
-        messages.prepend_range(desired.view_of(), 0, added, client, key)
-        messages.update_existing_from(desired.view_of(), client, added, new_len)
-        return
-    }
-    if prefix >= old_len.saturating_sub(1) && prefix >= new_len.saturating_sub(1) && new_len >= prefix {
-        if old_len > prefix {
-            let drop_count = old_len - prefix
-            let _ = messages.timeline.drop(.End, drop_count)
-            messages.rows = messages.rows.slice(0, prefix)
-        }
-        messages.update_existing_from(desired.view_of(), client, 0, prefix)
-        messages.append_range(desired.view_of(), prefix, new_len, client, key)
-        return
-    }
-    if new_len >= old_len && old_len > 0 {
-        let first_key = desired[0].key
-        let drop_prefix = std.u64.MAX
-        for i in 1..old_len {
-            if messages.rows[i].key == first_key {
-                drop_prefix = i
-                break
-            }
-        }
-        if drop_prefix < old_len && old_len - drop_prefix <= new_len {
-            let overlap = old_len - drop_prefix
-            let matches = for i in 0..overlap {
-                if messages.rows[drop_prefix + i].key != desired[i].key { break false }
-            } else {
-                true
-            }
-            if matches {
-                for i in 0..drop_prefix {
-                    messages.cache.forget(messages.rows[i].key)
-                    messages.remove_quote(messages.rows[i].quote)
-                }
-                let _ = messages.timeline.drop(.Start, drop_prefix)
-                messages.rows = messages.rows.slice(drop_prefix, old_len)
-                messages.update_existing_from(desired.view_of(), client, 0, overlap)
-                messages.append_range(desired.view_of(), overlap, new_len, client, key)
-                return
-            }
+    let walk = messages.walk(sources)
+    let at = 0u64
+    if shown_messages(state, key) is .Some(shown) {
+        for message in shown {
+            if !messages.update_row(mut walk, at, message, "", client) { return false }
+            at += 1
         }
     }
-    messages.full_rebuild(move desired, client, key)
+    let kept = 0u64
+    for pending in state.pending_sends {
+        if pending.channel != key.channel || pending.thread != key.thread { continue }
+        if kept >= MAX_PENDING_ROWS { break }
+        kept += 1
+        if !messages.update_row(mut walk, at, pending.message, pending.nonce, client) { return false }
+        at += 1
+    }
+    at == messages.rows.len()
 }
 
-priv fn Messages.update_existing(mut messages: Messages, desired: [RowSpec], client: client.Client, from: u64, to: u64) {
-    messages.update_existing_from(desired, client, from, to)
-}
-
-priv fn Messages.update_existing_from(
-    mut messages: Messages,
-    desired: [RowSpec],
-    client: client.Client,
-    from: u64,
-    to: u64,
-) {
-    let end = std.num.min(to, std.num.min(messages.rows.len(), desired.len()))
-    for i in from..end {
-        let old_quote = messages.rows[i].quote
-        let next = desired[i].clone()
-        next.layout_id = messages.rows[i].layout_id
-        let changed = messages.rows[i] != next
-        let edited = messages.rows[i].version != next.version
-        let pending = next.pending
-        if changed {
-            let new_quote = next.quote
-            messages.rows[i] = next
-            if old_quote != new_quote {
-                messages.remove_quote(old_quote)
-                messages.add_quote(new_quote)
-            }
-        }
-        if edited {
-            messages.measure_row_parsed(client, i)
-        } else if changed || pending {
-            messages.ensure_height(i, client, messages.key)
-        }
-    }
-}
-
-priv fn Messages.append_range(
-    mut messages: Messages,
-    desired: [RowSpec],
-    from: u64,
-    to: u64,
-    client: client.Client,
-    key: model.ThreadKey,
-) {
-    let state = client.state
-    let limit = std.num.min(to, desired.len())
-    for i in from..limit {
-        let row = desired[i].clone()
-        let .Some(message) = resolve_message(state, key, row) else { continue }
-        let height = initial_height(messages, mut row, message, client)
+priv fn Messages.update_row(
+    mut messages: Messages, mut walk: RowWalk, at: u64, message: wire.Message, nonce: str, client: client.Client,
+) -> bool {
+    if at == messages.rows.len() {
+        let row_key = messages.key_for(row_token(message, nonce))
+        let row = walk.describe(client.state, row_key, message, nonce, .None)
+        let height = messages.first_height(mut row, message, client)
         let _ = messages.timeline.append(row.key, height)
-        messages.add_quote(row.quote)
         messages.rows.push(row)
+        return true
     }
+    if !messages.rows[at].shows(message, nonce) { return false }
+    let next = walk.describe(client.state, messages.rows[at].key, message, nonce, .Some(messages.rows[at]))
+    next.layout_id = messages.rows[at].layout_id
+    let changed = messages.rows[at] != next
+    if changed { messages.rows[at] = next }
+    if changed || !nonce.is_empty() { messages.ensure_height(at, client, messages.key) }
+    true
 }
 
-priv fn Messages.prepend_range(
-    mut messages: Messages,
-    desired: [RowSpec],
-    from: u64,
-    to: u64,
-    client: client.Client,
-    key: model.ThreadKey,
-) {
+priv fn Messages.first_height(messages: Messages, mut row: RowSpec, message: wire.Message, client: client.Client) -> u64 {
+    let parts = live_parts(row, client, messages.width)
+    row.layout_id = layout_id(row, parts)
+    parts.estimate(message.body, messages.metrics)
+}
+
+priv fn Messages.align_rows(mut messages: Messages, client: client.Client, sources: Map<u64, QuoteSource>) -> bool {
     let state = client.state
-    let new_rows: Vec<timeline.NewRow> = []
-    let specs: Vec<RowSpec> = []
-    let limit = std.num.min(to, desired.len())
-    for i in from..limit {
-        let row = desired[i].clone()
-        let .Some(message) = resolve_message(state, key, row) else { continue }
-        let height = initial_height(messages, mut row, message, client)
-        messages.add_quote(row.quote)
-        new_rows.push(timeline.NewRow { key: row.key, height })
-        specs.push(row)
+    let .Some(shown) = shown_messages(state, messages.key) else { return false }
+    if messages.rows.is_empty() || shown.is_empty() { return false }
+    let first = messages.rows[0].clone()
+    let older = 0u64
+    while older < shown.len() && !first.shows(shown[older], "") { older += 1 }
+    if older == shown.len() {
+        let gone = 0u64
+        while gone < messages.rows.len() && !messages.rows[gone].shows(shown[0], "") { gone += 1 }
+        if gone == messages.rows.len() { return false }
+        let _ = messages.timeline.drop(.Start, gone)
+        messages.rows = messages.rows.slice(gone, messages.rows.len())
+        return true
     }
-    if new_rows.len() == 0 { return }
-    let _ = messages.timeline.prepend_page(new_rows.view_of())
-    let combined: Vec<RowSpec> = Vec.with_capacity(specs.len() + messages.rows.len())
-    for row in move specs { combined.push(row) }
-    for row in messages.rows { combined.push(row.clone()) }
+    if older > 0 {
+        messages.prepend_rows(shown[0..older], client, sources)
+        return true
+    }
+    let last = messages.rows.len() - 1
+    if last > shown.len() || messages.still_shown(state, messages.rows[last]) { return false }
+    for i in 0..last {
+        if !messages.rows[i].shows(shown[i], "") { return false }
+    }
+    let _ = messages.timeline.drop(.End, 1)
+    messages.rows.truncate(last)
+    true
+}
+
+priv fn Messages.still_shown(messages: Messages, state: model.State, row: RowSpec) -> bool {
+    if row.pending { return pending_for(state, row.nonce).is_some() }
+    let .Some(shown) = shown_messages(state, messages.key) else { return false }
+    shown.any({ message => row.shows(message, "") })
+}
+
+priv fn Messages.prepend_rows(
+    mut messages: Messages, older: [wire.Message], client: client.Client, sources: Map<u64, QuoteSource>,
+) {
+    let walk = messages.walk(sources)
+    let heights: Vec<timeline.NewRow> = Vec.with_capacity(older.len())
+    let combined: Vec<RowSpec> = Vec.with_capacity(older.len() + messages.rows.len())
+    for message in older {
+        let row_key = messages.key_for(row_token(message, ""))
+        let row = walk.describe(client.state, row_key, message, "", .None)
+        let height = messages.first_height(mut row, message, client)
+        heights.push(timeline.NewRow { key: row.key, height })
+        combined.push(row)
+    }
+    let _ = messages.timeline.prepend_page(heights.view_of())
+    combined.append_move(move std.mem.replace(mut messages.rows, []))
     messages.rows = combined
 }
 
-priv fn Messages.full_rebuild(mut messages: Messages, move desired: Vec<RowSpec>, client: client.Client, key: model.ThreadKey) {
-    let state = client.state
-    let old_anchor = messages.timeline.anchor()
-    let new_timeline = timeline.Timeline.new(messages.width, messages.viewport)
-    let new_rows: Vec<RowSpec> = Vec.with_capacity(desired.len())
-    messages.quoted.clear()
-    for row in move desired {
-        let .Some(message) = resolve_message(state, key, row) else { continue }
-        let height = initial_height(messages, mut row, message, client)
-        let _ = new_timeline.append(row.key, height)
-        messages.add_quote(row.quote)
-        new_rows.push(row)
+priv fn Messages.rebuild_rows(mut messages: Messages, client: client.Client, sources: Map<u64, QuoteSource>) {
+    let anchor = messages.timeline.anchor()
+    messages.timeline = timeline.Timeline.new(messages.width, messages.viewport)
+    messages.rows = []
+    let _ = messages.update_rows(client, sources)
+    if anchor is .Row { key: anchor_key, offset } && messages.timeline.scroll_to_key(anchor_key).is_ok() {
+        messages.timeline.scroll_by(offset)
     }
-    if old_anchor is timeline.Anchor.Row { key: anchor_key, offset } {
-        if new_timeline.scroll_to_key(anchor_key).is_ok() {
-            new_timeline.scroll_by(offset)
-        }
-    }
-    messages.timeline = new_timeline
-    messages.rows = new_rows
 }
