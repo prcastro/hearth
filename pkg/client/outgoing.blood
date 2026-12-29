@@ -69,19 +69,11 @@ priv enum EncryptionProblem {
     Rejected
 }
 
-@derive(Copy, Eq, Show)
-priv enum FailureMode {
-    Refused
-    Unconfirmed
-    Removed
-    RemovedUnconfirmed
-}
-
 priv struct DroppedAction {
     nonce: str
     thread: wire.Id
     action: model.SendAction
-    mode: FailureMode
+    delivery: model.Delivery
 }
 
 priv struct RemovalBatch {
@@ -224,8 +216,8 @@ priv fn sentence_end(text: str) -> str {
     "${clean}."
 }
 
-priv fn conversation_fault(mode: FailureMode) -> model.FaultInfo {
-    let message: str = if mode is .RemovedUnconfirmed {
+priv fn conversation_fault(delivery: model.Delivery) -> model.FaultInfo {
+    let message: str = if delivery is .Unconfirmed {
         "The server didn’t confirm this message. The conversation is no longer available."
     } else {
         "This conversation is no longer available. Your message was not sent."
@@ -241,20 +233,30 @@ priv fn action_kind(work: OutgoingWork) -> model.SendAction {
     }
 }
 
-priv fn failure_notice(action: model.SendAction, fault: model.FaultInfo, mode: FailureMode) -> model.FaultInfo {
+priv fn failure_notice(action: model.SendAction, fault: model.FaultInfo, delivery: model.Delivery, gone: bool) -> model.FaultInfo {
     let message: str = match action {
         .Message => fault.message.clone(),
-        .Edit => match mode {
-            .Unconfirmed => "Your edit wasn’t confirmed. ${fault.message} Check the conversation before you edit the message again.",
-            .Refused => "Your edit wasn’t sent. ${fault.message}",
-            .Removed => "Your edit wasn’t sent. This conversation is no longer available.",
-            .RemovedUnconfirmed => "Your edit wasn’t confirmed. You no longer have access to this conversation.",
+        .Edit => if gone {
+            if delivery is .Unconfirmed {
+                "Your edit wasn’t confirmed. You no longer have access to this conversation."
+            } else {
+                "Your edit wasn’t sent. This conversation is no longer available."
+            }
+        } else if delivery is .Unconfirmed {
+            "Your edit wasn’t confirmed. ${fault.message} Check the conversation before you edit the message again."
+        } else {
+            "Your edit wasn’t sent. ${fault.message}"
         },
-        .Reaction => match mode {
-            .Unconfirmed => "Your reaction wasn’t confirmed. ${fault.message} Check the conversation before you try again.",
-            .Refused => "Your reaction wasn’t sent. ${fault.message}",
-            .Removed => "Your reaction wasn’t sent. This conversation is no longer available.",
-            .RemovedUnconfirmed => "Your reaction wasn’t confirmed. You no longer have access to this conversation.",
+        .Reaction => if gone {
+            if delivery is .Unconfirmed {
+                "Your reaction wasn’t confirmed. You no longer have access to this conversation."
+            } else {
+                "Your reaction wasn’t sent. This conversation is no longer available."
+            }
+        } else if delivery is .Unconfirmed {
+            "Your reaction wasn’t confirmed. ${fault.message} Check the conversation before you try again."
+        } else {
+            "Your reaction wasn’t sent. ${fault.message}"
         },
     }
     model.FaultInfo { code: fault.code, message, retry_ms: fault.retry_ms }
@@ -267,7 +269,8 @@ priv fn report_send_failure(
     action: model.SendAction,
     nonce: str,
     fault: model.FaultInfo,
-    mode: FailureMode = .Refused,
+    delivery: model.Delivery = .NotSent,
+    gone: bool = false,
 ) {
     let _ = model.fail_pending_send(mut client.state, nonce, fault)
     client.pending_changes.push(.SendFailed {
@@ -275,16 +278,17 @@ priv fn report_send_failure(
         thread,
         nonce: nonce.clone(),
         action,
-        fault: failure_notice(action, fault, mode),
+        fault: failure_notice(action, fault, delivery, gone),
+        delivery,
     })
 }
 
-priv fn drop_failed_head(mut client: Client, index: u64, message: str, mode: FailureMode = .Refused, code: wire.FaultCode = .Internal) {
+priv fn drop_failed_head(mut client: Client, index: u64, message: str, delivery: model.Delivery = .NotSent, code: wire.FaultCode = .Internal) {
     let channel = client.outgoing.queues[index].channel
     let action = client.outgoing.queues[index].actions[0].clone()
     let kind = action_kind(action.work)
     drop_head(mut client, index)
-    report_send_failure(mut client, channel, action.thread, kind, action.nonce, model.FaultInfo { code, message: message.clone() }, mode)
+    report_send_failure(mut client, channel, action.thread, kind, action.nonce, model.FaultInfo { code, message: message.clone() }, delivery)
 }
 
 priv fn edit_problem(problem: EncryptionProblem) -> str {
@@ -935,7 +939,7 @@ priv fn retry_stale_head(mut client: Client, index: u64) {
     set_head(mut client, index, .Preparing {})
     client.outgoing.queues[index].stale_tries += 1
     if client.outgoing.queues[index].stale_tries < 5 { return }
-    drop_failed_head(mut client, index, "The channel changed too many times while sealing. Try again.", .Refused, .StaleEpoch)
+    drop_failed_head(mut client, index, "The channel changed too many times while sealing. Try again.", .NotSent, .StaleEpoch)
 }
 
 priv fn confirm_send(mut client: Client, nonce: str, message: wire.Id, echo: Option<wire.Message>, order: Option<u64>) needs { Store, std.sys.Random } {
@@ -1058,12 +1062,12 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
         }
         let first = true
         for action in queue.actions {
-            let mode: FailureMode = if first && head_uncertain { .RemovedUnconfirmed } else { .Removed }
+            let delivery: model.Delivery = if first && head_uncertain { .Unconfirmed } else { .NotSent }
             actions.push(DroppedAction {
                 nonce: action.nonce.clone()
                 thread: action.thread
                 action: action_kind(action.work)
-                mode
+                delivery
             })
             first = false
         }
@@ -1093,7 +1097,7 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
     for record in actions {
         if batch_report(batch, record.nonce) { continue }
         mark_reported(mut batch, record.nonce)
-        report_send_failure(mut client, channel, record.thread, record.action, record.nonce, conversation_fault(record.mode), record.mode)
+        report_send_failure(mut client, channel, record.thread, record.action, record.nonce, conversation_fault(record.delivery), record.delivery, true)
     }
     for i in 0..client.state.pending_sends.len() {
         if client.state.pending_sends[i].channel != channel { continue }
@@ -1101,7 +1105,7 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
         if batch_report(batch, nonce) { continue }
         let thread = client.state.pending_sends[i].thread
         mark_reported(mut batch, nonce)
-        report_send_failure(mut client, channel, thread, .Message, nonce, conversation_fault(.Removed), .Removed)
+        report_send_failure(mut client, channel, thread, .Message, nonce, conversation_fault(.NotSent), .NotSent, true)
     }
     model.forget_channel_sends(mut client.state, channel)
     let _ = keyring_call(mut client, .ForgetNeeds { channel })
@@ -1123,8 +1127,8 @@ priv fn report_dropped_sends(mut client: Client, channel: wire.Id, sends: Vec<mo
         if batch_report(batch, dropped.nonce) { continue }
         mark_reported(mut batch, dropped.nonce)
         let handed: bool = dropped.request is .Some(n) && !outbox_waits(client, n)
-        let mode: FailureMode = if handed { .RemovedUnconfirmed } else { .Removed }
-        report_send_failure(mut client, channel, dropped.thread, .Message, dropped.nonce, conversation_fault(mode), mode)
+        let delivery: model.Delivery = if handed { .Unconfirmed } else { .NotSent }
+        report_send_failure(mut client, channel, dropped.thread, .Message, dropped.nonce, conversation_fault(delivery), delivery, true)
     }
 }
 
