@@ -15,14 +15,9 @@ priv struct OutgoingAction {
 }
 
 @derive(Eq, Show)
-priv struct HeadBlock {
-    users: Vec<wire.Id>
-    devices: Vec<wire.Device>
-}
-
-@derive(Eq, Show)
 priv enum HeadState {
-    Preparing { ops: Vec<u64> = [], not_before_ms: u64 = 0, block: Option<HeadBlock> = .None }
+    Preparing { requests: Vec<u64> = [], not_before_ms: u64 = 0, rounds: u64 = 0 }
+    Blocked { users: Vec<wire.Id>, devices: Vec<wire.Device>, not_before_ms: u64 = 0 }
     Sent { n: u64 }
     Held
 }
@@ -36,10 +31,37 @@ priv struct OutgoingQueue {
     stale_tries: u64 = 0
 }
 
+priv struct PostReceipt {
+    op: wire.Op
+    answer: wire.Answer
+}
+
 priv struct Outgoing {
     queues: Vec<OutgoingQueue> = []
     retired: Vec<u64> = []
+    receipts: Vec<PostReceipt> = []
 }
+
+@derive(Copy, Eq, Show)
+priv enum KeyOutcome {
+    Learned
+    Superseded
+    Unsaved
+    Unlisted
+    Refused
+}
+
+@derive(Copy, Eq, Show)
+priv enum EncryptionProblem {
+    Storage
+    Server
+    NoKeys
+    TooLong
+    Rejected
+}
+
+priv const MAX_KEY_ROUNDS: u64 = 8
+priv const MAX_POST_RECEIPTS: u64 = 64
 
 @derive(Copy)
 priv struct SentSource {
@@ -68,7 +90,7 @@ priv fn sent_change_index(client: Client, n: u64) -> Option<u64> {
 priv fn blocked_index(client: Client, channel: wire.Id, nonce: str) -> Option<u64> {
     let .Some(index) = queue_index(client, channel) else { return .None }
     let queue: view OutgoingQueue = client.outgoing.queues[index]
-    if queue.actions[0].nonce == nonce && queue.head is .Preparing { block: .Some(_), .. } { .Some(index) } else { .None }
+    if queue.actions[0].nonce == nonce && queue.head is .Blocked { .. } { .Some(index) } else { .None }
 }
 
 priv fn add_action(mut client: Client, channel: wire.Id, action: OutgoingAction) {
@@ -84,8 +106,22 @@ priv fn drop_head(mut client: Client, index: u64) {
     reset_head(mut client, index)
 }
 
+priv fn set_head(mut client: Client, index: u64, head: HeadState) {
+    if client.outgoing.queues[index].head is .Sent { n } {
+        let _ = client.state.pending_requests.remove(n)
+        retire_action_number(mut client, n)
+    }
+    client.outgoing.queues[index].head = head.clone()
+}
+
+priv fn hold_head(mut client: Client, index: u64) -> bool {
+    if !(client.outgoing.queues[index].actions[0].work is .Send { forwarded: false, .. }) { return false }
+    set_head(mut client, index, .Held)
+    true
+}
+
 priv fn reset_head(mut client: Client, index: u64) {
-    client.outgoing.queues[index].head = .Preparing {}
+    set_head(mut client, index, .Preparing {})
     client.outgoing.queues[index].sealed_order = .None
     client.outgoing.queues[index].stale_tries = 0
 }
@@ -120,26 +156,44 @@ priv fn drop_failed_head(mut client: Client, index: u64, message: str, code: wir
     report_send_failure(mut client, channel, action.thread, action.nonce, model.FaultInfo { code, message: message.clone() })
 }
 
-priv fn report_unencrypted_action(mut client: Client, work: OutgoingWork) {
-    match work {
-        .Edit { .. } => report_keyring_problem(mut client, "Your edit wasn’t sent because it couldn’t be encrypted. Edit the message again. If this keeps happening, check disk space and permissions."),
-        .React { .. } => report_keyring_problem(mut client, "Your reaction wasn’t sent because it couldn’t be encrypted. Try again. If this keeps happening, check disk space and permissions."),
-        .Send { .. } => (),
+priv fn edit_problem(problem: EncryptionProblem) -> str {
+    match problem {
+        .Storage => "Your edit wasn’t sent because it couldn’t be encrypted. Check disk space and permissions, then edit the message again.",
+        .Server => "Your edit wasn’t sent because the server didn’t provide the encryption keys. Edit the message again later.",
+        .NoKeys => "Your edit wasn’t sent because this device has no encryption keys. Sign in again on this device.",
+        .TooLong => "Your edit wasn’t sent because it’s too long. Shorten it and edit the message again.",
+        .Rejected => "Your edit wasn’t sent because it can’t be encrypted in this conversation.",
     }
 }
 
-priv fn hold_failed_head(mut client: Client, index: u64, message: str) {
+priv fn reaction_problem(problem: EncryptionProblem) -> str {
+    match problem {
+        .Storage => "Your reaction wasn’t sent because it couldn’t be encrypted. Check disk space and permissions, then try again.",
+        .Server => "Your reaction wasn’t sent because the server didn’t provide the encryption keys. Try again later.",
+        .NoKeys => "Your reaction wasn’t sent because this device has no encryption keys. Sign in again on this device.",
+        .TooLong | .Rejected => "Your reaction wasn’t sent because it can’t be encrypted in this conversation.",
+    }
+}
+
+priv fn missing_keys_problem(client: Client) -> EncryptionProblem {
+    if client.lost_clock.is_some() { .Storage } else { .NoKeys }
+}
+
+priv fn failed_key_outcome(client: Client, error: keyring.Error, refused: KeyOutcome) -> KeyOutcome {
+    if error is .Storage || client.lost_clock.is_some() { .Unsaved } else { refused }
+}
+
+priv fn fail_encryption(mut client: Client, index: u64, problem: EncryptionProblem, message: str) {
     let channel = client.outgoing.queues[index].channel
     let action = client.outgoing.queues[index].actions[0].clone()
+    let permanent = !(problem is .Storage || problem is .Server)
+    if permanent || !hold_head(mut client, index) { drop_head(mut client, index) }
+    let code: wire.FaultCode = if permanent && action.work is .Send { forwarded: true, .. } { .BadRequest } else { .Internal }
+    report_send_failure(mut client, channel, action.thread, action.nonce, model.FaultInfo { code, message: message.clone() })
     match action.work {
-        .Send { forwarded: false, .. } => {
-            client.outgoing.queues[index].head = .Held
-            report_send_failure(mut client, channel, action.thread, action.nonce, model.FaultInfo { code: .Internal, message: message.clone() })
-        },
-        _ => {
-            drop_failed_head(mut client, index, message)
-            report_unencrypted_action(mut client, action.work)
-        },
+        .Send { .. } => (),
+        .Edit { .. } => report_keyring_problem(mut client, edit_problem(problem)),
+        .React { .. } => report_keyring_problem(mut client, reaction_problem(problem)),
     }
 }
 
@@ -174,7 +228,7 @@ priv fn send_message(
         fail model.FaultInfo { code: .Unavailable, message: "Encryption keys are not available. Sign in again on this device." }
     }
     model.queue_sealed_send(mut client.state, key.channel, key.thread, nonce, body, mentions, quote, forwarded)
-    if !usable && !client.keyring_lost {
+    if !usable && client.lost_clock.is_none() {
         report_send_failure(mut client, key.channel, key.thread, nonce, keys_unavailable())
         return nonce
     }
@@ -247,7 +301,10 @@ priv fn edit_message(mut client: Client, key: model.ThreadKey, message: wire.Id,
         client.queue(request)
         return .None
     }
-    if !ensure_keyring(mut client) { fail keys_unavailable() }
+    if !ensure_keyring(mut client) {
+        report_keyring_problem(mut client, edit_problem(missing_keys_problem(client)))
+        fail keys_unavailable()
+    }
     let .Some((thread, quote, origin)) = edit_target(client, key.channel, message) else {
         fail model.FaultInfo { code: .Internal, message: "Open the original message before editing it." }
     }
@@ -278,7 +335,10 @@ priv fn react_to_message(mut client: Client, key: model.ThreadKey, message: wire
         client.queue(request)
         return .None
     }
-    if !ensure_keyring(mut client) && on { fail keys_unavailable() }
+    if !ensure_keyring(mut client) && on {
+        report_keyring_problem(mut client, reaction_problem(missing_keys_problem(client)))
+        fail keys_unavailable()
+    }
     let nonce = new_nonce()?
     add_action(mut client, key.channel, OutgoingAction {
         nonce: nonce.clone()
@@ -313,7 +373,7 @@ pub fn Client.retry(mut client: Client, nonce: str) -> bool {
             } else {
                 let .Some(index) = head_index(client, nonce) else { return false }
                 if client.outgoing.queues[index].head != .Held { return false }
-                client.outgoing.queues[index].head = .Preparing {}
+                set_head(mut client, index, .Preparing {})
             }
             return model.restart_sealed_send(mut client.state, nonce)
         }
@@ -334,17 +394,15 @@ pub fn Client.retry_scheduled(client: Client, channel: wire.Id) -> bool {
 
 priv fn outgoing_needs_tick(client: Client) -> bool {
     client.outgoing.queues.any({ queue =>
-        if queue.actions.is_empty() { return false }
-        let .Preparing { ops, not_before_ms, block } = queue.head else { return false }
-        not_before_ms != 0 || (ops.is_empty() && block.is_none())
+        !queue.actions.is_empty() && queue.head is .Preparing { requests, .. } && requests.is_empty()
     })
 }
 
 pub fn Client.blocked_head_matches(client: Client, channel: wire.Id, thread: wire.Id, nonce: str, shown: wire.Device) -> bool {
     let .Some(index) = blocked_index(client, channel, nonce) else { return false }
     let queue: view OutgoingQueue = client.outgoing.queues[index]
-    let .Preparing { block: .Some(block), .. } = queue.head else { return false }
-    queue.actions[0].thread == thread && block.devices.any({ device => same_key(device, shown) })
+    let .Blocked { devices, .. } = queue.head else { return false }
+    queue.actions[0].thread == thread && devices.any({ device => same_key(device, shown) })
         && !client.is_trusted(shown.id) && client.device_can_be_confirmed(shown)
 }
 
@@ -359,10 +417,10 @@ pub fn Client.cancel_blocked(mut client: Client, channel: wire.Id, nonce: str) -
 
 pub fn Client.refresh_blocked(mut client: Client, channel: wire.Id, nonce: str) -> bool needs { Store, std.sys.Random } {
     let .Some(index) = blocked_index(client, channel, nonce) else { return false }
-    let .Preparing { block: .Some(block), .. } = client.outgoing.queues[index].head else { return false }
+    let .Blocked { users, .. } = client.outgoing.queues[index].head else { return false }
     let .Some(current) = client.state.channels.get_view(channel) else { return false }
-    let users = if block.users.is_empty() { current.members.clone() } else { block.users.clone() }
-    for user in users {
+    let listed = if users.is_empty() { current.members.clone() } else { users.clone() }
+    for user in listed {
         let _ = kr_devices_changed(mut client, user)
         let _ = client.listed_users.remove(user)
         invalidate_device_lookups(mut client, user)
@@ -380,9 +438,9 @@ priv fn drive_actions(mut client: Client, now_ms: u64) needs { Store, std.sys.Ra
 
 priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store, std.sys.Random } {
     if client.status != .Online || client.outgoing.queues[index].actions.is_empty() { return }
-    let .Preparing { ops, not_before_ms, block } = client.outgoing.queues[index].head else { return }
-    if !ops.is_empty() || block.is_some() || now_ms < not_before_ms { return }
-    client.outgoing.queues[index].head = .Preparing {}
+    let .Preparing { requests, not_before_ms, rounds } = client.outgoing.queues[index].head else { return }
+    if !requests.is_empty() || now_ms < not_before_ms { return }
+    set_head(mut client, index, .Preparing { rounds })
     let channel_id = client.outgoing.queues[index].channel
     let action = client.outgoing.queues[index].actions[0].clone()
     let .Some(channel) = client.state.channels.get_cloned(channel_id) else {
@@ -393,7 +451,7 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
         drop_failed_head(mut client, index, "This direct conversation’s members changed. Your message was not sent.")
         return
     }
-    let usable = ensure_keyring(mut client)
+    let usable = ensure_keyring(mut client) && save_post_receipts(mut client)
     if action.work is .React { message, emoji, on: false } {
         if stored_sent_reaction(mut client, message, emoji) is .Some(sealed) {
             let op: wire.Op = .React { channel: channel_id, message, emoji: sealed, on: false }
@@ -404,10 +462,10 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
         return
     }
     if !usable {
-        let message = keys_unavailable().message
-        if client.keyring_lost { hold_failed_head(mut client, index, message) } else { drop_failed_head(mut client, index, message) }
+        fail_encryption(mut client, index, missing_keys_problem(client), keys_unavailable().message)
         return
     }
+    if rounds == 0 { let _ = keyring_call(mut client, .ForgetNeeds { channel: channel_id }) }
     let outcome: Result<keyring.Sealing, keyring.Error> = match action.work {
         .Send { body, mentions, quote, forwarded } => kr_seal(
             mut client,
@@ -462,22 +520,24 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             }
         },
         .Ok(.Needs { ops }) => {
+            if rounds >= MAX_KEY_ROUNDS {
+                fail_encryption(mut client, index, .Server, "Could not get the encryption keys from the server.")
+                return
+            }
             let numbers: Vec<u64> = []
-            for op in ops { numbers.push(send_keyring_op(mut client, op, .Channel { channel: channel_id })) }
-            client.outgoing.queues[index].head = .Preparing { ops: numbers }
+            for op in ops { numbers.push(send_keyring_op(mut client, op, .Outgoing)) }
+            set_head(mut client, index, .Preparing { requests: numbers, rounds: rounds + 1 })
         },
-        .Ok(.Blocked { .. }) => block_channel(mut client, channel_id, [], []),
-        .Ok(.NoRecipient { users, devices }) => block_channel(mut client, channel_id, users, devices),
+        .Ok(.Blocked { .. }) => block_head(mut client, index, [], []),
+        .Ok(.NoRecipient { users, devices }) => block_head(mut client, index, users, devices),
         .Err(error) => {
             let message: str = "Could not encrypt the message: ${std.text.show(error)}."
-            match error {
-                .TooLarge | .NotSealed | .NotMember | .Malformed | .UntrustedDevice => {
-                    let code: wire.FaultCode = if action.work is .Send { forwarded: true, .. } { .BadRequest } else { .Internal }
-                    drop_failed_head(mut client, index, message, code)
-                    report_unencrypted_action(mut client, action.work)
-                },
-                _ => hold_failed_head(mut client, index, message),
+            let problem: EncryptionProblem = match error {
+                .TooLarge => .TooLong,
+                .NotSealed | .NotMember | .Malformed | .UntrustedDevice => .Rejected,
+                _ => .Storage,
             }
+            fail_encryption(mut client, index, problem, message)
         },
     }
 }
@@ -491,17 +551,16 @@ priv fn send_sealed_action(mut client: Client, index: u64, op: wire.Op) -> bool 
     let body = if action.work is .Send { body, .. } { body.clone() } else { "" }
     let request = model.begin(mut client.state, op, action.nonce, body)
     client.queue(request)
-    client.outgoing.queues[index].head = .Sent { n: request.n }
+    set_head(mut client, index, .Sent { n: request.n })
     true
 }
 
-priv fn block_channel(mut client: Client, channel: wire.Id, users: Vec<wire.Id>, devices: Vec<wire.Device>) {
-    let .Some(index) = queue_index(client, channel) else { return }
-    let .Preparing { ops, not_before_ms, .. } = client.outgoing.queues[index].head else { return }
-    let block = HeadBlock { users: users.clone(), devices: devices.clone() }
-    client.outgoing.queues[index].head = .Preparing { ops: ops.clone(), not_before_ms, block: .Some(block) }
-    let action: view OutgoingAction = client.outgoing.queues[index].actions[0]
-    let change = model.Change.Blocked { channel, thread: action.thread, nonce: action.nonce.clone(), users: users.clone(), devices: devices.clone() }
+priv fn block_head(mut client: Client, index: u64, users: Vec<wire.Id>, devices: Vec<wire.Device>) {
+    let .Preparing { not_before_ms, .. } = client.outgoing.queues[index].head else { return }
+    set_head(mut client, index, .Blocked { users: users.clone(), devices: devices.clone(), not_before_ms })
+    let queue: view OutgoingQueue = client.outgoing.queues[index]
+    let action: view OutgoingAction = queue.actions[0]
+    let change = model.Change.Blocked { channel: queue.channel, thread: action.thread, nonce: action.nonce.clone(), users: users.clone(), devices: devices.clone() }
     client.pending_changes.push(change)
 }
 
@@ -514,51 +573,80 @@ priv enum BlockMatch {
 
 priv fn unblock_channels(mut client: Client, target: BlockMatch) {
     for index in 0..client.outgoing.queues.len() {
-        let queue = client.outgoing.queues[index].clone()
-        let .Preparing { ops, not_before_ms, block: .Some(block) } = queue.head else { continue }
+        let queue: view OutgoingQueue = client.outgoing.queues[index]
+        let .Some(action) = queue.actions.get_view(0) else { continue }
+        let .Blocked { users, devices, not_before_ms } = queue.head else { continue }
         let matches: bool = match target {
-            .User(user) => block.users.contains(user) || block.devices.any({ device => device.user == user }),
+            .User(user) => users.contains(user) || devices.any({ device => device.user == user }),
             .Channel(channel) => queue.channel == channel,
-            .Device(device) => block.devices.any({ item => item.id == device }),
+            .Device(device) => devices.any({ item => item.id == device }),
         }
-        if !matches || queue.actions.is_empty() { continue }
-        client.outgoing.queues[index].head = .Preparing { ops: ops.clone(), not_before_ms }
-        client.pending_changes.push(.Unblocked { channel: queue.channel, nonce: queue.actions[0].nonce.clone() })
+        if !matches { continue }
+        let change = model.Change.Unblocked { channel: queue.channel, nonce: action.nonce.clone() }
+        let head = HeadState.Preparing { not_before_ms }
+        client.pending_changes.push(change)
+        set_head(mut client, index, head)
     }
 }
 
-priv fn await_channel_ops(mut client: Client, channel: wire.Id, numbers: Vec<u64>) -> bool {
-    let .Some(index) = queue_index(client, channel) else { return false }
-    let .Preparing { ops, not_before_ms, block } = client.outgoing.queues[index].head else { return false }
-    let waiting = ops.clone()
-    for n in numbers { waiting.push(n) }
-    client.outgoing.queues[index].head = .Preparing { ops: waiting, not_before_ms, block: block.clone() }
+priv fn asking_index(client: Client, n: u64) -> Option<u64> {
+    client.outgoing.queues.find_index { queue => queue.head is .Preparing { requests, .. } && requests.contains(n) }
+}
+
+priv fn key_request_wanted(client: Client, n: u64) -> bool {
+    asking_index(client, n).is_some()
+}
+
+priv fn split_key_request(mut client: Client, n: u64, parts: Vec<u64>) -> bool {
+    let .Some(index) = asking_index(client, n) else { return false }
+    let .Preparing { requests, not_before_ms, rounds } = client.outgoing.queues[index].head else { return false }
+    let left = requests.filter { waiting => waiting != n }
+    for part in parts { left.push(part) }
+    set_head(mut client, index, .Preparing { requests: left, not_before_ms, rounds })
     true
 }
 
-priv fn release_channel_op(mut client: Client, channel: wire.Id, n: u64) {
-    let .Some(index) = queue_index(client, channel) else { return }
-    let .Preparing { ops, not_before_ms, block } = client.outgoing.queues[index].head else { return }
-    client.outgoing.queues[index].head = .Preparing { ops: ops.filter { waiting => waiting != n }, not_before_ms, block: block.clone() }
+priv fn settle_key_request(mut client: Client, n: u64, outcome: KeyOutcome) {
+    let .Some(index) = asking_index(client, n) else { return }
+    let .Preparing { requests, not_before_ms, rounds } = client.outgoing.queues[index].head else { return }
+    let left = requests.filter { waiting => waiting != n }
+    match outcome {
+        .Learned | .Refused => set_head(mut client, index, .Preparing { requests: left, not_before_ms, rounds }),
+        .Superseded => set_head(mut client, index, .Preparing { requests: left, not_before_ms }),
+        .Unsaved => fail_encryption(mut client, index, .Storage, "Could not save the encryption keys on this device."),
+        .Unlisted => block_head(mut client, index, [], []),
+    }
 }
 
-priv fn defer_limited(mut client: Client, n: u64, retry_ms: u64, now_ms: u64) -> bool needs { Store, std.sys.Random } {
+priv fn keep_post_receipt(mut client: Client, op: wire.Op, answer: wire.Answer) {
+    if !(answer is .Done) && !(answer is .Letters { .. }) { return }
+    if client.outgoing.receipts.len() >= MAX_POST_RECEIPTS { client.outgoing.receipts.drop_front(1) }
+    client.outgoing.receipts.push(PostReceipt { op: op.clone(), answer: answer.clone() })
+}
+
+priv fn save_post_receipts(mut client: Client) -> bool needs { Store, std.sys.Random } {
+    while client.outgoing.receipts.get_cloned(0) is .Some(receipt) {
+        if kr_learn(mut client, receipt.op, receipt.answer, 0) is .Err(error) && failed_key_outcome(client, error, .Refused) is .Unsaved { return false }
+        client.outgoing.receipts.drop_front(1)
+    }
+    true
+}
+
+priv fn defer_limited(mut client: Client, n: u64, retry_ms: u64, now_ms: u64) -> bool {
     let .Some(op) = client.state.pending_requests.get_cloned(n) else { return false }
     let due = retry_due(now_ms, retry_ms)
     if client.pending_keyring_ops.get_cloned(n) is .Some(work) {
-        let .Channel { channel } = work.purpose else { return false }
-        let .Some(index) = queue_index(client, channel) else { return false }
-        let .Preparing { ops, not_before_ms, block } = client.outgoing.queues[index].head else { return false }
-        if work.op != op || !ops.contains(n) { return false }
+        let .Some(index) = asking_index(client, n) else { return false }
+        let .Preparing { requests, not_before_ms, .. } = client.outgoing.queues[index].head else { return false }
+        if work.op != op { return false }
         let deadline = std.num.max(due, not_before_ms)
-        client.outgoing.queues[index].head = .Preparing { ops: ops.filter { waiting => waiting != n }, not_before_ms: deadline, block: block.clone() }
+        set_head(mut client, index, .Preparing { requests: requests.filter { waiting => waiting != n }, not_before_ms: deadline })
         let _ = client.pending_keyring_ops.remove(n)
-        let _ = keyring_call(mut client, .DeferOp { channel, op: op.clone() })
         finish_deferral(mut client, index, n, deadline)
         return true
     }
     let .Some(index) = client.outgoing.queues.find_index({ queue => queue.head == HeadState.Sent { n } }) else { return false }
-    client.outgoing.queues[index].head = .Preparing { not_before_ms: due }
+    set_head(mut client, index, .Preparing { not_before_ms: due })
     let _ = model.restart_sealed_send(mut client.state, client.outgoing.queues[index].actions[0].nonce)
     finish_deferral(mut client, index, n, due)
     true
@@ -581,7 +669,6 @@ priv fn complete_change(mut client: Client, n: u64) {
     let channel = client.outgoing.queues[index].channel
     let nonce = client.outgoing.queues[index].actions[0].nonce.clone()
     drop_head(mut client, index)
-    retire_action_number(mut client, n)
     client.pending_changes.push(.ActionDone { channel, nonce })
 }
 
@@ -594,18 +681,22 @@ priv fn handle_action_fault(mut client: Client, n: u64, fault: model.FaultInfo) 
     let channel = client.outgoing.queues[index].channel
     let action = client.outgoing.queues[index].actions[0].clone()
     drop_head(mut client, index)
-    retire_action_number(mut client, n)
     report_send_failure(mut client, channel, action.thread, action.nonce, fault)
+}
+
+priv fn fail_unconfirmed_send(mut client: Client, n: u64) {
+    let .Some(index) = client.outgoing.queues.find_index({ queue => queue.head == HeadState.Sent { n } }) else { return }
+    let channel = client.outgoing.queues[index].channel
+    let action = client.outgoing.queues[index].actions[0].clone()
+    if !hold_head(mut client, index) { drop_head(mut client, index) }
+    report_send_failure(mut client, channel, action.thread, action.nonce, model.FaultInfo { code: .Internal, message: "The server didn’t confirm this message." })
 }
 
 priv fn handle_send_failure(mut client: Client, nonce: str, fault: model.FaultInfo) -> bool {
     let .Some(index) = head_index(client, nonce) else { return false }
-    if model.permanent_send_failure(fault.code) || client.outgoing.queues[index].actions[0].work is .Send { forwarded: true, .. } {
-        drop_head(mut client, index)
-        return true
-    }
-    client.outgoing.queues[index].head = .Held
-    false
+    if !model.permanent_send_failure(fault.code) && hold_head(mut client, index) { return false }
+    drop_head(mut client, index)
+    true
 }
 
 priv fn handle_stale_epoch(mut client: Client, nonce: str) {
@@ -613,7 +704,7 @@ priv fn handle_stale_epoch(mut client: Client, nonce: str) {
 }
 
 priv fn retry_stale_head(mut client: Client, index: u64) {
-    client.outgoing.queues[index].head = .Preparing {}
+    set_head(mut client, index, .Preparing {})
     client.outgoing.queues[index].stale_tries += 1
     if client.outgoing.queues[index].stale_tries < 5 { return }
     drop_failed_head(mut client, index, "The channel changed too many times while sealing. Try again.", .StaleEpoch)
@@ -621,16 +712,14 @@ priv fn retry_stale_head(mut client: Client, index: u64) {
 
 priv fn confirm_send(mut client: Client, nonce: str, message: wire.Id, echo: Option<wire.Message>) needs { Store, std.sys.Random } {
     let .Some(index) = head_index(client, nonce) else { return }
-    let queue = client.outgoing.queues[index].clone()
-    if queue.head is .Sent { n } {
-        let _ = client.state.pending_requests.remove(n)
-        retire_action_number(mut client, n)
-    }
+    let channel = client.outgoing.queues[index].channel
+    let sealed_order = client.outgoing.queues[index].sealed_order
+    let action = client.outgoing.queues[index].actions[0].clone()
     drop_head(mut client, index)
-    let .Some(order) = queue.sealed_order else { return }
+    let .Some(order) = sealed_order else { return }
     let .Some(sent) = echo else { return }
     if sent.id != message || message.is_none() { return }
-    if queue.actions[0].work is .Send { quote, forwarded, .. } && queue.channel == sent.channel && queue.actions[0].thread == sent.thread {
+    if action.work is .Send { quote, forwarded, .. } && channel == sent.channel && action.thread == sent.thread {
         if client.sent_sources.len() >= 4096 { client.sent_sources.clear() }
         client.sent_sources.insert(message, SentSource { channel: sent.channel, thread: sent.thread, quote, order, forwarded })
     }
@@ -641,13 +730,12 @@ priv fn reset_sending_after_loss(mut client: Client) {
     for index in 0..client.outgoing.queues.len() {
         if client.outgoing.queues[index].actions.is_empty() { continue }
         match client.outgoing.queues[index].head {
-            .Held => (),
-            .Preparing { not_before_ms, block, .. } => client.outgoing.queues[index].head = .Preparing { not_before_ms, block: block.clone() },
-            .Sent { n } => {
-                retire_action_number(mut client, n)
+            .Held | .Blocked { .. } => (),
+            .Preparing { not_before_ms, .. } => set_head(mut client, index, .Preparing { not_before_ms }),
+            .Sent { .. } => {
                 let action = client.outgoing.queues[index].actions[0].clone()
                 if action.work is .Send { .. } {
-                    client.outgoing.queues[index].head = .Preparing {}
+                    set_head(mut client, index, .Preparing {})
                     let _ = model.restart_sealed_send(mut client.state, action.nonce)
                 } else {
                     drop_failed_head(mut client, index, "Check the conversation before trying again. The server didn’t confirm your change.")
