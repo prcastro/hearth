@@ -65,7 +65,8 @@ static void expect_corners(uint64_t handle, int half_width, char **colors)
     while (seconds() < end) {
         if (wait_for(handle, 2) == 0) fail("sharing stopped early");
         if (is_color(pixel(x[0], 60), colors[0]) && is_color(pixel(x[1], 60), colors[1]) &&
-            is_color(pixel(x[0], 660), colors[2]) && is_color(pixel(x[1], 660), colors[3])) return;
+            is_color(pixel(x[0], 660), colors[2]) && is_color(pixel(x[1], 660), colors[3]) &&
+            (half_width == 640 || is_color(pixel(620 - half_width, 360), "000000"))) return;
     }
     for (int i = 0; i < 4; i++) {
         const uint8_t *p = pixel(x[i % 2], i < 2 ? 60 : 660);
@@ -99,6 +100,17 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "corners") && argc == 7) {
         uint64_t handle = open_choice();
         expect_corners(handle, atoi(argv[2]), argv + 3);
+        close_quickly(handle);
+    } else if (!strcmp(mode, "resized") && argc == 8) {
+        uint64_t handle = open_choice();
+        expect_corners(handle, atoi(argv[2]), argv + 4);
+        printf("sharing\n");
+        fflush(stdout);
+        expect_corners(handle, atoi(argv[3]), argv + 4);
+        close_quickly(handle);
+    } else if (!strcmp(mode, "stalled")) {
+        uint64_t handle = open_choice();
+        if (wait_for(handle, 12) != 0) fail("a share that never started did not end");
         close_quickly(handle);
     } else if (!strcmp(mode, "motion")) {
         uint64_t handle = open_choice();

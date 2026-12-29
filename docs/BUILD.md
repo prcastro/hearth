@@ -12,7 +12,7 @@ The proof first checks that closing a selected X11 window and reusing its ID can
 
 Run `tools/prove-screens.sh --four` to test the limit. A fifth client joins after four presenters start. The test checks all four moving pictures and microphone tones, tries to start a fifth share, then checks that the new caller can take a slot when a presenter stops. This mode saves screenshots without recording a video.
 
-Run `tools/prove-wayland.sh` for Wayland. It needs Docker and builds an Ubuntu 26.04 image, so nothing is installed on the machine. Inside, Hearth uses the real portal, PipeWire and a Sway desktop without a GPU. The test checks colours in all eight monitor orientations, a still and a moving screen, a refused choice, stopping while the choice is pending, an unplugged monitor and a crashed portal. Then one desktop app shares its screen and a second one watches it.
+Run `tools/prove-wayland.sh` for Wayland. It needs Docker and builds an Ubuntu 26.04 image, so nothing is installed on the machine. Inside, Hearth uses the real portal, PipeWire and a Sway desktop without a GPU. The test checks colours in all eight monitor orientations, a still and a moving screen, a refused choice, stopping while the choice is pending, an unplugged monitor, a stream that never starts and a crashed portal. The portal version in the image crashes when a monitor changes resolution, so resizing is not covered. Then one desktop app shares its screen and a second one watches it.
 
 ## Share the machine
 

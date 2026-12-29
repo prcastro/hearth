@@ -2,6 +2,20 @@
 set -euo pipefail
 test=/out/capture-test
 
+while_sharing() {
+    local change=$1
+    shift
+    "$test" "$@" >/out/sharing.log &
+    sharing=$!
+    for ((i = 0; i < 80; i++)); do
+        if grep -q sharing /out/sharing.log; then break; fi
+        sleep 0.1
+    done
+    bash -c "$change"
+    wait "$sharing"
+    cat /out/sharing.log
+}
+
 background() {
     swaymsg -q "output HEADLESS-1 bg $1 stretch"
     sleep 0.5
@@ -37,20 +51,14 @@ echo 'exec sleep 30' >/tmp/choice
 pkill -x sleep || true
 swaymsg -q create_output
 
-revoke_while_sharing() {
-    "$test" revoked >/out/revoked.log &
-    sharing=$!
-    for ((i = 0; i < 80; i++)); do
-        if grep -q sharing /out/revoked.log; then break; fi
-        sleep 0.1
-    done
-    "$@"
-    wait "$sharing"
-    cat /out/revoked.log
-}
 echo 'echo HEADLESS-2' >/tmp/choice
 sleep 0.5
-revoke_while_sharing swaymsg -q 'output HEADLESS-2 unplug'
+while_sharing "swaymsg -q 'output HEADLESS-2 unplug'" revoked
 echo 'echo HEADLESS-1' >/tmp/choice
-revoke_while_sharing pkill -9 -f xdg-desktop-portal-wlr
+pkill -x wireplumber
+sleep 0.5
+"$test" stalled
+wireplumber >/out/wireplumber-again.log 2>&1 &
+sleep 1
+while_sharing "pkill -9 -f '^/usr/libexec/xdg-desktop-portal-wlr'" revoked
 echo 'PASS all Wayland capture checks'

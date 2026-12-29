@@ -26,7 +26,7 @@
 #define MAX_FRAME_BYTES (256ull * 1024ull * 1024ull)
 #define REPLY_MS 5000u
 #define REPEAT_MS 1000u
-#define PAUSE_LIMIT_MS 5000u
+#define STALL_LIMIT_MS 5000u
 
 typedef struct DBusConnection DBusConnection;
 typedef struct DBusMessage DBusMessage;
@@ -55,6 +55,7 @@ enum { METHOD_RETURN = 2, METHOD_ERROR = 3, SIGNAL = 4 };
     X(int, dbus_message_get_type, (DBusMessage *)) \
     X(uint32_t, dbus_message_get_reply_serial, (DBusMessage *)) \
     X(const char *, dbus_message_get_path, (DBusMessage *)) \
+    X(const char *, dbus_message_get_sender, (DBusMessage *)) \
     X(uint32_t, dbus_message_is_signal, (DBusMessage *, const char *, const char *)) \
     X(uint32_t, dbus_message_iter_init, (DBusMessage *, DBusMessageIter *)) \
     X(void, dbus_message_iter_init_append, (DBusMessage *, DBusMessageIter *)) \
@@ -108,6 +109,7 @@ typedef struct {
     atomic_bool ended;
     char token[48];
     char session[256];
+    char owner[256];
     DBusConnection *connection;
 
     struct pw_thread_loop *loop;
@@ -119,8 +121,8 @@ typedef struct {
     pthread_mutex_t frame_lock;
     struct spa_video_info_raw format;
     struct pw_buffer *held;
-    bool fresh;
-    uint64_t repeat_at, paused_at;
+    bool fresh, started;
+    uint64_t repeat_at, stalled_at;
 } Portal;
 
 typedef struct {
@@ -213,7 +215,11 @@ static void on_state_changed(void *data, enum pw_stream_state old, enum pw_strea
         atomic_store(&portal->ended, true);
     }
     pthread_mutex_lock(&portal->frame_lock);
-    portal->paused_at = old == PW_STREAM_STATE_STREAMING ? monotonic_ms() : 0;
+    if (old == PW_STREAM_STATE_STREAMING) {
+        portal->stalled_at = monotonic_ms();
+    } else if (state == PW_STREAM_STATE_STREAMING && portal->started) {
+        portal->stalled_at = 0;
+    }
     pthread_mutex_unlock(&portal->frame_lock);
 }
 
@@ -284,6 +290,8 @@ static void on_process(void *data)
         if (portal->held) pw.pw_stream_queue_buffer(portal->stream, portal->held);
         portal->held = next;
         portal->fresh = true;
+        portal->started = true;
+        portal->stalled_at = 0;
     }
     pthread_mutex_unlock(&portal->frame_lock);
 }
@@ -381,7 +389,7 @@ static bool start_stream(Portal *portal, int remote, StreamTarget target)
     pw_core_add_listener(portal->core, &portal->core_listener, &core_events, portal);
 
     struct pw_properties *properties = pw.pw_properties_new(PW_KEY_MEDIA_TYPE, "Video",
-        PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", NULL);
+        PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", "node.dont-fallback", "true", NULL);
     if (!properties) return false;
     uint32_t node = target.node;
     if (target.serial) {
@@ -394,6 +402,7 @@ static bool start_stream(Portal *portal, int remote, StreamTarget target)
     if (!portal->stream) return false;
     pw.pw_stream_add_listener(portal->stream, &portal->stream_listener, &stream_events, portal);
 
+    portal->stalled_at = monotonic_ms();
     return connect_stream(portal, node) && pw.pw_thread_loop_start(portal->loop) >= 0;
 }
 
@@ -406,6 +415,12 @@ static void stop_stream(Portal *portal)
     if (portal->loop) pw.pw_thread_loop_destroy(portal->loop);
 }
 
+static bool from_portal(Portal *portal, DBusMessage *message)
+{
+    const char *sender = bus.dbus_message_get_sender(message);
+    return sender && portal->owner[0] && !strcmp(sender, portal->owner);
+}
+
 static DBusMessage *next_message(Portal *portal, uint64_t deadline)
 {
     int fd;
@@ -416,7 +431,7 @@ static DBusMessage *next_message(Portal *portal, uint64_t deadline)
         if (message) {
             const char *path = bus.dbus_message_get_path(message);
             if (!portal->session[0] || !path || strcmp(path, portal->session) ||
-                !bus.dbus_message_is_signal(message, SESSION, "Closed")) return message;
+                !bus.dbus_message_is_signal(message, SESSION, "Closed") || !from_portal(portal, message)) return message;
             bus.dbus_message_unref(message);
             atomic_store(&portal->ended, true);
             return NULL;
@@ -454,6 +469,16 @@ static void append_option(DBusMessageIter *options, const char *key, int type, c
     bus.dbus_message_iter_close_container(options, &entry);
 }
 
+static bool returned_path_matches(DBusMessage *reply, const char *expected)
+{
+    DBusMessageIter arguments;
+    const char *path;
+    if (!bus.dbus_message_iter_init(reply, &arguments) ||
+        bus.dbus_message_iter_get_arg_type(&arguments) != 'o') return false;
+    bus.dbus_message_iter_get_basic(&arguments, &path);
+    return !strcmp(path, expected);
+}
+
 static DBusMessage *send_request(Portal *portal, DBusMessage *call, const char *request_path)
 {
     uint32_t serial = 0;
@@ -471,14 +496,14 @@ static DBusMessage *send_request(Portal *portal, DBusMessage *call, const char *
         const char *path = bus.dbus_message_get_path(message);
         if ((type == METHOD_RETURN || type == METHOD_ERROR) &&
             bus.dbus_message_get_reply_serial(message) == serial) {
-            if (type == METHOD_ERROR) {
+            if (type == METHOD_ERROR || (request_path && !returned_path_matches(message, request_path))) {
                 bus.dbus_message_unref(message);
                 break;
             }
             accepted = true;
             if (!request_path) return message;
         } else if (type == SIGNAL && !response && request_path && path && !strcmp(path, request_path) &&
-                   bus.dbus_message_is_signal(message, REQUEST, "Response")) {
+                   from_portal(portal, message) && bus.dbus_message_is_signal(message, REQUEST, "Response")) {
             response = message;
             continue;
         }
@@ -487,6 +512,36 @@ static DBusMessage *send_request(Portal *portal, DBusMessage *call, const char *
     if (accepted) return response;
     if (response) bus.dbus_message_unref(response);
     return NULL;
+}
+
+static DBusMessage *call_bus(Portal *portal, const char *method)
+{
+    static const char daemon[] = "org.freedesktop.DBus";
+    DBusMessage *call = bus.dbus_message_new_method_call(daemon, "/org/freedesktop/DBus", daemon, method);
+    if (!call) return NULL;
+    DBusMessageIter arguments;
+    const char *name = BUS_NAME;
+    uint32_t flags = 0;
+    bus.dbus_message_iter_init_append(call, &arguments);
+    bus.dbus_message_iter_append_basic(&arguments, 's', &name);
+    if (!strcmp(method, "StartServiceByName")) bus.dbus_message_iter_append_basic(&arguments, 'u', &flags);
+    return send_request(portal, call, NULL);
+}
+
+static bool find_owner(Portal *portal)
+{
+    DBusMessage *started = call_bus(portal, "StartServiceByName");
+    if (started) bus.dbus_message_unref(started);
+    DBusMessage *reply = call_bus(portal, "GetNameOwner");
+    if (!reply) return false;
+    DBusMessageIter arguments;
+    if (bus.dbus_message_iter_init(reply, &arguments) && bus.dbus_message_iter_get_arg_type(&arguments) == 's') {
+        const char *owner;
+        bus.dbus_message_iter_get_basic(&arguments, &owner);
+        if (strlen(owner) < sizeof(portal->owner)) snprintf(portal->owner, sizeof(portal->owner), "%s", owner);
+    }
+    bus.dbus_message_unref(reply);
+    return portal->owner[0] != 0;
 }
 
 static bool find_result(DBusMessageIter *entries, const char *wanted, DBusMessageIter *value)
@@ -643,7 +698,7 @@ static void share_until_stopped(Portal *portal)
     bus.dbus_bus_add_match(portal->connection,
         "type='signal',sender='" BUS_NAME "',interface='" SESSION "',member='Closed'", NULL);
     StreamTarget target = {0};
-    if (!create_session(portal) || !select_sources(portal) || !choose_stream(portal, &target)) return;
+    if (!find_owner(portal) || !create_session(portal) || !select_sources(portal) || !choose_stream(portal, &target)) return;
     int remote = open_remote(portal);
     if (remote < 0 || !start_stream(portal, remote, target)) return;
     DBusMessage *message;
@@ -717,7 +772,8 @@ static bool convert_held(Portal *portal, uint8_t *rgba)
     struct spa_buffer *content = portal->held->buffer;
     struct spa_data *plane = &content->datas[0];
     uint32_t width = portal->format.size.width, height = portal->format.size.height;
-    uint32_t stride = plane->chunk->stride > 0 ? (uint32_t)plane->chunk->stride : width * 4;
+    if (plane->chunk->stride < 0) return false;
+    uint32_t stride = plane->chunk->stride ? (uint32_t)plane->chunk->stride : width * 4;
     uint64_t offset = plane->chunk->offset;
     uint64_t bytes = (uint64_t)stride * (height - 1) + (uint64_t)width * 4;
     ColorMasks masks;
@@ -758,7 +814,7 @@ int32_t hearth_portal_grab(void *handle, uint8_t *rgba, uint64_t len)
     int32_t result = -1;
     pthread_mutex_lock(&portal->frame_lock);
     uint64_t now = monotonic_ms();
-    if (portal->paused_at && now - portal->paused_at > PAUSE_LIMIT_MS) {
+    if (portal->stalled_at && now - portal->stalled_at > STALL_LIMIT_MS) {
         result = 0;
     } else if (portal->held && (portal->fresh || now >= portal->repeat_at)) {
         result = convert_held(portal, rgba) ? 1 : 0;
