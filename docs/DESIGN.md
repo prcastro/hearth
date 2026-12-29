@@ -38,6 +38,10 @@ Up to four people may each share a screen with the voice channel. Each screen ha
 
 Game sharing is planned as its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 
+## Window icon
+
+Hearth's mark is `assets/icon/hearth.svg`; run `tools/render-icon.sh` to regenerate the hicolor PNG sizes and `apps/hearth/hearth.ico` from it. On Linux the app embeds the 16 to 256 pixel PNGs, decodes them, and sets `_NET_WM_ICON` on its own X11 window (found by `_NET_WM_PID`) after the window opens. Failure to set the icon is ignored and never stops or delays startup. Linux packages also install `share/applications/hearth.desktop` and hicolor PNG and scalable icons. Wayland is limited: Blood 0.0.25 sets the app id to `hearth` but cannot set `xdg_toplevel_icon_v1`, so the compositor takes the icon from the installed desktop entry and a standalone binary shows a generic icon. On Windows the multi-size ICO is embedded as resource group 1, which supplies the window and File Explorer icon.
+
 ## Desktop notifications
 
 Linux sends native notifications through the freedesktop.org `org.freedesktop.Notifications` D-Bus service on a background worker, using a descriptor to wake the window. Notifications are shown only while Hearth is unfocused and desktop notifications are enabled, never for the user's own messages, history pages or reconnect replays. Profile settings has a persisted desktop notifications toggle, enabled by default on Linux and stored beside the message sound toggle in `settings.json`; both stage changes and save or cancel together. The notification requests that the daemon suppress its own sound so Hearth's message chime is the only one. The summary names the conversation and the body names the author; message text is never sent. Markup in the body is escaped before it reaches the service. Notifications are resolved only from the current unique owner of the service and the standard object path, and bindings are dropped when the owner changes, the connection closes or an id is reused.

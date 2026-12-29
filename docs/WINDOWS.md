@@ -4,7 +4,7 @@ An experimental build of the desktop app and command line client for 64-bit Inte
 
 ## Use it
 
-Copy the folder to the PC and open `hearth.exe`. It needs no installer and no extra files. The programs are not signed, so Windows may show "Windows protected your PC"; choose **More info**, then **Run anyway**. Allow microphone access for desktop apps in Settings, under Privacy & security, Microphone.
+Copy the folder to the PC and open `hearth.exe`. It needs no installer and no extra files. The executable carries the Hearth icon for the window, taskbar and File Explorer. The programs are not signed, so Windows may show "Windows protected your PC"; choose **More info**, then **Run anyway**. Allow microphone access for desktop apps in Settings, under Privacy & security, Microphone.
 
 Accounts, keys and settings are kept in `%LOCALAPPDATA%\Hearth`. Deleting that folder signs the PC out and removes its encryption keys.
 
