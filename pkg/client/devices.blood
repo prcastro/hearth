@@ -1,5 +1,15 @@
 namespace client
 
+@derive(Copy, Eq, Show)
+priv struct DevicePacing {
+    last_ms: u64
+    tries: u64
+}
+
+priv const DEVICE_PACING_FORGET_MS: u64 = 60_000
+priv const MAX_DEVICE_PACING_USERS: u64 = 4_096
+priv const MAX_DEVICE_PACING_TRIES: u64 = 32
+
 pub fn Client.devices(client: Client, user: wire.Id) -> Vec<wire.Device> {
     kr_devices_for(client, user)
 }
@@ -141,22 +151,84 @@ priv fn flush_device_refresh(mut client: Client) {
     }
 }
 
-priv fn charge_device_change(mut client: Client, index: u64, user: wire.Id) {
-    let now = client.state.now_ms
-    let previous = client.outgoing.queues[index].refresh_tries
-    let expired = previous == 0 || now > client.outgoing.queues[index].refresh_last_ms.saturating_add(DEVICE_REFRESH_BURST_MS)
-    let tries = if expired { 1u64 } else { std.num.min(previous.saturating_add(1), MAX_DEVICE_REFRESH_TRIES) }
-    client.outgoing.queues[index].refresh_tries = tries
-    client.outgoing.queues[index].refresh_last_ms = now
-    if tries > 1 {
-        let due = wait_due_ms(now, client.outgoing.queues[index].refresh_until_ms, tries - 1, 0)
-        client.outgoing.queues[index].refresh_until_ms = due
-        keyring.push_unique_id(mut client.outgoing.queues[index].refresh_users, user)
+priv fn note_device_change(mut client: Client, user: wire.Id, now_ms: u64) needs { std.sys.Random } {
+    let old: Option<std.SecureMap<u64, DevicePacing>> = std.mem.replace(mut client.device_pacing, .None)
+    let map: std.SecureMap<u64, DevicePacing> = match old {
+        .Some(value) => value,
+        .None => std.SecureMap.new<u64, DevicePacing>() catch { std.sys.IoError { .. } => return },
     }
+    let keys = map.keys<u64, DevicePacing>()
+    for key in keys {
+        if map.get_cloned(key) is .Some(entry) && now_ms >= entry.last_ms.saturating_add(DEVICE_PACING_FORGET_MS) {
+            let _ = map.remove(key)
+        }
+    }
+    if !map.contains(user.raw) && map.len() >= MAX_DEVICE_PACING_USERS {
+        let keys = map.keys<u64, DevicePacing>()
+        let oldest: u64 = keys[0]
+        let earliest = map.get_cloned(oldest) ?? DevicePacing { last_ms: std.u64.MAX, tries: 1 }
+        let quiet_at = earliest.last_ms
+        for key in keys {
+            if map.get_cloned(key) is .Some(entry) && entry.last_ms < quiet_at {
+                oldest = key
+                quiet_at = entry.last_ms
+            }
+        }
+        let _ = map.remove(oldest)
+    }
+    let tries = match map.get_cloned(user.raw) {
+        .Some(previous) => std.num.min(previous.tries.saturating_add(1), MAX_DEVICE_PACING_TRIES),
+        .None => 1u64,
+    }
+    map.insert(user.raw, DevicePacing { last_ms: now_ms, tries })
+    client.device_pacing = .Some(map)
+}
+
+priv fn pacing_until(client: Client, user: wire.Id, now_ms: u64) -> Option<u64> {
+    let .Some(map) = client.device_pacing else { return .None }
+    let entry = map.get_cloned(user.raw) ?? return .None
+    if now_ms >= entry.last_ms.saturating_add(DEVICE_PACING_FORGET_MS) { return .None }
+    if entry.tries <= 1 { return .None }
+    let due = entry.last_ms.saturating_add(backoff_delay_ms(entry.tries - 1))
+    if due > now_ms { .Some(due) } else { .None }
+}
+
+priv fn list_wait_until(client: Client, users: [wire.Id], now_ms: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    for user in users {
+        if pacing_until(client, user, now_ms) is .Some(at) {
+            due = match due {
+                .Some(old) => .Some(std.num.max(old, at)),
+                .None => .Some(at),
+            }
+        }
+    }
+    due
+}
+
+priv fn ops_wait_until(client: Client, ops: [wire.Op], now_ms: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    for op in ops {
+        let .ListDevices { users } = op else { continue }
+        if list_wait_until(client, users.view_of(), now_ms) is .Some(at) {
+            due = match due {
+                .Some(old) => .Some(std.num.max(old, at)),
+                .None => .Some(at),
+            }
+        }
+    }
+    due
+}
+
+priv fn pending_list_wait(client: Client, users: [wire.Id], now_ms: u64) -> Option<u64> {
+    let waiting: Vec<wire.Id> = Vec.new()
+    for user in users {
+        if !client.listed_users.contains(user) { waiting.push(user) }
+    }
+    list_wait_until(client, waiting.view_of(), now_ms)
 }
 
 priv fn invalidate_device_lookups(mut client: Client, user: wire.Id) {
-    let affected: Vec<u64> = Vec.new()
     for index in 0..client.outgoing.queues.len() {
         let touches: bool = client.outgoing.queues[index].deferred_ops.any({ op =>
             match op {
@@ -164,10 +236,7 @@ priv fn invalidate_device_lookups(mut client: Client, user: wire.Id) {
                 _ => false,
             }
         })
-        if touches {
-            client.outgoing.queues[index].deferred_ops.clear()
-            affected.push(index)
-        }
+        if touches { client.outgoing.queues[index].deferred_ops.clear() }
     }
     client.requested_users.retain({ entry => entry != user })
     for n in client.pending_keyring_ops.keys() {
@@ -184,12 +253,6 @@ priv fn invalidate_device_lookups(mut client: Client, user: wire.Id) {
         let _ = client.state.pending_requests.remove(n)
         let channel: Option<wire.Id> = if pending.purpose is .Outgoing { channel } { .Some(channel) } else { .None }
         retire_lookup(mut client, n, channel)
-        if channel is .Some(owner) {
-            if client.outgoing.queues.find_index({ queue => queue.channel == owner }) is .Some(index)
-                && !affected.contains(index) {
-                affected.push(index)
-            }
-        }
         settle_key_request(mut client, n, .Superseded)
         if pending.purpose is .Handover { device } && client.handovers.get_cloned(device) is .Some(transfer) {
             transfer.wait = .Ready
@@ -201,7 +264,6 @@ priv fn invalidate_device_lookups(mut client: Client, user: wire.Id) {
             keyring.push_unique_id(mut client.device_refresh, wanted)
         }
     }
-    for index in affected { charge_device_change(mut client, index, user) }
 }
 
 priv fn push_unique_key(mut keys: Vec<model.ThreadKey>, key: model.ThreadKey) {
