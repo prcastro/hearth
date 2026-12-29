@@ -57,7 +57,7 @@ Leaving, disconnecting or losing permission ends the publication. The client als
 
 ## Small images
 
-Profile photos, community photos and reaction images share one store. `User.avatar` is the lowercase hex SHA-256 of the image bytes, left out of the JSON when empty. Sessions, events, messages and member pages carry only hashes.
+Profile photos, community photos and reaction images share one store. `User.avatar` and `Community.photo` are lowercase hex SHA-256 hashes of image bytes, left out of the JSON when empty. Sessions, events, messages and member pages carry only hashes.
 
 `PutImage { data }` takes standard padded base64 of a PNG or JPEG and answers `ImageSaved { hash }`. The server computes the hash itself. It refuses more than 32 KiB of bytes, more than 256 pixels on a side or more than 256 container chunks, and checks these before it allocates. It never decodes pixels. All images together may use 64 MiB and one person's 4 MiB, with each image counted as at least 4 KiB. Past either limit the answer is `Conflict`. An upload costs 5 requests.
 
@@ -65,12 +65,13 @@ Profile photos, community photos and reaction images share one store. `User.avat
 
 `SetProfile { display, avatar }` keeps the photo when `avatar` is absent, as in clients from before photos. An empty `avatar` removes it. A hash replaces it if the person may read that image, and otherwise answers `NotFound`. `UserChanged` carries the new hash to the same people as a display name change.
 
-An image without a reference is removed one hour after its last upload. An image in use is never removed.
+An image without a reference is removed one hour after its last upload. An image in use is never removed. A community photo's reference is the community, so every member may read it while it is set.
 
 ## Communities
 
-- `UpdateCommunity { community, name = none }` changes a community's name and needs `MANAGE_COMMUNITY`. The name is trimmed and must have 1 to 100 visible characters without control or direction marks, as when the community is created. A request with no fields is refused with `BadRequest`; an unchanged name answers `Done` without a storage write, log entry or event. It is a partial update: omitted fields stay as they are, and later optional fields can be added the same way.
-- `CommunityChanged { community, name = none }` goes to the online members and is stored in the durable event log. Replay leaves it out for people who are no longer members; `Reset` and a fresh session carry the current name. An older client ignores the event frame it cannot decode, keeps its connection and shows the old name until it resets or restarts.
+- `Community.photo` is the optional content hash of a bounded small image; bytes are fetched separately with `GetImage` and members may read them while the photo is set. It is omitted from JSON when empty, so older clients keep showing the initials tile.
+- `UpdateCommunity { community, name = none, photo = none }` changes a community's name, photo or both and needs `MANAGE_COMMUNITY`. The name is trimmed and must have 1 to 100 visible characters without control or direction marks, as when the community is created. An absent `photo` leaves the photo unchanged; an empty `photo` removes it; a hash replaces it only if the person may read that image, otherwise the answer is `NotFound` and a malformed hash is `BadRequest`. A request with no fields is refused with `BadRequest`; an unchanged patch answers `Done` without a storage write, log entry or event. It is a partial update: omitted fields stay as they are.
+- `CommunityChanged { community, name = none, photo = none }` carries only the changed fields, goes to the online members and is stored in the durable event log. The event carries only the photo hash, never the image bytes. Replay leaves it out for people who are no longer members; `Reset` and a fresh session carry the current name and photo. An older client ignores unknown fields and the event frame it cannot decode, keeps its connection and shows the old name and initials tile until it resets or restarts.
 
 ## Unread
 - `ReadMark` exists per user for a channel's main timeline (`thread` is none) and for each followed thread. `latest` is the newest `seq` in that timeline, `seq` the last one read, `mentions` the unread mentions of this user in it.
