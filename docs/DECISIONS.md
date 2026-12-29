@@ -20,6 +20,10 @@ Modelled on Google Chat's in-line threads.
 - Deleting a root that has replies leaves a tombstone, so the thread stays readable.
 - Bots and agents can answer in a thread, which is their default for long exchanges.
 
+## Sharing messages
+- [Forward](research/53-forward-delivery.md) creates an independent top-level copy on the current server. The sender [confirms the audience](research/56-sharing-ui.md), which may include people who cannot see the original. Private source text can only go to a sealed destination. Encrypt both body and forwarded label there using the ordinary recipient checks and group omission notices. Preserve the body without notifying mentions again.
+- Copy link shares only a reference. The [source server checks access](research/54-message-lookup.md) for each reader. [Across a fleet](research/55-message-link-identity.md), use the same hub account on two existing connections. A preview sends only the original message location in its lookup; the excerpt stays on the reader’s device and never loads media or visits an external site.
+
 ## Server
 - One binary with modes `solo` (default), `node` and `hub`. Nodes dial out. How a fleet works is in `docs/FLEET.md`. Each channel has exactly one owning server. Local use continues when the hub is down.
 - SQLite through `bsqlite`, behind a storage port. One writer, WAL, `synchronous=FULL`, group commit. Persist before broadcast. Postgres is a later adapter.

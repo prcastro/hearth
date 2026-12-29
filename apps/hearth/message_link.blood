@@ -1,0 +1,187 @@
+namespace hearth
+
+priv const MESSAGE_PREFIX: str = "hearth://message/"
+priv const ORIGIN_LENGTH: u64 = 64
+priv const MAX_LINK_REQUESTS: u64 = 4
+priv const MAX_ROOM_LINKS: u64 = 48
+
+@derive(Eq, Show)
+pub struct MessageLink {
+    pub host: str
+    pub server: wire.Id = wire.NONE
+    pub target: model.MessageRef
+}
+
+priv fn message_origin(client: client.Client) -> wire.FleetIdentity {
+    client.state.fleet.clone() ?? wire.FleetIdentity { hub: client.link_origin.clone(), server: wire.NONE }
+}
+
+pub fn message_link(client: client.Client, message: wire.Message) -> str {
+    if message.id.is_none() || message.channel.is_none() { return "" }
+    let origin = message_origin(client)
+    if !valid_origin(origin.hub) { return "" }
+    "${MESSAGE_PREFIX}${origin.hub}/${origin.server.raw}/${message.channel.raw}/${message.thread.raw}/${message.id.raw}"
+}
+
+priv fn valid_origin(host: str) -> bool {
+    if host.len() != ORIGIN_LENGTH { return false }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn link_id(body: str, mut at: u64) -> Option<wire.Id> {
+    if at >= body.len() || body.byte(at) != '/' { return .None }
+    at += 1
+    let start = at
+    while at < body.len() && body.byte(at) >= '0' && body.byte(at) <= '9' {
+        at += 1
+        if at - start > 20 { return .None }
+    }
+    if at == start || (at - start > 1 && body.byte(start) == '0') { return .None }
+    let raw = parse_u64_opt(body[start..at]) ?? return .None
+    .Some(wire.Id { raw })
+}
+
+priv fn parse_message_link(body: str, mut at: u64) -> Option<MessageLink> {
+    let end = at + ORIGIN_LENGTH
+    if end >= body.len() || body.byte(end) != '/' { return .None }
+    let host = body[at..end]
+    if !valid_origin(host) { return .None }
+    at = end
+    let server = link_id(body, mut at) ?? return .None
+    let channel = link_id(body, mut at) ?? return .None
+    let thread = link_id(body, mut at) ?? return .None
+    let message = link_id(body, mut at) ?? return .None
+    if channel.is_none() || message.is_none() || thread == message { return .None }
+    .Some(MessageLink { host: host.clone(), server, target: model.MessageRef { channel, thread, message } })
+}
+
+priv fn link_ends_at(body: str, at: u64) -> bool {
+    if at == body.len() { return true }
+    let next = body.byte(at)
+    if next <= ' ' || next == ')' || next == '>' || next == ']' { return true }
+    (next == '.' || next == ',' || next == ';' || next == '!')
+        && (at + 1 == body.len() || body.byte(at + 1) <= ' ')
+}
+
+priv fn first_message_link(body: str) -> Option<(MessageLink, bool)> {
+    if body.len() > wire.MAX_BODY || body.len() < MESSAGE_PREFIX.len() + ORIGIN_LENGTH + 8 { return .None }
+    let from = 0u64
+    while from < body.len() {
+        let start = body.find_from(MESSAGE_PREFIX, from) catch { std.NotFound { .. } => return .None }
+        from = start + MESSAGE_PREFIX.len()
+        if start > 0 {
+            let before = body.byte(start - 1)
+            if before > ' ' && before != '(' && before != '<' && before != '[' { continue }
+        }
+        let at = from
+        let .Some(link) = parse_message_link(body, mut at) else { continue }
+        if !link_ends_at(body, at) { continue }
+        if body.contains("```") && editing.in_code_fence(body, start) { continue }
+        let standalone = body[0..start].trim().is_empty() && body[at..body.len()].trim().is_empty()
+        return .Some((link, standalone))
+    }
+    .None
+}
+
+pub fn linked_message(body: str) -> Option<MessageLink> {
+    let .Some((link, _)) = first_message_link(body) else { return .None }
+    .Some(link)
+}
+
+priv fn standalone_message_link(body: str) -> bool {
+    first_message_link(body) is .Some((_, true))
+}
+
+priv fn preview_session(server: Server) -> bool {
+    !server.blocked && !server.temporary && server.locked && server.client.authenticated()
+}
+
+priv fn can_preview(state: model.State, target: model.MessageRef) -> bool {
+    if state.channels.get_view(target.channel) is .Some(channel) && channel.kind is .Voice { return false }
+    actions_channel_bits(state, target.channel) & access.VIEW != 0
+}
+
+pub fn preview_server(app: App, link: MessageLink) -> Option<u64> {
+    let current: view Server = app.servers[app.shown]
+    if !preview_session(current) { return .None }
+    let .Some(fleet) = current.client.state.fleet else {
+        if link.server.is_none() && link.host == current.client.link_origin && can_preview(current.client.state, link.target) {
+            return .Some(app.shown)
+        }
+        return .None
+    }
+    if fleet.hub != link.host { return .None }
+    if fleet.server == link.server {
+        return if can_preview(current.client.state, link.target) { .Some(app.shown) } else { .None }
+    }
+    let viewer = model.connected_id(current.client.state)
+    if !fleet.hub_account || viewer.is_none() { return .None }
+    for i in 0..app.servers.len() {
+        let candidate: view Server = app.servers[i]
+        if candidate.client.state.fleet is .Some(identity)
+            && identity.hub_account && identity.hub == link.host && identity.server == link.server
+            && model.connected_id(candidate.client.state) == viewer
+            && preview_session(candidate) && can_preview(candidate.client.state, link.target) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Room.visible_links(room: Room, key: model.ThreadKey, mut links: Vec<MessageLink>) {
+    if room.composer.drafts.get_view(key) is .Some(draft) && draft.link is .Some(link) {
+        links.push(link.clone())
+    }
+    let pane: view Messages = room.messages
+    if !pane.has_key || pane.key != key || pane.rows.is_empty() { return }
+    let visible = pane.timeline.visible(120)
+    let end = std.num.min(visible.end, pane.rows.len())
+    let first = if pane.viewport == 0 && pane.timeline.pinned() { end.saturating_sub(12) } else { visible.first }
+    let limit = links.len() + MAX_ROOM_LINKS
+    for i in first..end {
+        if pane.rows[i].preview.link is .Some(link) {
+            if !links.contains(link) { links.push(link.clone()) }
+            if links.len() == limit { break }
+        }
+    }
+}
+
+priv fn preview_requests(state: model.State) -> u64 {
+    let count = 0u64
+    for op in state.pending_requests.values_view() {
+        if op is .GetMessage { .. } { count += 1 }
+    }
+    count
+}
+
+pub fn App.resolve_message_links(mut app: App) {
+    let shown = app.shown
+    app.servers[shown].previews_deferred = false
+    if app.servers[shown].here.is_none() || !preview_session(app.servers[shown]) { return }
+    let links: Vec<MessageLink> = []
+    app.servers[shown].main.visible_links(app.key(.Main), mut links)
+    if app.servers[shown].thread.is_some() {
+        app.servers[shown].side.visible_links(app.key(.Thread), mut links)
+    }
+    for link in links {
+        let .Some(slot) = preview_server(app, link) else { continue }
+        let target = link.target
+        let state: view model.State = app.servers[slot].client.state
+        if model.preview_waiting(state, target) {
+            app.servers[shown].previews_deferred = true
+            continue
+        }
+        if !model.needs_preview(state, target) || preview_requests(state) >= MAX_LINK_REQUESTS { continue }
+        if app.servers[slot].preview_budget.take(app.now_ms, 1).is_some() {
+            app.servers[shown].previews_deferred = true
+            continue
+        }
+        let _ = app.servers[slot].client.ask(.GetMessage {
+            channel: target.channel, thread: target.thread, message: target.message
+        })
+    }
+}

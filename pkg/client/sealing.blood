@@ -2,7 +2,7 @@ namespace client
 
 @derive(Eq, Show)
 priv enum SealedAction {
-    Send { nonce: str, channel: wire.Id, thread: wire.Id, body: str, mentions: Vec<wire.Id>, quote: wire.Id }
+    Send { nonce: str, channel: wire.Id, thread: wire.Id, body: str, mentions: Vec<wire.Id>, quote: wire.Id, forwarded: bool = false }
     Edit { channel: wire.Id, thread: wire.Id, message: wire.Id, body: str, mentions: Vec<wire.Id>, quote: wire.Id, origin: keyring.OrderOrigin }
     React { channel: wire.Id, thread: wire.Id, message: wire.Id, emoji: str, on: bool }
 }
@@ -188,14 +188,30 @@ pub fn Client.edit_source(client: Client, channel: wire.Id, message: wire.Id) ->
 priv fn edit_target(client: Client, channel: wire.Id, message: wire.Id) -> Option<(wire.Id, wire.Id, keyring.OrderOrigin)> {
     let .Some(ring) = client.keyring else { return .None }
     if client.edit_source(channel, message) is .Some(source) {
+        if source.forwarded { return .None }
         let .Some(origin) = keyring.edit_origin(ring, source) else { return .None }
         return .Some((source.thread, source.quote, origin))
     }
     if model.has_message(client.state, channel, message) { return .None }
     let .Some(session) = client.state.session else { return .None }
     let .Some(source) = client.sent_sources.get_view(message) else { return .None }
-    if source.channel != channel { return .None }
+    if source.channel != channel || source.forwarded { return .None }
     .Some((source.thread, source.quote, keyring.OrderOrigin { device: session.device, order: source.order }))
+}
+
+priv fn forwarded_edit_target(client: Client, key: model.ThreadKey, message: wire.Id) -> bool {
+    if client.state.timelines.get_view(key) is .Some(timeline) {
+        for row in timeline.messages {
+            if row.id == message { return row.forwarded }
+        }
+    }
+    if client.sent_sources.get_view(message) is .Some(source) && source.channel == key.channel { return source.forwarded }
+    for pending in client.state.pending_sends {
+        if pending.channel == key.channel && pending.message.id == message {
+            return pending.message.forwarded
+        }
+    }
+    false
 }
 
 priv fn message_thread(client: Client, channel: wire.Id, message: wire.Id, fallback: wire.Id) -> wire.Id {
@@ -232,20 +248,13 @@ priv fn stored_sent_reaction(mut client: Client, message: wire.Id, emoji: str) -
     .None
 }
 
-priv fn fault_is_permanent(code: wire.FaultCode) -> bool {
-    match code {
-        .Forbidden | .NotFound | .TooLarge | .BadRequest => true,
-        _ => false,
-    }
-}
-
 priv fn handle_send_failure(mut client: Client, nonce: str, fault: model.FaultInfo) -> bool {
     for index in 0..client.sending.len() {
         if client.sending[index].actions.len() == 0 { continue }
         if action_nonce(client.sending[index].actions[0]) != nonce { continue }
         client.sending[index].waiting_send = false
         client.sending[index].request_n = .None
-        if fault_is_permanent(fault.code) {
+        if model.permanent_send_failure(fault.code) || client.sending[index].actions[0] is .Send { forwarded: true, .. } {
             pop_channel_action(mut client, index)
             return true
         }
@@ -320,12 +329,36 @@ pub fn Client.refresh_blocked(mut client: Client, channel: wire.Id, nonce: str) 
     true
 }
 
+pub fn Client.can_retry_forward(client: Client, pending: model.PendingSend) -> bool {
+    if !pending.message.forwarded || !client.authenticated() || client.state.sealed_broken { return false }
+    let .Some(fault) = pending.failed else { return false }
+    if model.permanent_send_failure(fault.code) { return false }
+    let sealed = pending.needs_sealing || !pending.sealed.is_empty()
+    if channel_safety(client, pending.channel) != .Some(sealed) { return false }
+    let .Some(source) = pending.forward_source else { return false }
+    if (try check_forward_source(client.state, source, pending.text, sealed)).is_err() { return false }
+    if sealed && channel_index(client, pending.channel) is .Some(at) {
+        if client.sending[at].actions.any({ action => action_nonce(action) == pending.nonce }) { return false }
+    }
+    true
+}
+
 pub fn Client.retry(mut client: Client, nonce: str) -> bool {
     let pending_at = client.state.pending_sends.find_index { pending => pending.nonce == nonce }
     if pending_at is .Some(index) {
         let channel: wire.Id = client.state.pending_sends[index].channel
+        if client.state.pending_sends[index].message.forwarded && !client.can_retry_forward(client.state.pending_sends[index]) { return false }
         if channel_safety(client, channel) is .Some(true) {
             if client.state.pending_sends[index].failed is .None { return false }
+            if client.state.pending_sends[index].message.forwarded {
+                let _ = model.restart_sealed_send(mut client.state, nonce)
+                let at = ensure_channel_index(mut client, channel)
+                client.sending[at].actions.push(.Send {
+                    channel, nonce: nonce.clone(), thread: wire.NONE, body: client.state.pending_sends[index].text.clone(),
+                    mentions: [], quote: wire.NONE, forwarded: true
+                })
+                return true
+            }
             let .Some(action_at) = channel_index(client, channel) else { return false }
             if client.sending[action_at].actions.len() == 0 { return false }
             if action_nonce(client.sending[action_at].actions[0]) != nonce { return false }
@@ -349,53 +382,77 @@ priv fn report_send_failure(
     nonce: str,
     message: str,
     mark_pending: bool,
+    code: wire.FaultCode = .Internal,
 ) {
-    let fault = model.FaultInfo { code: .Internal, message: message.clone(), retry_ms: 0 }
+    let fault = model.FaultInfo { code, message: message.clone(), retry_ms: 0 }
     if mark_pending { let _ = model.fail_pending_send(mut client.state, nonce, fault) }
     client.pending_changes.push(.SendFailed { channel, thread, nonce: nonce.clone(), fault })
 }
 
-priv fn action_safety(mut client: Client, key: model.ThreadKey, nonce: str) -> Option<bool> needs { Store } {
+priv fn action_safety(mut client: Client, channel: wire.Id) -> bool needs { Store } fails { model.FaultInfo } {
     ensure_sealed_synced(mut client)
     if client.state.sealed_broken {
-        report_send_failure(mut client, key.channel, key.thread, nonce, "The sealed-channel record is unavailable, so nothing was sent.", false)
-        return .None
+        fail model.FaultInfo { code: .Internal, message: "The sealed-channel record is unavailable, so nothing was sent." }
     }
-    let safety: Option<bool> = channel_safety(client, key.channel)
-    if safety is .None {
-        report_send_failure(mut client, key.channel, key.thread, nonce, "This channel is not available.", false)
-        return .None
+    let .Some(safety) = channel_safety(client, channel) else {
+        fail model.FaultInfo { code: .NotFound, message: "This channel is not available." }
     }
     safety
 }
 
-pub fn Client.say(mut client: Client, key: model.ThreadKey, body: str, mentions: Vec<wire.Id>, quote: wire.Id) needs { Store, std.sys.Random } {
-    let _ = Client.enqueue_message(mut client, key, body, mentions, quote)
+priv fn check_forward_source(state: model.State, source: model.MessageRef, body: str, sealed: bool) fails { model.FaultInfo } {
+    let key = model.ThreadKey { channel: source.channel, thread: source.thread }
+    let unavailable = model.FaultInfo { code: .NotFound, message: "This message is no longer available." }
+    let .Some(original) = model.message_by_id(state, key, source.message) else { fail unavailable }
+    if original.deleted || original.body != body || !state.channels.contains(key.channel) { fail unavailable }
+    if !sealed && (model.channel_is_sealed(state, key.channel) || !original.sealed.is_empty()) {
+        fail model.FaultInfo { code: .Forbidden, message: "Private messages can only be forwarded to a private chat." }
+    }
+    if !original.sealed.is_empty() {
+        if model.opened_message(state, key, source.message).is_none() { fail unavailable }
+    } else if model.channel_is_sealed(state, key.channel) {
+        fail unavailable
+    }
 }
 
-pub fn Client.enqueue_message(mut client: Client, key: model.ThreadKey, body: str, mentions: Vec<wire.Id>, quote: wire.Id) -> Option<str> needs { Store, std.sys.Random } {
-    let safety: bool = match action_safety(mut client, key, "") {
-        .Some(value) => value
-        .None => return .None
-    }
+priv fn send_message(
+    mut client: Client,
+    key: model.ThreadKey,
+    body: str,
+    mentions: Vec<wire.Id>,
+    quote: wire.Id,
+    source: Option<model.MessageRef> = .None,
+) -> str needs { Store, std.sys.Random } fails { model.FaultInfo } {
+    let safety = action_safety(mut client, key.channel)?
+    let forwarded = source.is_some()
+    if source is .Some(original) { check_forward_source(client.state, original, body, safety)? }
     let nonce: str = vault.new_token() catch {
         vault.Error.Malformed | vault.Error.TooLarge | vault.Error.Authentication | vault.Error.Entropy | vault.Error.Crypto => {
-            report_send_failure(mut client, key.channel, key.thread, "", "Could not generate a random message nonce.", false)
-            return .None
+            fail model.FaultInfo { code: .Internal, message: "Could not generate a random message nonce." }
         }
     }
     if !safety {
-        let op: wire.Op = .Send { channel: key.channel, thread: key.thread, nonce: nonce.clone(), body: body.clone(), mentions: mentions.clone(), quote }
+        let op: wire.Op = .Send {
+            channel: key.channel,
+            thread: key.thread,
+            nonce: nonce.clone(),
+            body: body.clone(),
+            mentions: mentions.clone(),
+            quote,
+            forwarded,
+        }
         let request = model.begin(mut client.state, op, nonce, body)
         client.queue(request)
-        return .Some(nonce)
+        return nonce
     }
+    if forwarded && client.keyring is .None {
+        fail model.FaultInfo { code: .Unavailable, message: "Encryption keys are not available. Sign in again on this device." }
+    }
+    model.queue_sealed_send(mut client.state, key.channel, key.thread, nonce, body, mentions, quote, forwarded)
     if client.keyring is .None {
-        model.queue_sealed_send(mut client.state, key.channel, key.thread, nonce, body, mentions, quote)
         report_send_failure(mut client, key.channel, key.thread, nonce, "Encryption keys are not available for this device.", true)
-        return .Some(nonce)
+        return nonce
     }
-    model.queue_sealed_send(mut client.state, key.channel, key.thread, nonce, body, mentions, quote)
     let index: u64 = ensure_channel_index(mut client, key.channel)
     client.sending[index].actions.push(.Send {
         nonce: nonce.clone()
@@ -404,15 +461,56 @@ pub fn Client.enqueue_message(mut client: Client, key: model.ThreadKey, body: st
         body: body.clone()
         mentions: mentions.clone()
         quote
+        forwarded
     })
     drive_actions(mut client, client.state.now_ms)
-    .Some(nonce)
+    nonce
+}
+
+pub fn Client.say(mut client: Client, key: model.ThreadKey, body: str, mentions: Vec<wire.Id>, quote: wire.Id) needs { Store, std.sys.Random } {
+    let _ = Client.enqueue_message(mut client, key, body, mentions, quote)
+}
+
+pub fn Client.enqueue_message(mut client: Client, key: model.ThreadKey, body: str, mentions: Vec<wire.Id>, quote: wire.Id)
+    -> Option<str> needs { Store, std.sys.Random } {
+    match try send_message(mut client, key, body, mentions, quote) {
+        .Ok(nonce) => .Some(nonce),
+        .Err(fault) => {
+            client.pending_changes.push(.SendFailed { channel: key.channel, thread: key.thread, nonce: "", fault })
+            .None
+        },
+    }
+}
+
+pub fn Client.forward(mut client: Client, channel: wire.Id, body: str, source: model.MessageRef) -> str
+    needs { Store, std.sys.Random } fails { model.FaultInfo } {
+    if !client.authenticated() {
+        fail model.FaultInfo { code: .Unavailable, message: "Reconnect to this server and try again." }
+    }
+    if text.check_body(body) is .Err(_) {
+        fail model.FaultInfo { code: .BadRequest, message: "This message can't be forwarded." }
+    }
+    let nonce = send_message(mut client, model.ThreadKey { channel, thread: wire.NONE }, body, [], wire.NONE, .Some(source))?
+    for pending in mut client.state.pending_sends {
+        if pending.nonce == nonce {
+            pending.forward_source = .Some(source)
+            break
+        }
+    }
+    nonce
 }
 
 pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, body: str, mentions: Vec<wire.Id>) needs { Store, std.sys.Random } {
-    let safety: bool = match action_safety(mut client, key, "") {
-        .Some(value) => value
-        .None => return
+    let safety = action_safety(mut client, key.channel) catch {
+        fault => {
+            client.pending_changes.push(.SendFailed { channel: key.channel, thread: key.thread, nonce: "", fault })
+            return
+        }
+    }
+    let thread: wire.Id = message_thread(client, key.channel, message, key.thread)
+    if forwarded_edit_target(client, model.ThreadKey { channel: key.channel, thread }, message) {
+        report_send_failure(mut client, key.channel, thread, "", "Forwarded messages can't be edited.", false)
+        return
     }
     if !safety {
         let op: wire.Op = .Edit { channel: key.channel, message, body: body.clone(), mentions: mentions.clone() }
@@ -442,9 +540,11 @@ pub fn Client.edit(mut client: Client, key: model.ThreadKey, message: wire.Id, b
 }
 
 pub fn Client.react(mut client: Client, key: model.ThreadKey, message: wire.Id, emoji: str, on: bool) needs { Store, std.sys.Random } {
-    let safety: bool = match action_safety(mut client, key, "") {
-        .Some(value) => value
-        .None => return
+    let safety = action_safety(mut client, key.channel) catch {
+        fault => {
+            client.pending_changes.push(.SendFailed { channel: key.channel, thread: key.thread, nonce: "", fault })
+            return
+        }
     }
     let thread: wire.Id = message_thread(client, key.channel, message, key.thread)
     if !safety {
@@ -533,19 +633,23 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
         if !reopened {
             let nonce: str = action_nonce(action)
             report_send_failure(mut client, channel_id, action_thread(action), nonce, "Encryption keys are not available for this device.", nonce.len() > 0)
-            if index < client.sending.len() { client.sending[index].retry = .Manual }
+            if action is .Send { forwarded: true, .. } {
+                pop_channel_action(mut client, index)
+            } else if index < client.sending.len() {
+                client.sending[index].retry = .Manual
+            }
             return
         }
         client.keyring_lost = false
     }
     let outcome: Result<keyring.Sealing, keyring.Error> = match action {
-        .Send { thread, body, mentions, quote, .. } => kr_seal(
+        .Send { thread, body, mentions, quote, forwarded, .. } => kr_seal(
             mut client,
             channel,
             thread,
             wire.NONE,
             .Message,
-            keyring.Note { body: body.clone(), mentions: mentions.clone(), quote },
+            keyring.Note { body: body.clone(), mentions: mentions.clone(), quote, forwarded },
             now_ms,
         ),
         .Edit { thread, message, body, mentions, quote, origin, .. } => {
@@ -611,12 +715,14 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             if error is .Storage { client.keyring_lost = true }
             let nonce: str = action_nonce(action)
             let message: str = "Could not encrypt the message: ${std.text.show(error)}."
-            report_send_failure(mut client, channel_id, action_thread(action), nonce, message, nonce.len() > 0)
             let permanent: bool = match error {
                 .TooLarge | .NotSealed | .NotMember | .Malformed | .UntrustedDevice => true,
                 _ => false,
             }
-            if permanent {
+            let forwarded = action is .Send { forwarded: true, .. }
+            let code: wire.FaultCode = if forwarded && permanent { .BadRequest } else { .Internal }
+            report_send_failure(mut client, channel_id, action_thread(action), nonce, message, nonce.len() > 0, code)
+            if permanent || forwarded {
                 pop_channel_action(mut client, index)
             } else if index < client.sending.len() {
                 client.sending[index].waiting_send = false
@@ -708,6 +814,43 @@ priv fn complete_action_by_nonce(mut client: Client, nonce: str) {
             return
         }
     }
+}
+
+priv fn discard_unavailable_forwards(mut client: Client) {
+    let removed: Vec<str> = []
+    for pending in client.state.pending_sends {
+        if !pending.message.forwarded { continue }
+        let sealed = pending.needs_sealing || !pending.sealed.is_empty()
+        if client.state.sealed_broken || channel_safety(client, pending.channel) != .Some(sealed) {
+            removed.push(pending.nonce.clone())
+            client.pending_changes.push(.SendFailed {
+                channel: pending.channel, thread: pending.thread, nonce: pending.nonce.clone()
+                fault: model.FaultInfo { code: .NotFound, message: "This destination is no longer available." }
+            })
+        }
+    }
+    for index in 0..client.sending.len() {
+        let queue: view ChannelSending = client.sending[index]
+        if !client.state.sealed_broken && channel_safety(client, queue.channel) == .Some(true) { continue }
+        for action in queue.actions {
+            if action is .Send { forwarded: true, nonce, .. } { removed.push(nonce.clone()) }
+        }
+        if !queue.actions.is_empty() && queue.actions[0] is .Send { forwarded: true, .. } {
+            reset_channel_flags(mut client, index)
+        }
+        client.sending[index].actions.retain { action => !(action is .Send { forwarded: true, .. }) }
+    }
+    if !removed.is_empty() {
+        client.state.pending_sends.retain { pending => !removed.contains(pending.nonce) }
+        client.state.pending_requests.retain({ _, op => !(op is .Send { nonce, .. } && removed.contains(nonce)) })
+    }
+    for nonce in removed { let _ = client.pending_send_orders.remove(nonce) }
+    let queued = client.outbox.filter { frame =>
+        let .Ok(request) = try wire.decode_request(frame) else { return true }
+        let .Send { nonce, forwarded, .. } = request.op else { return true }
+        !removed.contains(nonce) && (!forwarded || outgoing_allowed(client, request.op))
+    }
+    client.outbox = queued
 }
 
 priv fn action_request_n_is(client: Client, n: u64) -> bool {

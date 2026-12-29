@@ -9,7 +9,11 @@ pub fn apply(mut state: State, frame: wire.Frame) -> Vec<Change> {
         }
         .Reply { n, answer } => {
             let pending: Option<wire.Op> = state.pending_requests.remove(n)
-            apply_answer(mut state, n, pending, answer, mut changes)
+            if pending is .Some(op) && lookup_target(op) is .Some(target) {
+                apply_preview_answer(mut state, target, answer, mut changes)
+            } else {
+                apply_answer(mut state, n, pending, answer, mut changes)
+            }
         }
         .Fault { n, code, message, retry_ms } => {
             let pending: Option<wire.Op> = state.pending_requests.remove(n)
@@ -26,6 +30,13 @@ pub fn apply(mut state: State, frame: wire.Frame) -> Vec<Change> {
                         changes.push(Change.Fault { n, fault })
                     }
                 }
+                .Some(.GetMessage { channel, thread, message: wanted }) => {
+                    let target = MessageRef { channel, thread, message: wanted }
+                    if preview_target_valid(target) {
+                        preview_faulted(mut state, target, fault)
+                        changes.push(Change.Preview { target })
+                    }
+                }
                 _ => changes.push(Change.Fault { n, fault }),
             }
         }
@@ -38,8 +49,10 @@ pub fn apply(mut state: State, frame: wire.Frame) -> Vec<Change> {
             }
         }
         .Reset => {
+            let removed_previews: Vec<MessageRef> = preview_refs_all(state)
             reset_synced(mut state)
             changes.push(Change.Reset)
+            push_preview_changes(removed_previews, mut changes)
         }
     }
     changes
@@ -60,10 +73,15 @@ priv fn apply_answer(
             changes.push(Change.Done { n })
         }
         .PasswordChanged { bots } => changes.push(Change.PasswordChanged { n, bots }),
-        .Session { session } => load_session(mut state, session, mut changes),
+        .Session { session } => {
+            let removed_previews: Vec<MessageRef> = preview_refs_all(state)
+            load_session(mut state, session, mut changes)
+            push_preview_changes(removed_previews, mut changes)
+        },
         .Made { id } => changes.push(Change.Made { n, id }),
         .Invite { code } => changes.push(Change.Invite { n, code: code.clone() }),
         .Sent { message } => apply_sent_answer(mut state, pending, message, mut changes),
+        .MessageFound { .. } => (),
         .Page { messages, users, more } => {
             let community: Option<wire.Id> = match pending {
                 .Some(.History { channel, .. }) => match state.channels.get_view(channel) {
@@ -255,6 +273,9 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
             }
         }
         .MessageChanged { message } => {
+            if preview_on_message_changed(mut state, message) is .Some(target) {
+                changes.push(.Preview { target })
+            }
             let key = message_key(message)
             let .Some(existing) = message_location(state, message.id) else { return }
             if !same_message_place(existing, message) { return }
@@ -306,43 +327,71 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
         }
         .CommunityAdded { community } => {
             let id: wire.Id = community.id
+            let old_previews = clear_previews_for_community(mut state, id)
             apply_community_added(mut state, community)
+            let removed_previews: Vec<MessageRef> = clear_previews_for_community(mut state, id)
             changes.push(Change.Community { community: id, removed: false })
+            push_preview_changes(old_previews, mut changes)
+            push_preview_changes(removed_previews, mut changes)
         }
         .CommunityRemoved { community } => {
+            let removed_previews: Vec<MessageRef> = preview_refs_for_community(state, community)
             let ids: Vec<wire.Id> = apply_community_removed(mut state, community)
             for channel in ids {
                 changes.push(Change.Channel { channel, removed: true })
             }
             changes.push(Change.Community { community, removed: true })
+            push_preview_changes(removed_previews, mut changes)
         }
         .ChannelSet { channel } => {
             let id: wire.Id = channel.id
+            let access_changed: bool = match state.channels.get_view(id) {
+                .Some(old) => old.community != channel.community || old.kind != channel.kind || old.privacy != channel.privacy
+                    || old.overwrites != channel.overwrites || old.members != channel.members,
+                .None => true,
+            }
             let cleared: bool = store_channel(mut state, channel)
             changes.push(Change.Channel { channel: id, removed: false })
             if cleared { changes.push(Change.Timeline { key: ThreadKey { channel: id, thread: wire.NONE } }) }
+            if cleared || access_changed {
+                let removed_previews: Vec<MessageRef> = clear_previews_for_channel(mut state, id)
+                push_preview_changes(removed_previews, mut changes)
+            }
         }
         .ChannelRemoved { community, channel } => {
+            let removed_previews: Vec<MessageRef> = preview_refs_for_channel(state, channel)
             remove_channel_from_community(mut state, community, channel)
             remove_channel_data(mut state, channel)
             changes.push(Change.Channel { channel, removed: true })
+            push_preview_changes(removed_previews, mut changes)
         }
         .RoleSet { role } => {
             let community: wire.Id = role.community
             let role_id: wire.Id = role.id
+            let removed_previews: Vec<MessageRef> = clear_previews_for_community(mut state, community)
             store_role(mut state, role)
             changes.push(Change.Role { community, role: role_id, removed: false })
+            push_preview_changes(removed_previews, mut changes)
         }
         .RoleRemoved { community, role } => {
+            let removed_previews: Vec<MessageRef> = clear_previews_for_community(mut state, community)
             remove_role(mut state, community, role)
             changes.push(Change.Role { community, role, removed: true })
+            push_preview_changes(removed_previews, mut changes)
         }
         .MemberSet { member, user } => {
             let community: wire.Id = member.community
             let user_id: wire.Id = member.user
+            let is_me: bool = user_id == connected_id(state)
+            let removed_previews: Vec<MessageRef> = if is_me {
+                clear_previews_for_community(mut state, community)
+            } else {
+                Vec.new()
+            }
             store_user(mut state, user)
             store_member(mut state, member)
             changes.push(Change.Member { community, user: user_id, removed: false })
+            push_preview_changes(removed_previews, mut changes)
         }
         .MemberCount { community, count } => {
             let _ = state.communities.modify(community, |mut found: wire.Community| {
@@ -354,8 +403,15 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
             }
         }
         .MemberRemoved { community, user } => {
+            let is_me: bool = user == connected_id(state)
+            let removed_previews: Vec<MessageRef> = if is_me {
+                clear_previews_for_community(mut state, community)
+            } else {
+                Vec.new()
+            }
             remove_member(mut state, community, user)
             changes.push(Change.Member { community, user, removed: true })
+            push_preview_changes(removed_previews, mut changes)
         }
         .DevicesChanged { user } => {
             apply_devices_changed(mut state, user)

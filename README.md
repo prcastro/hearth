@@ -9,9 +9,10 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 ## What works
 
 - **Channels, direct messages and group chats,** with threads, mentions, reactions, quotes, edits and unread marks
+- **Forward and Copy link** in the message’s **…** menu
 - **Rich text:** tables, lists, highlighted code, linked images and video that load only when you click
 - **Image messages:** click the paperclip, choose a PNG or JPEG (up to 8 MiB and 16 megapixels), preview the resized copy and select **Send image**. Community members need **Attach files** permission. Use the paper airplane or Enter to send text.
-- **Voice channels** with automatic speech levels. In voice settings, turn on **Noise suppression** to reduce fans and typing. Use **Hear yourself** to check the result. Suppression adds about 20 ms and starts off.
+- **Voice channels** with automatic speech levels. Click the gear at the bottom of the sidebar and choose **Voice settings**. Turn on **Noise suppression** to reduce fan and keyboard noise. Use **Hear yourself** to check the result. Suppression adds about 20 ms and starts off.
 - **Roles and permissions,** per community and per channel
 - **Several servers in one window,** standing alone or linked through a central server
 - **A command line client** for scripts, bots and tests
@@ -20,11 +21,16 @@ Not built yet: general file sharing, search, game streaming, and apps for macOS 
 
 | Voice channel | Quick switcher |
 |---|---|
-| ![Four people in a voice channel](docs/images/call.png) | ![Finding a channel or person by name](docs/images/switcher.png) |
+| ![Four people in a voice channel, with mute, deafen, settings and hang-up controls beside your name](docs/images/call.png) | ![Finding a channel or person by name](docs/images/switcher.png) |
 
 ![Choosing between two servers linked to one central server](docs/images/fleet.png)
 
 *The first three pictures show sample content; the last one is three real servers on one machine.*
+
+## Share a message
+
+- **Forward** sends a separate copy to another channel or an existing DM or group chat on this server. A message from a private chat can only be forwarded to another private chat. Choose a destination, check the audience, then select **Forward**. Private copies follow the same device checks as ordinary messages, and the destination group shows which members were left out. Forwarded copies keep the original formatting and images without sending new mention notifications. You can delete a copy, but you can’t edit it. Later edits and deletions of the original won’t change it.
+- **Copy link** puts a Hearth link on the clipboard. Paste it into a conversation to preview the first link in the draft. When you send it, each reader sees an excerpt only if they can read the original. This works across communities and between servers in the same fleet when the reader is signed in to both with the same account. A link can’t grant access or connect anyone to a server.
 
 ## Small and fast
 

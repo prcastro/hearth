@@ -1,0 +1,148 @@
+namespace client
+
+test "a sealed link and a history message both warn about conflicting order whichever opened first" {
+    for preview_first in [false, true] {
+        provide { Store.Memory, std.sys.Random.Live } {
+            let p = ready_pair()
+            let warm = talk(mut p, "warm")
+            assert shown(p.b, warm.seq) == "warm"
+            let one = r8_send_local(mut p, "first", 3_000)
+            let two = r8_send_local(mut p, "second", 4_000)
+            deliver(mut p)
+            let target = model.MessageRef { channel: DM, thread: wire.NONE, message: one.id }
+            let n = p.b.ask(.GetMessage { channel: DM, message: one.id })
+            let _ = p.b.take_outbox()
+            let lookup = wire.Frame.Reply { n, answer: .MessageFound { message: wire.Message { seq: 21, ..one } } }
+            let history = wire.Frame.Event { at: 0, event: .MessageSent {
+                message: wire.Message { seq: 20, ..two.clone() }, nonce: ""
+            } }
+            let changes = if preview_first {
+                let _ = feed(mut p.b, lookup)
+                assert model.preview_order_confirmed(p.b.state, target)
+                feed(mut p.b, history)
+            } else {
+                let _ = feed(mut p.b, history)
+                assert model.message_order_confirmed(p.b.state, DMKEY, two.id)
+                feed(mut p.b, lookup)
+            }
+            assert shown(p.b, 20) == "second" && model.message_at(p.b.state, DMKEY, 21).is_none()
+            assert model.preview(p.b.state, target) is .Some(message) && message.body == "first"
+            assert !model.preview_order_confirmed(p.b.state, target)
+            assert !model.message_order_confirmed(p.b.state, DMKEY, two.id)
+            assert changes.contains(.Timeline { key: DMKEY }) && changes.contains(.Preview { target })
+        }
+    }
+}
+
+test "forgetting a login discards its pending and resolved previews" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://forget/gateway")
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, test_session("token"), 100)
+        let dest = wire.Id { raw: 5 }
+        client.state.channels.insert(dest, channel(5, .Open))
+        let first = model.MessageRef { channel: dest, thread: wire.NONE, message: wire.Id { raw: 60 } }
+        let second = model.MessageRef { message: wire.Id { raw: 61 }, ..first }
+        let n = client.ask(.GetMessage { channel: dest, message: first.message })
+        let message = wire.Message {
+            id: first.message, channel: dest, author: wire.Id { raw: 1 }, body: "secret", seq: 1, sent_at_ms: 100, info: .None
+        }
+        let _ = client.receive_frame(.Reply { n, answer: .MessageFound { message } }, 200)
+        let _ = client.ask(.GetMessage { channel: dest, message: second.message })
+        assert model.preview(client.state, first).is_some()
+        client.forget_saved_session()
+        assert model.preview(client.state, first).is_none()
+        assert model.needs_preview(client.state, second)
+    }
+}
+
+test "client preview faults become preview changes, stay unavailable and clear on disconnect" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://preview-fault/gateway")
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, test_session("token"), 100)
+        let channel_id: wire.Id = wire.Id { raw: 5u64 }
+        client.state.channels.insert(channel_id, channel(5u64, .Open))
+        let target = model.MessageRef {
+            channel: channel_id
+            thread: wire.NONE
+            message: wire.Id { raw: 60u64 }
+        }
+        let n = client.ask(.GetMessage { channel: channel_id, thread: wire.NONE, message: target.message })
+        assert n > 0u64
+        let _ = client.take_outbox()
+        let changes = client.receive(wire.encode_frame(.Fault {
+            n
+            code: .Unavailable
+            message: "trying again later"
+            retry_ms: 500
+        }), 1_000)
+        assert changes == [model.Change.Preview { target }]
+        assert !changes.any({ change => change is .Fault { .. } })
+        assert model.preview(client.state, target) is .None
+        assert !model.needs_preview(client.state, target)
+        client.link_down(0)
+        assert model.preview(client.state, target) is .None
+        assert model.needs_preview(client.state, target)
+    }
+}
+
+test "sealed preview opens through the keyring with authenticated forwarded and no timeline rows" {
+    provide { Store.Memory, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let hub = test_hub()
+        let alice = wire.Id { raw: 42u64 }
+        let bob = wire.Id { raw: 43u64 }
+        let a_device = wire.Id { raw: 9u64 }
+        let b_device = wire.Id { raw: 8u64 }
+        let channel_id: wire.Id = wire.Id { raw: 500u64 }
+        let client_a = Client.new_for_server("ws://preview-a")
+        let client_b = Client.new_for_server("ws://preview-b")
+        client_a.link_up(1)
+        client_b.link_up(2)
+        let _ = fixture_sign_in(mut client_a, pair_session(42u64, 9u64, "ta", 500u64), 1_000)
+        let _ = fixture_sign_in(mut client_b, pair_session(43u64, 8u64, "tb", 500u64), 1_000)
+        let _ = hub_pump(mut hub, mut client_a, alice, a_device, 1_100)
+        let _ = hub_pump(mut hub, mut client_b, bob, b_device, 1_100)
+        client_a.state.now_ms = 2_000u64
+        let source = forward_test_source(mut client_a, "forwarded secret")
+        let nonce = client_a.forward(channel_id, "forwarded secret", source)?
+        assert nonce.len() > 0u64
+        let _ = hub_pump(mut hub, mut client_a, alice, a_device, 2_000)
+        let .Some(.MessageSent { message: sealed, .. }) = hub.events.get_cloned(hub.events.len() - 1u64) else {
+            assert false
+            return
+        }
+        assert sealed.channel == channel_id && sealed.sealed.len() > 0u64
+        let target = model.MessageRef { channel: channel_id, thread: wire.NONE, message: sealed.id }
+        let n = client_b.ask(.GetMessage { channel: channel_id, thread: wire.NONE, message: sealed.id })
+        let requested = client_b.take_outbox()
+        assert requested.len() == 1u64
+        let changes = client_b.receive(wire.encode_frame(.Reply {
+            n
+            answer: .MessageFound { message: sealed.clone(), users: [] }
+        }), 2_500)
+        assert changes.any({ change => change == model.Change.Preview { target } })
+        assert model.preview(client_b.state, target) is .None
+        assert !model.needs_preview(client_b.state, target)
+        assert model.preview_order_confirmed(client_b.state, target)
+        assert client_b.state.timelines.is_empty()
+        let _ = hub_pump(mut hub, mut client_b, bob, b_device, 2_600)
+        let letters: Vec<wire.Letter> = Vec.new()
+        for letter in hub.letters {
+            if letter.to_device == b_device { letters.push(letter.clone()) }
+        }
+        for letter in move letters {
+            let _ = client_b.receive(wire.encode_frame(.Event {
+                at: 0u64
+                event: .LetterCame { letter: letter.clone() }
+            }), 2_700)
+        }
+        let _ = hub_pump(mut hub, mut client_b, bob, b_device, 2_800)
+        let opened = model.preview(client_b.state, target) ?? { assert false; return }
+        assert opened.body == "forwarded secret" && opened.forwarded
+        assert client_b.state.timelines.is_empty()
+        assert client_b.state.cursor == 0u64
+        assert model.ReadMarks.len(client_b.state.read_marks) == 0u64
+        assert !model.unread_main(client_b.state, channel_id).unread
+    }
+}

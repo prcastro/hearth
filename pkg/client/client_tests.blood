@@ -618,7 +618,7 @@ priv fn hub_handle(mut hub: TestHub, user: wire.Id, device: wire.Id, op: wire.Op
             }
             .Done
         },
-        .Send { channel, thread, nonce, body, sealed, epoch, mentions, quote } => {
+        .Send { channel, thread, nonce, body, sealed, epoch, mentions, quote, forwarded } => {
             let id = hub.next_id
             hub.next_id += 1u64
             let base: u64 = hub.seq.get_cloned(model.ThreadKey { channel, thread }) ?? 0u64
@@ -636,6 +636,7 @@ priv fn hub_handle(mut hub: TestHub, user: wire.Id, device: wire.Id, op: wire.Op
                 device
                 mentions: mentions.clone()
                 quote
+                forwarded
                 info: .None
             }
             hub.events.push(.MessageSent { message: message.clone(), nonce: nonce.clone() })
@@ -1745,6 +1746,512 @@ test "resume replay hides incoming changes until live state resumes" {
             nonce: "",
         } }), 2_500)
         assert !own.any({ change => change is .Incoming { .. } })
+    }
+}
+
+priv fn hub_send_nonce(request: wire.Request) -> Option<str> {
+    match request.op {
+        .Send { nonce, .. } => .Some(nonce.clone()),
+        _ => .None,
+    }
+}
+
+priv fn hub_next_send(
+    mut hub: TestHub,
+    mut client: Client,
+    user: wire.Id,
+    device: wire.Id,
+    now_ms: u64,
+    nonce: str,
+) -> Option<wire.Request> needs { Store, std.sys.Random } {
+    for _ in 0..64u64 {
+        let outbox: Vec<str> = client.take_outbox()
+        if outbox.len() == 0 { return .None }
+        let count: u64 = outbox.len()
+        for i in 0..count {
+            let decoded: Option<wire.Request> = try { .Some(wire.decode_request(outbox[i].clone())?) } catch { std.json.Bad { .. } => .None }
+            let .Some(request) = decoded else { continue }
+            let target: bool = match hub_send_nonce(request) {
+                .Some(value) => value == nonce,
+                .None => false,
+            }
+            if target {
+                for j in i + 1..count { client.outbox.push(outbox[j].clone()) }
+                return .Some(request)
+            }
+            let answer: wire.Answer = hub_handle(mut hub, user, device, request.op)
+            let _ = client.receive(wire.encode_frame(.Reply { n: request.n, answer }), now_ms)
+        }
+    }
+    .None
+}
+
+priv fn find_event_message(events: Vec<wire.Event>, nonce: str) -> Option<wire.Message> {
+    for event in events {
+        match event {
+            .MessageSent { message, nonce: event_nonce } => if event_nonce == nonce {
+                return .Some(message.clone())
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn forward_test_source(mut client: Client, body: str) -> model.MessageRef {
+    let source = wire.Id { raw: 91 }
+    let key = model.ThreadKey { channel: source, thread: wire.NONE }
+    client.state.channels.insert(source, channel(source.raw, .Open))
+    model.open_timeline(mut client.state, key)
+    let seq = if client.state.timelines.get_view(key) is .Some(timeline) { timeline.messages.len() + 1 } else { 1u64 }
+    let message = wire.Message {
+        id: wire.Id { raw: 30_000 + seq }, channel: source, seq, author: ALICE, body: body.clone(), sent_at_ms: 1_000, info: .None
+    }
+    let _ = model.apply(mut client.state, .Event { at: 0, event: .MessageSent { message: message.clone(), nonce: "" } })
+    model.MessageRef { channel: source, thread: wire.NONE, message: message.id }
+}
+
+test "forwarding an open message preserves raw body and marks a fresh top-level send" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let client = Client.new_for_server("ws://forward-open/gateway")
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, test_session("first"), 1_000)
+        let _ = client.take_outbox()
+        let target = wire.Id { raw: 10u64 }
+        client.state.channels.insert(target, channel(10u64, .Open))
+        let body: str = "![Image](data:image/png;base64,AAAA) **raw** <@42>"
+        let source = forward_test_source(mut client, body)
+        let nonce = client.forward(target, body, source)?
+        assert nonce.len() > 0u64
+        let out: Vec<str> = client.take_outbox()
+        assert out.len() == 1u64
+        let request: wire.Request = try { wire.decode_request(out[0])? } catch { std.json.Bad { .. } => { assert false; return } }
+        assert request.op == wire.Op.Send {
+            channel: target,
+            thread: wire.NONE,
+            nonce: nonce.clone(),
+            body: body.clone(),
+            mentions: [],
+            quote: wire.NONE,
+            forwarded: true,
+        }
+        assert client.state.pending_sends.len() == 1u64
+        let pending = client.state.pending_sends[0].clone()
+        assert pending.nonce == nonce
+        assert pending.thread.is_none()
+        assert pending.message.forwarded
+        assert pending.message.thread.is_none()
+        assert pending.message.body == body
+        assert pending.message.mentions.is_empty()
+        assert pending.message.quote.is_none()
+        let changes: Vec<model.Change> = client.receive(wire.encode_frame(.Fault {
+            n: request.n,
+            code: .Unavailable,
+            message: "busy",
+            retry_ms: 0,
+        }), 2_000)
+        assert changes.any({ change => match change {
+            .SendFailed { nonce: failed, .. } => failed == nonce,
+            _ => false,
+        } })
+        assert client.state.pending_sends[0].message.forwarded
+        assert client.retry(nonce)
+        let retried: Vec<str> = client.take_outbox()
+        assert retried.len() == 1u64
+        let again: wire.Request = try { wire.decode_request(retried[0])? } catch { std.json.Bad { .. } => { assert false; return } }
+        assert again.op == request.op
+        assert client.state.pending_sends[0].message.forwarded
+    }
+}
+
+test "forwarding an opened private message to an unsealed channel queues nothing" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let body = "private source never sent unsealed"
+        let original = talk(mut p, body)
+        assert shown(p.b, original.seq) == body
+        let target = wire.Id { raw: 90 }
+        p.b.state.channels.insert(target, channel(target.raw, .Open))
+        let _ = p.b.take_outbox()
+        let source = model.MessageRef { channel: DM, thread: wire.NONE, message: original.id }
+        let result = try p.b.forward(target, body, source)
+        assert result is .Err(fault) && fault.code == .Forbidden
+        assert p.b.take_outbox().is_empty() && p.b.state.pending_sends.is_empty()
+    }
+}
+
+test "a forward interrupted before acknowledgement resumes once with its original nonce" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://resume-forward/gateway")
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, test_session("session"), 1_000)
+        let hub = test_hub()
+        let _ = hub_pump(mut hub, mut client, ALICE, ADEV, 1_100)
+        let target = wire.Id { raw: 10 }
+        client.state.channels.insert(target, channel(10, .Open))
+        client.state.cursor = 19
+        let source = forward_test_source(mut client, "original")
+        let nonce = client.forward(target, "original", source)?
+        assert !nonce.is_empty()
+        let sent = client.take_outbox()
+        let request = wire.decode_request(sent[0])?
+        client.link_down(500)
+        client.link_up(2)
+        let frames = client.take_outbox()
+        assert frames.len() == 1
+        let resume = wire.decode_request(frames[0])?
+        assert resume.op is .Resume { cursor: 19, .. }
+        let _ = client.receive_frame(.Reply { n: resume.n, answer: .Done }, 600)
+        let replayed = client.take_outbox()
+        assert replayed.len() == 1
+        let again = wire.decode_request(replayed[0])?
+        assert request.op == again.op && request.n != again.n
+        let _ = client.receive_frame(.Reply { n: resume.n, answer: .Done }, 700)
+        assert client.take_outbox().is_empty()
+        let copied = wire.Message { id: wire.Id { raw: 80 }, seq: 20, ..client.state.pending_sends[0].message.clone() }
+        let changes = client.receive_frame(.Event { at: 20, event: .MessageSent { message: copied.clone(), nonce: nonce.clone() } }, 800)
+        assert changes.contains(model.Change.SendConfirmed { nonce, message: copied.id })
+        assert client.state.pending_sends.is_empty()
+        let confirmed = client.receive_frame(.Reply { n: again.n, answer: .Sent { message: copied } }, 900)
+        assert !confirmed.any({ change => change is .SendConfirmed { .. } })
+    }
+}
+
+test "a private forward waits for resume and seals another attempt with the same nonce" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        p.a.state.cursor = 19
+        let source = forward_test_source(mut p.a, "private copy")
+        let nonce = p.a.forward(DM, "private copy", source)?
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_000, nonce) else { assert false; return }
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let resume = wire.decode_request(p.a.take_outbox()[0])?
+        assert resume.op is .Resume { cursor: 19, .. }
+        let _ = p.a.tick(6_010)
+        assert p.a.take_outbox().is_empty()
+        let _ = feed(mut p.a, .Reply { n: resume.n, answer: .Done })
+        let .Some(second) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 6_020, nonce) else { assert false; return }
+        assert second.n != first.n && second.op != first.op
+        assert second.op is .Send { body: "", forwarded: false, sealed, .. } && !sealed.is_empty()
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, second.op)
+        let _ = feed(mut p.a, .Reply { n: second.n, answer })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+        assert p.a.take_outbox().is_empty()
+        let message = last_sent(p)
+        deliver(mut p)
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: message.clone(), nonce: "" } })
+        let .Some(copy) = model.message_at(p.b.state, DMKEY, message.seq) else { assert false; return }
+        assert copy.body == "private copy" && copy.forwarded
+    }
+}
+
+test "a refused private forward waits for a manual retry even after a reconnect" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        p.a.state.cursor = 19
+        let source = forward_test_source(mut p.a, "private copy")
+        let nonce = p.a.forward(DM, "private copy", source)?
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_000, nonce) else { assert false; return }
+        let _ = feed(mut p.a, .Fault { n: first.n, code: .Unavailable, message: "busy" })
+        assert !p.a.is_sealing()
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let resume = wire.decode_request(p.a.take_outbox()[0])?
+        let _ = feed(mut p.a, .Reply { n: resume.n, answer: .Done })
+        assert p.a.take_outbox().is_empty()
+        assert p.a.state.pending_sends[0].failed.is_some()
+        assert p.a.retry(nonce)
+        let _ = p.a.tick(6_100)
+        let .Some(second) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 6_100, nonce) else { assert false; return }
+        assert p.a.state.pending_sends[0].forward_source == .Some(source)
+        assert second.op is .Send { body: "", forwarded: false, sealed, .. } && !sealed.is_empty()
+        let _ = feed(mut p.a, .Fault { n: second.n, code: .Forbidden, message: "not allowed" })
+        assert !p.a.retry(nonce) && !p.a.is_sealing()
+    }
+}
+
+test "ending a login discards queued forwards before another account signs in" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let target = wire.Id { raw: 10 }
+        p.a.state.channels.insert(target, channel(10, .Open))
+        let public_source = forward_test_source(mut p.a, "open copy")
+        let private_source = forward_test_source(mut p.a, "private copy")
+        assert !p.a.forward(target, "open copy", public_source)?.is_empty()
+        assert !p.a.forward(DM, "private copy", private_source)?.is_empty()
+        assert p.a.state.pending_sends.len() == 2
+        p.a.forget_saved_session()
+        assert p.a.take_outbox().is_empty()
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+        assert p.a.state.pending_requests.is_empty()
+    }
+}
+
+test "a reset cannot resend a copy to a destination that left the session" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let target = wire.Id { raw: 10 }
+        p.a.state.channels.insert(target, channel(10, .Open))
+        let public_source = forward_test_source(mut p.a, "open copy")
+        let private_source = forward_test_source(mut p.a, "private copy")
+        let open_nonce = p.a.forward(target, "open copy", public_source)?
+        let private_nonce = p.a.forward(DM, "private copy", private_source)?
+        let _ = p.a.take_outbox()
+        let _ = feed(mut p.a, .Reset)
+        let resume = wire.decode_request(p.a.take_outbox()[0])?
+        assert resume.op is .Resume { cursor: 0, .. }
+        let session = pair_session(42, 9, "", 500)
+        session.directs = []
+        let changes = feed(mut p.a, .Reply { n: resume.n, answer: .Session { session } })
+        for expected in [open_nonce, private_nonce] {
+            assert changes.any { change => change is .SendFailed { nonce, .. } && nonce == expected }
+        }
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+        for text in p.a.take_outbox() {
+            assert !(wire.decode_request(text)?.op is .Send { .. })
+        }
+    }
+}
+
+test "a queued plaintext forward is discarded if the destination now needs encryption" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let target = wire.Id { raw: 10 }
+        p.a.state.channels.insert(target, channel(10, .Open))
+        let source = forward_test_source(mut p.a, "copy")
+        let nonce = p.a.forward(target, "copy", source)?
+        let _ = p.a.take_outbox()
+        let _ = feed(mut p.a, .Reset)
+        let resume = wire.decode_request(p.a.take_outbox()[0])?
+        let session = pair_session(42, 9, "", 10)
+        let changes = feed(mut p.a, .Reply { n: resume.n, answer: .Session { session } })
+        assert changes.any { change => change is .SendFailed { nonce: refused, .. } && refused == nonce }
+        assert p.a.state.pending_sends.is_empty()
+        for text in p.a.take_outbox() { assert !(wire.decode_request(text)?.op is .Send { .. }) }
+    }
+}
+
+test "a forward still in the outbox is dropped when the destination becomes sealed" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let target = wire.Id { raw: 10 }
+        let open = channel(target.raw, .Open)
+        p.a.state.channels.insert(target, open.clone())
+        let body = "queued while the channel was open"
+        let source = forward_test_source(mut p.a, body)
+        let nonce = p.a.forward(target, body, source)?
+        let changes = feed(mut p.a, .Event { at: 0, event: .ChannelSet {
+            channel: wire.Channel { privacy: .Sealed, epoch: 1, ..open }
+        } })
+        assert changes.any { change => change is .SendFailed { nonce: failed, .. } && failed == nonce }
+        for frame in p.a.take_outbox() {
+            assert !(wire.decode_request(frame)?.op is .Send { .. })
+        }
+        assert p.a.state.pending_sends.is_empty()
+    }
+}
+
+test "forwarding to an unavailable channel fails synchronously" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://forward-missing/gateway")
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, test_session("token"), 1_000)
+        let _ = client.take_outbox()
+        let missing = wire.Id { raw: 999u64 }
+        let source = forward_test_source(mut client, "hello")
+        let result = try client.forward(missing, "hello", source)
+        assert result is .Err(fault) && fault.code == .NotFound && fault.message.contains("not available")
+        assert client.take_outbox().is_empty()
+        assert client.state.pending_sends.is_empty()
+    }
+}
+
+test "forwarding reports a random failure synchronously" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://forward-random/gateway")
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, test_session("token"), 1_000)
+        let _ = client.take_outbox()
+        let target = wire.Id { raw: 1u64 }
+        client.state.channels.insert(target, channel(1u64, .Open))
+        let source = forward_test_source(mut client, "hello")
+        let result = provide { FailingRandom } { try client.forward(target, "hello", source) }
+        assert result is .Err(fault) && fault.message.contains("random")
+        assert client.take_outbox().is_empty()
+        assert client.state.pending_sends.is_empty()
+    }
+}
+
+test "a forward without keys leaves no untracked copy in the private chat" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let client = Client.new_for_server("ws://forward-keys/gateway")
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, pair_session(42, 9, "token", 500), 1_000)
+        let _ = client.take_outbox()
+        client.keyring = .None
+        let body: str = "![Image](data:image/png;base64,AAAA) private"
+        let source = forward_test_source(mut client, body)
+        let result = try client.forward(DM, body, source)
+        assert result is .Err(fault) && fault.message.contains("keys are not available")
+        assert client.take_outbox().is_empty()
+        assert client.state.pending_sends.is_empty()
+    }
+}
+
+test "a forward preserves a full body and refuses malformed copies before queueing" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://forward-open/gateway")
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, test_session("token"), 1_000)
+        let _ = client.take_outbox()
+        let target = wire.Id { raw: 1 }
+        client.state.channels.insert(target, channel(1, .Open))
+        let full = "x".repeat(wire.MAX_BODY)
+        for body in ["", "   ", "bad\0copy", "${full}x"] {
+            let source = forward_test_source(mut client, body)
+            assert (try client.forward(target, body, source)) is .Err(fault) && fault.code == .BadRequest
+        }
+        assert client.state.pending_sends.is_empty()
+        assert client.take_outbox().is_empty()
+        let source = forward_test_source(mut client, full)
+        assert !client.forward(target, full, source)?.is_empty()
+        let frames = client.take_outbox()
+        assert frames.len() == 1
+        let sent = wire.decode_request(frames[0])?
+        assert sent.op is .Send { forwarded: true, body, .. } && body == full
+    }
+}
+
+test "forwarding in a private chat seals a fresh top-level note marked forwarded" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let hub = test_hub()
+        let alice = wire.Id { raw: 42u64 }
+        let bob = wire.Id { raw: 43u64 }
+        let a_device = wire.Id { raw: 9u64 }
+        let b_device = wire.Id { raw: 8u64 }
+        let channel = wire.Id { raw: 500u64 }
+        let key = model.ThreadKey { channel, thread: wire.NONE }
+        let client_a = Client.new_for_server("ws://a")
+        let client_b = Client.new_for_server("ws://b")
+        client_a.link_up(1)
+        client_b.link_up(2)
+        let _ = fixture_sign_in(mut client_a, pair_session(42u64, 9u64, "ta", 500u64), 1_000)
+        let _ = fixture_sign_in(mut client_b, pair_session(43u64, 8u64, "tb", 500u64), 1_000)
+        let _ = hub_pump(mut hub, mut client_b, bob, b_device, 1_100)
+        let _ = hub_pump(mut hub, mut client_a, alice, a_device, 1_100)
+
+        client_a.state.now_ms = 2_000u64
+        let body: str = "![Image](data:image/png;base64,AAAA) **raw forward** <@43>"
+        let source = forward_test_source(mut client_a, body)
+        let nonce = client_a.forward(channel, body, source)?
+        assert nonce.len() > 0u64
+        assert client_a.state.pending_sends.len() == 1u64
+        assert client_a.state.pending_sends[0].nonce == nonce
+        assert client_a.state.pending_sends[0].thread.is_none()
+        assert client_a.state.pending_sends[0].message.forwarded
+        assert client_a.state.pending_sends[0].message.body == body
+        assert client_a.state.pending_sends[0].message.mentions.is_empty()
+        assert client_a.state.pending_sends[0].message.quote.is_none()
+        let action_forwarded = false
+        if client_a.sending.len() > 0u64 && client_a.sending[0].actions.len() > 0u64 {
+            if client_a.sending[0].actions[0] is .Send { forwarded, .. } { action_forwarded = forwarded }
+        }
+        assert action_forwarded
+
+        let .Some(first) = hub_next_send(mut hub, mut client_a, alice, a_device, 2_000, nonce) else {
+            assert false
+            return
+        }
+        let first_op = first.op.clone()
+        let first_outer = false
+        if first_op is .Send { channel: target, thread, nonce: sent, body: wire_body, sealed, mentions, quote, forwarded } {
+            assert target == channel && thread.is_none() && sent == nonce
+            assert wire_body.is_empty() && !sealed.is_empty()
+            assert mentions.is_empty() && quote.is_none()
+            first_outer = forwarded
+        }
+        assert !first_outer
+        assert client_a.state.pending_sends[0].message.forwarded
+
+        let stale_changes: Vec<model.Change> = client_a.receive(wire.encode_frame(.Fault {
+            n: first.n,
+            code: .StaleEpoch,
+            message: "old epoch",
+            retry_ms: 0,
+        }), 2_100)
+        assert client_a.state.pending_sends[0].message.forwarded
+        let .Some(second) = hub_next_send(mut hub, mut client_a, alice, a_device, 2_100, nonce) else {
+            assert false
+            return
+        }
+        let second_outer = false
+        let second_sealed = ""
+        if second.op is .Send { sealed, forwarded, body: wire_body, .. } {
+            assert wire_body.is_empty() && !sealed.is_empty()
+            second_outer = forwarded
+            second_sealed = sealed.clone()
+        }
+        assert !second_outer
+        assert second_sealed != ""
+        assert client_a.state.pending_sends[0].message.forwarded
+        let _ = stale_changes
+
+        let failed: Vec<model.Change> = client_a.receive(wire.encode_frame(.Fault {
+            n: second.n,
+            code: .Unavailable,
+            message: "busy",
+            retry_ms: 0,
+        }), 2_200)
+        assert failed.any({ change => match change {
+            .SendFailed { nonce: failed_nonce, .. } => failed_nonce == nonce,
+            _ => false,
+        } })
+        assert client_a.state.pending_sends[0].message.forwarded
+        assert client_a.retry(nonce)
+        let _ = client_a.tick(2_300)
+        let .Some(third) = hub_next_send(mut hub, mut client_a, alice, a_device, 2_300, nonce) else {
+            assert false
+            return
+        }
+        let third_outer = false
+        let third_sealed = ""
+        if third.op is .Send { sealed, forwarded, body: wire_body, .. } {
+            assert wire_body.is_empty() && !sealed.is_empty()
+            third_outer = forwarded
+            third_sealed = sealed.clone()
+        }
+        assert !third_outer && third_sealed != "" && third_sealed != second_sealed
+        assert client_a.state.pending_sends[0].message.forwarded
+
+        let answer: wire.Answer = hub_handle(mut hub, alice, a_device, third.op)
+        let _ = client_a.receive(wire.encode_frame(.Reply { n: third.n, answer }), 2_400)
+        assert client_a.state.pending_sends.is_empty()
+        let .Some(sent_message) = find_event_message(hub.events, nonce) else {
+            assert false
+            return
+        }
+        assert !sent_message.forwarded
+
+        model.open_timeline(mut client_b.state, key)
+        let _ = client_b.receive(wire.encode_frame(.Event { at: 1u64, event: .MessageSent { message: sent_message.clone(), nonce: "" } }), 2_500)
+        let letters: Vec<wire.Letter> = Vec.new()
+        for letter in hub.letters {
+            if letter.to_device == b_device { letters.push(letter.clone()) }
+        }
+        for letter in move letters {
+            let _ = client_b.receive(wire.encode_frame(.Event { at: 0u64, event: .LetterCame { letter: letter.clone() } }), 2_600)
+        }
+        let _ = hub_pump(mut hub, mut client_b, bob, b_device, 2_600)
+        let opened: Option<wire.Message> = model.message_at(client_b.state, key, sent_message.seq)
+        let .Some(row) = opened else {
+            assert false
+            return
+        }
+        assert row.body == body
+        assert row.forwarded
     }
 }
 
