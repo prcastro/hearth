@@ -182,7 +182,7 @@ test "a late answer to a cancelled message does not touch the next one" {
     }
 }
 
-test "a private message answered without a confirmation can be retried with the same nonce and is stored once" {
+test "a private message answered without a confirmation is held and retried with the same nonce" {
     provide { Store.Memory, std.sys.Random.Live } {
         let p = ready_pair()
         let warm = talk(mut p, "warm")
@@ -373,5 +373,224 @@ test "one failed write in one chat does not fail a message waiting in another" {
         assert armed && failed.len() == 1
         let survivor = if failed[0] == first { second } else { first }
         assert changes.any({ change => change is .SendConfirmed { nonce, .. } && nonce == survivor })
+    }
+}
+
+priv enum AskedRequest {
+    Message
+    Edit
+    Reaction
+    Preparation(LimitedPreparation)
+}
+
+priv fn asked(kind: AskedRequest, op: wire.Op) -> bool {
+    match kind {
+        .Message => op is .Send { .. },
+        .Edit => op is .Edit { .. },
+        .Reaction => op is .React { .. },
+        .Preparation(phase) => matches_preparation(phase, op),
+    }
+}
+
+priv fn answer_wrongly(kind: AskedRequest, answer: wire.Answer) needs { Store, std.sys.Random } fails { std.json.Bad } {
+    let p = ready_pair()
+    let message = talk(mut p, "before")
+    let session = p.a.state.session.clone()
+    if kind is .Preparation(_) { need_new_share(mut p) }
+    let started = match kind {
+        .Edit => p.a.edit(DMKEY, message.id, "tried", []),
+        .Reaction => p.a.react(DMKEY, message.id, "yes", true),
+        _ => p.a.enqueue_message(DMKEY, "tried", [], wire.NONE),
+    }
+    let .Some(nonce) = started else { assert false; return }
+    let changes: Vec<model.Change> = []
+    let wrong_answers: Vec<wire.Answer> = [answer.clone(), answer.clone()]
+    let answered = false
+    let wrong_n: Option<u64> = .None
+    for _ in 0..40u64 {
+        for text in p.a.take_outbox() {
+            let request = wire.decode_request(text)?
+            let wrong = !answered && asked(kind, request.op)
+            let given = if wrong {
+                let .Some(wrong_answer) = wrong_answers.try_remove(0) else { assert false; return }
+                wrong_answer
+            } else {
+                hub_handle(mut p.hub, ALICE, ADEV, request.op)
+            }
+            if wrong {
+                answered = true
+                wrong_n = .Some(request.n)
+            }
+            for change in p.a.receive_frame(.Reply { n: request.n, answer: given }, 6_000) { changes.push(change.clone()) }
+            assert invariant_broken(p.a).is_none()
+            if wrong { assert !p.a.state.pending_requests.contains(request.n) }
+        }
+    }
+    if wrong_n is .Some(n) && !(kind is .Preparation(_)) {
+        let .Some(repeated) = wrong_answers.try_remove(0) else { assert false; return }
+        let again = p.a.receive_frame(.Reply { n, answer: repeated }, 6_001)
+        assert again.is_empty() && !p.a.state.pending_requests.contains(n)
+    }
+    assert answered && p.a.state.session == session
+    let told = changes.any { change =>
+        change is .SendFailed { nonce: found, .. } | .SendConfirmed { nonce: found, .. } | .ActionDone { nonce: found, .. } | .Blocked { nonce: found, .. } && found == nonce
+    }
+    assert told
+    if failed_nonces(changes).contains(nonce) && !(kind is .Message) && !(kind is .Preparation(_)) {
+        assert changes.any({ change => change is .KeyringProblem { message: shown }
+            && shown.contains("Check the conversation") && !shown.contains("encrypted") && !shown.contains("wasn’t sent") })
+    }
+}
+
+test "no kind of answer leaves an action or its key request waiting" {
+    provide { std.sys.Random.Live } {
+        let wrong = sample_message(wire.Id { raw: 777 }, BOB)
+        let answers: Vec<wire.Answer> = [
+            .Done, .Session { session: test_session("wrong") }, .Made { id: DM }, .Invite { code: "x" }, .Sent { message: wrong.clone() },
+            .Page { messages: [], more: false }, .MessageFound { message: wrong }, .ThreadList { roots: [], reads: [] },
+            .Members { members: [], users: [], more: false }, .GetUsers { users: [] }, .CustomReactions { community: DM, reactions: [] },
+            .Devices { devices: [] }, .Bundles { bundles: [] }, .Letters { skipped: [] }, .Servers { servers: [] },
+            .Ticket { ticket: "x", address: "y" }, .PasswordChanged { bots: 0 }, .ImageSaved { hash: "x" }, .Image { hash: "x", data: "y" },
+        ]
+        let kinds: Vec<AskedRequest> = [.Message, .Edit, .Reaction, .Preparation(.List), .Preparation(.Claim), .Preparation(.Post)]
+        for answer in answers {
+            for kind in kinds { provide { Store.Memory } { answer_wrongly(kind, answer)? } }
+        }
+    }
+}
+
+priv fn capacity_key(index: u64) -> model.ThreadKey {
+    model.ThreadKey { channel: wire.Id { raw: 800 + index }, thread: wire.NONE }
+}
+
+priv fn add_capacity_chat(mut pair: Pair, index: u64, person: wire.Id = BOB) -> model.ThreadKey needs { Store, std.sys.Random } {
+    let key = capacity_key(index)
+    let _ = feed(mut pair.a, .Event { at: 0, event: .ChannelSet { channel: wire.Channel { id: key.channel, kind: .Group, members: [ALICE, person], ..dm_channel(1) } } })
+    key
+}
+
+test "a full set of waiting key shares fails new actions visibly until one is free" {
+    let state = std.sync.Shared.new_mutex<Trouble>(Trouble { full: false, inner: Map.new() })
+    let shared = state.share()
+    defer std.sync.Shared.release_mutex<Trouble>(move state)
+    provide { std.sys.Random.Live, FullDisk(shared) } {
+        let p = ready_pair()
+        let held: Vec<str> = []
+        for index in 0..64u64 {
+            let key = add_capacity_chat(mut p, index)
+            let .Some(nonce) = p.a.enqueue_message(key, "one", [], wire.NONE) else { assert false; return }
+            for _ in 0..10u64 {
+                for text in p.a.take_outbox() {
+                    let request = wire.decode_request(text)?
+                    if request.op is .PostLetters { .. } { state.with_mutex { mut s: Trouble => s.fail_write = s.writes + 1 } }
+                    let answer = hub_handle(mut p.hub, ALICE, ADEV, request.op)
+                    let _ = feed(mut p.a, .Reply { n: request.n, answer })
+                }
+            }
+            held.push(nonce)
+        }
+        assert p.a.state.pending_sends.len() == 64 && p.a.state.pending_sends.all({ pending => pending.failed.is_some() })
+        let key = add_capacity_chat(mut p, 64)
+        let .Some(reaction) = p.a.react(key, wire.Id { raw: 333 }, "yes", true) else { assert false; return }
+        let refused = exchange(mut p, 9_000)?
+        assert failed_nonces(refused.changes) == [reaction]
+        assert refused.changes.any({ change => change is .KeyringProblem { message } && message.contains("other chats") && !message.contains("disk") })
+        let .Some(late) = p.a.enqueue_message(key, "late", [], wire.NONE) else { assert false; return }
+        let _ = exchange(mut p, 9_500)?
+        assert p.a.state.pending_sends[64].failed is .Some(fault) && fault.message.contains("other chats")
+        let _ = p.a.tick(10_000)
+        assert !p.a.needs_refresh() && p.a.take_outbox().is_empty()
+        for nonce in [held[0].clone(), late] {
+            assert p.a.retry(nonce)
+            let _ = p.a.tick(11_000)
+            let sent = exchange(mut p, 11_000)?
+            assert sent.changes.any({ change => change is .SendConfirmed { nonce: done, .. } && done == nonce })
+        }
+    }
+}
+
+test "a message waits for a key share while other chats are still sending" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        for index in 0..70u64 {
+            let person = wire.Id { raw: 3_000 + index }
+            hub_put_device(mut p.hub, test_device(4_000 + index, person, seal.letter.DeviceKeys.new()?))
+            let _ = add_capacity_chat(mut p, index, person)
+        }
+        for index in 0..70u64 { p.a.say(capacity_key(index), "one", [], wire.NONE) }
+        let changes: Vec<model.Change> = []
+        for round in 0..12u64 {
+            for change in exchange(mut p, 9_000 + round)?.changes { changes.push(change.clone()) }
+            for change in p.a.tick(9_000 + round) { changes.push(change.clone()) }
+        }
+        assert failed_nonces(changes).is_empty() && !p.a.is_sealing()
+        assert changes.filter({ change => change is .SendConfirmed { .. } }).len() == 70
+    }
+}
+
+priv fn split_post(late_first: bool) needs { std.sys.Random } fails { std.json.Bad, seal.letter.Error } {
+    let state = std.sync.Shared.new_mutex<Trouble>(Trouble { full: false, inner: Map.new() })
+    let shared = state.share()
+    defer std.sync.Shared.release_mutex<Trouble>(move state)
+    provide { FullDisk(shared) } {
+        let p = ready_pair()
+        for index in 0..100u64 { hub_put_device(mut p.hub, test_device(2_000 + index, BOB, seal.letter.DeviceKeys.new()?)) }
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let open: Vec<wire.Request> = []
+        for _ in 0..6u64 {
+            for text in p.a.take_outbox() {
+                let request = wire.decode_request(text)?
+                let answer = hub_handle(mut p.hub, ALICE, ADEV, request.op)
+                if request.op is .PostLetters { .. } { open.push(request.clone()) } else { let _ = feed(mut p.a, .Reply { n: request.n, answer }) }
+            }
+        }
+        assert open.len() == 2
+        set_disk_full(state, true)
+        let failed = feed(mut p.a, .Reply { n: open[0].n, answer: .Done })
+        assert failed_nonces(failed) == [nonce.clone()]
+        set_disk_full(state, false)
+        if late_first { let _ = feed(mut p.a, .Reply { n: open[1].n, answer: .Done }) }
+        assert p.a.retry(nonce)
+        let _ = p.a.tick(5_000)
+        let retried = exchange(mut p, 5_000)?
+        assert posts(retried.requests).is_empty() && invariant_broken(p.a).is_none()
+        let changes = retried.changes.clone()
+        if !late_first {
+            assert !changes.any({ change => change is .SendConfirmed { .. } })
+            for change in feed(mut p.a, .Reply { n: open[1].n, answer: .Done }) { changes.push(change.clone()) }
+            let last = exchange(mut p, 5_001)?
+            assert posts(last.requests).is_empty()
+            for change in last.changes { changes.push(change.clone()) }
+        }
+        assert changes.any({ change => change is .SendConfirmed { nonce: done, .. } && done == nonce }) && !p.a.is_sealing()
+    }
+}
+
+test "a retry waits for letters that are still being posted" {
+    provide { std.sys.Random.Live } {
+        split_post(false)?
+        split_post(true)?
+    }
+}
+
+test "a message unblocked while its old key request is open ignores the old answer and is sent" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let old = say_to_wide_group(mut p)?
+        let blocked = feed(mut p.a, .Fault { n: old[0].n, code: .Internal, message: "failed" })
+        assert blocked.any({ change => change is .Blocked { .. } })
+        let group = p.a.state.channels.get_cloned(GROUP) ?? { assert false; return }
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: group } })
+        let again = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        assert again.len() == 2
+        let late = feed(mut p.a, .Fault { n: old[1].n, code: .Internal, message: "late" })
+        assert !late.any({ change => change is .Blocked { .. } }) && p.a.take_outbox().is_empty()
+        hub_put_device(mut p.hub, test_device(1_044, wire.Id { raw: 100 }, seal.letter.DeviceKeys.new()?))
+        for request in again {
+            let answer = hub_handle(mut p.hub, ALICE, ADEV, request.op)
+            let _ = feed(mut p.a, .Reply { n: request.n, answer })
+        }
+        let sent = exchange(mut p, 8_000)?
+        assert sent.changes.any({ change => change is .SendConfirmed { .. } }) && !p.a.is_sealing()
     }
 }

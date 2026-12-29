@@ -55,13 +55,14 @@ priv enum KeyOutcome {
 priv enum EncryptionProblem {
     Storage
     Server
+    Busy
     NoKeys
     TooLong
     Rejected
 }
 
 priv const MAX_KEY_ROUNDS: u64 = 8
-priv const MAX_POST_RECEIPTS: u64 = 64
+priv const MAX_POST_RECEIPTS: u64 = 512
 
 @derive(Copy)
 priv struct SentSource {
@@ -160,6 +161,7 @@ priv fn edit_problem(problem: EncryptionProblem) -> str {
     match problem {
         .Storage => "Your edit wasn’t sent because it couldn’t be encrypted. Check disk space and permissions, then edit the message again.",
         .Server => "Your edit wasn’t sent because the server didn’t provide the encryption keys. Edit the message again later.",
+        .Busy => "Your edit wasn’t sent because too many messages in other chats are waiting. Try those messages again first, then edit the message again.",
         .NoKeys => "Your edit wasn’t sent because this device has no encryption keys. Sign in again on this device.",
         .TooLong => "Your edit wasn’t sent because it’s too long. Shorten it and edit the message again.",
         .Rejected => "Your edit wasn’t sent because it can’t be encrypted in this conversation.",
@@ -170,6 +172,7 @@ priv fn reaction_problem(problem: EncryptionProblem) -> str {
     match problem {
         .Storage => "Your reaction wasn’t sent because it couldn’t be encrypted. Check disk space and permissions, then try again.",
         .Server => "Your reaction wasn’t sent because the server didn’t provide the encryption keys. Try again later.",
+        .Busy => "Your reaction wasn’t sent because too many messages in other chats are waiting. Try those messages again first, then try again.",
         .NoKeys => "Your reaction wasn’t sent because this device has no encryption keys. Sign in again on this device.",
         .TooLong | .Rejected => "Your reaction wasn’t sent because it can’t be encrypted in this conversation.",
     }
@@ -186,7 +189,7 @@ priv fn failed_key_outcome(client: Client, error: keyring.Error, refused: KeyOut
 priv fn fail_encryption(mut client: Client, index: u64, problem: EncryptionProblem, message: str) {
     let channel = client.outgoing.queues[index].channel
     let action = client.outgoing.queues[index].actions[0].clone()
-    let permanent = !(problem is .Storage || problem is .Server)
+    let permanent = !(problem is .Storage || problem is .Server || problem is .Busy)
     if permanent || !hold_head(mut client, index) { drop_head(mut client, index) }
     let code: wire.FaultCode = if permanent && action.work is .Send { forwarded: true, .. } { .BadRequest } else { .Internal }
     report_send_failure(mut client, channel, action.thread, action.nonce, model.FaultInfo { code, message: message.clone() })
@@ -499,7 +502,13 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             for queue in client.outgoing.queues {
                 if !queue.actions.is_empty() { owned.push(queue.channel) }
             }
-            let _ = keyring_call(mut client, .ReclaimShares { owned })
+            match keyring_call(mut client, .ReclaimShares { owned }) {
+                .Ok(.Flag { value: true }) => (),
+                .Ok(_) => if !share_may_free(client, now_ms) {
+                    fail_encryption(mut client, index, .Busy, "Too many messages in other chats are waiting. Try those messages again first.")
+                },
+                .Err(_) => fail_encryption(mut client, index, .Storage, "Could not save the encryption keys on this device."),
+            }
         },
         .Ok(.Ready { sealed, epoch, uncovered }) => {
             let op: wire.Op = match action.work {
@@ -520,6 +529,11 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             }
         },
         .Ok(.Needs { ops }) => {
+            let open = open_posts(client, ops)
+            if !open.is_empty() {
+                set_head(mut client, index, .Preparing { requests: open })
+                return
+            }
             if rounds >= MAX_KEY_ROUNDS {
                 fail_encryption(mut client, index, .Server, "Could not get the encryption keys from the server.")
                 return
@@ -539,6 +553,27 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64) needs { Store
             }
             fail_encryption(mut client, index, problem, message)
         },
+    }
+}
+
+priv fn share_may_free(client: Client, now_ms: u64) -> bool {
+    client.outgoing.queues.any { queue =>
+        match queue.head {
+            .Sent { .. } => true,
+            .Preparing { requests, not_before_ms, .. } => !queue.actions.is_empty() && (!requests.is_empty() || not_before_ms > now_ms),
+            .Blocked { .. } | .Held => false,
+        }
+    }
+}
+
+priv fn open_posts(client: Client, ops: Vec<wire.Op>) -> Vec<u64> {
+    let data: Set<str> = Set.new()
+    for op in ops {
+        if op is .PostLetters { letters } { for letter in letters { let _ = data.insert(letter.data.clone()) } }
+    }
+    client.pending_keyring_ops.keys().filter { n =>
+        client.pending_keyring_ops.get_view(n) is .Some(pending) && pending.purpose is .Outgoing
+            && pending.op is .PostLetters { letters } && letters.any({ letter => data.contains(letter.data) })
     }
 }
 
