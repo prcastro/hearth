@@ -67,6 +67,11 @@ Profile photos, community photos and reaction images share one store. `User.avat
 
 An image without a reference is removed one hour after its last upload. An image in use is never removed.
 
+## Communities
+
+- `UpdateCommunity { community, name = none }` changes a community's name and needs `MANAGE_COMMUNITY`. The name is trimmed and must have 1 to 100 visible characters without control or direction marks, as when the community is created. A request with no fields is refused with `BadRequest`; an unchanged name answers `Done` without a storage write, log entry or event. It is a partial update: omitted fields stay as they are, and later optional fields can be added the same way.
+- `CommunityChanged { community, name = none }` goes to the online members and is stored in the durable event log. Replay leaves it out for people who are no longer members; `Reset` and a fresh session carry the current name. An older client ignores the event frame it cannot decode, keeps its connection and shows the old name until it resets or restarts.
+
 ## Unread
 - `ReadMark` exists per user for a channel's main timeline (`thread` is none) and for each followed thread. `latest` is the newest `seq` in that timeline, `seq` the last one read, `mentions` the unread mentions of this user in it.
 - Unread means `latest > seq`. The interface shows a dot for unread and a number for mentions, never a message count.
