@@ -26,6 +26,7 @@ Modelled on Google Chat's in-line threads.
 
 ## Moving between conversations
 - Choosing a conversation closes open dialogs and puts the keyboard in its message box. Browsing communities and servers leaves the keyboard where it is.
+- Moving to another conversation discards unfinished input in the conversation left: its unfinished composition, mouse selection and mention list end there, while accepted draft text stays in that conversation.
 - An answer from the server may open the conversation it was asked for. It never closes a dialog the person opened since, or takes the keyboard from it. It moves the keyboard to the new conversation only when the message box on screen has the keyboard while empty and not composing, or when the answer completes the dialog that asked for it. Otherwise the keyboard stays where it is, or nowhere if that message box is gone, and the person's draft stays where they wrote it.
 - Opening a thread keeps the reader's place in its channel. A channel covered by a thread is not marked read.
 - In a narrow window a thread replaces its channel: the channel is not drawn, takes no text and holds no selection. Closing a dialog returns the keyboard to a message box that is on screen, so a reply cannot reach a conversation the person does not see.
