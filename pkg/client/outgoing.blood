@@ -88,6 +88,7 @@ priv struct RemovalBatch {
     reported: Vec<str> = []
     channels: Vec<wire.Id> = []
     numbers: Vec<u64> = []
+    requests: Vec<u64> = []
     nonces: Vec<str> = []
 }
 
@@ -584,6 +585,9 @@ pub fn Client.refresh_blocked(mut client: Client, channel: wire.Id, nonce: str) 
 
 priv fn drive_actions(mut client: Client, now_ms: u64) needs { Store, std.sys.Random } {
     if !client.ready() { return }
+    client.outgoing.queues.retain { queue =>
+        !queue.actions.is_empty() || queue.not_before_ms == 0 || queue.not_before_ms > now_ms
+    }
     let crowded: Vec<u64> = []
     for index in 0..client.outgoing.queues.len() { drive_channel(mut client, now_ms, index, mut crowded) }
     if !crowded.is_empty() { free_shares(mut client, crowded) }
@@ -850,7 +854,13 @@ priv fn limited_channel(client: Client, n: u64, retired_channel: Option<wire.Id>
 
 priv fn defer_limited(mut client: Client, n: u64, retry_ms: u64, now_ms: u64, retired_channel: Option<wire.Id>) -> bool {
     let .Some(channel) = limited_channel(client, n, retired_channel) else { return false }
-    let .Some(index) = client.outgoing.queues.find_index { queue => queue.channel == channel } else { return false }
+    let index: u64 = match (client.outgoing.queues.find_index { queue => queue.channel == channel }) {
+        .Some(found) => found,
+        .None => {
+            client.outgoing.queues.push(OutgoingQueue { channel })
+            client.outgoing.queues.len() - 1
+        },
+    }
     model.forget_send_fault(mut client.state, n)
     let due_ms = std.num.max(retry_due(now_ms, retry_ms), client.outgoing.queues[index].not_before_ms)
     client.outgoing.queues[index].not_before_ms = due_ms
@@ -984,6 +994,10 @@ priv fn RemovalBatch.push_number(mut batch: RemovalBatch, n: u64) {
     if !batch.numbers.contains(n) { batch.numbers.push(n) }
 }
 
+priv fn RemovalBatch.push_request(mut batch: RemovalBatch, n: u64) {
+    if !batch.requests.contains(n) { batch.requests.push(n) }
+}
+
 priv fn pending_send_attempted(client: Client, nonce: str) -> bool {
     for i in 0..client.state.pending_sends.len() {
         if client.state.pending_sends[i].nonce == nonce && !client.state.pending_sends[i].attempts.is_empty() {
@@ -1001,13 +1015,14 @@ priv fn mark_reported(mut batch: RemovalBatch, nonce: str) {
     if !batch.reported.contains(nonce) { batch.reported.push(nonce.clone()) }
 }
 
-priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: RemovalBatch) {
+priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: RemovalBatch) needs { Store, std.sys.Random } {
     let key_numbers: Vec<u64> = client.pending_keyring_ops.keys().filter { n =>
         client.pending_keyring_ops.get_view(n) is .Some(pending)
             && pending.purpose is .Outgoing { channel: asked } && asked == channel
     }
     let kept_posts: Vec<u64> = []
     let dropped_keys: Vec<u64> = []
+    let tracked_lookups: Vec<u64> = []
     for n in key_numbers {
         let keep = match client.pending_keyring_ops.get_view(n) {
             .Some(pending) => pending.op is .PostLetters { .. } && !outbox_waits(client, n),
@@ -1020,8 +1035,18 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
         }
     }
     for n in dropped_keys {
+        let lookup: bool = match client.pending_keyring_ops.get_view(n) {
+            .Some(pending) => pending.op is .ListDevices { .. } || pending.op is .ClaimKeys { .. },
+            .None => false,
+        }
+        if lookup {
+            retire_lookup(mut client, n, .Some(channel))
+            tracked_lookups.push(n)
+            batch.push_request(n)
+        } else {
+            batch.push_number(n)
+        }
         let _ = client.pending_keyring_ops.remove(n)
-        batch.push_number(n)
     }
     let actions: Vec<DroppedAction> = []
     let saved_not_before: u64 = 0u64
@@ -1050,7 +1075,8 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
         match queue.head {
             .Sent { n } => if !kept_posts.contains(n) { batch.push_number(n) },
             .Preparing { requests, .. } => for n in requests {
-                if !kept_posts.contains(n) { batch.push_number(n) }
+                if kept_posts.contains(n) || tracked_lookups.contains(n) { continue }
+                batch.push_number(n)
             },
             _ => (),
         }
@@ -1061,6 +1087,7 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
             client.outgoing.queues[index].actions.clear()
             client.outgoing.queues[index].head = .Preparing {}
             client.outgoing.queues[index].not_before_ms = saved_not_before
+            client.outgoing.queues[index].deferred_ops.clear()
             client.outgoing.queues[index].stale_tries = 0
         } else {
             let _ = client.outgoing.queues.try_remove(index)
@@ -1082,8 +1109,12 @@ priv fn drop_channel_sending(mut client: Client, channel: wire.Id, mut batch: Re
         report_send_failure(mut client, channel, thread, .Message, nonce, conversation_fault(.Removed), .Removed)
     }
     model.forget_channel_sends(mut client.state, channel)
+    let _ = keyring_call(mut client, .ForgetNeeds { channel })
     batch.push_channel(channel)
     for n in kept_posts {
+        let _ = client.state.pending_requests.remove(n)
+    }
+    for n in tracked_lookups {
         let _ = client.state.pending_requests.remove(n)
     }
     for n in batch.numbers {
@@ -1102,7 +1133,7 @@ priv fn report_dropped_sends(mut client: Client, channel: wire.Id, sends: Vec<mo
     }
 }
 
-priv fn drop_missing_channel_sending(mut client: Client, mut batch: RemovalBatch) {
+priv fn drop_missing_channel_sending(mut client: Client, mut batch: RemovalBatch) needs { Store, std.sys.Random } {
     let channels: Vec<wire.Id> = []
     for index in 0..client.outgoing.queues.len() {
         let channel = client.outgoing.queues[index].channel
@@ -1174,7 +1205,7 @@ priv fn discard_unavailable_forwards(mut client: Client, mut batch: RemovalBatch
 priv fn prune_outbox(mut client: Client, batch: RemovalBatch) {
     let queued = client.outbox.filter { frame =>
         let .Ok(request) = try wire.decode_request(frame) else { return true }
-        if batch.numbers.contains(request.n) { return false }
+        if batch.numbers.contains(request.n) || batch.requests.contains(request.n) { return false }
         if request.op is .Send { nonce, .. } && batch.nonces.contains(nonce) { return false }
         for channel in batch.channels {
             if model.op_for_channel(request.op, channel) { return false }
