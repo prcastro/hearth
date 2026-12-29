@@ -1,0 +1,156 @@
+namespace client
+
+priv fn set_disk_full(state: std.sync.Shared<std.sync.Mutex<Trouble>>, full: bool) {
+    state.with_mutex { mut s: Trouble => s.full = full }
+}
+
+priv fn failed_nonces(changes: Vec<model.Change>) -> Vec<str> {
+    let nonces: Vec<str> = []
+    for change in changes {
+        if change is .SendFailed { nonce, .. } { nonces.push(nonce.clone()) }
+    }
+    nonces
+}
+
+test "an edit that cannot be encrypted fails visibly and the next message is sent" {
+    let state = std.sync.Shared.new_mutex<Trouble>(Trouble { full: false, inner: Map.new() })
+    let shared = state.share()
+    defer std.sync.Shared.release_mutex<Trouble>(move state)
+    provide { std.sys.Random.Live, FullDisk(shared) } {
+        let p = ready_pair()
+        let message = talk(mut p, "before")
+        let _ = p.a.take_changes()
+        set_disk_full(state, true)
+        p.a.edit(DMKEY, message.id, "after", [])
+        let changes = p.a.take_changes()
+        assert failed_nonces(changes).len() == 1
+        assert changes.any({ change => change is .KeyringProblem { .. } })
+        assert !p.a.is_sealing()
+        set_disk_full(state, false)
+        let .Some(next) = p.a.enqueue_message(DMKEY, "next", [], wire.NONE) else { assert false; return }
+        let sent = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_000)
+        assert sent.any({ change => change is .SendConfirmed { nonce, .. } && nonce == next })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+        p.a.edit(DMKEY, message.id, "after", [])
+        let edited = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_100)
+        assert edited.any({ change => change is .ActionDone { .. } })
+    }
+}
+
+test "a reaction that cannot be encrypted fails visibly and does not hold back the chat" {
+    let state = std.sync.Shared.new_mutex<Trouble>(Trouble { full: false, inner: Map.new() })
+    let shared = state.share()
+    defer std.sync.Shared.release_mutex<Trouble>(move state)
+    provide { std.sys.Random.Live, FullDisk(shared) } {
+        let p = ready_pair()
+        let message = talk(mut p, "react to this")
+        let _ = p.a.take_changes()
+        set_disk_full(state, true)
+        p.a.react(DMKEY, message.id, "yes", true)
+        assert failed_nonces(p.a.take_changes()).len() == 1
+        assert !p.a.is_sealing()
+        set_disk_full(state, false)
+        p.a.react(DMKEY, message.id, "yes", true)
+        let done = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_000)
+        assert done.any({ change => change is .ActionDone { .. } })
+        assert !p.a.is_sealing()
+    }
+}
+
+test "a message held after a failure stays held through a reconnect until the person retries" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_000, nonce) else { assert false; return }
+        let _ = feed(mut p.a, .Fault { n: first.n, code: .Unavailable, message: "busy" })
+        assert !p.a.needs_refresh()
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let n = fixture_snapshot_number(mut p.a)
+        let _ = feed(mut p.a, .Reply { n, answer: .Session { session: pair_session(42, 9, "", 500) } })
+        assert hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 6_100, nonce).is_none()
+        assert p.a.state.pending_sends[0].failed.is_some()
+        assert p.a.retry(nonce) && !p.a.retry(nonce)
+        let _ = p.a.tick(6_200)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 6_200)
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "a blocked channel does not stop another channel" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let carol = wire.Id { raw: 44 }
+        hub_put_device(mut p.hub, test_device(1_044, carol, seal.letter.DeviceKeys.new()?))
+        p.hub.devices.retain { device => device.user != BOB }
+        let _ = feed(mut p.a, .Event { at: 0, event: .DevicesChanged { user: BOB } })
+        let other = wire.Channel { id: wire.Id { raw: 501 }, members: [ALICE, carol], ..dm_channel(1) }
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: other.clone() } })
+        let .Some(waiting) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let .Some(sent) = p.a.enqueue_message(model.ThreadKey { channel: other.id, thread: wire.NONE }, "two", [], wire.NONE) else { assert false; return }
+        let changes = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_000)
+        assert changes.any({ change => change is .Blocked { nonce, .. } && nonce == waiting })
+        assert changes.any({ change => change is .SendConfirmed { nonce, .. } && nonce == sent })
+        assert p.a.state.pending_sends.len() == 1 && p.a.is_sealing()
+        assert !p.a.cancel_blocked(DM, sent) && p.a.cancel_blocked(DM, waiting)
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "stale epoch retries stop after five tries" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "secret", [], wire.NONE) else { assert false; return }
+        for attempt in 0..5u64 {
+            let .Some(request) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_000 + attempt, nonce) else { assert false; return }
+            let changes = feed(mut p.a, .Fault { n: request.n, code: .StaleEpoch, message: "stale" })
+            let stopped = changes.any({ change => change is .SendFailed { nonce: failed, fault, .. } && failed == nonce && fault.code == .StaleEpoch })
+            assert stopped == (attempt == 4)
+        }
+        assert !p.a.is_sealing() && p.a.state.pending_sends[0].failed.is_some()
+    }
+}
+
+priv fn say_to_wide_group(mut pair: Pair) -> Vec<wire.Request> needs { Store, std.sys.Random } fails { std.json.Bad } {
+    let members: Vec<wire.Id> = [ALICE]
+    for raw in 100..110u64 { members.push(wire.Id { raw }) }
+    let group = wire.Channel { id: wire.Id { raw: 501 }, kind: .Group, members, ..dm_channel(1) }
+    let _ = feed(mut pair.a, .Event { at: 0, event: .ChannelSet { channel: group } })
+    let _ = pair.a.take_outbox()
+    pair.a.say(model.ThreadKey { channel: wire.Id { raw: 501 }, thread: wire.NONE }, "hello all", [], wire.NONE)
+    pair.a.take_outbox().map { text => wire.decode_request(text)? }
+}
+
+test "a limited key request waits for its deadline and for the other open request" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let lists = say_to_wide_group(mut p)?
+        assert lists.len() == 2 && lists.all({ request => request.op is .ListDevices { .. } })
+        let _ = p.a.receive_frame(.Fault { n: lists[0].n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        assert p.a.retry_scheduled(wire.Id { raw: 501 })
+        let _ = p.a.tick(11_000)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.receive_frame(.Reply { n: lists[1].n, answer: .Devices { devices: [] } }, 11_001)
+        let again = p.a.take_outbox()
+        assert again.len() == 1 && wire.decode_request(again[0])?.op == lists[0].op
+        assert !p.a.retry_scheduled(wire.Id { raw: 501 })
+    }
+}
+
+test "a blocked head stays queued while another key request is open and resumes after both are settled" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let lists = say_to_wide_group(mut p)?
+        assert lists.len() == 2
+        let changes = p.a.receive_frame(.Fault { n: lists[0].n, code: .Internal, message: "no", retry_ms: 0 }, 10_000)
+        assert changes.any({ change => change is .Blocked { .. } })
+        let group = p.a.state.channels.get_cloned(wire.Id { raw: 501 }) ?? { assert false; return }
+        let unblocked = p.a.receive_frame(.Event { at: 0, event: .ChannelSet { channel: group } }, 10_001)
+        assert unblocked.any({ change => change is .Unblocked { .. } }) && !unblocked.any({ change => change is .Blocked { .. } })
+        assert p.a.take_outbox().is_empty() && p.a.is_sealing()
+        let _ = p.a.receive_frame(.Reply { n: lists[1].n, answer: .Devices { devices: [] } }, 10_002)
+        assert !p.a.take_outbox().is_empty()
+    }
+}
