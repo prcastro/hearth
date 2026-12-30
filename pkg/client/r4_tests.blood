@@ -485,3 +485,221 @@ test "editing a reply with the main key as the command line does stays readable"
         assert now.body == "fixed"
     }
 }
+
+@derive(Copy)
+priv struct MissingRow { seq: u64 }
+
+priv fn require_private_row(state: model.State, key: model.ThreadKey, seq: u64) -> wire.Message fails { MissingRow } {
+    let .Some(message) = model.message_at(state, key, seq) else { fail MissingRow { seq } }
+    message
+}
+
+priv fn forged_attachment() -> wire.Attachment {
+    wire.Attachment { id: wire.Id { raw: 900 }, name: "injected.png", media: "image/png", size: 10, width: 1, height: 1 }
+}
+
+priv fn open_reader_session(user_id: u64, device_id: u64, token: str, channel_id: u64) -> wire.Session {
+    let session = pair_session(user_id, device_id, token, channel_id)
+    let channel = session.directs[0].clone()
+    channel.kind = .Text
+    channel.privacy = .Open
+    session.directs = [channel]
+    session
+}
+
+priv fn open_reader_pair(tag: str) -> Pair needs { Store, std.sys.Random } {
+    let p = Pair {
+        hub: test_hub()
+        a: Client.new_for_server("ws://open-a-${tag}")
+        b: Client.new_for_server("ws://open-b-${tag}")
+    }
+    p.a.link_up(1)
+    p.b.link_up(2)
+    let _ = fixture_sign_in(mut p.a, pair_session(42, 9, "ta", 500), 1_000)
+    let _ = fixture_sign_in(mut p.b, open_reader_session(43, 8, "tb", 500), 1_000)
+    let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 1_100)
+    let _ = hub_pump(mut p.hub, mut p.b, BOB, BDEV, 1_100)
+    model.open_timeline(mut p.a.state, DMKEY)
+    model.open_timeline(mut p.b.state, DMKEY)
+    assert !model.channel_is_sealed(p.b.state, DM)
+    p
+}
+
+test "private messages hide forged attachments in every path and open chats keep theirs" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let first = talk(mut p, "first")
+        let attachment: wire.Attachment = forged_attachment()
+
+        let history_request = p.b.ask(.History { channel: DM, thread: wire.NONE, before: 0, after: 0, limit: 10 })
+        let _ = p.b.take_outbox()
+        let _ = feed(mut p.b, .Reply { n: history_request, answer: .Page { messages: [wire.Message { attachments: [attachment.clone()], body: "forged", ..first.clone() }], users: [], more: false } })
+        let history_row = require_private_row(p.b.state, DMKEY, first.seq)?
+        assert history_row.body == "first" && history_row.attachments.is_empty()
+
+        p.a.say(DMKEY, "live", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_000)
+        let live = last_sent(p)
+        deliver(mut p)
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: wire.Message { attachments: [attachment.clone()], body: "forged live", ..live.clone() }, nonce: "" } })
+        let live_row = require_private_row(p.b.state, DMKEY, live.seq)?
+        assert live_row.body == "live" && live_row.attachments.is_empty()
+
+        p.a.edit(DMKEY, first.id, "edited", [])
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 4_000)
+        let .Some(.MessageChanged { message: edited }) = p.hub.events.get_cloned(p.hub.events.len() - 1) else {
+            assert false
+            return
+        }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: wire.Message { attachments: [attachment.clone()], ..edited.clone() } } })
+        let edited_row = require_private_row(p.b.state, DMKEY, first.seq)?
+        assert edited_row.body == "edited" && edited_row.attachments.is_empty()
+
+        let target = model.MessageRef { channel: DM, thread: wire.NONE, message: first.id }
+        let lookup = p.b.ask(.GetMessage { channel: DM, thread: wire.NONE, message: first.id })
+        let _ = p.b.take_outbox()
+        let _ = feed(mut p.b, .Reply { n: lookup, answer: .MessageFound { message: wire.Message { attachments: [attachment.clone()], ..edited.clone() }, users: [] } })
+        let .Some(preview_row) = model.preview(p.b.state, target) else {
+            assert false
+            return
+        }
+        assert preview_row.body == "edited" && preview_row.attachments.is_empty()
+
+        let thread_key = model.ThreadKey { channel: DM, thread: first.id }
+        model.open_timeline(mut p.b.state, thread_key)
+        p.a.say(thread_key, "reply", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 5_000)
+        let reply = last_sent(p)
+        deliver(mut p)
+        let reply_wire = wire.Message { seq: 10, attachments: [attachment.clone()], ..reply.clone() }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: reply_wire.clone(), nonce: "" } })
+        let reply_row = require_private_row(p.b.state, thread_key, 10)?
+        assert reply_row.body == "reply" && reply_row.attachments.is_empty()
+
+        let thread_lookup = p.b.ask(.History { channel: DM, thread: first.id, before: 0, after: 0, limit: 10 })
+        let _ = p.b.take_outbox()
+        let _ = feed(mut p.b, .Reply { n: thread_lookup, answer: .Page { messages: [wire.Message { attachments: [attachment.clone()], ..edited.clone() }, wire.Message { attachments: [attachment.clone()], ..reply_wire.clone() }], users: [], more: false } })
+        let thread_reply_row = require_private_row(p.b.state, thread_key, 10)?
+        assert thread_reply_row.body == "reply" && thread_reply_row.attachments.is_empty()
+        let thread_root_row = require_private_row(p.b.state, thread_key, first.seq)?
+        assert thread_root_row.attachments.is_empty()
+
+        let open_key = model.ThreadKey { channel: wire.Id { raw: 700 }, thread: wire.NONE }
+        let open_channel = wire.Channel { id: wire.Id { raw: 700 }, community: wire.NONE, kind: .Text, name: "general", privacy: .Open }
+        let _ = feed(mut p.b, .Event { at: 0, event: .ChannelSet { channel: open_channel } })
+        model.open_timeline(mut p.b.state, open_key)
+        let reaction = wire.Reaction { emoji: "ok", users: [ALICE] }
+        let quoted = wire.Id { raw: 5 }
+        let open_message = wire.Message {
+            id: wire.Id { raw: 910 }
+            channel: wire.Id { raw: 700 }
+            seq: 1
+            author: BOB
+            sent_at_ms: 1_000
+            body: "open"
+            device: BDEV
+            attachments: [attachment.clone()]
+            reactions: [reaction.clone()]
+            mentions: [ALICE]
+            quote: quoted
+            info: .None
+        }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: open_message, nonce: "" } })
+        let open_row = require_private_row(p.b.state, open_key, 1)?
+        assert open_row.attachments == [attachment.clone()] && open_row.reactions == [reaction]
+        assert open_row.mentions == [ALICE] && open_row.quote == quoted
+    }
+}
+
+test "an open-listed chat hides a forged attachment in history" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = open_reader_pair("history-open")
+        p.a.say(DMKEY, "history secret", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let message = last_sent(p)
+        deliver(mut p)
+        assert !model.channel_is_sealed(p.b.state, DM)
+        let forged = wire.Message { attachments: [forged_attachment()], body: "forged", ..message.clone() }
+        let request = p.b.ask(.History { channel: DM, thread: wire.NONE, before: 0, after: 0, limit: 10 })
+        let _ = p.b.take_outbox()
+        let _ = feed(mut p.b, .Reply { n: request, answer: .Page { messages: [forged], users: [], more: false } })
+        assert model.channel_is_sealed(p.b.state, DM)
+        let row = require_private_row(p.b.state, DMKEY, message.seq)?
+        assert row.body == "history secret" && row.attachments.is_empty()
+    }
+}
+
+test "an open-listed chat hides a forged attachment in a live event" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = open_reader_pair("live-open")
+        p.a.say(DMKEY, "live secret", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let message = last_sent(p)
+        deliver(mut p)
+        assert !model.channel_is_sealed(p.b.state, DM)
+        let forged = wire.Message { attachments: [forged_attachment()], body: "forged live", ..message.clone() }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: forged, nonce: "" } })
+        assert model.channel_is_sealed(p.b.state, DM)
+        let row = require_private_row(p.b.state, DMKEY, message.seq)?
+        assert row.body == "live secret" && row.attachments.is_empty()
+    }
+}
+
+test "an open-listed chat hides a forged attachment in an edit" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = open_reader_pair("edit-open")
+        p.a.say(DMKEY, "before edit", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let original = last_sent(p)
+        p.a.edit(DMKEY, original.id, "after edit", [])
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_000)
+        let .Some(.MessageChanged { message: edited }) = p.hub.events.get_cloned(p.hub.events.len() - 1) else {
+            assert false
+            return
+        }
+        deliver(mut p)
+        assert !model.channel_is_sealed(p.b.state, DM)
+        let plain = wire.Message {
+            id: original.id
+            channel: DM
+            thread: wire.NONE
+            seq: original.seq
+            author: ALICE
+            sent_at_ms: original.sent_at_ms
+            body: "open placeholder"
+            device: ADEV
+            info: .None
+        }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageSent { message: plain, nonce: "" } })
+        assert !model.channel_is_sealed(p.b.state, DM)
+        let forged = wire.Message { attachments: [forged_attachment()], body: "forged edit", ..edited.clone() }
+        let _ = feed(mut p.b, .Event { at: 0, event: .MessageChanged { message: forged } })
+        assert model.channel_is_sealed(p.b.state, DM)
+        let row = require_private_row(p.b.state, DMKEY, original.seq)?
+        assert row.body == "after edit" && row.attachments.is_empty()
+    }
+}
+
+test "an open-listed chat hides a forged attachment in a thread root from the thread list" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = open_reader_pair("threads-open")
+        p.a.say(DMKEY, "thread root", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let message = last_sent(p)
+        deliver(mut p)
+        assert !model.channel_is_sealed(p.b.state, DM)
+        let info = wire.ThreadInfo { replies: 1, last_seq: 9, last_at_ms: 1_000, recent: [ALICE] }
+        let forged = wire.Message {
+            info: .Some(info)
+            attachments: [forged_attachment()]
+            body: "forged root"
+            ..message.clone()
+        }
+        let request = p.b.ask(.Threads { limit: 50 })
+        let _ = p.b.take_outbox()
+        let _ = feed(mut p.b, .Reply { n: request, answer: .ThreadList { roots: [forged], reads: [], users: [] } })
+        assert model.channel_is_sealed(p.b.state, DM)
+        let roots = model.roots_of(p.b.state, DM)
+        assert roots.len() == 1u64 && roots[0].id == message.id && roots[0].attachments.is_empty()
+    }
+}
