@@ -44,6 +44,7 @@ priv struct Run {
     broken: str = ""
     open_sealed: bool = false
     open_epoch: u64 = 1
+    settling: bool = false
 }
 
 priv const CHATS: Vec<wire.Id> = [DM, wire.Id { raw: 601 }, wire.Id { raw: 602 }, wire.Id { raw: 603 }]
@@ -160,9 +161,29 @@ priv fn Run.hear(mut run: Run, changes: Vec<model.Change>) {
     }
 }
 
+priv fn Run.outbox_has(client: Client, n: u64) -> bool {
+    for frame in client.outbox {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+        if decoded is .Some(request) && request.n == n { return true }
+    }
+    false
+}
+
 priv fn Run.check(mut run: Run) {
     run.hear(run.pair.a.take_changes())
-    for text in run.pair.a.take_outbox() {
+    let accepted: Vec<str> = []
+    let refuse = !run.settling && run.pick(3) == 0
+    let seen = false
+    let _ = run.pair.a.flush_outbox(run.now_ms, { text =>
+        if !seen && refuse {
+            seen = true
+            return false
+        }
+        seen = true
+        accepted.push(text.clone())
+        true
+    })
+    for text in accepted {
         if text.contains(SECRET) { run.broke("plain text left the client") }
         let .Ok(request) = try wire.decode_request(text) else { run.broke("an unreadable request"); continue }
         let chat: wire.Id = match request.op {
@@ -198,8 +219,14 @@ priv fn Run.check(mut run: Run) {
                         },
                         .None => false,
                     }
-                    let anchor = if valid { std.num.max(oldest, consent ?? oldest) } else { oldest }
-                    if run.now_ms.saturating_sub(anchor) >= model.SEND_REUSE_AFTER_MS {
+                    if valid {
+                        let anchor = std.num.max(oldest, consent ?? oldest)
+                        if run.now_ms.saturating_sub(anchor) >= model.SEND_REUSE_AFTER_MS {
+                            run.broke("a send copy left after the reuse limit without Try again")
+                        }
+                    } else if latest is .Some(_) {
+                        run.broke("a warned send left before Try again")
+                    } else if run.now_ms.saturating_sub(oldest) >= model.SEND_REUSE_AFTER_MS {
                         run.broke("a send copy left after the reuse limit without Try again")
                     }
                 }
@@ -226,6 +253,7 @@ priv fn Run.check(mut run: Run) {
         }
         run.open.push(Asked { n: request.n, op: request.op.clone(), chat })
     }
+    run.hear(run.pair.a.take_changes())
     for queue in run.pair.a.outgoing.queues {
         if !queue.actions.is_empty() && !run.pair.a.state.channels.contains(queue.channel) {
             run.broke("a waiting action for a channel that is gone")
@@ -244,16 +272,22 @@ priv fn Run.check(mut run: Run) {
     }
     for queue in run.pair.a.outgoing.queues {
         let .Some(action) = queue.actions.get_view(0) else { continue }
-        if queue.head is .Sent { n } && !run.open.any({ asked => asked.n == n }) {
+        if queue.head is .Sent { n } && !run.open.any({ asked => asked.n == n }) && !Run.outbox_has(run.pair.a, n) {
             run.broke("a sent action has no encoded frame or outstanding handoff")
         }
         if queue.head is .Held && !(action.work is .Send { forwarded: false, .. }) {
             run.broke("a held action has no way forward")
         }
+        if queue.head is .Held {
+            let pending = run.pair.a.state.pending_sends.find_index({ item => item.nonce == action.nonce })
+            if pending is .Some(at) && run.pair.a.state.pending_sends[at].failed is .None {
+                run.broke("a held action has no failed state")
+            }
+        }
     }
     for n in run.pair.a.state.pending_requests.keys() {
         if run.pair.a.state.pending_requests.get_view(n) is .Some(.Send { .. }) {
-            if !run.open.any({ asked => asked.n == n }) {
+            if !run.open.any({ asked => asked.n == n }) && !Run.outbox_has(run.pair.a, n) {
                 run.broke("a send request has no encoded frame or outstanding handoff")
             }
         }
@@ -277,6 +311,14 @@ priv fn Run.happen(mut run: Run, event: wire.Event) needs { Store, std.sys.Rando
 
 priv fn Run.wait(mut run: Run, ms: u64) needs { Store, std.sys.Random } {
     run.now_ms += ms
+    run.burst = 0
+    run.hear(run.pair.a.tick(run.now_ms))
+    run.check()
+}
+
+priv fn Run.back(mut run: Run, ms: u64) needs { Store, std.sys.Random } {
+    run.now_ms = run.now_ms.saturating_sub(ms)
+    run.due_ms.clear()
     run.burst = 0
     run.hear(run.pair.a.tick(run.now_ms))
     run.check()
@@ -422,7 +464,7 @@ priv fn Run.reconnect(mut run: Run, omit: Option<u64> = .None) needs { Store, st
 }
 
 priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) needs { Store, std.sys.Random } {
-    let kind = run.pick(47)
+    let kind = run.pick(48)
     if kind < 6 {
         run.speak()
         return
@@ -485,6 +527,7 @@ priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) n
         44 => { run.wait(model.SEND_REUSE_AFTER_MS - 5_000 + run.pick(10_000)) },
         45 => { run.wait(model.SEND_REUSE_AFTER_MS + run.pick(4 * 60 * 60 * 1_000)) },
         46 => { run.wait(24 * 60 * 60 * 1_000 + run.pick(24 * 60 * 60 * 1_000)) },
+        47 => { run.back(1 + run.pick(24 * 60 * 60 * 1_000)) },
         _ => (),
     }
 }
@@ -497,7 +540,21 @@ priv fn Run.settle(mut run: Run) needs { Store, std.sys.Random } {
 }
 
 priv fn Run.finish(mut run: Run) needs { Store, std.sys.Random } {
+    run.settling = true
     run.settle()
+    for _ in 0..8u64 {
+        let until = 0u64
+        for queue in run.pair.a.outgoing.queues {
+            if queue.not_before_ms > run.now_ms && queue.not_before_ms > until { until = queue.not_before_ms }
+        }
+        if until == 0u64 { break }
+        run.wait(until - run.now_ms + 1)
+        run.settle()
+    }
+    if run.pair.a.is_sealing() {
+        run.wait(25 * 60 * 60 * 1_000)
+        run.settle()
+    }
     if run.pair.a.outgoing.queues.any({ queue => !queue.actions.is_empty() && !(queue.head is .Held | .Blocked { .. }) }) { run.broke("an action that waits for nothing") }
     for _ in 0..4 + 2 * run.said.len() {
         if !run.broken.is_empty() || !run.pair.a.is_sealing() { break }

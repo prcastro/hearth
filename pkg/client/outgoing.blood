@@ -151,6 +151,12 @@ priv fn set_head(mut client: Client, index: u64, head: HeadState) {
 
 priv fn hold_head(mut client: Client, index: u64) -> bool {
     if !(client.outgoing.queues[index].actions[0].work is .Send { forwarded: false, .. }) { return false }
+    let nonce = client.outgoing.queues[index].actions[0].nonce.clone()
+    if client.state.pending_sends.find_index({ pending => pending.nonce == nonce }) is .Some(at) {
+        if client.state.pending_sends[at].failed is .None {
+            client.state.pending_sends[at].failed = .Some(model.send_reuse_fault())
+        }
+    }
     client.outgoing.queues[index].deferred_ops.clear()
     set_head(mut client, index, .Held)
     true
@@ -268,10 +274,38 @@ priv fn mark_request_left(mut client: Client, request: wire.Request, left_ms: u6
     }
 }
 
-priv fn flush_send_may_leave(client: Client, request: wire.Request) -> bool {
-    let .Send { nonce, .. } = request.op else { return true }
-    let .Some(pending) = model.pending_send(client.state, nonce) else { return true }
-    model.send_may_leave(client.state, pending)
+priv fn flush_send_outcome(mut client: Client, request: wire.Request, now_ms: u64) -> model.SendOutcome {
+    let .Send { nonce, .. } = request.op else { return .Send }
+    model.send_outcome(mut client.state, nonce, now_ms, false)
+}
+
+priv fn flush_deadline_ready(client: Client, request: wire.Request, now_ms: u64) -> bool {
+    let .Some(channel) = limited_channel(client, request.n, .None) else { return true }
+    let .Some(index) = client.outgoing.queues.find_index({ queue => queue.channel == channel }) else { return true }
+    client.outgoing.queues[index].not_before_ms <= now_ms
+}
+
+priv fn settle_expired_outbox_send(mut client: Client, request: wire.Request, outcome: model.SendOutcome) {
+    let .Send { channel, thread, nonce, .. } = request.op else { return }
+    let n = request.n
+    model.forget_send_fault(mut client.state, n)
+    let reported_thread = thread
+    if sent_index(client, n) is .Some(index) {
+        reported_thread = client.outgoing.queues[index].actions[0].thread
+        let forwarded = client.outgoing.queues[index].actions[0].work is .Send { forwarded: true, .. }
+        if forwarded {
+            drop_head(mut client, index)
+        } else {
+            let _ = hold_head(mut client, index)
+        }
+    } else {
+        let _ = client.state.pending_requests.remove(n)
+        retire_action_number(mut client, n)
+    }
+    if outcome is .Warned {
+        let delivery = model.delivery_of(model.send_unresolved(client.state, nonce))
+        report_send_failure(mut client, channel, reported_thread, .Message, nonce, model.send_reuse_fault(), delivery)
+    }
 }
 
 priv fn safety_fault(client: Client, channel: wire.Id, op: wire.Op, permanent: bool) -> model.FaultInfo {
@@ -350,32 +384,28 @@ priv fn report_send_failure(
     })
 }
 
-priv fn report_send_reuse(mut client: Client, pending: model.PendingSend) {
-    report_send_failure(
-        mut client,
-        pending.channel,
-        pending.thread,
-        .Message,
-        pending.nonce,
-        model.send_reuse_fault(),
-        model.delivery_of(pending.unresolved.len()),
-    )
+priv fn report_send_reuse(mut client: Client, nonce: str) {
+    let .Some(at) = client.state.pending_sends.find_index({ pending => pending.nonce == nonce }) else { return }
+    let channel = client.state.pending_sends[at].channel
+    let thread = client.state.pending_sends[at].thread
+    let unresolved = client.state.pending_sends[at].unresolved.len()
+    report_send_failure(mut client, channel, thread, .Message, nonce, model.send_reuse_fault(), model.delivery_of(unresolved))
 }
 
-priv fn warn_expired_retry(mut client: Client, pending: model.PendingSend) -> bool {
-    if model.send_may_leave(client.state, pending) { return false }
-    if model.reuse_warning_shown(pending) {
-        let _ = model.confirm_send_reuse(mut client.state, pending.nonce)
-        return false
+priv fn warn_expired_retry(mut client: Client, nonce: str) -> bool {
+    match model.send_outcome(mut client.state, nonce, client.state.now_ms, true) {
+        .Send => false,
+        .Warned => {
+            report_send_reuse(mut client, nonce)
+            true
+        },
+        .Held => false,
     }
-    let _ = model.note_send_reuse_warning(mut client.state, pending.nonce)
-    report_send_reuse(mut client, pending)
-    true
 }
 
 priv fn queue_unsent(mut client: Client) {
     let held = model.hold_expired_unsent(mut client.state)
-    for pending in held { report_send_reuse(mut client, pending) }
+    for nonce in held { report_send_reuse(mut client, nonce) }
     for request in model.unsent(mut client.state) { client.queue(request) }
 }
 
@@ -582,7 +612,8 @@ priv fn react_to_message(mut client: Client, key: model.ThreadKey, message: wire
     .Some(nonce)
 }
 
-pub fn Client.can_retry_forward(client: Client, pending: model.PendingSend) -> bool {
+priv fn forward_retryable_at(client: Client, at: u64) -> bool {
+    let pending: view model.PendingSend = client.state.pending_sends[at]
     if !pending.message.forwarded || !client.authenticated() || client.state.sealed_broken { return false }
     let .Some(fault) = pending.failed else { return false }
     if model.permanent_send_failure(fault.code) { return false }
@@ -592,28 +623,40 @@ pub fn Client.can_retry_forward(client: Client, pending: model.PendingSend) -> b
     !client.outgoing.queues.any({ queue => queue.actions.any({ action => action.nonce == pending.nonce }) })
 }
 
+pub fn Client.can_retry_forward(client: Client, pending: model.PendingSend) -> bool {
+    let .Some(at) = client.state.pending_sends.find_index({ item => item.nonce == pending.nonce }) else { return false }
+    forward_retryable_at(client, at)
+}
+
 pub fn Client.retry(mut client: Client, nonce: str) -> RetryOutcome {
-    if client.state.pending_sends.find({ pending => pending.nonce == nonce }) is .Some(pending) {
-        if pending.message.forwarded && !client.can_retry_forward(pending) { return .Denied }
-        if channel_safety(client, pending.channel) is .Some(true) {
-            if pending.failed is .None { return .Denied }
-            if !pending.message.forwarded {
+    if client.state.pending_sends.find_index({ pending => pending.nonce == nonce }) is .Some(at) {
+        let pending: view model.PendingSend = client.state.pending_sends[at]
+        let forwarded = pending.message.forwarded
+        let channel = pending.channel
+        let failed = pending.failed.is_some()
+        let private = pending.private
+        let body = pending.text.clone()
+        let push_channel = channel
+        if forwarded && !forward_retryable_at(client, at) { return .Denied }
+        if channel_safety(client, channel) is .Some(true) {
+            if !failed { return .Denied }
+            if !forwarded {
                 let .Some(index) = head_index(client, nonce) else { return .Denied }
                 if client.outgoing.queues[index].head != .Held { return .Denied }
-                if warn_expired_retry(mut client, pending) { return .Warned }
+                if warn_expired_retry(mut client, nonce) { return .Warned }
                 set_head(mut client, index, .Preparing {})
             } else {
-                if warn_expired_retry(mut client, pending) { return .Warned }
-                add_action(mut client, pending.channel, OutgoingAction {
+                if warn_expired_retry(mut client, nonce) { return .Warned }
+                add_action(mut client, push_channel, OutgoingAction {
                     nonce: nonce.clone()
                     thread: wire.NONE
-                    work: .Send { body: pending.text.clone(), mentions: [], quote: wire.NONE, forwarded: true }
+                    work: .Send { body, mentions: [], quote: wire.NONE, forwarded: true }
                 })
             }
             let _ = model.restart_sealed_send(mut client.state, nonce)
             return .Sent
         }
-        if !pending.private && pending.failed is .Some(_) && warn_expired_retry(mut client, pending) {
+        if !private && failed && warn_expired_retry(mut client, nonce) {
             return .Warned
         }
     }
@@ -727,14 +770,13 @@ priv fn open_posts(client: Client, channel: wire.Id) -> Vec<u64> {
 
 priv fn hold_expired_queued_send(mut client: Client, index: u64, action: OutgoingAction) -> bool {
     if !(action.work is .Send { .. }) { return false }
-    let .Some(pending) = model.pending_send(client.state, action.nonce) else { return false }
-    if model.send_may_leave(client.state, pending) { return false }
+    let outcome = model.send_outcome(mut client.state, action.nonce, client.state.now_ms, false)
+    if outcome is .Send { return false }
     let channel = client.outgoing.queues[index].channel
     let thread = action.thread
     let delivery = model.delivery_of(unresolved_for_work(client, index))
-    let newly = model.note_send_reuse_warning(mut client.state, action.nonce)
     if !hold_head(mut client, index) { drop_head(mut client, index) }
-    if newly {
+    if outcome is .Warned {
         report_send_failure(mut client, channel, thread, .Message, action.nonce, model.send_reuse_fault(), delivery)
     }
     true

@@ -1,0 +1,235 @@
+namespace client
+
+test "a send that ages out before handoff is warned held and retried" {
+    for kind in 0..2u64 {
+        provide { Store.Memory, std.sys.Random.Live } {
+            let p = ready_pair()
+            let _ = p.a.tick(1_000)
+            let _ = p.a.take_outbox()
+            let _ = p.a.take_changes()
+            let open = ot_open_channel(640)
+            p.a.state.channels.insert(open.id, open.clone())
+            let nonce: str = if kind == 0 {
+                let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+                let .Some(started) = p.a.enqueue_message(key, "one", [], wire.NONE) else { assert false; return }
+                started
+            } else {
+                let source = forward_test_source(mut p.a, "copy")
+                p.a.forward(open.id, "copy", source) catch { model.FaultInfo { .. } => { assert false; return } }
+            }
+            let first = p.a.take_outbox()
+            assert ot_send_frames(first, nonce) == 1
+            let under = 1_000 + model.SEND_REUSE_AFTER_MS - 1
+            let under_changes = ot_resume_done(mut p.a, under, 2)?
+            assert !ot_has_warning(under_changes, nonce)
+            let refused = 0u64
+            assert !p.a.flush_outbox(under, { _text => refused += 1; false })
+            assert refused == 1 && p.a.outbox.len() == 1
+            assert p.a.state.pending_sends[0].unresolved.len() == 1
+            let over = 1_000 + model.SEND_REUSE_AFTER_MS
+            let handed = 0u64
+            assert !p.a.flush_outbox(over, { _text => handed += 1; true })
+            assert handed == 0
+            let changes = p.a.take_changes()
+            assert ot_has_warning(changes, nonce)
+            assert p.a.outbox.is_empty()
+            let pending = p.a.state.pending_sends[0].clone()
+            assert pending.failed is .Some(fault) && fault.message == model.SEND_REUSE_TEXT
+            assert pending.unresolved.len() == 1 && pending.unresolved[0].left_ms == 1_000
+            assert p.a.state.pending_requests.is_empty()
+            assert p.a.retry(nonce) is .Sent
+            let sent = p.a.take_outbox()
+            assert ot_send_frames(sent, nonce) == 1
+        }
+    }
+}
+
+test "an encoded private send that ages out before handoff is held and retried" {
+    for kind in 0..2u64 {
+        provide { Store.Memory, std.sys.Random.Live } {
+            let p = ready_pair()
+            let _ = talk(mut p, "warm")
+            let _ = p.a.tick(1_000)
+            let _ = p.a.take_outbox()
+            let _ = p.a.take_changes()
+            let nonce: str = if kind == 0 {
+                let .Some(started) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+                started
+            } else {
+                let source = forward_test_source(mut p.a, "copy")
+                p.a.forward(DM, "copy", source) catch { model.FaultInfo { .. } => { assert false; return } }
+            }
+            let first = p.a.take_outbox()
+            assert ot_send_frames(first, nonce) == 1
+            let under = 1_000 + model.SEND_REUSE_AFTER_MS - 1
+            let under_changes = ot_resume_done(mut p.a, under, 2)?
+            assert !ot_has_warning(under_changes, nonce)
+            let blocked = false
+            for _ in 0..40u64 {
+                if blocked { break }
+                let accepted: Vec<str> = []
+                let _ = p.a.flush_outbox(under, { text =>
+                    let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+                    if decoded is .Some(request) && request.op is .Send { false }
+                    else { accepted.push(text.clone()); true }
+                })
+                if accepted.is_empty() {
+                    blocked = true
+                    break
+                }
+                for text in accepted {
+                    let request = wire.decode_request(text)?
+                    let answer = hub_handle(mut p.hub, ALICE, ADEV, request.op)
+                    let _ = p.a.receive_frame(.Reply { n: request.n, answer }, under)
+                }
+            }
+            assert blocked && p.a.outbox.len() == 1
+            let front = wire.decode_request(p.a.outbox[0])?
+            assert front.op is .Send { nonce: got, .. } && got == nonce
+            let before_attempts = p.a.state.pending_sends[0].attempts.len()
+            let over = 1_000 + model.SEND_REUSE_AFTER_MS
+            let handed = 0u64
+            assert !p.a.flush_outbox(over, { _text => handed += 1; true })
+            assert handed == 0 && p.a.outbox.is_empty()
+            let changes = p.a.take_changes()
+            assert ot_has_warning(changes, nonce)
+            let pending = p.a.state.pending_sends[0].clone()
+            assert pending.failed is .Some(fault) && fault.message == model.SEND_REUSE_TEXT
+            assert pending.unresolved.len() == 1 && pending.unresolved[0].left_ms == 1_000
+            assert pending.attempts.len() == before_attempts - 1
+            assert p.a.state.pending_requests.is_empty()
+            if kind == 0 {
+                assert p.a.outgoing.queues.any({ queue => queue.channel == DM && queue.head is .Held })
+            } else {
+                assert !p.a.outgoing.queues.any({ queue => queue.channel == DM && !queue.actions.is_empty() })
+            }
+            assert p.a.retry(nonce) is .Sent
+            let _ = p.a.tick(over)
+            let .Some(sent) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, over, nonce) else { assert false; return }
+            assert sent.op is .Send { nonce: got, .. } && got == nonce
+        }
+    }
+}
+
+test "a warned open send stays held after the clock rolls back" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = p.a.tick(1_000)
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let open = ot_open_channel(641)
+        p.a.state.channels.insert(open.id, open.clone())
+        let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+        let .Some(nonce) = p.a.enqueue_message(key, "one", [], wire.NONE) else { assert false; return }
+        let first = p.a.take_outbox()
+        assert ot_send_frames(first, nonce) == 1
+        let warn_at = 1_000 + model.SEND_REUSE_AFTER_MS
+        let warned = ot_resume_done(mut p.a, warn_at, 2)?
+        assert ot_has_warning(warned, nonce)
+        assert ot_send_frames(p.a.take_outbox(), nonce) == 0
+        let rolled = warn_at - 60_000
+        let again = ot_resume_done(mut p.a, rolled, 3)?
+        assert !ot_has_warning(again, nonce)
+        assert ot_send_frames(p.a.take_outbox(), nonce) == 0
+        assert p.a.state.pending_sends[0].failed is .Some(fault) && fault.message == model.SEND_REUSE_TEXT
+    }
+}
+
+test "Try again after a warned private send records consent even if the clock rolls back" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let _ = p.a.tick(1_000)
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let first = p.a.take_outbox()
+        assert ot_send_frames(first, nonce) == 1
+        let warn_at = 1_000 + model.SEND_REUSE_AFTER_MS
+        p.a.state.cursor = 19
+        p.a.link_down(warn_at)
+        p.a.link_up(2)
+        let resume = fixture_snapshot_number(mut p.a)
+        let changes = p.a.receive_frame(.Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } }, warn_at)
+        assert ot_has_warning(changes, nonce)
+        assert ot_send_frames(p.a.take_outbox(), nonce) == 0
+        assert p.a.state.pending_sends[0].failed is .Some(fault) && fault.message == model.SEND_REUSE_TEXT
+        let rolled = warn_at - 60_000
+        let _ = p.a.tick(rolled)
+        assert p.a.retry(nonce) is .Sent
+        let after = warn_at + 1
+        let _ = p.a.tick(after)
+        let .Some(sent) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, after, nonce) else { assert false; return }
+        assert sent.op is .Send { nonce: got, .. } && got == nonce
+        assert p.a.state.pending_sends[0].reuse_state is .Confirmed { reuse_confirmed_ms, .. } && reuse_confirmed_ms == rolled
+    }
+}
+
+test "a refused acknowledgement does not expire or repeat in the outbox" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        p.a.say(DMKEY, "hi", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        deliver(mut p)
+        assert p.b.persist()
+        let queued = 0u64
+        for frame in p.b.outbox {
+            let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+            if decoded is .Some(request) && request.op is .AckLetters { .. } { queued += 1 }
+        }
+        assert queued == 1
+        for step in 1..7u64 {
+            let now = 5_000 + step * 10_000
+            let _ = p.b.tick(now)
+            assert p.b.persist()
+        }
+        let copies = 0u64
+        for frame in p.b.take_outbox() {
+            let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+            if decoded is .Some(request) && request.op is .AckLetters { .. } { copies += 1 }
+        }
+        assert copies == 1
+    }
+}
+
+test "a first send after sign in keeps the sign in time" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://sending-review/gateway")
+        c.link_up(1)
+        let login = c.ask(.Login { name: "ann", password: "pw", device: "d" })
+        let _ = c.take_outbox()
+        let signed_in = 200_000_000u64
+        let _ = c.receive_frame(.Reply { n: login, answer: .Session { session: test_session("token-1") } }, signed_in)
+        let _ = c.take_outbox()
+        let channel = wire.Id { raw: 200 }
+        c.state.channels.insert(channel, wire.Channel {
+            id: channel
+            community: wire.NONE
+            kind: .Text
+            name: "general"
+            privacy: .Open
+            members: [test_user().id]
+        })
+        let key = model.ThreadKey { channel, thread: wire.NONE }
+        let .Some(nonce) = c.enqueue_message(key, "one", [], wire.NONE) else { assert false; return }
+        let out = c.take_outbox()
+        assert ot_send_frames(out, nonce) == 1
+        assert c.state.pending_sends[0].unresolved[0].left_ms == signed_in
+    }
+}
+
+test "forgetting the account clears pending failure notices" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let open = ot_open_channel(642)
+        p.a.state.channels.insert(open.id, open.clone())
+        let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let _ = p.a.edit(key, wire.Id { raw: 900 }, "after", [])
+        assert p.a.take_outbox().len() == 1
+        p.a.link_down(5_000)
+        p.a.forget_saved_session()
+        assert p.a.take_changes().is_empty()
+    }
+}

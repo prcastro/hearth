@@ -3,6 +3,13 @@ namespace model
 pub const SEND_REUSE_AFTER_MS: u64 = 23 * 60 * 60 * 1_000
 pub const SEND_REUSE_TEXT: str = "This message may already have been sent. Check the conversation first."
 
+@derive(Copy, Eq, Show)
+pub enum SendOutcome {
+    Send
+    Warned
+    Held
+}
+
 pub fn send_reuse_fault() -> FaultInfo {
     FaultInfo { code: .Unavailable, message: SEND_REUSE_TEXT }
 }
@@ -11,16 +18,16 @@ pub fn reuse_warning_shown(pending: PendingSend) -> bool {
     pending.reuse_state is .Warned
 }
 
-pub fn reuse_consent_ms(pending: PendingSend) -> Option<u64> {
-    match pending.reuse_state {
+priv fn reuse_consent_at(state: State, at: u64) -> Option<u64> {
+    match state.pending_sends[at].reuse_state {
         .Confirmed { reuse_confirmed_ms } => .Some(reuse_confirmed_ms),
         _ => .None,
     }
 }
 
-pub fn oldest_unresolved_ms(pending: PendingSend) -> Option<u64> {
+priv fn oldest_unresolved_at(state: State, at: u64) -> Option<u64> {
     let oldest: Option<u64> = .None
-    for copy in pending.unresolved {
+    for copy in state.pending_sends[at].unresolved {
         if oldest is .None {
             oldest = .Some(copy.left_ms)
         } else if oldest is .Some(value) {
@@ -30,32 +37,41 @@ pub fn oldest_unresolved_ms(pending: PendingSend) -> Option<u64> {
     oldest
 }
 
-pub fn send_may_leave(state: State, pending: PendingSend) -> bool {
-    let .Some(oldest) = oldest_unresolved_ms(pending) else { return true }
-    let anchor = match reuse_consent_ms(pending) {
+priv fn send_within_window(state: State, at: u64, now_ms: u64) -> bool {
+    let .Some(oldest) = oldest_unresolved_at(state, at) else { return true }
+    let anchor = match reuse_consent_at(state, at) {
         .Some(consent) => std.num.max(oldest, consent),
         .None => oldest,
     }
-    state.now_ms.saturating_sub(anchor) < SEND_REUSE_AFTER_MS
+    now_ms.saturating_sub(anchor) < SEND_REUSE_AFTER_MS
 }
 
-pub fn pending_send(state: State, nonce: str) -> Option<PendingSend> {
-    let .Some(at) = find_pending_send(state, nonce) else { return .None }
-    .Some(state.pending_sends[at].clone())
-}
-
-pub fn note_send_reuse_warning(mut state: State, nonce: str) -> bool {
-    let .Some(at) = find_pending_send(state, nonce) else { return false }
-    if state.pending_sends[at].reuse_state is .Warned { return false }
+priv fn warn_send_at(mut state: State, at: u64) {
     state.pending_sends[at].reuse_state = .Warned
     state.pending_sends[at].failed = .Some(send_reuse_fault())
-    true
 }
 
-pub fn confirm_send_reuse(mut state: State, nonce: str) -> bool {
-    let .Some(at) = find_pending_send(state, nonce) else { return false }
-    state.pending_sends[at].reuse_state = .Confirmed { reuse_confirmed_ms: state.now_ms }
-    true
+pub fn send_outcome(mut state: State, nonce: str, now_ms: u64, pressing: bool) -> SendOutcome {
+    let .Some(at) = find_pending_send(state, nonce) else { return .Send }
+    if oldest_unresolved_at(state, at) is .None {
+        if state.pending_sends[at].reuse_state is .Warned {
+            state.pending_sends[at].reuse_state = .Open
+        }
+        return .Send
+    }
+    if state.pending_sends[at].reuse_state is .Warned {
+        if !pressing {
+            if state.pending_sends[at].failed is .None {
+                state.pending_sends[at].failed = .Some(send_reuse_fault())
+            }
+            return .Held
+        }
+        state.pending_sends[at].reuse_state = .Confirmed { reuse_confirmed_ms: now_ms }
+        return .Send
+    }
+    if send_within_window(state, at, now_ms) { return .Send }
+    warn_send_at(mut state, at)
+    .Warned
 }
 
 priv fn busy_send_nonces(state: State) -> Vec<str> {
@@ -68,20 +84,18 @@ priv fn busy_send_nonces(state: State) -> Vec<str> {
     busy
 }
 
-pub fn hold_expired_unsent(mut state: State) -> Vec<PendingSend> {
-    let held: Vec<PendingSend> = Vec.new()
+pub fn hold_expired_unsent(mut state: State) -> Vec<str> {
+    let held: Vec<str> = Vec.new()
     let busy = busy_send_nonces(state)
     for i in 0..state.pending_sends.len() {
         if state.pending_sends[i].private || busy.contains(state.pending_sends[i].nonce.clone()) { continue }
-        let pending = state.pending_sends[i].clone()
-        let failed = pending.failed
-        if failed is .Some(fault) && (pending.message.forwarded || permanent_send_failure(fault.code)) {
+        let failed = state.pending_sends[i].failed
+        if failed is .Some(fault) && (state.pending_sends[i].message.forwarded || permanent_send_failure(fault.code)) {
             continue
         }
-        if !send_may_leave(state, pending) {
-            if note_send_reuse_warning(mut state, pending.nonce) {
-                held.push(state.pending_sends[i].clone())
-            }
+        let nonce = state.pending_sends[i].nonce.clone()
+        if send_outcome(mut state, nonce, state.now_ms, false) is .Warned {
+            held.push(nonce)
         }
     }
     held
@@ -228,22 +242,14 @@ pub fn permanent_send_failure(code: wire.FaultCode) -> bool {
 
 pub fn retry(mut state: State, nonce: str) -> Option<wire.Request> {
     let at: u64 = find_pending_send(state, nonce) ?? return .None
-    let pending: PendingSend = state.pending_sends[at].clone()
-    if pending.private || pending.failed is .None {
+    if state.pending_sends[at].private || state.pending_sends[at].failed is .None {
         return .None
     }
-    if !send_may_leave(state, pending) {
-        if pending.reuse_state is .Warned {
-            let _ = confirm_send_reuse(mut state, nonce)
-            let .Some(confirmed) = pending_send(state, nonce) else { return .None }
-            if !send_may_leave(state, confirmed) { return .None }
-        } else {
-            let _ = note_send_reuse_warning(mut state, nonce)
-            return .None
-        }
+    if send_outcome(mut state, nonce, state.now_ms, true) is .Warned {
+        return .None
     }
     state.pending_sends[at].failed = .None
-    let op: wire.Op = send_op(pending)
+    let op: wire.Op = send_op_at(state, at)
     .Some(start_request(mut state, op))
 }
 
@@ -259,17 +265,16 @@ pub fn unsent(mut state: State) -> Vec<wire.Request> {
         if state.pending_sends[i].private || busy.contains(state.pending_sends[i].nonce.clone()) {
             continue
         }
-        let pending: PendingSend = state.pending_sends[i].clone()
-        let failed = pending.failed
-        if failed is .Some(fault) && (pending.message.forwarded || permanent_send_failure(fault.code)) {
+        let failed = state.pending_sends[i].failed
+        if failed is .Some(fault) && (state.pending_sends[i].message.forwarded || permanent_send_failure(fault.code)) {
             continue
         }
-        if !send_may_leave(state, pending) {
-            let _ = note_send_reuse_warning(mut state, pending.nonce)
+        let nonce = state.pending_sends[i].nonce.clone()
+        if !(send_outcome(mut state, nonce, state.now_ms, false) is .Send) {
             continue
         }
         state.pending_sends[i].failed = .None
-        let op: wire.Op = send_op(pending)
+        let op: wire.Op = send_op_at(state, i)
         out.push(start_request(mut state, op))
     }
     out
@@ -289,15 +294,15 @@ priv fn start_request(mut state: State, op: wire.Op) -> wire.Request {
     wire.Request { n, op: op.clone() }
 }
 
-priv fn send_op(pending: PendingSend) -> wire.Op {
+priv fn send_op_at(state: State, at: u64) -> wire.Op {
     .Send {
-        channel: pending.channel,
-        thread: pending.thread,
-        nonce: pending.nonce.clone(),
-        body: pending.text.clone(),
-        mentions: pending.mentions.clone(),
-        quote: pending.quote,
-        forwarded: pending.message.forwarded,
+        channel: state.pending_sends[at].channel,
+        thread: state.pending_sends[at].thread,
+        nonce: state.pending_sends[at].nonce.clone(),
+        body: state.pending_sends[at].text.clone(),
+        mentions: state.pending_sends[at].mentions.clone(),
+        quote: state.pending_sends[at].quote,
+        forwarded: state.pending_sends[at].message.forwarded,
     }
 }
 
