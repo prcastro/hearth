@@ -448,6 +448,128 @@ test "an old open message waits at the reuse limit after reconnect and Try again
     }
 }
 
+test "an ordinary message waiting when its chat becomes private in a reconnect fails once" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let open = ot_open_channel(640)
+        p.a.state.channels.insert(open.id, open.clone())
+        let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+        let _ = p.a.take_changes()
+        let _ = p.a.take_outbox()
+        let .Some(nonce) = p.a.enqueue_message(key, "plain words", [], wire.NONE) else { assert false; return }
+        assert p.a.outbox.len() == 1
+        p.a.link_down(5_000)
+        assert p.a.state.pending_requests.is_empty()
+        p.a.link_up(3)
+        let resume = fixture_snapshot_number(mut p.a)
+        let session = pair_session(42, 9, "ta", 500)
+        session.directs.push(wire.Channel { privacy: .Sealed, epoch: 2, ..open.clone() })
+        let changes = feed(mut p.a, .Reply { n: resume, answer: .Session { session } })
+        let failures = changes.filter({ change => change is .SendFailed { nonce: got, .. } && got == nonce })
+        assert failures.len() == 1
+        assert !changes.any({ change => change is .KeyringProblem { .. } })
+        match failures[0] {
+            .SendFailed { channel, action, delivery, fault, .. } => {
+                assert channel == open.id && action is .Message && delivery is .NotSent
+                assert fault.message.contains("unsealed")
+            },
+            _ => assert false,
+        }
+        assert p.a.state.pending_requests.is_empty()
+        assert p.a.state.pending_sends.len() == 1
+        assert p.a.state.pending_sends[0].nonce == nonce
+        assert p.a.state.pending_sends[0].failed.is_some()
+        assert p.a.state.pending_sends[0].text == "plain words"
+        for frame in p.a.take_outbox() {
+            assert !frame.contains("plain words")
+            let request = wire.decode_request(frame)?
+            assert !(request.op is .Send { nonce: got, .. } && got == nonce)
+        }
+        assert p.a.retry(nonce) is .Denied
+        assert p.a.take_changes().is_empty()
+    }
+}
+
+test "a registered request refused by queue settles once and an untracked one shows only a notice" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let open = ot_open_channel(641)
+        let sealed = wire.Channel { privacy: .Sealed, epoch: 2, ..open.clone() }
+        let _ = p.a.take_changes()
+        let _ = p.a.take_outbox()
+        p.a.state.channels.insert(open.id, sealed.clone())
+        let raw = wire.Request {
+            n: 900_001
+            op: .Send { channel: open.id, thread: wire.NONE, nonce: "raw", body: "raw secret" }
+        }
+        p.a.queue(raw)
+        let changes = p.a.take_changes()
+        assert changes.filter({ change => change is .KeyringProblem { .. } }).len() == 1
+        assert !changes.any({ change => change is .SendFailed { .. } })
+        assert !p.a.state.pending_requests.contains(900_001)
+        assert p.a.take_outbox().is_empty()
+        for kind in 0..3u64 {
+            p.a.state.channels.insert(open.id, open.clone())
+            let op: wire.Op = if kind == 0 {
+                .Send { channel: open.id, thread: wire.NONE, nonce: "registered", body: "registered secret" }
+            } else if kind == 1 {
+                .Edit { channel: open.id, message: wire.Id { raw: 900 }, body: "registered edit", mentions: [] }
+            } else {
+                .React { channel: open.id, message: wire.Id { raw: 900 }, emoji: "registered yes", on: true }
+            }
+            let request = model.begin(mut p.a.state, op, "", "")
+            p.a.state.channels.insert(open.id, sealed.clone())
+            p.a.queue(request)
+            let refused = p.a.take_changes()
+            let kind_expected: model.SendAction = if kind == 0 { .Message } else if kind == 1 { .Edit } else { .Reaction }
+            let failures = refused.filter({ change =>
+                change is .SendFailed { channel, action, delivery, .. }
+                    && channel == open.id && action == kind_expected && delivery is .NotSent
+            })
+            assert failures.len() == 1
+            assert !refused.any({ change => change is .KeyringProblem { .. } })
+            assert !p.a.state.pending_requests.contains(request.n)
+            let out = p.a.take_outbox()
+            assert out.is_empty()
+        }
+        assert p.a.state.pending_requests.is_empty()
+        assert p.a.state.pending_sends.len() == 1
+        assert p.a.state.pending_sends[0].nonce == "registered"
+        assert p.a.state.pending_sends[0].failed.is_some()
+    }
+}
+
+test "a retry refused by queue settles once and sends nothing" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let open = ot_open_channel(642)
+        p.a.state.channels.insert(open.id, open.clone())
+        let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+        let _ = p.a.take_changes()
+        let _ = p.a.take_outbox()
+        let .Some(nonce) = p.a.enqueue_message(key, "retry secret", [], wire.NONE) else { assert false; return }
+        let sent = p.a.take_outbox()
+        assert sent.len() == 1
+        let request = wire.decode_request(sent[0])?
+        let failed = feed(mut p.a, .Fault { n: request.n, code: .Forbidden, message: "no", retry_ms: 0 })
+        assert failed.any({ change => change is .SendFailed { nonce: got, .. } && got == nonce })
+        let _ = p.a.take_changes()
+        let _ = p.a.state.channels.remove(open.id)
+        assert p.a.retry(nonce) is .Sent
+        let changes = p.a.take_changes()
+        assert changes.filter({ change =>
+            change is .SendFailed { nonce: got, channel, action: .Message, delivery: .NotSent, .. }
+                && got == nonce && channel == open.id
+        }).len() == 1
+        assert !changes.any({ change => change is .KeyringProblem { .. } })
+        assert p.a.state.pending_requests.is_empty()
+        assert p.a.state.pending_sends.len() == 1
+        assert p.a.state.pending_sends[0].nonce == nonce && p.a.state.pending_sends[0].failed.is_some()
+        assert p.a.take_outbox().is_empty()
+        assert !p.a.can_retry_message(p.a.state.pending_sends[0])
+    }
+}
+
 test "an old private message waits at the reuse limit after reconnect and Try again sends it" {
     for over in [false, true] {
         provide { Store.Memory, std.sys.Random.Live } {
