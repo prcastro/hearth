@@ -37,8 +37,10 @@ priv struct Run {
     left: Map<str, Vec<u64>> = Map.new()
     left_ms: Map<u64, u64> = Map.new()
     refused: Set<u64> = Set.new()
-    last_warning_ms: Map<str, u64> = Map.new()
+    last_warning_order: Map<str, u64> = Map.new()
+    consent_order: Map<str, u64> = Map.new()
     consent_ms: Map<str, u64> = Map.new()
+    event_order: u64 = 0
     burst: u64 = 0
     log: Vec<str> = []
     broken: str = ""
@@ -139,7 +141,9 @@ priv fn Run.hear(mut run: Run, changes: Vec<model.Change>) {
                         pending.nonce == nonce && model.reuse_warning_shown(pending)
                     })
                     if warned {
-                        run.last_warning_ms.insert(nonce.clone(), run.now_ms)
+                        run.event_order += 1
+                        run.last_warning_order.insert(nonce.clone(), run.event_order)
+                        let _ = run.consent_order.remove(nonce.clone())
                         let _ = run.consent_ms.remove(nonce.clone())
                     }
                 }
@@ -169,6 +173,13 @@ priv fn Run.outbox_has(client: Client, n: u64) -> bool {
     false
 }
 
+priv fn Run.frame_chat(client: Client, request: wire.Request) -> wire.Id {
+    match request.op {
+        .Send { channel, .. } | .Edit { channel, .. } | .React { channel, .. } => channel,
+        _ => if asking_index(client, request.n) is .Some(index) { client.outgoing.queues[index].channel } else { wire.NONE },
+    }
+}
+
 priv fn Run.check(mut run: Run) {
     run.hear(run.pair.a.take_changes())
     let accepted: Vec<str> = []
@@ -183,13 +194,22 @@ priv fn Run.check(mut run: Run) {
         accepted.push(text.clone())
         true
     })
+    if !refuse {
+        for frame in run.pair.a.outbox {
+            let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+            let .Some(request) = decoded else { continue }
+            let chat = Run.frame_chat(run.pair.a, request)
+            if chat.is_none() {
+                run.broke("a request without a conversation stayed queued")
+            } else if run.pair.a.action_wait(chat) is .None {
+                run.broke("an unrelated conversation did not progress while another waits")
+            }
+        }
+    }
     for text in accepted {
         if text.contains(SECRET) { run.broke("plain text left the client") }
         let .Ok(request) = try wire.decode_request(text) else { run.broke("an unreadable request"); continue }
-        let chat: wire.Id = match request.op {
-            .Send { channel, .. } | .Edit { channel, .. } | .React { channel, .. } => channel,
-            _ => if asking_index(run.pair.a, request.n) is .Some(index) { run.pair.a.outgoing.queues[index].channel } else { wire.NONE },
-        }
+        let chat: wire.Id = Run.frame_chat(run.pair.a, request)
         if !chat.is_none() && model.channel_is_sealed(run.pair.a.state, chat) && !outgoing_allowed(run.pair.a, request.op) {
             run.broke("plain text left for an encrypted conversation")
         }
@@ -211,10 +231,11 @@ priv fn Run.check(mut run: Run) {
                 }
                 if run.oldest_unresolved(nonce.clone()) is .Some(oldest) {
                     let consent = run.consent_ms.get_cloned(nonce.clone())
-                    let latest = run.last_warning_ms.get_cloned(nonce.clone())
-                    let valid = match consent {
-                        .Some(at) => match latest {
-                            .Some(warned) => at >= warned,
+                    let consent_order = run.consent_order.get_cloned(nonce.clone())
+                    let latest_order = run.last_warning_order.get_cloned(nonce.clone())
+                    let valid = match consent_order {
+                        .Some(at) => match latest_order {
+                            .Some(warned) => at > warned,
                             .None => true,
                         },
                         .None => false,
@@ -224,7 +245,7 @@ priv fn Run.check(mut run: Run) {
                         if run.now_ms.saturating_sub(anchor) >= model.SEND_REUSE_AFTER_MS {
                             run.broke("a send copy left after the reuse limit without Try again")
                         }
-                    } else if latest is .Some(_) {
+                    } else if latest_order is .Some(_) {
                         run.broke("a warned send left before Try again")
                     } else if run.now_ms.saturating_sub(oldest) >= model.SEND_REUSE_AFTER_MS {
                         run.broke("a send copy left after the reuse limit without Try again")
@@ -419,7 +440,11 @@ priv fn Run.help(mut run: Run, cancel: bool) needs { Store, std.sys.Random } {
                 pending.nonce == action.nonce && model.reuse_warning_shown(pending)
             })
             if run.pair.a.retry(action.nonce) is .Sent {
-                if warned { let _ = run.consent_ms.insert(action.nonce.clone(), run.now_ms) }
+                if warned {
+                    run.event_order += 1
+                    let _ = run.consent_order.insert(action.nonce.clone(), run.event_order)
+                    let _ = run.consent_ms.insert(action.nonce.clone(), run.now_ms)
+                }
             } else {
                 let now_warned = run.pair.a.state.pending_sends.any({ pending =>
                     pending.nonce == action.nonce && model.reuse_warning_shown(pending)
@@ -464,7 +489,7 @@ priv fn Run.reconnect(mut run: Run, omit: Option<u64> = .None) needs { Store, st
 }
 
 priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) needs { Store, std.sys.Random } {
-    let kind = run.pick(48)
+    let kind = run.pick(49)
     if kind < 6 {
         run.speak()
         return
@@ -528,6 +553,10 @@ priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) n
         45 => { run.wait(model.SEND_REUSE_AFTER_MS + run.pick(4 * 60 * 60 * 1_000)) },
         46 => { run.wait(24 * 60 * 60 * 1_000 + run.pick(24 * 60 * 60 * 1_000)) },
         47 => { run.back(1 + run.pick(24 * 60 * 60 * 1_000)) },
+        48 => {
+            run.speak()
+            run.speak()
+        },
         _ => (),
     }
 }
