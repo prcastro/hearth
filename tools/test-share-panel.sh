@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+missing=()
+for tool in Xvfb xvfb-run xauth openbox xdotool xprop xmessage import convert compare timeout; do
+    command -v "$tool" >/dev/null || missing+=("$tool")
+done
+if ((${#missing[@]})); then
+    printf 'test-share-panel: missing required programs: %s (see docs/BUILD.md)\n' "${missing[*]}" >&2
+    exit 127
+fi
+
 if [[ -z ${HEARTH_PANEL_XVFB:-} ]]; then
     export HEARTH_PANEL_XVFB=1
     exec xvfb-run -a -s '-screen 0 1280x800x24' "$0" "$@"

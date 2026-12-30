@@ -6,7 +6,9 @@ Run `tools/audio-libs.sh linux` before a direct `blood` build or test that inclu
 
 ## Test screen sharing without a desktop
 
-To test just the floating window, build `blood build hearth_demo.main --dev -o bin/hearth-demo` after preparing audio libraries. Run `timeout 40 tools/test-share-panel.sh bin/hearth-demo` with Xvfb, xauth, Openbox, xdotool, xprop, xmessage and ImageMagick. The `share-panel` demo supplies a local frame and an active call without using hardware or a server. The test checks focus, movement, stacking above another app, both actions and dismissal. It prints the directory containing the screenshots and logs.
+To test just the floating window, build `blood build hearth_demo.main --dev -o bin/hearth-demo` after preparing audio libraries. The test needs Xvfb (`Xvfb` and `xvfb-run`), `xauth`, `openbox`, `xdotool`, `xprop` and `xmessage` (both in `x11-utils` on Ubuntu), ImageMagick (`import`, `convert`, `compare`) and `timeout`.
+
+Run `timeout 40 tools/test-share-panel.sh bin/hearth-demo`. The `share-panel` demo supplies a local frame and an active call without using hardware or a server. The test checks focus, movement, stacking above another app, both actions and dismissal. It prints the directory containing the screenshots and logs.
 
 Run `tools/prove-screens.sh` on Linux with Xvfb, xdotool, ImageMagick, Python 3, FFmpeg (including ffplay, libx264 and drawtext), DejaVu fonts and the normal desktop build dependencies. The script prints a temporary directory containing the recording `screens.mp4`, screenshots, logs and raw audio. Keep the test accounts and server data in that directory private.
 
