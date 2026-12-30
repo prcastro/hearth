@@ -1,0 +1,563 @@
+namespace client
+
+priv fn rr_open_channel(raw: u64, privacy: wire.Privacy = .Open, epoch: u64 = 1) -> wire.Channel {
+    wire.Channel {
+        id: wire.Id { raw }
+        community: wire.NONE
+        kind: .Text
+        name: "open"
+        privacy
+        members: [ALICE, BOB]
+        epoch
+    }
+}
+
+priv fn rr_frames(outbox: Vec<str>, nonce: str) -> Vec<wire.Request> {
+    let sends: Vec<wire.Request> = []
+    for text in outbox {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(request) = decoded else { continue }
+        if request.op is .Send { nonce: got, .. } && got == nonce { sends.push(request) }
+    }
+    sends
+}
+
+priv fn rr_has_pending_action(client: Client) -> bool {
+    client.state.pending_requests.values_view().any({ op =>
+        match op {
+            .Send { .. } | .Edit { .. } | .React { .. } => true,
+            _ => false,
+        }
+    })
+}
+
+priv fn rr_has_pending_send(client: Client, nonce: str) -> bool {
+    client.state.pending_requests.values_view().any({ op =>
+        match op {
+            .Send { nonce: got, .. } => got == nonce,
+            _ => false,
+        }
+    })
+}
+
+priv fn rr_session(open: wire.Channel) -> wire.Session {
+    let session = pair_session(42, 9, "ta", 500)
+    session.directs.push(open.clone())
+    session
+}
+
+priv fn rr_failed_open(mut pair: Pair, raw: u64, body: str) -> (wire.Channel, model.ThreadKey, str) needs { Store, std.sys.Random } {
+    let open = rr_open_channel(raw)
+    pair.a.state.channels.insert(open.id, open.clone())
+    let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+    let .Some(nonce) = pair.a.enqueue_message(key, body, [], wire.NONE) else { return (open, key, "") }
+    let first = pair.a.take_outbox()
+    let .Some(request) = rr_frames(first, nonce).get_cloned(0) else { return (open, key, nonce) }
+    let _ = feed(mut pair.a, .Fault { n: request.n, code: .Unavailable, message: "busy", retry_ms: 0 })
+    let _ = pair.a.take_changes()
+    (open, key, nonce)
+}
+
+priv fn rr_waiting_resume(mut pair: Pair, cursor: u64) -> u64 needs { Store, std.sys.Random } {
+    pair.a.state.cursor = cursor
+    pair.a.link_down(6_000)
+    pair.a.link_up(3)
+    fixture_resume_number(mut pair.a)
+}
+
+test "Try again while waiting for Resume sends once when the session continues" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let (_, key, nonce) = rr_failed_open(mut p, 610, "retry me")
+        assert nonce.len() > 0
+        let resume = rr_waiting_resume(mut p, 19)
+        assert !p.a.ready()
+        assert p.a.retry(nonce) is .Sent
+        assert !rr_has_pending_send(p.a, nonce)
+        assert p.a.retry(nonce) is .Denied
+        let changes = feed(mut p.a, .Reply { n: resume, answer: .Done })
+        assert !changes.any({ change => change is .SendFailed { .. } })
+        let sent = rr_frames(p.a.take_outbox(), nonce)
+        assert sent.len() == 1
+        assert sent[0].op is .Send { channel, thread, nonce: got, .. }
+            && channel == key.channel && thread == wire.NONE && got == nonce
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sent[0].op)
+        let confirmed = feed(mut p.a, .Reply { n: sent[0].n, answer })
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && p.a.state.pending_requests.is_empty()
+        assert p.a.take_outbox().is_empty()
+    }
+}
+
+test "Try again while offline sends once after reconnect" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let (_, key, nonce) = rr_failed_open(mut p, 611, "offline retry")
+        assert nonce.len() > 0
+        p.a.state.cursor = 19
+        p.a.link_down(6_000)
+        assert p.a.retry(nonce) is .Sent
+        assert p.a.retry(nonce) is .Denied
+        assert !rr_has_pending_send(p.a, nonce)
+        p.a.link_up(3)
+        let resume = fixture_resume_number(mut p.a)
+        let _ = feed(mut p.a, .Reply { n: resume, answer: .Done })
+        let sent = rr_frames(p.a.take_outbox(), nonce)
+        assert sent.len() == 1
+        assert sent[0].op is .Send { channel, thread, nonce: got, .. }
+            && channel == key.channel && thread == wire.NONE && got == nonce
+        assert p.a.state.pending_sends.len() == 1
+        assert p.a.state.pending_sends[0].nonce == nonce
+        assert p.a.state.pending_sends[0].failed.is_none()
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sent[0].op)
+        let confirmed = feed(mut p.a, .Reply { n: sent[0].n, answer })
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && p.a.take_outbox().is_empty()
+    }
+}
+
+test "Try again while waiting for Resume keeps an unconfirmed earlier copy" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let open = rr_open_channel(612)
+        p.a.state.channels.insert(open.id, open.clone())
+        let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let .Some(nonce) = p.a.enqueue_message(key, "first copy", [], wire.NONE) else { assert false; return }
+        let first = rr_frames(p.a.take_outbox(), nonce)
+        assert first.len() == 1
+        let first_n = first[0].n
+        let .Sent { message: original } = hub_handle(mut p.hub, ALICE, ADEV, first[0].op) else {
+            assert false
+            return
+        }
+        p.a.state.cursor = 19
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let resume = fixture_resume_number(mut p.a)
+        let _ = feed(mut p.a, .Reply { n: resume, answer: .Done })
+        let second = rr_frames(p.a.take_outbox(), nonce)
+        assert second.len() == 1
+        let _ = feed(mut p.a, .Fault { n: second[0].n, code: .Unavailable, message: "busy", retry_ms: 0 })
+        let _ = p.a.take_changes()
+        assert p.a.state.pending_sends[0].unresolved.len() == 1
+        let resume = rr_waiting_resume(mut p, 19)
+        assert p.a.retry(nonce) is .Sent
+        assert p.a.state.pending_sends[0].unresolved.len() == 1
+        let _ = feed(mut p.a, .Reply { n: resume, answer: .Done })
+        let third = rr_frames(p.a.take_outbox(), nonce)
+        assert third.len() == 1
+        assert third[0].op is .Send { nonce: got, .. } && got == nonce
+        assert p.a.state.pending_sends[0].unresolved.any({ left => left.request == first_n })
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, third[0].op)
+        let .Sent { message: confirmed_message } = answer else {
+            assert false
+            return
+        }
+        assert confirmed_message.id == original.id
+        assert p.hub.events.filter({ event =>
+            event is .MessageSent { message, .. } && message.channel == open.id
+        }).len() == 1
+        let confirmed = feed(mut p.a, .Reply { n: third[0].n, answer })
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && p.a.take_outbox().is_empty()
+    }
+}
+
+test "Try again while waiting for Resume and a second disconnect still sends once" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let (_, _, nonce) = rr_failed_open(mut p, 613, "disconnect again")
+        let _ = rr_waiting_resume(mut p, 19)
+        assert p.a.retry(nonce) is .Sent
+        assert p.a.take_outbox().is_empty()
+        p.a.link_down(7_000)
+        assert p.a.state.pending_requests.is_empty()
+        p.a.link_up(4)
+        let resume = fixture_resume_number(mut p.a)
+        let _ = feed(mut p.a, .Reply { n: resume, answer: .Done })
+        let sent = rr_frames(p.a.take_outbox(), nonce)
+        assert sent.len() == 1
+        assert sent[0].op is .Send { nonce: got, .. } && got == nonce
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sent[0].op)
+        let confirmed = feed(mut p.a, .Reply { n: sent[0].n, answer })
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && p.a.take_outbox().is_empty()
+    }
+}
+
+test "Try again while waiting for Resume fails once and sends no plaintext when the chat became private" {
+    for via_event in [true, false] {
+        provide { Store.Memory, std.sys.Random.Live } {
+            let p = ready_pair()
+            let _ = p.a.take_outbox()
+            let _ = p.a.take_changes()
+            let (open, _, nonce) = rr_failed_open(mut p, 614, "private now")
+            p.a.state.cursor = if via_event { 19 } else { 0 }
+            p.a.link_down(6_000)
+            p.a.link_up(3)
+            let resume = fixture_resume_number(mut p.a)
+            assert p.a.retry(nonce) is .Sent
+            assert !rr_has_pending_send(p.a, nonce)
+            let _ = p.a.take_changes()
+            let changes = if via_event {
+                let _ = feed(mut p.a, .Reply { n: resume, answer: .Done })
+                feed(mut p.a, .Event { at: 20, event: .ChannelSet { channel: rr_open_channel(614, .Sealed, 2) } })
+            } else {
+                feed(mut p.a, .Reply { n: resume, answer: .Session { session: rr_session(rr_open_channel(614, .Sealed, 2)) } })
+            }
+            let failures = changes.filter({ change => change is .SendFailed { nonce: got, .. } && got == nonce })
+            assert failures.len() == 1
+            match failures[0] {
+                .SendFailed { channel, action, delivery, fault, .. } => {
+                    assert channel == open.id && action is .Message && delivery is .NotSent
+                    assert fault.message == "This can’t be sent securely here."
+                },
+                _ => assert false,
+            }
+            assert p.a.state.pending_requests.is_empty()
+            assert p.a.state.pending_sends.len() == 1 && p.a.state.pending_sends[0].nonce == nonce
+            assert p.a.state.pending_sends[0].failed.is_some()
+            for frame in p.a.take_outbox() {
+                assert !frame.contains("private now")
+                let request: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+                if request is .Some(found) {
+                    assert !(found.op is .Send { nonce: got, .. } && got == nonce)
+                }
+            }
+            assert p.a.take_changes().is_empty()
+            assert p.a.retry(nonce) is .Denied
+            assert p.a.take_changes().is_empty()
+        }
+    }
+}
+
+test "a new open message written while waiting for Resume sends once when the session continues" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let open = rr_open_channel(615)
+        p.a.state.channels.insert(open.id, open.clone())
+        let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+        let resume = rr_waiting_resume(mut p, 19)
+        let .Some(nonce) = p.a.enqueue_message(key, "written while waiting", [], wire.NONE) else { assert false; return }
+        assert !rr_has_pending_send(p.a, nonce)
+        assert p.a.take_outbox().is_empty()
+        let changes = feed(mut p.a, .Reply { n: resume, answer: .Done })
+        assert !changes.any({ change => change is .SendFailed { .. } })
+        let sent = rr_frames(p.a.take_outbox(), nonce)
+        assert sent.len() == 1
+        assert sent[0].op is .Send { nonce: got, .. } && got == nonce
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sent[0].op)
+        let confirmed = feed(mut p.a, .Reply { n: sent[0].n, answer })
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && p.a.take_outbox().is_empty()
+    }
+}
+
+test "an open message written offline sends once after reconnect" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let open = rr_open_channel(616)
+        p.a.state.channels.insert(open.id, open.clone())
+        let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        p.a.state.cursor = 19
+        p.a.link_down(6_000)
+        let .Some(nonce) = p.a.enqueue_message(key, "written offline", [], wire.NONE) else { assert false; return }
+        assert !rr_has_pending_send(p.a, nonce)
+        p.a.link_up(3)
+        let resume = fixture_resume_number(mut p.a)
+        let _ = feed(mut p.a, .Reply { n: resume, answer: .Done })
+        let sent = rr_frames(p.a.take_outbox(), nonce)
+        assert sent.len() == 1
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sent[0].op)
+        let confirmed = feed(mut p.a, .Reply { n: sent[0].n, answer })
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && p.a.take_outbox().is_empty()
+    }
+}
+
+test "Try again while waiting for the session keeps no active request and sends after the snapshot" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let (open, _, nonce) = rr_failed_open(mut p, 617, "after reset")
+        p.a.state.cursor = 19
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let _ = fixture_resume_number(mut p.a)
+        let _ = feed(mut p.a, .Reset)
+        let waiting = fixture_resume_number(mut p.a)
+        assert !p.a.ready()
+        assert p.a.retry(nonce) is .Sent
+        assert p.a.retry(nonce) is .Denied
+        assert !rr_has_pending_send(p.a, nonce)
+        let _ = feed(mut p.a, .Reply { n: waiting, answer: .Session { session: rr_session(open) } })
+        let sent = rr_frames(p.a.take_outbox(), nonce)
+        assert sent.len() == 1
+        assert sent[0].op is .Send { nonce: got, .. } && got == nonce
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sent[0].op)
+        let confirmed = feed(mut p.a, .Reply { n: sent[0].n, answer })
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && p.a.take_outbox().is_empty()
+    }
+}
+
+test "an open edit or reaction while not ready fails once and leaves no active request" {
+    for offline in [false, true] {
+        for edit in [false, true] {
+            provide { Store.Memory, std.sys.Random.Live } {
+                let p = ready_pair()
+                let open = rr_open_channel(618)
+                p.a.state.channels.insert(open.id, open.clone())
+                let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+                let _ = p.a.take_outbox()
+                let _ = p.a.take_changes()
+                p.a.state.cursor = 19
+                if offline {
+                    p.a.link_down(6_000)
+                } else {
+                    let _ = rr_waiting_resume(mut p, 19)
+                }
+                let started: Option<str> = if edit {
+                    p.a.edit(key, wire.Id { raw: 900 }, "after", [])
+                } else {
+                    p.a.react(key, wire.Id { raw: 900 }, "yes", true)
+                }
+                assert started is .None
+                let changes = p.a.take_changes()
+                let kind: model.SendAction = if edit { .Edit } else { .Reaction }
+                let failures = changes.filter({ change =>
+                    match change {
+                        .SendFailed { channel, action, delivery, .. } => channel == open.id && action == kind && delivery is .NotSent,
+                        _ => false,
+                    }
+                })
+                assert failures.len() == 1
+                match failures[0] {
+                    .SendFailed { fault, .. } => assert fault.message.contains("Reconnect to this server and try again."),
+                    _ => assert false,
+                }
+                assert !rr_has_pending_action(p.a)
+                assert p.a.take_outbox().is_empty()
+            }
+        }
+    }
+}
+
+test "private actions and forwards wait or fail cleanly while waiting for Resume" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let root = talk(mut p, "warm")
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let source = forward_test_source(mut p.a, "copy")
+        let resume = rr_waiting_resume(mut p, 19)
+        let .Some(sent) = p.a.enqueue_message(DMKEY, "private while waiting", [], wire.NONE) else { assert false; return }
+        let .Some(edited) = p.a.edit(DMKEY, root.id, "after", []) else { assert false; return }
+        let .Some(reacted) = p.a.react(DMKEY, root.id, "yes", true) else { assert false; return }
+        let forwarded = try {
+            let _ = p.a.forward(DM, "copy", source)?
+            true
+        } catch {
+            model.FaultInfo { .. } => false,
+        }
+        assert !forwarded
+        assert p.a.take_outbox().is_empty()
+        assert !rr_has_pending_action(p.a)
+        let failed = p.a.take_changes().any({ change => change is .SendFailed { .. } })
+        assert !failed
+        let _ = feed(mut p.a, .Reply { n: resume, answer: .Done })
+        let ops: Vec<wire.Op> = []
+        for _ in 0..32u64 {
+            let outbox = p.a.take_outbox()
+            if outbox.is_empty() { break }
+            for frame in outbox {
+                let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+                let .Some(request) = decoded else { continue }
+                ops.push(request.op.clone())
+                let answer = hub_handle(mut p.hub, ALICE, ADEV, request.op)
+                let _ = feed(mut p.a, .Reply { n: request.n, answer })
+            }
+        }
+        let mut_sends = 0u64
+        let mut_edits = 0u64
+        let mut_reactions = 0u64
+        for op in ops {
+            match op {
+                .Send { nonce: got, .. } if got == sent => { mut_sends += 1 },
+                .Edit { .. } => { mut_edits += 1 },
+                .React { .. } => { mut_reactions += 1 },
+                _ => (),
+            }
+        }
+        assert mut_sends == 1 && mut_edits == 1 && mut_reactions == 1
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+        assert !ops.is_empty()
+    }
+}
+
+test "Try again while waiting for Resume warns at the reuse limit and sends once with consent" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let open = rr_open_channel(619)
+        p.a.state.channels.insert(open.id, open.clone())
+        let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+        let _ = p.a.tick(1_000)
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let .Some(nonce) = p.a.enqueue_message(key, "old copy", [], wire.NONE) else { assert false; return }
+        let first = rr_frames(p.a.take_outbox(), nonce)
+        assert first.len() == 1
+        let _ = hub_handle(mut p.hub, ALICE, ADEV, first[0].op)
+        p.a.state.cursor = 19
+        p.a.link_down(1_100)
+        p.a.link_up(2)
+        let resume = fixture_resume_number(mut p.a)
+        let _ = p.a.receive_frame(.Reply { n: resume, answer: .Done }, 2_000)
+        let second = rr_frames(p.a.take_outbox(), nonce)
+        assert second.len() == 1
+        let _ = p.a.receive_frame(.Fault { n: second[0].n, code: .Unavailable, message: "busy", retry_ms: 0 }, 2_001)
+        let _ = p.a.take_changes()
+        let over = 1_000 + model.SEND_REUSE_AFTER_MS
+        let _ = p.a.tick(over)
+        let resume = rr_waiting_resume(mut p, 19)
+        let _ = p.a.tick(over)
+        assert p.a.retry(nonce) is .Warned
+        let warnings = p.a.take_changes()
+        assert warnings.filter({ change => change is .SendFailed { nonce: got, .. } && got == nonce }).len() == 1
+        assert p.a.state.pending_sends[0].failed.is_some()
+        assert p.a.take_outbox().is_empty()
+        assert p.a.retry(nonce) is .Sent
+        assert p.a.retry(nonce) is .Denied
+        assert p.a.state.pending_sends[0].reuse_state is .Confirmed { reuse_confirmed_ms, .. } && reuse_confirmed_ms == over
+        let _ = p.a.receive_frame(.Reply { n: resume, answer: .Done }, over)
+        let third = rr_frames(p.a.take_outbox(), nonce)
+        assert third.len() == 1
+        assert third[0].op is .Send { nonce: got, .. } && got == nonce
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, third[0].op)
+        let confirmed = feed(mut p.a, .Reply { n: third[0].n, answer })
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && p.a.take_outbox().is_empty()
+    }
+}
+
+test "retrying failed messages while waiting for Resume keeps their conversation order" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let open = rr_open_channel(620)
+        p.a.state.channels.insert(open.id, open.clone())
+        let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let .Some(first) = p.a.enqueue_message(key, "first", [], wire.NONE) else { assert false; return }
+        let .Some(second) = p.a.enqueue_message(key, "second", [], wire.NONE) else { assert false; return }
+        let order = p.a.take_outbox()
+        assert order.len() == 2
+        let decoded_first = wire.decode_request(order[0])?
+        let decoded_second = wire.decode_request(order[1])?
+        assert decoded_first.op is .Send { nonce: got, .. } && got == first
+        assert decoded_second.op is .Send { nonce: got, .. } && got == second
+        let _ = p.a.receive_frame(.Fault { n: decoded_first.n, code: .Unavailable, message: "busy", retry_ms: 0 }, 5_000)
+        let _ = p.a.receive_frame(.Fault { n: decoded_second.n, code: .Unavailable, message: "busy", retry_ms: 0 }, 5_001)
+        let _ = p.a.take_changes()
+        let resume = rr_waiting_resume(mut p, 19)
+        assert p.a.retry(second) is .Sent
+        assert p.a.retry(first) is .Sent
+        let _ = p.a.receive_frame(.Reply { n: resume, answer: .Done }, 5_002)
+        let out = p.a.take_outbox()
+        let sent_nonces: Vec<str> = []
+        for frame in out {
+            let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+            if decoded is .Some(request) && request.op is .Send { nonce, .. } {
+                if nonce == first || nonce == second { sent_nonces.push(nonce.clone()) }
+            }
+        }
+        assert sent_nonces == [first, second]
+    }
+}
+
+test "a private retry while waiting for Resume sends the same nonce once" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "retry private", [], wire.NONE) else { assert false; return }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, nonce) else { assert false; return }
+        let _ = feed(mut p.a, .Fault { n: first.n, code: .Unavailable, message: "busy", retry_ms: 0 })
+        assert p.a.state.pending_sends[0].failed.is_some()
+        let _ = p.a.take_changes()
+        let resume = rr_waiting_resume(mut p, 19)
+        assert p.a.retry(nonce) is .Sent
+        assert p.a.retry(nonce) is .Denied
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.take_changes()
+        let _ = feed(mut p.a, .Reply { n: resume, answer: .Done })
+        let sent: Vec<wire.Request> = []
+        for _ in 0..32u64 {
+            let out = p.a.take_outbox()
+            if out.is_empty() { break }
+            for frame in out {
+                let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+                let .Some(request) = decoded else { continue }
+                if request.op is .Send { nonce: got, .. } && got == nonce { sent.push(request.clone()) }
+                let answer = hub_handle(mut p.hub, ALICE, ADEV, request.op)
+                let _ = feed(mut p.a, .Reply { n: request.n, answer })
+            }
+        }
+        assert sent.len() == 1
+        assert sent[0].op is .Send { nonce: got, sealed, .. } && got == nonce && !sealed.is_empty()
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "sending new messages edits reactions and forwards while waiting for the session stays clean" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let open = rr_open_channel(621)
+        p.a.state.channels.insert(open.id, open.clone())
+        let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+        let source = forward_test_source(mut p.a, "copy")
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        p.a.state.cursor = 19
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let _ = fixture_resume_number(mut p.a)
+        let _ = feed(mut p.a, .Reset)
+        let waiting = fixture_resume_number(mut p.a)
+        assert !p.a.ready() && !p.a.state.channels.contains(open.id)
+        let started = p.a.enqueue_message(key, "too early", [], wire.NONE)
+        assert started is .None
+        assert p.a.edit(key, wire.Id { raw: 900 }, "after", []) is .None
+        assert p.a.react(key, wire.Id { raw: 900 }, "yes", true) is .None
+        let forwarded = try {
+            let _ = p.a.forward(open.id, "copy", source)?
+            true
+        } catch {
+            model.FaultInfo { .. } => false,
+        }
+        assert !forwarded
+        assert !rr_has_pending_action(p.a)
+        assert p.a.take_outbox().is_empty()
+        let changes = p.a.take_changes()
+        assert changes.filter({ change => change is .SendFailed { channel, .. } && channel == open.id }).len() == 3
+        assert !changes.any({ change => change is .KeyringProblem { .. } })
+        let _ = feed(mut p.a, .Reply { n: waiting, answer: .Session { session: rr_session(open) } })
+        assert p.a.take_outbox().is_empty()
+        assert p.a.take_changes().is_empty()
+    }
+}
