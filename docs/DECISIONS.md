@@ -35,6 +35,7 @@ Modelled on Google Chat's in-line threads.
 
 ## Server
 - One binary with modes `solo` (default), `node` and `hub`. Nodes dial out. How a fleet works is in `docs/FLEET.md`. Each channel has exactly one owning server. Local use continues when the hub is down.
+- **Fleet list refresh.** Each server keeps one list state: not asked, wanted, waiting for request n, loaded or failed. A wanted refresh is sent at most once, when the client is ready and the Fleet window is open. Disconnecting a waiting request makes it wanted again; reopening the window asks again. A status event updates the known rows but never marks the whole list loaded while a request waits. A server that refuses the list keeps its message.
 - SQLite through `bsqlite`, behind a storage port. One writer, WAL, `synchronous=FULL`, group commit. Persist before broadcast. Postgres is a later adapter.
 - Durable event log with client cursors for resume, trimmed, with `resync_required`. Replay re-checks permissions.
 - IDs: 64-bit snowflake plus per-channel `seq`. IDs are strings in JSON.
