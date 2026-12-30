@@ -152,26 +152,44 @@ pub struct RowSpec {
 pub const PRESS_SLOP: f32 = 4.0
 
 @derive(Copy, Eq, Show)
-pub struct Selection {
+pub struct TextPosition {
     pub row: u64,
+    pub index: u64,
     pub message_id: wire.Id,
     pub body_hash: u64,
     pub text_hash: u64,
-    pub anchor: u64,
-    pub focus: u64,
+    pub offset: u64,
+}
+
+@derive(Eq, Show)
+pub struct Selection {
+    pub anchor: TextPosition,
+    pub focus: TextPosition,
     pub dragging: bool,
     pub resting: bool,
     pub press_x: f32,
     pub press_y: f32,
+    pub pane_x: f32 = 0.0
+    pub pane_y: f32 = 0.0
     pub width: u64,
+    pub edge: i64 = 0
+    pub pointer_x: f32 = 0.0
 }
 
-pub fn Selection.lo(selection: Selection) -> u64 {
-    if selection.anchor < selection.focus { selection.anchor } else { selection.focus }
+pub fn Selection.ordered(selection: Selection) -> (TextPosition, TextPosition) {
+    let a = selection.anchor
+    let b = selection.focus
+    if a.index < b.index || (a.index == b.index && a.offset <= b.offset) { (a, b) } else { (b, a) }
 }
 
-pub fn Selection.hi(selection: Selection) -> u64 {
-    if selection.anchor > selection.focus { selection.anchor } else { selection.focus }
+pub fn Selection.span(selection: Selection, index: u64, layout: DocLayout) -> Option<(u64, u64)> {
+    let (a, b) = selection.ordered()
+    if index < a.index || index > b.index { return .None }
+    if index == a.index && layout.text_hash != a.text_hash { return .None }
+    if index == b.index && layout.text_hash != b.text_hash { return .None }
+    let lo = if index == a.index { a.offset } else { 0u64 }
+    let hi = if index == b.index { b.offset } else { layout.text.len() }
+    .Some((lo, hi))
 }
 
 pub struct Messages {
@@ -541,8 +559,9 @@ pub enum MessagesMsg {
     MenuHoverOut { row: u64 }
     MenuEscape
     MenuClose
-    SelectStart { row: u64, point: PressPoint, clicks: u32, extend: bool, width: u64 }
-    SelectMove { row: u64, point: PressPoint, width: u64 }
+    SelectStart { row: u64, point: PressPoint, pointer: (f32, f32), top: f32, clicks: u32, extend: bool, width: u64 }
+    SelectMove { row: u64, x: f32, y: f32 }
+    SelectScroll
     SelectEnd { row: u64, link: str }
     SelectCancel { row: u64 }
     CopySelection
@@ -673,21 +692,24 @@ pub fn Messages.on(
             if root.is_none() { [] } else { [.OpenThread { channel: key.channel, root }] }
         }
         .Copy { text } => [.Copy { text }]
-        .SelectStart { row, point, clicks, extend, width } => messages.start_selection(
+        .SelectStart { row, point, pointer, top, clicks, extend, width } => messages.start_selection(
             mut controls,
             side,
             client,
             key,
             row,
             point,
+            pointer,
+            top,
             clicks,
             extend,
             width,
         ),
-        .SelectMove { row, point, width } => messages.move_selection(client, key, row, point, width),
+        .SelectMove { row, x, y } => messages.move_selection(client, row, x, y),
+        .SelectScroll => messages.scroll_selection(client),
         .SelectEnd { row, link } => messages.end_selection(row, link),
         .SelectCancel { row } => {
-            if messages.selection is .Some(sel) && sel.row == row {
+            if messages.selection is .Some(sel) && sel.anchor.row == row {
                 messages.selection = .None
             }
             []
@@ -992,6 +1014,7 @@ priv fn Messages.selection_cancelled(mut messages: Messages, width: u64) {
     if messages.selection is .Some(sel) {
         let next = sel
         next.dragging = false
+        next.edge = 0
         if width > 0 { next.width = width }
         messages.selection = .Some(next)
     }
@@ -999,65 +1022,63 @@ priv fn Messages.selection_cancelled(mut messages: Messages, width: u64) {
 
 priv fn Messages.clear_selection_for(mut messages: Messages, id: wire.Id) {
     if id.is_none() { return }
-    if messages.selection is .Some(sel) && sel.message_id == id {
+    if messages.selection is .Some(sel) && (sel.anchor.message_id == id || sel.focus.message_id == id) {
         messages.selection = .None
     }
 }
 
 priv fn Messages.validate_selection(mut messages: Messages, state: model.State, key: model.ThreadKey) {
-    let .Some(sel) = messages.selection else { return }
-    if messages.selected_row(state, key, sel) is .None { messages.selection = .None }
+    let .Some(next) = std.mem.replace(mut messages.selection, .None) else { return }
+    let .Some(a) = messages.position_index(state, key, next.anchor) else { return }
+    let .Some(b) = messages.position_index(state, key, next.focus) else { return }
+    next.anchor.index = a
+    next.focus.index = b
+    messages.selection = .Some(next)
 }
 
-priv fn Messages.row_at_key(messages: Messages, row_key: u64) -> Option<RowSpec> {
-    for row in messages.rows {
-        if row.key == row_key { return .Some(row.clone()) }
+priv fn Messages.row_index(messages: Messages, row_key: u64) -> Option<u64> {
+    for i in 0..messages.rows.len() {
+        if messages.rows[i].key == row_key { return .Some(i) }
     }
     .None
 }
 
-priv fn selectable_message(state: model.State, key: model.ThreadKey, row: RowSpec) -> Option<wire.Message> {
-    let .Some(message) = resolve_message(state, key, row) else { return .None }
-    if message.deleted || model.locked(message) || standalone_message_link(message.body) { return .None }
+priv fn selectable_message(state: model.State, key: model.ThreadKey, row: RowSpec) -> Option<view wire.Message> from { state } {
+    let .Some(message) = resolve_message_view(state, key, row) else { return .None }
+    if message.id != row.message_id || message.deleted || model.locked(message) || standalone_message_link(message.body) { return .None }
     .Some(message)
 }
 
-priv fn Messages.selected_row(
+priv fn Messages.position_index(
     messages: Messages,
     state: model.State,
     key: model.ThreadKey,
-    sel: Selection,
-) -> Option<(RowSpec, wire.Message)> {
-    let .Some(row) = messages.row_at_key(sel.row) else { return .None }
-    if row.message_id != sel.message_id { return .None }
+    pos: TextPosition,
+) -> Option<u64> {
+    let index = if pos.index < messages.rows.len() && messages.rows[pos.index].key == pos.row {
+        pos.index
+    } else {
+        messages.row_index(pos.row) ?? messages.rows.len()
+    }
+    let .Some(row) = messages.rows.get_view(index) else { return .None }
+    if row.message_id != pos.message_id { return .None }
     let .Some(message) = selectable_message(state, key, row) else { return .None }
-    if row_text_hash(message.body) != sel.body_hash { return .None }
-    .Some((row, message))
+    if row_text_hash(message.body) != pos.body_hash { return .None }
+    .Some(index)
 }
 
 priv fn Messages.selection_layout(
-    mut messages: Messages,
+    messages: Messages,
     state: model.State,
     row: RowSpec,
     message: wire.Message,
     width: u64,
 ) -> DocLayout needs { Measure } {
-    let _ = messages.cache.ensure(row.key, message)
-    let .Some(parsed) = messages.cache.get(row.key) else { return DocLayout.empty() }
-    layout_doc(parsed.doc.blocks.view_of(), state, body_width(width), messages.widths, { text, font => drawn_width(text, font) })
-}
-
-priv fn Messages.selection_with_layout(
-    mut messages: Messages,
-    state: model.State,
-    key: model.ThreadKey,
-    sel: Selection,
-    width: u64,
-) -> Option<(RowSpec, DocLayout)> needs { Measure } {
-    let .Some((row, message)) = messages.selected_row(state, key, sel) else { return .None }
-    let layout = messages.selection_layout(state, row, message, width)
-    if layout.text_hash != sel.text_hash { return .None }
-    .Some((row, layout))
+    if messages.cache.get(row.key) is .Some(parsed) && parsed.version == message_version(message) {
+        return layout_doc(parsed.doc.blocks.view_of(), state, body_width(width), messages.widths, drawn_width)
+    }
+    let doc = rich.parse(message.body)
+    layout_doc(doc.blocks.view_of(), state, body_width(width), messages.widths, drawn_width)
 }
 
 priv fn drawn_width(text: str, font: ui.Font) -> f32 needs { Measure } {
@@ -1072,6 +1093,8 @@ priv fn Messages.start_selection(
     key: model.ThreadKey,
     row_key: u64,
     point: PressPoint,
+    pointer: (f32, f32),
+    top: f32,
     clicks: u32,
     extend: bool,
     width: u64,
@@ -1087,36 +1110,38 @@ priv fn Messages.start_selection(
     if controls.confirm is .Some(confirm) && !confirm.target.matches(side, key, target.row) {
         controls.confirm = .None
     }
-    let previous = messages.selection
-    messages.selection = .None
-    let .Some(row) = messages.row_at_key(row_key) else { return [] }
+    let previous = std.mem.replace(mut messages.selection, .None)
+    let .Some(index) = messages.row_index(row_key) else { return [] }
+    let row = messages.rows[index]
     let state = client.state
     let .Some(message) = selectable_message(state, key, row) else { return [] }
     let layout = messages.selection_layout(state, row, message, width)
-    let (press_x, press_y) = press_position(layout, row, point, { text, font => drawn_width(text, font) })
-    let focus = hit_offset(layout, press_x, press_y, { text, font => drawn_width(text, font) })
+    let (press_x, press_y) = press_position(layout, row, point, drawn_width)
+    let (left, origin) = body_origin(row)
+    let focus = TextPosition {
+        row: row.key, index, message_id: row.message_id, body_hash: row_text_hash(message.body),
+        text_hash: layout.text_hash, offset: hit_offset(layout, press_x, press_y, drawn_width)
+    }
     let anchor = focus
     let resting = point is .Link { .. }
-    if extend && previous is .Some(prev) && prev.row == row.key && prev.text_hash == layout.text_hash {
+    if extend && previous is .Some(prev) && prev.anchor.row == row.key && prev.anchor.text_hash == layout.text_hash {
         anchor = prev.anchor
         resting = false
     } else if clicks >= 2 && press_y >= 0.0 && press_y < layout.height {
-        let (word_lo, word_hi) = word_at(layout.text, focus)
-        anchor = word_lo
-        focus = word_hi
+        let (word_lo, word_hi) = word_at(layout.text, focus.offset)
+        anchor.offset = word_lo
+        focus.offset = word_hi
         resting = true
     }
     messages.selection = .Some(Selection {
-        row: row.key
-        message_id: row.message_id
-        body_hash: row_text_hash(message.body)
-        text_hash: layout.text_hash
         anchor
         focus
         dragging: true
         resting
-        press_x
-        press_y
+        press_x: pointer.0
+        press_y: pointer.1
+        pane_x: pointer.0 - left - press_x
+        pane_y: pointer.1 - top - origin - press_y
         width
     })
     []
@@ -1125,38 +1150,109 @@ priv fn Messages.start_selection(
 priv fn Messages.move_selection(
     mut messages: Messages,
     client: client.Client,
-    key: model.ThreadKey,
     row_key: u64,
-    point: PressPoint,
-    width: u64,
+    x: f32,
+    y: f32,
 ) -> Vec<Act> needs { Measure } {
     let .Some(sel) = messages.selection else { return [] }
-    if sel.row != row_key || !sel.dragging { return [] }
-    let .Some((row, layout)) = messages.selection_with_layout(client.state, key, sel, width) else {
-        messages.selection = .None
-        return []
-    }
-    let (x, y) = press_position(layout, row, point, { text, font => drawn_width(text, font) })
+    if sel.anchor.row != row_key || !sel.dragging { return [] }
     if sel.resting && std.f32.abs(x - sel.press_x) < PRESS_SLOP && std.f32.abs(y - sel.press_y) < PRESS_SLOP {
         return []
     }
-    let next = sel
+    let next = sel.clone()
     next.resting = false
-    next.focus = hit_offset(layout, x, y, { text, font => drawn_width(text, font) })
-    next.width = width
-    messages.selection = .Some(next)
+    next.pointer_x = x - sel.pane_x
+    let pointer_y = y - sel.pane_y
+    let bottom = list_layout_height(messages, messages.viewport).to_f32()
+    next.edge = if messages.viewport == 0 {
+        0
+    } else if pointer_y < 0.0 {
+        -24
+    } else if pointer_y >= bottom {
+        24
+    } else {
+        0
+    }
+    if next.edge != 0 {
+        messages.selection = .Some(next)
+        return messages.scroll_selection(client)
+    }
+    if messages.viewport == 0 {
+        messages.select_at(client.state, next, sel.anchor.index, pointer_y)
+    } else {
+        messages.select_visible(client.state, next, pointer_y)
+    }
     []
+}
+
+priv fn Messages.scroll_selection(mut messages: Messages, client: client.Client) -> Vec<Act> needs { Measure } {
+    let .Some(sel) = messages.selection else { return [] }
+    if !sel.dragging || sel.edge == 0 { return [] }
+    messages.timeline.scroll_by(sel.edge)
+    let acts = messages.after_scroll(client, messages.key)
+    let bottom = list_layout_height(messages, messages.viewport).to_f32()
+    let y = if sel.edge < 0 { 0.0 } else { bottom - 1.0 }
+    messages.select_visible(client.state, sel, y)
+    acts
+}
+
+priv fn Messages.select_visible(mut messages: Messages, state: model.State, sel: Selection, y: f32) needs { Measure } {
+    let visible = messages.timeline.visible(0)
+    let top = visible.offset.to_f32() + messages.viewport.saturating_sub(messages.timeline.total()).to_f32()
+    for index in visible.first..visible.end {
+        let .Some(row) = messages.timeline.row_at(index) else { return }
+        if y < top + row.height.to_f32() || index + 1 == visible.end {
+            messages.select_at(state, sel, index, y - top)
+            return
+        }
+        top += row.height.to_f32()
+    }
+}
+
+priv fn Messages.select_at(
+    mut messages: Messages, state: model.State, sel: Selection, index: u64, local_y: f32,
+) needs { Measure } {
+    let at = index
+    loop {
+        let .Some(row) = messages.rows.get_view(at) else { return }
+        if selectable_message(state, messages.key, row) is .Some(message) {
+            let layout = messages.selection_layout(state, row, message, sel.width)
+            let (left, top) = body_origin(row)
+            let y = local_y - top
+            let offset = if at > index {
+                0u64
+            } else if at < index {
+                layout.text.len()
+            } else if y < 0.0 {
+                0u64
+            } else if y >= layout.height {
+                layout.text.len()
+            } else {
+                hit_offset(layout, sel.pointer_x - left, y, drawn_width)
+            }
+            let next = sel.clone()
+            next.focus = TextPosition {
+                row: row.key, index: at, message_id: row.message_id, body_hash: row_text_hash(message.body),
+                text_hash: layout.text_hash, offset
+            }
+            messages.selection = .Some(next)
+            return
+        }
+        if at == sel.anchor.index { return }
+        if at > sel.anchor.index { at -= 1 } else { at += 1 }
+    }
 }
 
 priv fn Messages.end_selection(mut messages: Messages, row_key: u64, link: str) -> Vec<Act> {
     let .Some(sel) = messages.selection else { return [] }
-    if sel.row != row_key || !sel.dragging { return [] }
-    if sel.lo() == sel.hi() {
+    if sel.anchor.row != row_key || !sel.dragging { return [] }
+    if sel.anchor == sel.focus {
         messages.selection = .None
         return if sel.resting && safe_url(link) { [.OpenLink { url: link.clone() }] } else { [] }
     }
     let next = sel
     next.dragging = false
+    next.edge = 0
     messages.selection = .Some(next)
     []
 }
@@ -1166,12 +1262,28 @@ priv fn Messages.copy_selection(
     client: client.Client,
     key: model.ThreadKey,
 ) -> Vec<Act> needs { Measure } {
+    messages.validate_selection(client.state, key)
     let .Some(sel) = messages.selection else { return [] }
-    let .Some((_, layout)) = messages.selection_with_layout(client.state, key, sel, sel.width) else {
-        messages.selection = .None
-        return []
+    let (a, b) = sel.ordered()
+    let text = ""
+    for i in a.index..=b.index {
+        let row = messages.rows[i]
+        let .Some(message) = selectable_message(client.state, key, row) else { continue }
+        let layout = messages.selection_layout(client.state, row, message, sel.width)
+        let .Some((lo, hi)) = sel.span(i, layout) else {
+            messages.selection = .None
+            return []
+        }
+        let part = selected_text(layout, lo, hi)
+        if part.is_empty() { continue }
+        if !text.is_empty() { text.push("\n") }
+        let remaining = MAX_COPY_BYTES - text.len()
+        if part.len() >= remaining {
+            text.push(part[0..part.floor_char_boundary(remaining)])
+            break
+        }
+        text.push(part)
     }
-    let text = selected_text(layout, sel.lo(), sel.hi())
     if text.is_empty() { [] } else { [.Copy { text }] }
 }
 
@@ -1478,8 +1590,17 @@ pub fn Messages.draw(messages: Messages, app: App, side: Side, mut v: ui.View<Ms
             let list_style = v.style(ui.Style { clip_children: true })
             let list_sizing: ui.Sizing = if pinned { .Hug } else { .Fill }
             v.list("message_list", ui.Box { style: list_style, w: .Fill, h: list_sizing }, at) { mut v =>
+                let top = lead + window.top
                 for shown in window.rows {
-                    draw_row(app, side, shown, messages.document(shown), layout_w, layout_h, messages.selection, mut v)
+                    draw_row(app, side, shown, messages.document(shown), layout_w, layout_h, top, false, messages.selection, mut v)
+                    top += shown.height
+                }
+                if messages.selection is .Some(sel) && sel.dragging
+                    && (sel.anchor.index < window.first || sel.anchor.index >= window.end)
+                    && sel.anchor.index < messages.rows.len() {
+                    if messages.shown_row(app, state, key, sel.anchor.index, layout_w, reaction_allowed, mut v) is .Some(anchor) {
+                        draw_row(app, side, anchor, messages.document(anchor), layout_w, layout_h, top, true, messages.selection, mut v)
+                    }
                 }
             }
             v.on_input({ move event => messages_input(move event, side, messages.width, messages.viewport, controls.hover_ignored) })
@@ -2117,6 +2238,7 @@ priv fn Messages.prepare_window(mut messages: Messages, client: client.Client) {
     if messages.cache.len() > MAX_CACHE {
         let kept: Set<u64> = Set.with_capacity(end - first)
         for i in first..end { let _ = kept.insert(messages.rows[i].key) }
+        if messages.selection is .Some(sel) && sel.dragging { let _ = kept.insert(sel.anchor.row) }
         messages.cache.keep(kept)
     }
 }
