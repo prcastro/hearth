@@ -1,0 +1,237 @@
+namespace keyring
+
+priv fn share_step(mut ring: Keyring, channel: wire.Channel) -> Sealing needs { Shelf, std.sys.Random } fails { Error } {
+    seal(mut ring, channel, wire.NONE, wire.NONE, .Message, Note { body: "note" }, 1_700_000_000_000)?
+}
+
+priv fn list_recipient(mut ring: Keyring, channel: wire.Channel, recipient: wire.Device) needs { Shelf, std.sys.Random } fails { Error } {
+    let .Needs { ops } = share_step(mut ring, channel)? else { fail Error.Corrupt }
+    assert ops.len() == 1 && ops[0] is .ListDevices { .. }
+    let roster: Vec<wire.Device> = [own_device(ring), recipient.clone()]
+    learn(mut ring, ops[0], .Devices { devices: roster })?
+}
+
+priv fn supply_key(mut ring: Keyring, channel: wire.Channel, bundle: wire.KeyBundle) needs { Shelf, std.sys.Random } fails { Error } {
+    list_recipient(mut ring, channel, bundle.device)?
+    let .Needs { ops } = share_step(mut ring, channel)? else { fail Error.Corrupt }
+    assert ops == [wire.Op.ClaimKeys { devices: [bundle.device.id] }]
+    learn(mut ring, ops[0], .Bundles { bundles: [bundle.clone()] })?
+}
+
+priv fn share_post(mut ring: Keyring, channel: wire.Channel) -> wire.Letter needs { Shelf, std.sys.Random } fails { Error } {
+    let .Needs { ops } = share_step(mut ring, channel)? else { fail Error.Corrupt }
+    assert ops.len() == 1
+    let .PostLetters { letters } = ops[0] else { fail Error.Corrupt }
+    assert letters.len() == 1
+    letters[0].clone()
+}
+
+priv fn share_in_chat(mut ring: Keyring, chat: u64, bundle: wire.KeyBundle) -> wire.Letter needs { Shelf, std.sys.Random } fails { Error } {
+    let channel = direct_channel(chat, 1, [ring.user, bundle.device.user])
+    supply_key(mut ring, channel, bundle)?
+    let letter = share_post(mut ring, channel)?
+    learn(mut ring, .PostLetters { letters: [letter.clone()] }, .Done)?
+    assert share_step(mut ring, channel)? is .Ready { .. }
+    letter
+}
+
+priv fn claimed_bundle(keys: seal.letter.DeviceKeys, index: u64) -> wire.KeyBundle {
+    let device = keys.public(wire.Id { raw: 22 }, wire.Id { raw: 2 }, "phone")
+    wire.KeyBundle { device, one_time: keys.one_time_keys().get_cloned(index) }
+}
+
+test "two chats can both deliver their letters when claims return the same bundle" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let ring = Keyring.open(wire.Id { raw: 1 }, wire.Id { raw: 11 })?
+        let keys = seal.letter.DeviceKeys.new()?
+        let bundle = claimed_bundle(keys, 0)
+        let first = share_in_chat(mut ring, 31, bundle)?
+        let second = share_in_chat(mut ring, 32, bundle)?
+        let sender = own_device(ring)
+        assert keys.verify_letter(sender, first.data)?.one_time == .Some(1)
+        assert keys.verify_letter(sender, second.data)?.one_time == .None
+        let _ = keys.read_letter(sender, first.data)?
+        let _ = keys.read_letter(sender, second.data)?
+        let third = share_in_chat(mut ring, 33, claimed_bundle(keys, 0))?
+        assert keys.verify_letter(sender, third.data)?.one_time == .Some(2)
+        let _ = keys.read_letter(sender, third.data)?
+    }
+}
+
+test "reopening a completed share retains the one-time key across a change of id" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let ring = Keyring.open(wire.Id { raw: 1 }, wire.Id { raw: 11 })?
+        let keys = seal.letter.DeviceKeys.new()?
+        let bundle = claimed_bundle(keys, 0)
+        let _ = share_in_chat(mut ring, 31, bundle)?
+        let reopened = Keyring.open_existing(ring.user, ring.device)?
+        let again = share_in_chat(mut reopened, 32, bundle)?
+        assert keys.verify_letter(own_device(ring), again.data)?.one_time == .None
+        let .Some(key) = bundle.one_time else { fail Error.Corrupt }
+        bundle.one_time = .Some(wire.OneTimeKey { id: 77, key: key.key.clone() })
+        let renamed = share_in_chat(mut reopened, 33, bundle)?
+        assert keys.verify_letter(own_device(ring), renamed.data)?.one_time == .None
+        let bytes = array32_from_hex(key.key)?
+        bytes[31] |= 0x80
+        bundle.one_time = .Some(wire.OneTimeKey { id: 78, key: vault.hex_encode(bytes) })
+        let alias = share_in_chat(mut reopened, 34, bundle)?
+        assert keys.verify_letter(own_device(ring), alias.data)?.one_time == .None
+    }
+}
+
+test "a crash before posting preserves the exact pending letter and a fresh retry omits its key" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let ring = Keyring.open(wire.Id { raw: 1 }, wire.Id { raw: 11 })?
+        let keys = seal.letter.DeviceKeys.new()?
+        let bundle = claimed_bundle(keys, 0)
+        let channel = direct_channel(31, 1, [ring.user, bundle.device.user])
+        supply_key(mut ring, channel, bundle)?
+        let original = share_post(mut ring, channel)?
+        let reopened = Keyring.open_existing(ring.user, ring.device)?
+        list_recipient(mut reopened, channel, bundle.device)?
+        assert share_post(mut reopened, channel)? == original
+        failed(mut reopened, .PostLetters { letters: [original.clone()] })?
+        let retry = share_in_chat(mut reopened, 31, bundle)?
+        assert keys.verify_letter(own_device(ring), retry.data)?.one_time == .None
+    }
+}
+
+test "a failed share save returns no letter and a saved prefix can only spend the key" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let ring = Keyring.open(wire.Id { raw: 1 }, wire.Id { raw: 11 })?
+        let keys = seal.letter.DeviceKeys.new()?
+        let bundle = claimed_bundle(keys, 0)
+        let channel = direct_channel(31, 1, [ring.user, bundle.device.user])
+        supply_key(mut ring, channel, bundle)?
+        provide { InterruptedHistoryWrite(1) } {
+            assert (try share_step(mut ring, channel)) == .Err(Error.Storage)
+        }
+        assert (try share_step(mut ring, channel)) == .Err(Error.Storage)
+        let reopened = Keyring.open_existing(ring.user, ring.device)?
+        let retry = share_in_chat(mut reopened, 31, bundle)?
+        assert keys.verify_letter(own_device(ring), retry.data)?.one_time == .None
+    }
+}
+
+test "a full device record keeps its first key and declines even a fresh key after compaction" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let ring = Keyring.open(wire.Id { raw: 1 }, wire.Id { raw: 11 })?
+        let keys = seal.letter.DeviceKeys.new()?
+        let bundle = claimed_bundle(keys, 0)
+        let _ = share_in_chat(mut ring, 31, bundle)?
+        for i in 1..MAX_SHARE_KEYS_PER_DEVICE {
+            let key: [u8; 32] = [1; 32]
+            std.bytes.store_u64_le_slice(mut key, 0, i)
+            remember_used_key(mut ring, bundle.device.id, key)?
+        }
+        Shelf.replace(snapshot_records(ring)?)?
+        let reopened = Keyring.open_existing(ring.user, ring.device)?
+        let fresh = share_in_chat(mut reopened, 32, claimed_bundle(keys, 1))?
+        let repeat = share_in_chat(mut reopened, 33, bundle)?
+        assert keys.verify_letter(own_device(ring), fresh.data)?.one_time == .None
+        assert keys.verify_letter(own_device(ring), repeat.data)?.one_time == .None
+        assert reopened.used_key_count == MAX_SHARE_KEYS_PER_DEVICE
+    }
+}
+
+test "the keyring limit keeps space for history and never evicts another device's uses" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let ring = Keyring.open(wire.Id { raw: 1 }, wire.Id { raw: 11 })?
+        let keys = seal.letter.DeviceKeys.new()?
+        let bundle = claimed_bundle(keys, 0)
+        let _ = share_in_chat(mut ring, 31, bundle)?
+        let records = snapshot_records(ring)?
+        let remaining = MAX_SHARE_KEYS - 1
+        while remaining > 0 {
+            let count = std.num.min(remaining, MAX_SHARE_KEYS_PER_DEVICE)
+            let device = test_device(wire.Id { raw: remaining + 100 }, wire.Id { raw: 3 })
+            let pin = StoredDevice { device, confirmed: false, approved: false, removed: false, trusted: false }
+            let used: Vec<[u8; 32]> = []
+            for i in 0..count {
+                let key: [u8; 32] = [1; 32]
+                std.bytes.store_u64_le_slice(mut key, 0, remaining - i)
+                used.push(key)
+            }
+            records.push(stored_device_record(pin, used.view_of())?)
+            remaining -= count
+        }
+        Shelf.replace(records)?
+        let reopened = Keyring.open_existing(ring.user, ring.device)?
+        assert reopened.used_key_count == MAX_SHARE_KEYS
+        let fresh = share_in_chat(mut reopened, 32, claimed_bundle(keys, 1))?
+        assert keys.verify_letter(own_device(ring), fresh.data)?.one_time == .None
+        let laptop = seal.letter.DeviceKeys.new()?
+        let history = laptop.public(wire.Id { raw: 12 }, ring.user, "laptop")
+        learn(mut reopened, .ListDevices { users: [ring.user] }, .Devices { devices: [history.clone()] })?
+        assert accept(mut reopened, history)?
+        let transfer = wire.KeyBundle { device: history, one_time: laptop.one_time_keys().get_cloned(0) }
+        let ops = hand_over(mut reopened, transfer)?
+        assert ops[0] is .PostLetters { .. }
+        assert reopened.used_key_count == MAX_SHARE_KEYS + 1
+        let .Some(original) = reopened.used_keys.get_view(bundle.device.id.raw) else { fail Error.Corrupt }
+        assert original.len() == 1
+        assert bundle.one_time is .Some(key) && seal.letter.one_time_public(key) == .Some(original[0])
+    }
+}
+
+test "a temporarily absent device keeps its key uses through reapproval and a fresh login" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let ring = Keyring.open(wire.Id { raw: 1 }, wire.Id { raw: 11 })?
+        let keys = seal.letter.DeviceKeys.new()?
+        let bundle = claimed_bundle(keys, 0)
+        let _ = share_in_chat(mut ring, 31, bundle)?
+        let list = wire.Op.ListDevices { users: [bundle.device.user] }
+        learn(mut ring, list, .Devices { devices: [] })?
+        let saved = Shelf.load()?
+        Shelf.replace([])?
+        let next = Keyring.open_login(ring.user, wire.Id { raw: 12 }, saved)?
+        learn(mut next, list, .Devices { devices: [bundle.device.clone()] })?
+        assert accept(mut next, bundle.device)?
+        let again = share_in_chat(mut next, 32, bundle)?
+        assert keys.verify_letter(own_device(next), again.data)?.one_time == .None
+    }
+}
+
+test "a cached chat claim is checked again after history spends the same key" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let ring = Keyring.open(wire.Id { raw: 1 }, wire.Id { raw: 11 })?
+        let keys = seal.letter.DeviceKeys.new()?
+        let target = keys.public(wire.Id { raw: 12 }, ring.user, "laptop")
+        let channel = direct_channel(31, 1, [ring.user])
+        list_recipient(mut ring, channel, target)?
+        assert share_step(mut ring, channel)? is .Ready { .. }
+        assert accept(mut ring, target)?
+        let bundle = wire.KeyBundle { device: target.clone(), one_time: keys.one_time_keys().get_cloned(0) }
+        let next = direct_channel(32, 1, [ring.user])
+        supply_key(mut ring, next, bundle)?
+        let history = hand_over(mut ring, bundle)?
+        let .PostLetters { letters } = history[0] else { fail Error.Corrupt }
+        let chat = share_post(mut ring, next)?
+        let sender = own_device(ring)
+        assert keys.verify_letter(sender, letters[0].data)?.one_time == .Some(1)
+        assert keys.verify_letter(sender, chat.data)?.one_time == .None
+        let _ = keys.read_letter(sender, letters[0].data)?
+        let _ = keys.read_letter(sender, chat.data)?
+        let reopened = Keyring.open_existing(ring.user, ring.device)?
+        assert hand_over(mut reopened, bundle)? == [wire.Op.ClaimKeys { devices: [target.id] }]
+        let fresh = wire.KeyBundle { device: target, one_time: keys.one_time_keys().get_cloned(0) }
+        provide { InterruptedHistoryWrite(0) } {
+            assert (try hand_over(mut reopened, fresh)) == .Err(Error.Storage)
+        }
+        assert (try hand_over(mut reopened, fresh)) == .Err(Error.Storage)
+    }
+}
+
+test "an old device record has no uses and an incomplete or oversized list cannot load" {
+    provide { std.sys.Random.Live, Shelf.Memory } {
+        let ring = Keyring.open(wire.Id { raw: 1 }, wire.Id { raw: 11 })?
+        let legacy = Shelf.load()?
+        let old = load_keyring(ring.user, ring.device, legacy)?
+        assert old.used_key_count == 0
+        for count in [0u32, 1u32, MAX_USED_KEYS_PER_DEVICE.to_u32() + 1] {
+            let records = legacy.clone()
+            records[1].data.push_u32_le(count)
+            assert (try load_keyring(ring.user, ring.device, records)) is .Err(Error.Corrupt)
+        }
+    }
+}
