@@ -138,6 +138,8 @@ ChaCha20-Poly1305 everywhere: messages, letters and voice. `std.crypto` can open
 ### Mentions
 The sender's client lists the mentioned IDs, because it already parses the message. For open channels the server keeps only those whose `<@ID>` token is in the text and who may see the channel. `<@everyone>` is claimed with the community's own ID and needs `MENTION_ALL`. The server does not parse Markdown.
 
+A selected suggestion is a person or role, not a place in the list. New results never move the selection to someone else. If the selected one is gone, Enter and Tab do nothing until the user chooses again. Suggestions always match the text now in the box. Only typing starts a search, and it waits while a dialog is open, because both use the community's one member page. A confirmed kick or ban removes the person at once, because the server sends the moderator no removal event.
+
 ### Third-round design
 
 The third review showed that some rules were wrong by design, not only in code. These are the new rules.
