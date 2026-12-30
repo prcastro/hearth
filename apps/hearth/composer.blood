@@ -14,6 +14,8 @@ const MENTION_ROWS: u64 = 5
 const MENTION_DELAY_MS: u64 = 180
 const MENTION_SCAN: u64 = 48
 const PEOPLE_LIMIT: u64 = 48
+const REMEMBERED_PEOPLE: u64 = 200
+const REMEMBERED_MENTIONS: u64 = 16
 const MAX_WIDTH_MILLI: u32 = 4_000_000
 
 @derive(Eq, Show)
@@ -32,7 +34,7 @@ pub struct Draft {
     pub follow: bool
     pub dragging: bool
     pub mentions: Option<Mentions>
-    dismissed: str
+    closed_mentions: Vec<Mentions>
     pub last_typing_ms: Option<u64>
     pub preedit: str
     pub note: str
@@ -43,11 +45,15 @@ pub struct Draft {
 
 @derive(Eq, Show)
 pub struct Mentions {
-    community: wire.Id
+    place: str
     query: str
+    community: wire.Id
     people: Vec<Candidate>
     picked: Option<wire.Id>
     due_ms: Option<u64>
+    answered: bool
+    restored: bool
+    escaped: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -107,7 +113,7 @@ fn Draft.new() -> Draft {
         follow: true
         dragging: false
         mentions: .None
-        dismissed: ""
+        closed_mentions: []
         last_typing_ms: .None
         preedit: ""
         note: ""
@@ -362,62 +368,80 @@ priv fn name_matches(name: str, folded_query: str) -> bool {
     }
 }
 
-priv fn mention_query(text: editing.Text) -> Option<str> {
-    if editing.in_code_fence(text.text, text.caret) { return .None }
+priv fn mention_under_caret(text: editing.Text) -> Option<(str, str)> {
+    if text.caret < text.anchor || editing.in_code_fence(text.text, text.caret) { return .None }
     let .Some(start) = mention_at(text.text, text.caret) else { return .None }
-    .Some(text.text[start + 1..text.caret].clone())
+    .Some((text.text[0..start + 1].clone(), text.text[start + 1..text.caret].clone()))
+}
+
+priv fn person_candidate(user: wire.User) -> Candidate {
+    Candidate {
+        id: user.id, name: user.display.clone()
+        detail: if user.name.is_empty() { "" } else { "@${user.name}" }
+        role: false, everyone: false
+    }
 }
 
 priv fn add_person(mut out: Vec<Candidate>, state: model.State, id: wire.Id, folded_query: str) {
     if out.len() >= PEOPLE_LIMIT { return }
     let .Some(user) = state.users.get_view(id) else { return }
-    if !name_matches(user.display, folded_query) && !name_matches(user.name, folded_query) { return }
-    out.push(Candidate {
-        id, name: user.display.clone()
-        detail: if user.name.is_empty() { "" } else { "@${user.name}" }
-        role: false, everyone: false
-    })
-}
-
-priv fn people_found(state: model.State, community: wire.Id, query: str) -> Vec<Candidate> {
-    let out: Vec<Candidate> = []
-    let folded = std.text.lower(query)
-    if state.member_pages.get_view(community) is .Some(page) {
-        let everyone = page.search.is_empty() && !page.more
-        if page.search != query && !everyone { return out }
-        for member in page.members { add_person(mut out, state, member.user, folded) }
-    } else if state.communities.get_view(community) is .Some(found) {
-        for member in found.members { add_person(mut out, state, member.user, folded) }
+    if name_matches(user.display, folded_query) || name_matches(user.name, folded_query) {
+        out.push(person_candidate(user))
     }
-    out
 }
 
-priv fn Mentions.open(state: model.State, key: model.ThreadKey, move query: str, typed_ms: Option<u64>) -> Mentions {
-    let community = match state.channels.get_view(key.channel) {
+priv fn Candidate.current(person: Candidate, state: model.State) -> Candidate {
+    let .Some(user) = state.users.get_view(person.id) else { return person.clone() }
+    person_candidate(user)
+}
+
+priv fn Candidate.matches(person: Candidate, folded_query: str) -> bool {
+    name_matches(person.name, folded_query) || name_matches(person.detail, folded_query)
+}
+
+priv fn Mentions.new(place: str) -> Mentions {
+    Mentions {
+        place: place.clone(), query: "", community: wire.NONE, people: [], picked: .None
+        due_ms: .None, answered: false, restored: false, escaped: false
+    }
+}
+
+priv fn Mentions.change_query(
+    mut mentions: Mentions, state: model.State, key: model.ThreadKey, move query: str, now_ms: u64,
+) {
+    mentions.community = match state.channels.get_view(key.channel) {
         .Some(channel) => channel.community
         .None => wire.NONE
     }
-    let searchable = community.is_some() && !query.is_empty()
-    Mentions {
-        community
-        people: people_found(state, community, query)
-        picked: .None
-        due_ms: if typed_ms is .Some(now_ms) && searchable { .Some(now_ms + MENTION_DELAY_MS) } else { .None }
-        query
-    }
+    let searchable = mentions.community.is_some() && !(query.is_empty() && mentions.query.is_empty())
+    mentions.due_ms = if searchable { .Some(now_ms + MENTION_DELAY_MS) } else { .None }
+    mentions.query = query
+    mentions.picked = .None
+    mentions.answered = false
+    mentions.learn(state)
 }
 
-priv fn Mentions.current_people(mentions: Mentions, state: model.State) -> Vec<Candidate> {
-    let out: Vec<Candidate> = []
+priv fn Mentions.learn(mut mentions: Mentions, state: model.State) {
+    let found: Vec<Candidate> = []
     let folded = std.text.lower(mentions.query)
-    for person in mentions.people {
-        if state.users.contains(person.id) {
-            add_person(mut out, state, person.id, folded)
-        } else {
-            out.push(person.clone())
+    if state.member_pages.get_view(mentions.community) is .Some(page) {
+        for member in page.members { add_person(mut found, state, member.user, folded) }
+        if page.search == mentions.query {
+            mentions.answered = true
+            mentions.people.retain { person =>
+                let missing = !page.more && !page.members.any({ member => member.user == person.id })
+                !candidate_index(found, person.id).is_some() && !(missing && person.current(state).matches(folded))
+            }
+            for person in mentions.people { found.push(person.clone()) }
+            mentions.people.clear()
         }
+    } else if state.communities.get_view(mentions.community) is .Some(community) {
+        for member in community.members { add_person(mut found, state, member.user, folded) }
     }
-    out
+    for person in found {
+        if candidate_index(mentions.people, person.id) is .None { mentions.people.push(person.clone()) }
+    }
+    mentions.people.truncate(REMEMBERED_PEOPLE)
 }
 
 priv fn Mentions.list(mentions: Mentions, state: model.State, key: model.ThreadKey, now_ms: u64) -> Vec<Candidate> {
@@ -429,7 +453,11 @@ priv fn Mentions.list(mentions: Mentions, state: model.State, key: model.ThreadK
         return out
     }
     let .Some(community) = state.communities.get_view(mentions.community) else { return out }
-    out = mentions.current_people(state)
+    for remembered in mentions.people {
+        if out.len() == PEOPLE_LIMIT { break }
+        let person = remembered.current(state)
+        if person.matches(folded) { out.push(person) }
+    }
     for role in community.roles {
         if !name_matches(role.name, folded) { continue }
         let everyone = role.id == community.id
@@ -454,7 +482,7 @@ priv fn can_mention_everyone(
 
 priv fn Mentions.selected(mentions: Mentions, list: [Candidate]) -> Option<u64> {
     if mentions.picked is .Some(id) { return candidate_index(list, id) }
-    if list.is_empty() { .None } else { .Some(0) }
+    if list.is_empty() || (mentions.restored && !mentions.answered && list[0].role) { .None } else { .Some(0) }
 }
 
 priv fn Mentions.move_choice(mut mentions: Mentions, list: [Candidate], up: bool) {
@@ -467,14 +495,24 @@ priv fn Mentions.move_choice(mut mentions: Mentions, list: [Candidate], up: bool
     mentions.picked = .Some(list[next].id)
 }
 
+priv fn may_rename(change: model.Change, person: wire.Id) -> bool {
+    match change {
+        .User { user } | .Member { user, .. } => user == person
+        .Session { .. } | .Members { .. } => true
+        _ => false
+    }
+}
+
 priv fn Mentions.follow(mut mentions: Mentions, state: model.State, key: model.ThreadKey, change: model.Change) {
     if !state.channels.contains(key.channel) { return }
+    for i in 0..mentions.people.len() {
+        if may_rename(change, mentions.people[i].id) { mentions.people[i] = mentions.people[i].current(state) }
+    }
     match change {
         .Members { community, complete, .. } if community == mentions.community => {
             let .Some(page) = state.member_pages.get_view(community) else { return }
-            if page.search == mentions.query {
-                mentions.people = people_found(state, community, mentions.query)
-            } else if complete {
+            mentions.learn(state)
+            if complete {
                 mentions.people.retain { person => page.members.any({ member => member.user == person.id }) }
             }
         }
@@ -483,8 +521,7 @@ priv fn Mentions.follow(mut mentions: Mentions, state: model.State, key: model.T
         }
         _ => ()
     }
-    mentions.people = mentions.current_people(state)
-    if mentions.selected(mentions.list(state, key, state.now_ms)) is .None && mentions.picked.is_some() {
+    if mentions.picked is .Some(id) && candidate_index(mentions.list(state, key, state.now_ms), id) is .None {
         mentions.picked = .Some(wire.NONE)
     }
 }
@@ -496,41 +533,46 @@ priv fn candidate_index(list: [Candidate], id: wire.Id) -> Option<u64> {
     .None
 }
 
-fn Draft.suggestions(draft: Draft, state: model.State, key: model.ThreadKey, now_ms: u64) -> Vec<Candidate> {
+pub fn Draft.suggestions(draft: Draft, state: model.State, key: model.ThreadKey, now_ms: u64) -> Vec<Candidate> {
     if draft.mentions is .Some(mentions) { mentions.list(state, key, now_ms) } else { [] }
 }
 
 priv fn close_mentions(mut draft: Draft) {
-    draft.mentions = .None
+    if std.mem.replace(mut draft.mentions, .None) is .Some(mentions) {
+        if draft.closed_mentions.len() == REMEMBERED_MENTIONS { let _ = draft.closed_mentions.try_remove(0) }
+        draft.closed_mentions.push(move mentions)
+    }
 }
 
-priv fn Draft.dismiss_mentions(mut draft: Draft) {
-    if mention_at(draft.text.text, draft.text.caret) is .Some(start) {
-        draft.dismissed = draft.text.text[0..start + 1].clone()
-    }
-    close_mentions(mut draft)
+priv fn Draft.forget_mentions(mut draft: Draft) {
+    draft.mentions = .None
+    draft.closed_mentions.clear()
 }
 
 priv fn Draft.follow_mention(
     mut draft: Draft, state: model.State, key: model.ThreadKey, now_ms: u64, edit: TextEdit,
 ) {
     if draft.mentions is .None && edit is .Other { return }
-    let .Some(query) = mention_query(draft.text) else {
+    let .Some((place, query)) = mention_under_caret(draft.text) else {
         close_mentions(mut draft)
         return
     }
-    if draft.dismissed.starts_with(draft.text.text[0..draft.text.caret - query.len()]) {
-        if edit is .Typed {
-            draft.dismissed = ""
-        } else {
-            close_mentions(mut draft)
-            return
-        }
+    if draft.mentions is .Some(open) && open.place == place && open.query == query { return }
+    close_mentions(mut draft)
+    if edit is .Other { return }
+    let known = draft.closed_mentions.find_index { mentions => mentions.place == place }
+    let mentions = Mentions.new(place)
+    if known is .Some(at) {
+        if edit is .Restored && draft.closed_mentions[at].escaped { return }
+        mentions = draft.closed_mentions.remove(at) ?? mentions
+    } else if edit is .Restored {
+        return
     }
-    if draft.mentions is .Some(current) && current.query == query { return }
-    let mentions = Mentions.open(state, key, query, if edit is .Typed { .Some(now_ms) } else { .None })
-    if draft.mentions is .None && edit is .Restored && mentions.list(state, key, now_ms).is_empty() { return }
-    draft.mentions = .Some(mentions)
+    if edit is .Typed || mentions.query != query {
+        mentions.change_query(state, key, query, now_ms)
+    }
+    mentions.restored = edit is .Restored
+    draft.mentions = .Some(move mentions)
 }
 
 priv fn Draft.insert_mention(mut draft: Draft, id: wire.Id, now_ms: u64) {
@@ -578,7 +620,7 @@ pub fn Composer.edit(
     draft.text = editing.Text.from(body)
     draft.edit = .Some(EditInfo { id, body: body.clone() })
     draft.quote = .None
-    close_mentions(mut draft)
+    draft.forget_mentions()
     draft.top = 0
     draft.follow = true
     draft.preedit = ""
@@ -591,6 +633,7 @@ priv fn clear_mode(mut draft: Draft) {
     if draft.edit is .Some && draft.before_edit is .Some {
         let previous = std.mem.replace(mut draft.before_edit, .None)
         if previous is .Some(saved) { draft.text = saved }
+        draft.forget_mentions()
     }
     draft.edit = .None
     draft.quote = .None
@@ -633,7 +676,7 @@ priv fn submit(mut draft: Draft, key: model.ThreadKey) -> Vec<Act> {
     draft.text = editing.Text.new()
     draft.top = 0
     draft.follow = true
-    close_mentions(mut draft)
+    draft.forget_mentions()
     draft.last_typing_ms = .None
     draft.preedit = ""
     draft.note = ""
@@ -672,7 +715,8 @@ priv fn Draft.apply_key(
 ) needs { Measure } {
     let cmd = mods.cmd || mods.ctrl
     if draft.mentions.is_some() && key_in == .Escape {
-        draft.dismiss_mentions()
+        close_mentions(mut draft)
+        draft.closed_mentions[draft.closed_mentions.len() - 1].escaped = true
         return
     }
     if draft.mentions is .Some(open) && !cmd {
@@ -720,16 +764,14 @@ priv fn Draft.apply_key(
     }
     if key_in == .Backspace {
         let word = cmd || mods.opt
-        let _ = draft.text.apply(.Backspace { word })
+        if draft.text.apply(.Backspace { word }).changed { edit = .Typed }
         after_edit(mut draft)
-        edit = .Typed
         return
     }
     if key_in == .Delete {
         let word = cmd || mods.opt
-        let _ = draft.text.apply(.Delete { word })
+        if draft.text.apply(.Delete { word }).changed { edit = .Typed }
         after_edit(mut draft)
-        edit = .Typed
         return
     }
     if key_in == .Left || key_in == .Right {
@@ -747,7 +789,7 @@ priv fn Draft.apply_key(
                 draft.text = editing.Text.from(message.body)
                 draft.edit = .Some(EditInfo { id: message.id, body: message.body.clone() })
                 draft.quote = .None
-                close_mentions(mut draft)
+                draft.forget_mentions()
                 draft.top = 0
                 draft.follow = true
                 draft.note = ""
@@ -781,15 +823,18 @@ priv fn Draft.apply_key(
         } else if lower == 'v' {
             acts.push(.ReadClipboard { side })
         } else if lower == 'z' {
-            if mods.shift { let _ = draft.text.apply(.Redo) } else { let _ = draft.text.apply(.Undo) }
-            after_edit(mut draft)
-            edit = .Restored
+            edit = draft.restore(if mods.shift { .Redo } else { .Undo })
         } else if lower == 'y' && !mods.shift {
-            let _ = draft.text.apply(.Redo)
-            after_edit(mut draft)
-            edit = .Restored
+            edit = draft.restore(.Redo)
         }
     }
+}
+
+priv fn Draft.restore(mut draft: Draft, move op: editing.Op) -> TextEdit {
+    let before = draft.text.text.clone()
+    let _ = draft.text.apply(op)
+    after_edit(mut draft)
+    if draft.text.text == before { .Other } else { .Restored }
 }
 
 priv fn Draft.after_caret(mut draft: Draft) {
@@ -948,7 +993,7 @@ pub fn Composer.on(
             draft.text = editing.Text.from(body)
             draft.edit = .Some(EditInfo { id, body })
             draft.quote = .None
-            close_mentions(mut draft)
+            draft.forget_mentions()
             draft.top = 0
             draft.follow = true
             draft.note = ""
@@ -996,6 +1041,7 @@ pub fn Composer.follow_change(mut composer: Composer, state: model.State, change
             mentions.follow(state, key, change)
             draft.mentions = .Some(move mentions)
         }
+        for i in 0..draft.closed_mentions.len() { draft.closed_mentions[i].follow(state, key, change) }
     })
 }
 

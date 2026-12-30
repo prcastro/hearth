@@ -141,7 +141,9 @@ The sender's client lists the mentioned IDs, because it already parses the messa
 
 Until the user picks a suggestion, the first one is selected, also when new results change which one is first (owner decision, 2026-12-30). So `@eve` means Eve once she is found, not Everyone. A pick with the arrows or the mouse is a person or role, not a place in the list: new results never move it to someone else. If the picked one is gone, Enter and Tab do nothing until the user picks again or types. Typing other letters starts again from the first suggestion. Enter always inserts the one shown as selected.
 
-Suggestions always match the text now in the box and use current names. Undo offers them again when no request is needed, unless Escape closed them. Only typing starts a search, and it waits while a dialog is open, because both use the community's one member page.
+A pick belongs to one `@` in the text and the letters after it. Changing the letters ends it, and it never moves to another mention. Restoring the same mention with undo or redo brings it back.
+
+Suggestions always match the text now in the box and use current names. When the letters change, people already found who still match stay listed until the server answers, unless they are known to be gone. Undo and redo count as edits when they change the text: they offer suggestions again and start one delayed search. They never open the list for a mention the user closed with Escape. After undo or redo, a role or Everyone is not selected by default until the server has answered for those letters, so Enter cannot address a whole channel because a person is still being looked up. Searches wait while a dialog is open, because both use the community's one member page.
 
 The server sends no event when someone else removes a member, and none to the moderator for their own kick or ban. So a confirmed kick or ban removes the person at once, and a complete, unfiltered member list removes everyone missing from it. A partial or filtered list proves nothing about who left.
 
