@@ -4,6 +4,8 @@ How each part behaves. The reasons are in `DECISIONS.md`, the code layout in `AR
 
 ## Threads
 
+**Reply with quote** (quotation marks) quotes a message in the current conversation or thread. **Reply in thread** (arrow) opens the thread.
+
 Any top-level message in a channel, group or direct message can start a thread. Replies do not appear in the main timeline; the root message shows reply count, recent participants, last reply time and an unread mark. Selecting it opens the thread in a side pane beside the conversation, or replaces the timeline on narrow windows.
 
 Threads are one level deep and inherit the channel's permissions. A reply can quote another message, and `reply_in_threads` is a separate permission from `send_messages`. Every message has a `thread_id` (`0` for top level, otherwise the root message ID) and replies use the channel's own sequence. The root stores `reply_count` and `last_reply_seq`. Read state is per user and channel for the main timeline and per user and thread for followed threads. Following happens by starting or replying to a thread, being mentioned in it, or choosing Follow; a mention always notifies. The Threads view lists followed threads, unread first. Deleting a root with replies leaves a tombstone.
