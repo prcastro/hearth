@@ -25,8 +25,12 @@ s1 `apps/hearthd`: `main.blood` and one file per concern. `hearthd [--config FIL
 
 ## Platform dependencies
 
+`DesktopWindow.Main` and `DesktopWindow.Sharing(generation)` share one Blood `ui.app.Runner`. Each confirmation increments the generation, even when rejoining a call resets the video IDs. Only the current live share can forward a button press to the main window. Its normal message handlers own voice changes, focus and full-screen restoration. The shell omits the panel as soon as that share ends. Closing the main window also ends the loop.
+
+`PanelHost` prepares a hidden `FloatingPanel`. On X11, `panel_linux.c` uses the existing XCB dependency on a separate connection and worker. It matches the unmapped window by host, process and generation-specific title, then sets the window manager hints. The existing media turn checks completion without waiting. A failed open or setup disables the panel for that share. Windows uses Blood's native non-activating panel and capture privacy flag. See [capture limits](DESIGN.md#floating-sharing-controls).
+
 The window reaches the machine through small services in `apps/hearth/platform.blood` and the
-existing host layers. Only Linux adapters exist today.
+existing host layers.
 
 - `Paths` owns the data root (`$XDG_DATA_HOME/hearth`, else `$HOME/.local/share/hearth`), the
   voice settings file (`$XDG_CONFIG_HOME/hearth/voice.json`, else
