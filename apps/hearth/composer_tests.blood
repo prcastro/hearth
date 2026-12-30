@@ -1767,3 +1767,241 @@ test "a removed member cannot be inserted in the thread composer" {
         assert !done.mention_open
     }
 }
+
+priv const RC_NOW: u64 = 1_800_000_000_000
+
+priv fn rc_session(cursor: u64, moderator: bool, token: str) -> wire.Session {
+    let home = id_of(100)
+    let me = id_of(1)
+    let users: Vec<wire.User> = [
+        wire.User { id: me, name: "ann", display: "Ann Lee", presence: .Online }
+        wire.User { id: id_of(2), name: "ben", display: "Ben Okafor", presence: .Online }
+    ]
+    let everyone = wire.Role { id: home, community: home, name: "everyone", rank: 0, allow: id_of(access.DEFAULT_EVERYONE) }
+    let roles: Vec<wire.Role> = [everyone]
+    if moderator {
+        roles.push(wire.Role {
+            id: id_of(500)
+            community: home
+            name: "Moderator"
+            rank: 1
+            allow: id_of(0)
+        })
+    }
+    let channel = wire.Channel { id: id_of(101), community: home, kind: .Text, name: "general" }
+    wire.Session {
+        user: users[0].clone()
+        server: "Test"
+        device: id_of(900)
+        token: token.clone()
+        cursor
+        users
+        communities: [wire.Community {
+            id: home
+            name: "Hearth"
+            owner: me
+            members: [wire.Member { community: home, user: me }, wire.Member { community: home, user: id_of(2) }]
+            roles
+            channels: [channel]
+        }]
+    }
+}
+
+priv fn rc_app() -> App needs { client.Store, std.sys.Random } {
+    let app = App.new(theme.Theme.default())
+    app.now_ms = RC_NOW
+    app.servers[0].client.link_up(1)
+    let n = app.servers[0].client.ask(.Login { name: "ann", password: "fixture password", device: "Desktop" })
+    let _ = app.servers[0].client.take_outbox()
+    let changes = app.servers[0].client.receive(
+        wire.encode_frame(.Reply { n, answer: .Session { session: rc_session(10, true, "token") } }),
+        RC_NOW,
+    )
+    assert app.servers[0].client.ready()
+    app.refresh(changes)
+    let _ = app.servers[0].client.take_outbox()
+    let key = app.servers[0].key
+    let _ = app.open(key, .Channel { channel: id_of(101) }, .Choose)
+    app.errands.clear()
+    app
+}
+
+priv fn rc_take_requests(mut app: App) -> Vec<wire.Request> {
+    let out: Vec<wire.Request> = []
+    for text in app.servers[app.shown].client.take_outbox() {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+        if decoded is .Some(request) { out.push(request) }
+    }
+    out
+}
+
+priv fn rc_take_resume(mut app: App) -> Option<wire.Request> {
+    let requests = rc_take_requests(mut app)
+    requests.find { request => request.op is .Resume { .. } }
+}
+
+priv fn rc_finish_mention_search(mut app: App) needs { client.Store, std.sys.Random, Measure } {
+    app.now_ms += 200u64
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    app.update(.Tick, mut cmds)
+    let requests = rc_take_requests(mut app)
+    let request = requests.find { item => item.op is .Members { .. } } ?? {
+        assert false
+        return
+    }
+    let matches = match request.op {
+        .Members { search, .. } => search == "mod"
+        _ => false
+    }
+    assert matches
+    let server_key = app.servers[app.shown].key
+    assert app.receive_server(server_key, wire.encode_frame(.Reply {
+        n: request.n
+        answer: .Members { members: [], users: [], more: false }
+    }))
+    assert !app.search_waiting()
+}
+
+priv fn rc_reconnect_deleted_role(mut app: App) needs { client.Store, std.sys.Random } {
+    let server_key = app.servers[app.shown].key
+    let epoch = app.servers[app.shown].net_epoch
+    assert app.handle_net_event(server_key, epoch, .Down { reason: "connection closed" })
+    assert app.handle_net_event(server_key, epoch, .Up { conn: 2 })
+    let resume = rc_take_resume(mut app) ?? {
+        assert false
+        return
+    }
+    let first_cursor = match resume.op {
+        .Resume { cursor, .. } => cursor
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert first_cursor == 10
+    assert app.receive_server(server_key, wire.encode_frame(.Reset))
+    let reset_resume = rc_take_resume(mut app) ?? {
+        assert false
+        return
+    }
+    let zero_cursor = match reset_resume.op {
+        .Resume { cursor, .. } => cursor
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert zero_cursor == 0
+    assert app.receive_server(server_key, wire.encode_frame(.Reply {
+        n: reset_resume.n
+        answer: .Session { session: rc_session(11, false, "") }
+    }))
+    assert app.servers[app.shown].client.ready()
+}
+
+priv fn rc_mention_row_id(list: [Candidate], index: u64, side: Side) -> ui.Id {
+    if side is .Main { return mention_row_id(list, index) }
+    let item = list[index]
+    ui.key("root").child("app").child("body").child("rooms").child("thread_pane").child("thread_body")
+        .child("composer").child("mentions").child("mention").index(mention_candidate_key(item))
+}
+
+priv fn rc_draft(app: App, side: Side, key: model.ThreadKey) -> Draft {
+    if side is .Main {
+        draft_of(app.servers[app.shown].main.composer, key)
+    } else {
+        draft_of(app.servers[app.shown].side.composer, key)
+    }
+}
+
+priv fn rc_searches_due(app: App, side: Side, key: model.ThreadKey, now_ms: u64) -> bool {
+    if side is .Main {
+        app.servers[app.shown].main.composer.searches_due(key, now_ms)
+    } else {
+        app.servers[app.shown].side.composer.searches_due(key, now_ms)
+    }
+}
+
+test "a finished mention search cannot insert a deleted role by mouse or Enter after reconnect in main and thread" {
+    for thread in [false, true] {
+        for mouse in [false, true] {
+            provide { client.Store.Memory, std.sys.Random.Live, Measure.Fixed } {
+                let h = Harness { app: rc_app(), acts: [] }
+                let side: Side = if thread { .Thread } else { .Main }
+                if thread { h.app.servers[h.app.shown].thread = id_of(501) }
+                let w = ui.Scene.open<Msg>(64, 1100.0, 720.0)
+                w.invalidate()
+                step(h, mut w)
+                if thread {
+                    click_id(mut h, mut w, thread_editor_id())
+                } else {
+                    focus_end(mut h, mut w)
+                }
+                press(mut h, mut w, commit("hi @mod"))
+                let key = h.app.key(side)
+                let before = rc_draft(h.app, side, key)
+                assert before.text.text == "hi @mod"
+                assert before.mention_open && before.mention_list.len() == 1 && before.mention_list[0].id == id_of(500)
+                let caret = before.text.caret
+                let old_row = rc_mention_row_id(before.mention_list, 0, side)
+                let (mx, my) = mention_rect_center(w, old_row)
+                assert w.rect_of(old_row) is .Some(_)
+                rc_finish_mention_search(mut h.app)
+                rc_reconnect_deleted_role(mut h.app)
+                let state = h.app.servers[h.app.shown].client.state
+                assert candidates(state, key, "mod", h.app.now_ms).is_empty()
+                assert !h.app.search_waiting()
+                assert !rc_searches_due(h.app, side, key, h.app.now_ms + 10_000)
+                let cursor_after = rc_draft(h.app, side, key)
+                assert cursor_after.text.text == "hi @mod" && cursor_after.text.caret == caret
+                w.invalidate()
+                step(h, mut w)
+                if mouse {
+                    press(mut h, mut w, ui.Input.Move { x: mx, y: my })
+                    press(mut h, mut w, ui.Input.Down { x: mx, y: my })
+                    press(mut h, mut w, ui.Input.Up { x: mx, y: my })
+                } else {
+                    press(mut h, mut w, key_in(.Enter))
+                }
+                let after = rc_draft(h.app, side, key)
+                assert after.text.text == "hi @mod"
+                assert after.text.caret == caret
+                assert after.mention_open && after.mention_list.is_empty()
+                let (body, _, _) = last_say(h)
+                assert body.is_empty()
+            }
+        }
+    }
+}
+
+test "a dismissed mention stays dismissed with its draft and caret across reconnect in main and thread" {
+    for thread in [false, true] {
+        provide { client.Store.Memory, std.sys.Random.Live, Measure.Fixed } {
+            let h = Harness { app: rc_app(), acts: [] }
+            let side: Side = if thread { .Thread } else { .Main }
+            if thread { h.app.servers[h.app.shown].thread = id_of(501) }
+            let w = ui.Scene.open<Msg>(64, 1100.0, 720.0)
+            w.invalidate()
+            step(h, mut w)
+            if thread {
+                click_id(mut h, mut w, thread_editor_id())
+            } else {
+                focus_end(mut h, mut w)
+            }
+            press(mut h, mut w, commit("hi @mod"))
+            rc_finish_mention_search(mut h.app)
+            press(mut h, mut w, key_in(.Escape))
+            let key = h.app.key(side)
+            let before = rc_draft(h.app, side, key)
+            assert before.text.text == "hi @mod"
+            assert before.text.caret == 7u64
+            assert !before.mention_open
+            rc_reconnect_deleted_role(mut h.app)
+            let after = rc_draft(h.app, side, key)
+            assert after.text.text == "hi @mod"
+            assert after.text.caret == before.text.caret
+            assert !after.mention_open
+            assert !h.app.search_waiting()
+        }
+    }
+}
