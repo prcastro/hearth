@@ -34,6 +34,8 @@ priv struct Run {
     posted: Set<str> = Set.new()
     attempts: Map<str, Vec<str>> = Map.new()
     stored: Map<str, wire.Message> = Map.new()
+    left: Map<str, Vec<u64>> = Map.new()
+    refused: Set<u64> = Set.new()
     burst: u64 = 0
     log: Vec<str> = []
     broken: str = ""
@@ -88,6 +90,13 @@ priv fn Run.confirmed_sealed(run: Run, id: wire.Id) -> Option<str> {
     .None
 }
 
+priv fn Run.expected_delivery(run: Run, nonce: str) -> model.Delivery {
+    for n in run.left.get_cloned(nonce.clone()) ?? [] {
+        if !run.refused.contains(n) { return .Unconfirmed }
+    }
+    .NotSent
+}
+
 priv fn Run.hear(mut run: Run, changes: Vec<model.Change>) {
     for change in changes {
         let (ended, failed): (str, bool) = match change {
@@ -103,7 +112,14 @@ priv fn Run.hear(mut run: Run, changes: Vec<model.Change>) {
                 (nonce.clone(), false)
             },
             .ActionDone { nonce, .. } => (nonce.clone(), false),
-            .SendFailed { nonce, .. } => (nonce.clone(), true),
+            .SendFailed { nonce, delivery, .. } => {
+                if !nonce.is_empty() {
+                    if delivery != run.expected_delivery(nonce) {
+                        run.broke("a failure report disagrees with the requests that were actually handed off")
+                    }
+                }
+                (nonce.clone(), true)
+            },
             _ => continue,
         }
         if ended.is_empty() { continue }
@@ -138,14 +154,34 @@ priv fn Run.check(mut run: Run) {
         if request.op is .PostLetters { letters } {
             for letter in letters { if !run.posted.insert(letter.data.clone()) { run.broke("a letter posted twice") } }
         }
-        if request.op is .Send { nonce, sealed, .. } {
-            let place = run.said.find_index({ said => said.nonce == nonce }) ?? 0
-            if place < (run.last_sent.get_cloned(chat) ?? 0) { run.broke("messages out of order") }
-            run.last_sent.insert(chat, place)
-            let seen = run.attempts.get_cloned(nonce.clone()) ?? []
-            if !seen.contains(sealed.clone()) {
-                seen.push(sealed.clone())
-                run.attempts.insert(nonce.clone(), seen)
+        let action_nonce: Option<str> = match request.op {
+            .Send { nonce, sealed, .. } => {
+                let place = run.said.find_index({ said => said.nonce == nonce }) ?? 0
+                if place < (run.last_sent.get_cloned(chat) ?? 0) { run.broke("messages out of order") }
+                run.last_sent.insert(chat, place)
+                let seen = run.attempts.get_cloned(nonce.clone()) ?? []
+                if !seen.contains(sealed.clone()) {
+                    seen.push(sealed.clone())
+                    run.attempts.insert(nonce.clone(), seen)
+                }
+                .Some(nonce.clone())
+            },
+            .Edit { .. } | .React { .. } => {
+                let found: Option<str> = .None
+                for queue in run.pair.a.outgoing.queues {
+                    if queue.head == (HeadState.Sent { n: request.n }) && !queue.actions.is_empty() {
+                        found = .Some(queue.actions[0].nonce.clone())
+                    }
+                }
+                found
+            },
+            _ => .None,
+        }
+        if action_nonce is .Some(nonce) {
+            let handed = run.left.get_cloned(nonce.clone()) ?? []
+            if !handed.contains(request.n) {
+                handed.push(request.n)
+                run.left.insert(nonce, handed)
             }
         }
         run.open.push(Asked { n: request.n, op: request.op.clone(), chat })
@@ -187,6 +223,7 @@ priv fn Run.check(mut run: Run) {
 }
 
 priv fn Run.give(mut run: Run, frame: wire.Frame) needs { Store, std.sys.Random } {
+    if frame is .Fault { n, .. } { let _ = run.refused.insert(n) }
     let text = wire.encode_frame(frame)
     run.note("gets ${text[0..text.floor_char_boundary(std.num.min(90u64, text.len()))]}")
     run.hear(run.pair.a.receive_frame(frame, run.now_ms))
@@ -299,7 +336,8 @@ priv fn Run.help(mut run: Run, cancel: bool) needs { Store, std.sys.Random } {
         if queue.head is .Blocked { devices, .. } && run.pair.a.outgoing.queues.any({ now => now == queue }) {
             if cancel {
                 let _ = run.pair.a.cancel_blocked(queue.channel, action.nonce)
-                run.hear([.SendFailed { channel: queue.channel, thread: action.thread, nonce: action.nonce.clone(), action: .Message, fault: keys_unavailable(), delivery: .NotSent }])
+                let delivery = run.expected_delivery(action.nonce)
+                run.hear([.SendFailed { channel: queue.channel, thread: action.thread, nonce: action.nonce.clone(), action: .Message, fault: keys_unavailable(), delivery }])
             } else if !devices.any({ device => run.pair.a.confirm_device(device, device_code(device), .AcceptContact) }) {
                 if !run.pair.a.refresh_blocked(queue.channel, action.nonce) { run.broke("a blocked chat that cannot be refreshed") }
             }
