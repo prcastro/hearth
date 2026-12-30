@@ -38,6 +38,14 @@ The microphone and **Hear yourself** use the same path. RNNoise suppression, on 
 
 Up to four people may each share a screen with the voice channel. Each screen has its own VP8 stream and the same encryption boundary as voice. Listeners decode the screens locally. Stopping one share leaves the others and voice running. Clicking a screen covers the whole window, sidebars included, with that one picture in its 16:9 proportions under a single bar. The bar keeps the microphone, camera and sharing controls in reach, because the sidebar is hidden. **Full screen** keeps the same view and asks the system for the whole display. Escape or a button steps back: full screen, then window, then the grid. Leaving the view, stopping the share, or ending the call restores the window's previous full-screen state. Messages behind the picture count as unseen.
 
+### Floating sharing controls
+
+On X11 and Windows, a small window appears when the first local screen frame arrives after the server accepts the share. Drag **Sharing** to move it. Hover over either icon to see its action in the same space. **Stop sharing** keeps the call running. **Leave voice** ends both. When the window has keyboard focus, Tab moves between the grip and buttons, the arrow keys move the grip and Enter activates a button.
+
+On X11, sharing an individual window reads its XComposite pixmap, so the separate controls stay out of that picture. A monitor or region share reads pixels from the root window with `xcb_get_image`. **Viewers can see the controls** where they overlap the captured area. Move them outside that area when possible. The window manager decides whether to honour the above, focus and taskbar hints.
+
+Windows requests capture exclusion [before showing the controls](WINDOWS.md). On Wayland, ordinary application windows cannot request a permanent layer above other apps. Hearth uses only the existing in-app controls there, including when `DISPLAY` also points to XWayland. The in-app controls also remain available if the desktop cannot open the floating window.
+
 Game sharing is planned as its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 
 ## Window icon
