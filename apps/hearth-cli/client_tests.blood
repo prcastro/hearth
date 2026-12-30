@@ -1633,6 +1633,25 @@ priv fn sealed_fake_session(name: str, token: str) -> wire.Session {
     }
 }
 
+priv fn sealed_open_fake_session(name: str, token: str) -> wire.Session {
+    let session = sealed_fake_session(name, token)
+    let channel = session.directs[0].clone()
+    channel.kind = .Text
+    channel.privacy = .Open
+    session.directs = [channel]
+    session
+}
+
+priv fn clear_remembered_sealed(root: str, address: str) needs { std.sys.Fs } fails { Failure } {
+    provide { client.Store.File(root.clone()) } {
+        try {
+            client.Store.save_sealed(address, "{\"version\":2,\"user\":\"0\",\"channels\":[],\"accounts\":[]}")?
+        } catch {
+            client.StoreError.Storage => fail Failure.runtime("cannot clear sealed state"),
+        }
+    }
+}
+
 test "read JSON keeps a removed own device's history confirmed until it is relisted" {
     provide { client.Store.Memory, std.sys.Random.Live } {
         let reader = client.Client.new_for_server("ws://removed-device-reader/gateway")
@@ -1732,6 +1751,7 @@ priv fn respond_sealed_fake(
     request: wire.Request,
     fixture: SealedEditFixture,
     fail_count: u64,
+    open_channel: bool,
     mut attempts: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, tls.Error } {
@@ -1739,7 +1759,7 @@ priv fn respond_sealed_fake(
     let device = fixture.device
     match request.op {
         .Resume { .. } => {
-            let session = sealed_fake_session("ann", "")
+            let session = if open_channel { sealed_open_fake_session("ann", "") } else { sealed_fake_session("ann", "") }
             write_server_frame(mut sock, deadline, .Reply { n, answer: .Session { session } })?
         },
         .ListDevices { users } => {
@@ -1784,6 +1804,7 @@ priv fn handle_sealed_fake_connection(
     deadline: u64,
     fixture: SealedEditFixture,
     fail_count: u64,
+    open_channel: bool,
 ) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
@@ -1812,7 +1833,7 @@ priv fn handle_sealed_fake_connection(
                         } catch {
                             std.json.Bad { .. } => return "bad request json",
                         }
-                        respond_sealed_fake(mut sock, deadline, request, fixture, fail_count, mut attempts)?
+                        respond_sealed_fake(mut sock, deadline, request, fixture, fail_count, open_channel, mut attempts)?
                     } else if frame.opcode == http.WS_OPCODE_PING {
                         let pong: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
                         sock.write_all(pong.view_of(), deadline)?
@@ -1830,7 +1851,7 @@ priv fn handle_sealed_fake_connection(
     }
 }
 
-priv fn fake_sealed_server(listener: std.os.Fd, connections: u64, device_json: str, fail_count: u64) -> str
+priv fn fake_sealed_server(listener: std.os.Fd, connections: u64, device_json: str, fail_count: u64, open_channel: bool) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
     let decoded: Option<SealedEditFixture> = try {
@@ -1845,7 +1866,7 @@ priv fn fake_sealed_server(listener: std.os.Fd, connections: u64, device_json: s
             let .Some(fd) = move accepted else { return "accept timeout" }
             let sock: http.Socket = http.Socket.from_fd(move fd)?
             defer sock.close_before(deadline)
-            let outcome: str = handle_sealed_fake_connection(mut sock, deadline, fixture, fail_count)?
+            let outcome: str = handle_sealed_fake_connection(mut sock, deadline, fixture, fail_count, open_channel)?
             if outcome.len() > 0 { return outcome }
         }
         ""
@@ -1992,7 +2013,44 @@ test "read hides forged attachments on a private message" {
         let url: str = "ws://127.0.0.1:${port}/gateway"
         let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
         scope {
-            let server_task = fork { fake_sealed_server(listener, 1, device_json, 0) }
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 0, false) }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "read", "400", "--limit", "3"])
+            assert code == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"body\":\"original sealed text\"")
+            assert out.contains("\"attachments\":[]")
+            assert !out.contains("injected.png")
+        }
+    }
+}
+
+test "read hides a forged attachment when the chat was first listed open" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-open-attachment")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
+        clear_remembered_sealed(state_path, url)?
+        scope {
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 0, true) }
             defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
             let code: u8 = run([url.clone(), "--state", state_path.clone(), "read", "400", "--limit", "3"])
             assert code == 0
@@ -2029,7 +2087,7 @@ test "a sealed edit that cannot be encrypted prints the failure once" {
         let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
         let large: str = "x".repeat(wire.MAX_BODY + 1u64)
         scope {
-            let server_task = fork { fake_sealed_server(listener, 1, device_json, 0) }
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 0, false) }
             defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
             let code: u8 = run([url.clone(), "--state", state_path.clone(), "edit", "400", "500", large])
             assert code == 1
@@ -2098,7 +2156,7 @@ test "an edit retries after a stale epoch and succeeds once" {
         let url: str = "ws://127.0.0.1:${port}/gateway"
         let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
         scope {
-            let server_task = fork { fake_sealed_server(listener, 1, device_json, 1) }
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 1, false) }
             defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
             let code: u8 = run([url.clone(), "--state", state_path.clone(), "edit", "400", "500", "new sealed text"])
             assert code == 0
@@ -2134,7 +2192,7 @@ test "a stale epoch on every try reports the final failure" {
         let url: str = "ws://127.0.0.1:${port}/gateway"
         let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
         scope {
-            let server_task = fork { fake_sealed_server(listener, 1, device_json, 5) }
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 5, false) }
             defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
             let code: u8 = run([url.clone(), "--state", state_path.clone(), "edit", "400", "500", "new sealed text"])
             assert code == 1
