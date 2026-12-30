@@ -1,5 +1,72 @@
 namespace model
 
+pub const SEND_REUSE_AFTER_MS: u64 = 23 * 60 * 60 * 1_000
+pub const SEND_REUSE_TEXT: str = "This message may already have been sent. Check the conversation first."
+
+pub fn send_reuse_fault() -> FaultInfo {
+    FaultInfo { code: .Unavailable, message: SEND_REUSE_TEXT }
+}
+
+pub fn reuse_warning_shown(pending: PendingSend) -> bool {
+    pending.failed is .Some(fault) && fault.message == SEND_REUSE_TEXT
+}
+
+pub fn oldest_unresolved_ms(pending: PendingSend) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    for copy in pending.unresolved {
+        if oldest is .None {
+            oldest = .Some(copy.left_ms)
+        } else if oldest is .Some(value) {
+            if copy.left_ms < value { oldest = .Some(copy.left_ms) }
+        }
+    }
+    oldest
+}
+
+pub fn send_copies_expired(state: State, pending: PendingSend) -> bool {
+    let .Some(oldest) = oldest_unresolved_ms(pending) else { return false }
+    state.now_ms.saturating_sub(oldest) >= SEND_REUSE_AFTER_MS
+}
+
+pub fn pending_send(state: State, nonce: str) -> Option<PendingSend> {
+    let .Some(at) = find_pending_send(state, nonce) else { return .None }
+    .Some(state.pending_sends[at].clone())
+}
+
+pub fn confirm_send_reuse(mut state: State, nonce: str) -> bool {
+    let .Some(at) = find_pending_send(state, nonce) else { return false }
+    state.pending_sends[at].reuse_confirmed = true
+    true
+}
+
+priv fn busy_send_nonces(state: State) -> Vec<str> {
+    let busy: Vec<str> = []
+    for op in state.pending_requests.values_view() {
+        if op is .Send { nonce: other, .. } {
+            busy.push(other.clone())
+        }
+    }
+    busy
+}
+
+pub fn hold_expired_unsent(mut state: State) -> Vec<PendingSend> {
+    let held: Vec<PendingSend> = Vec.new()
+    let busy = busy_send_nonces(state)
+    for i in 0..state.pending_sends.len() {
+        if state.pending_sends[i].private || busy.contains(state.pending_sends[i].nonce.clone()) { continue }
+        let pending = state.pending_sends[i].clone()
+        let failed = pending.failed
+        if failed is .Some(fault) && (pending.message.forwarded || permanent_send_failure(fault.code)) {
+            continue
+        }
+        if send_copies_expired(state, pending) && !pending.reuse_confirmed && !reuse_warning_shown(pending) {
+            state.pending_sends[i].failed = .Some(send_reuse_fault())
+            held.push(state.pending_sends[i].clone())
+        }
+    }
+    held
+}
+
 priv fn sealed_digest(sealed: str) -> str {
     let raw: Vec<u8> = std.bytes.of_str(sealed)
     vault.hex_encode(vault.sha256(raw.view_of()))
@@ -55,8 +122,9 @@ pub fn begin(mut state: State, op: wire.Op, nonce: str, text: str, order: Option
                 private: !sealed.is_empty(),
             }
             if find_pending_send(state, send_nonce) is .Some(index) {
-                let unresolved: Vec<u64> = std.mem.take(mut state.pending_sends[index].unresolved)
+                let unresolved: Vec<UnresolvedCopy> = std.mem.take(mut state.pending_sends[index].unresolved)
                 pending.unresolved = unresolved
+                pending.reuse_confirmed = state.pending_sends[index].reuse_confirmed
                 if !sealed.is_empty() {
                     pending.message.forwarded = state.pending_sends[index].message.forwarded
                     pending.forward_source = state.pending_sends[index].forward_source
@@ -89,29 +157,31 @@ pub fn begin(mut state: State, op: wire.Op, nonce: str, text: str, order: Option
     }
 }
 
-pub fn mark_send_left(mut state: State, nonce: str, request: u64) {
+pub fn mark_send_left(mut state: State, nonce: str, request: u64, left_ms: u64) {
     for i in 0..state.pending_sends.len() {
         if state.pending_sends[i].nonce != nonce { continue }
-        if !state.pending_sends[i].unresolved.contains(request) {
-            state.pending_sends[i].unresolved.push(request)
+        let found = state.pending_sends[i].unresolved.any({ left => left.request == request })
+        if !found {
+            state.pending_sends[i].unresolved.push(UnresolvedCopy { request, left_ms })
         }
         return
     }
 }
 
-pub fn mark_change_left(mut state: State, request: u64) {
-    if !state.unresolved_changes.contains(request) {
-        state.unresolved_changes.push(request)
+pub fn mark_change_left(mut state: State, request: u64, left_ms: u64) {
+    let found = state.unresolved_changes.any({ left => left.request == request })
+    if !found {
+        state.unresolved_changes.push(UnresolvedCopy { request, left_ms })
     }
 }
 
 pub fn forget_change(mut state: State, request: u64) {
-    state.unresolved_changes.retain { left => left != request }
+    state.unresolved_changes.retain { left => left.request != request }
 }
 
 pub fn resolve_request(mut state: State, request: u64) {
     for i in 0..state.pending_sends.len() {
-        state.pending_sends[i].unresolved.retain { left => left != request }
+        state.pending_sends[i].unresolved.retain { left => left.request != request }
     }
     forget_change(mut state, request)
 }
@@ -126,7 +196,7 @@ pub fn send_unresolved(state: State, nonce: str) -> u64 {
 }
 
 pub fn change_unresolved(state: State, request: u64) -> u64 {
-    if state.unresolved_changes.contains(request) { 1u64 } else { 0u64 }
+    if state.unresolved_changes.any({ left => left.request == request }) { 1u64 } else { 0u64 }
 }
 
 pub fn permanent_send_failure(code: wire.FaultCode) -> bool {
@@ -142,6 +212,13 @@ pub fn retry(mut state: State, nonce: str) -> Option<wire.Request> {
     if pending.private || pending.failed is .None {
         return .None
     }
+    if send_copies_expired(state, pending) && !pending.reuse_confirmed {
+        if !reuse_warning_shown(pending) {
+            state.pending_sends[at].failed = .Some(send_reuse_fault())
+            return .None
+        }
+        state.pending_sends[at].reuse_confirmed = true
+    }
     state.pending_sends[at].failed = .None
     let op: wire.Op = send_op(pending)
     .Some(start_request(mut state, op))
@@ -153,22 +230,23 @@ pub fn disconnected(mut state: State) {
 }
 
 pub fn unsent(mut state: State) -> Vec<wire.Request> {
-    let busy: Vec<str> = []
-    for op in state.pending_requests.values_view() {
-        if op is .Send { nonce: other, .. } {
-            busy.push(other.clone())
-        }
-    }
+    let busy = busy_send_nonces(state)
     let out: Vec<wire.Request> = []
     for i in 0..state.pending_sends.len() {
         if state.pending_sends[i].private || busy.contains(state.pending_sends[i].nonce.clone()) {
             continue
         }
-        let failed = state.pending_sends[i].failed
-        if failed is .Some(fault) && (state.pending_sends[i].message.forwarded || permanent_send_failure(fault.code)) {
+        let pending: PendingSend = state.pending_sends[i].clone()
+        let failed = pending.failed
+        if failed is .Some(fault) && (pending.message.forwarded || permanent_send_failure(fault.code)) {
             continue
         }
-        let pending: PendingSend = state.pending_sends[i].clone()
+        if send_copies_expired(state, pending) && !pending.reuse_confirmed {
+            if !reuse_warning_shown(pending) {
+                state.pending_sends[i].failed = .Some(send_reuse_fault())
+            }
+            continue
+        }
         state.pending_sends[i].failed = .None
         let op: wire.Op = send_op(pending)
         out.push(start_request(mut state, op))

@@ -261,9 +261,10 @@ priv fn unresolved_for_work(client: Client, index: u64) -> u64 {
 }
 
 priv fn mark_request_left(mut client: Client, request: wire.Request) {
+    let left_ms = client.state.now_ms
     match request.op {
-        .Send { nonce, .. } => model.mark_send_left(mut client.state, nonce, request.n),
-        .Edit { .. } | .React { .. } => model.mark_change_left(mut client.state, request.n),
+        .Send { nonce, .. } => model.mark_send_left(mut client.state, nonce, request.n, left_ms),
+        .Edit { .. } | .React { .. } => model.mark_change_left(mut client.state, request.n, left_ms),
         _ => (),
     }
 }
@@ -342,6 +343,35 @@ priv fn report_send_failure(
         fault: failure_notice(action, fault, delivery, gone),
         delivery,
     })
+}
+
+priv fn report_send_reuse(mut client: Client, pending: model.PendingSend) {
+    report_send_failure(
+        mut client,
+        pending.channel,
+        pending.thread,
+        .Message,
+        pending.nonce,
+        model.send_reuse_fault(),
+        model.delivery_of(pending.unresolved.len()),
+    )
+}
+
+priv fn warn_expired_retry(mut client: Client, pending: model.PendingSend) -> bool {
+    if !model.send_copies_expired(client.state, pending) { return false }
+    if pending.reuse_confirmed { return false }
+    if model.reuse_warning_shown(pending) {
+        let _ = model.confirm_send_reuse(mut client.state, pending.nonce)
+        return false
+    }
+    report_send_reuse(mut client, pending)
+    true
+}
+
+priv fn queue_unsent(mut client: Client) {
+    let held = model.hold_expired_unsent(mut client.state)
+    for pending in held { report_send_reuse(mut client, pending) }
+    for request in model.unsent(mut client.state) { client.queue(request) }
 }
 
 priv fn drop_failed_head(mut client: Client, index: u64, message: str, delivery: model.Delivery, code: wire.FaultCode = .Internal) {
@@ -562,18 +592,23 @@ pub fn Client.retry(mut client: Client, nonce: str) -> bool {
         if pending.message.forwarded && !client.can_retry_forward(pending) { return false }
         if channel_safety(client, pending.channel) is .Some(true) {
             if pending.failed is .None { return false }
-            if pending.message.forwarded {
+            if !pending.message.forwarded {
+                let .Some(index) = head_index(client, nonce) else { return false }
+                if client.outgoing.queues[index].head != .Held { return false }
+                if warn_expired_retry(mut client, pending) { return false }
+                set_head(mut client, index, .Preparing {})
+            } else {
+                if warn_expired_retry(mut client, pending) { return false }
                 add_action(mut client, pending.channel, OutgoingAction {
                     nonce: nonce.clone()
                     thread: wire.NONE
                     work: .Send { body: pending.text.clone(), mentions: [], quote: wire.NONE, forwarded: true }
                 })
-            } else {
-                let .Some(index) = head_index(client, nonce) else { return false }
-                if client.outgoing.queues[index].head != .Held { return false }
-                set_head(mut client, index, .Preparing {})
             }
             return model.restart_sealed_send(mut client.state, nonce)
+        }
+        if !pending.private && pending.failed is .Some(_) && warn_expired_retry(mut client, pending) {
+            return false
         }
     }
     let .Some(request) = model.retry(mut client.state, nonce) else { return false }
@@ -684,6 +719,22 @@ priv fn open_posts(client: Client, channel: wire.Id) -> Vec<u64> {
     }
 }
 
+priv fn hold_expired_queued_send(mut client: Client, index: u64, action: OutgoingAction) -> bool {
+    if !(action.work is .Send { .. }) { return false }
+    let .Some(pending) = model.pending_send(client.state, action.nonce) else { return false }
+    if !model.send_copies_expired(client.state, pending) { return false }
+    if pending.reuse_confirmed { return false }
+    let channel = client.outgoing.queues[index].channel
+    let thread = action.thread
+    let delivery = model.delivery_of(unresolved_for_work(client, index))
+    let newly = !model.reuse_warning_shown(pending)
+    if !hold_head(mut client, index) { drop_head(mut client, index) }
+    if newly {
+        report_send_failure(mut client, channel, thread, .Message, action.nonce, model.send_reuse_fault(), delivery)
+    }
+    true
+}
+
 priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: Vec<u64>) needs { Store, std.sys.Random } {
     if client.status != .Online || client.outgoing.queues[index].actions.is_empty() { return }
     let .Preparing { requests, rounds } = client.outgoing.queues[index].head else { return }
@@ -717,6 +768,7 @@ priv fn drive_channel(mut client: Client, now_ms: u64, index: u64, mut crowded: 
         drop_failed_head(mut client, index, "This direct conversation’s members changed. Check the conversation before trying again.", delivery)
         return
     }
+    if hold_expired_queued_send(mut client, index, action) { return }
     let usable = ensure_keyring(mut client) && save_post_receipts(mut client)
     if action.work is .React { message, emoji, on: false } {
         if stored_sent_reaction(mut client, message, emoji) is .Some(sealed) {
@@ -1253,7 +1305,16 @@ priv fn report_dropped_sends(mut client: Client, channel: wire.Id, sends: Vec<mo
     }
 }
 
-priv fn report_dropped_requests(mut client: Client, requests: Vec<model.DroppedRequest>, mut batch: RemovalBatch) {
+priv fn lost_change_fault(delivery: model.Delivery) -> model.FaultInfo {
+    let message: str = if delivery is .Unconfirmed {
+        "The connection was lost before the server replied."
+    } else {
+        "The connection was lost before the change was sent."
+    }
+    model.FaultInfo { code: .Internal, message }
+}
+
+priv fn report_dropped_requests(mut client: Client, requests: Vec<model.DroppedRequest>, mut batch: RemovalBatch, gone: bool = true) {
     for dropped in requests {
         if batch.reported_requests.contains(dropped.request) { continue }
         batch.reported_requests.push(dropped.request)
@@ -1267,8 +1328,16 @@ priv fn report_dropped_requests(mut client: Client, requests: Vec<model.DroppedR
         batch.push_request(dropped.request)
         let _ = client.state.pending_requests.remove(dropped.request)
         retire_action_number(mut client, dropped.request)
-        report_send_failure(mut client, channel, thread, action, nonce, conversation_fault(delivery), delivery, true)
+        let fault = if gone { conversation_fault(delivery) } else { lost_change_fault(delivery) }
+        report_send_failure(mut client, channel, thread, action, nonce, fault, delivery, gone)
     }
+}
+
+priv fn report_lost_open_changes(mut client: Client) {
+    let dropped = model.dropped_open_changes(mut client.state)
+    if dropped.is_empty() { return }
+    let batch = RemovalBatch {}
+    report_dropped_requests(mut client, dropped, mut batch, false)
 }
 
 priv fn drop_missing_channel_sending(mut client: Client, mut batch: RemovalBatch) needs { Store, std.sys.Random } {
