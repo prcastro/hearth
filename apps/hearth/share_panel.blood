@@ -1,0 +1,185 @@
+namespace hearth
+
+@derive(Copy, Eq, Show)
+pub enum DesktopWindow { Main, Sharing(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum ShareControl { Stop, Leave, Move { dx: f32, dy: f32 } }
+
+@derive(Copy, Eq, Show)
+pub enum PanelStage { Closed, Opening, Preparing, Visible, Unavailable }
+
+pub struct SharePanel {
+    pub generation: u64 = 0
+    pub stage: PanelStage = .Closed
+    priv offset: Option<ui.app.Point> = .None
+    priv pending: Option<ShareControl> = .None
+}
+
+pub fn SharePanel.begin(mut panel: SharePanel) {
+    panel = SharePanel { generation: panel.generation + 1 }
+}
+
+pub fn ScreenShare.observe_frame(mut screen: ScreenShare, track: call.VideoTrack) {
+    if track.kind is .Screen && track.source == screen.source && screen.publishing != 0
+        && track.screen == screen.publishing && screen.pending.is_none() {
+        screen.live = true
+    }
+}
+
+priv fn App.sharing_live(app: App) -> bool {
+    app.voice.call_started && app.voice.phase is .Live && app.voice.screen.live
+        && app.voice.screen.publishing != 0 && app.voice.screen.pending.is_none()
+}
+
+pub fn App.share_control(mut app: App, generation: u64, action: ShareControl) {
+    if generation != app.share_panel.generation || !(app.share_panel.stage is .Visible) || !app.sharing_live() { return }
+    match action {
+        .Stop | .Leave => {
+            if app.share_panel.pending.is_none() { app.share_panel.pending = .Some(action) }
+        }
+        .Move { dx, dy } => app.share_panel.offset = .Some(ui.app.Point.new(dx, dy))
+    }
+}
+
+pub fn App.take_share_control(mut app: App) -> Option<Msg> {
+    let .Some(action) = std.mem.take(mut app.share_panel.pending) else { return .None }
+    if !app.sharing_live() { return .None }
+    match action {
+        .Stop => .Some(.Screen(.Stop))
+        .Leave => .Some(.Sidebar(.Voice { channel: app.voice.channel, join: false }))
+        .Move { .. } => .None
+    }
+}
+
+pub extern service PanelHints {
+    @target(os = "linux")
+    fn start(generation: u64) -> i32 = "hearth_panel_start";
+    @target(os = "linux")
+    fn status(generation: u64) -> i32 = "hearth_panel_status";
+}
+
+pub service PanelHost {
+    fn available() -> bool;
+    fn prepare(generation: u64, start: bool) -> PanelStage;
+}
+
+pub layer PanelHost.Native: PanelHost needs { PanelHints, std.sys.Env } {
+    fn available() -> bool {
+        if std.os.target() is .Windows { return true }
+        std.sys.Env.var_non_empty("DISPLAY").is_some() && std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_none()
+            && (std.sys.Env.var("XDG_SESSION_TYPE") ?? "") != "wayland"
+    }
+
+    fn prepare(generation: u64, start: bool) -> PanelStage {
+        if std.os.target() is .Windows { return .Visible }
+        let status = if start { PanelHints.start(generation) } else { PanelHints.status(generation) }
+        if status < 0 { return .Unavailable }
+        if status == 0 { .Preparing } else { .Visible }
+    }
+}
+
+pub fn App.advance_share_panel(mut app: App, opened: bool, failed: bool) needs { PanelHost } {
+    if !app.sharing_live() {
+        app.share_panel.stage = .Closed
+        return
+    }
+    let current = app.share_panel.stage
+    let generation = app.share_panel.generation
+    app.share_panel.stage = match current {
+        .Closed => if PanelHost.available() { .Opening } else { .Unavailable }
+        .Opening if failed => .Unavailable
+        .Opening if opened => PanelHost.prepare(generation, true)
+        .Preparing => PanelHost.prepare(generation, false)
+        _ => current
+    }
+}
+
+pub fn App.sync_share_panel(mut app: App, mut window: ui.app.Runner<DesktopWindow, Msg>) needs {
+    PanelHost, ui.WindowHost, client.Store, std.sys.Random, Measure
+} {
+    if app.take_share_control() is .Some(msg) {
+        let _ = window.send(mut app, .Main, msg, on)
+    }
+    let id = DesktopWindow.Sharing(app.share_panel.generation)
+    let previous = app.share_panel.stage
+    app.advance_share_panel(window.is_open(id), window.has_open_error(id))
+    if previous != app.share_panel.stage {
+        window.invalidate_all()
+        window.wake_now()
+    }
+    if std.mem.take(mut app.share_panel.offset) is .Some(delta) && app.share_panel.stage is .Visible {
+        let handle = window.window_handle(id)
+        let xy: [f32; 2] = [0.0, 0.0]
+        if handle != 0 && ui.WindowHost.panel_origin(handle, mut xy) == 1 {
+            let _ = ui.WindowHost.set_panel_origin(handle, xy[0] + delta.x, xy[1] + delta.y)
+        }
+    }
+}
+
+pub fn App.declare_share_panel(app: App, mut shell: ui.app.Shell<DesktopWindow, Msg>) {
+    if !app.sharing_live() || app.share_panel.stage is .Closed | .Unavailable { return }
+    let generation = app.share_panel.generation
+    let visible = app.share_panel.stage is .Visible
+    let name = if visible { "Hearth sharing" } else { "Hearth sharing $generation" }
+    shell.window_with(.Sharing(generation), name, ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.app.Size.new(208.0, 52.0)
+            origin: .Some(ui.app.Point.new(24.0, 24.0))
+            visible
+            close: .Ask
+        }
+        screen_share_private: true
+    })
+}
+
+pub fn desktop_draw(id: DesktopWindow, app: App, mut v: ui.View<Msg>) needs { EmojiImages } {
+    match id {
+        .Main => draw(ui.app.MAIN, app, mut v)
+        .Sharing(generation) => draw_share_panel(generation, app.theme, mut v)
+    }
+}
+
+priv fn panel_button(mut v: ui.View<Msg>, colors: theme.Theme, generation: u64, key: str, label: str, action: ShareControl) {
+    let stop = action is .Stop
+    let base = if stop { secondary_button(colors) } else { danger_button(colors) }
+    let style = v.style(ui.Style {
+        focus_for: v.scope_id().child(key)
+        pad: ui.Insets.xy(0.0, 0.0)
+        ..base
+    })
+    let side = ui.Sizing.Fixed { pt: 36.0 }
+    v.row(key, ui.Box { style, w: side, h: side, align: .Center, justify: .Center }) { mut v =>
+        let glyph = if stop { VoiceGlyph.ScreenOff } else { VoiceGlyph.HangUp }
+        voice_glyph(mut v, "glyph", glyph, color(if stop { colors.text } else { colors.error }), 20.0, "")
+    }
+    v.on_click(.ShareControl { generation, action })
+    v.describe_click_label(label)
+    v.describe(0u8, label)
+}
+
+pub fn draw_share_panel(generation: u64, colors: theme.Theme, mut v: ui.View<Msg>) {
+    let base = v.style(ui.Style { pad: ui.Insets.xy(theme.SPACE_8, theme.SPACE_8), ..surface(colors.panel, 0.0) })
+    v.row("sharing", ui.Box { style: base, w: .Fill, h: .Fill, gap: theme.SPACE_4, align: .Center }) { mut v =>
+        let stop = v.is_hovered(v.scope_id().child("stop"))
+        let leave = v.is_hovered(v.scope_id().child("leave"))
+        let tip = if stop { "Stop sharing" } else if leave { "Leave voice" } else { "Sharing" }
+        let grip = v.style(ui.Style { focus_for: v.scope_id().child("grip") })
+        v.row("grip", ui.Box { style: grip, w: .Fill, h: .Fill, gap: theme.SPACE_4, align: .Center, justify: .Center }) { mut v =>
+            if !stop && !leave { voice_glyph(mut v, "screen", .Screen, color(colors.accent), 18.0, "") }
+            v.text("label", tip, v.style(title(colors)))
+        }
+        v.on_drag { ev =>
+            if ev.kind is .Move | .End {
+                Option<Msg>.Some(.ShareControl { generation, action: .Move { dx: ev.x - ev.start_x, dy: ev.y - ev.start_y } })
+            } else { Option<Msg>.None }
+        }
+        v.describe_click_label("Move sharing controls with the arrow keys")
+        v.on_key(.Left, ui.Mods {}, .ShareControl { generation, action: .Move { dx: -16.0, dy: 0.0 } })
+        v.on_key(.Right, ui.Mods {}, .ShareControl { generation, action: .Move { dx: 16.0, dy: 0.0 } })
+        v.on_key(.Up, ui.Mods {}, .ShareControl { generation, action: .Move { dx: 0.0, dy: -16.0 } })
+        v.on_key(.Down, ui.Mods {}, .ShareControl { generation, action: .Move { dx: 0.0, dy: 16.0 } })
+        panel_button(mut v, colors, generation, "stop", "Stop sharing", .Stop)
+        panel_button(mut v, colors, generation, "leave", "Leave voice", .Leave)
+    }
+}
