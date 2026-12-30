@@ -138,7 +138,11 @@ ChaCha20-Poly1305 everywhere: messages, letters and voice. `std.crypto` can open
 ### Mentions
 The sender's client lists the mentioned IDs, because it already parses the message. For open channels the server keeps only those whose `<@ID>` token is in the text and who may see the channel. `<@everyone>` is claimed with the community's own ID and needs `MENTION_ALL`. The server does not parse Markdown.
 
-A selected suggestion is a person or role, not a place in the list. New results never move the selection to someone else. If the selected one is gone, Enter and Tab do nothing until the user chooses again. Suggestions always match the text now in the box. Only typing starts a search, and it waits while a dialog is open, because both use the community's one member page. A confirmed kick or ban removes the person at once, because the server sends the moderator no removal event.
+Until the user picks a suggestion, the first one is selected, also when new results change which one is first (owner decision, 2026-12-30). So `@eve` means Eve once she is found, not Everyone. A pick with the arrows or the mouse is a person or role, not a place in the list: new results never move it to someone else. If the picked one is gone, Enter and Tab do nothing until the user picks again or types. Typing other letters starts again from the first suggestion. Enter always inserts the one shown as selected.
+
+Suggestions always match the text now in the box and use current names. Undo offers them again when no request is needed, unless Escape closed them. Only typing starts a search, and it waits while a dialog is open, because both use the community's one member page.
+
+The server sends no event when someone else removes a member, and none to the moderator for their own kick or ban. So a confirmed kick or ban removes the person at once, and a complete, unfiltered member list removes everyone missing from it. A partial or filtered list proves nothing about who left.
 
 ### Third-round design
 
