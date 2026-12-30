@@ -191,6 +191,20 @@ priv fn push_change_once(mut changes: Vec<Change>, change: Change) {
     if !changes.contains(change) { changes.push(change.clone()) }
 }
 
+priv fn record_messages_deleted(mut changes: Vec<Change>, channel: wire.Id, id: wire.Id) {
+    for i in 0..changes.len() {
+        let existing = changes[i].clone()
+        if existing is .MessagesDeleted { channel: existing_channel, messages } {
+            if existing_channel == channel {
+                if !messages.contains(id) { messages.push(id) }
+                changes[i] = .MessagesDeleted { channel: existing_channel, messages }
+                return
+            }
+        }
+    }
+    changes.push(.MessagesDeleted { channel, messages: [id] })
+}
+
 priv fn timeline_copy_view(state: State, key: ThreadKey, message: wire.Message) -> Option<view wire.Message> from { state } {
     if message.id.is_none() { return .None }
     let .Some(timeline) = state.timelines.get_view(key) else { return .None }
@@ -218,25 +232,19 @@ priv fn timeline_copy_at(state: State, key: ThreadKey, message: wire.Message) ->
     .Some(row.to_owned())
 }
 
-priv fn root_copy_at(state: State, message: wire.Message) -> Option<wire.Message> {
+priv fn root_copy_view(state: State, message: wire.Message) -> Option<view wire.Message> from { state } {
     if message.thread.is_some() || message.id.is_none() { return .None }
     let key = ThreadKey { channel: message.channel, thread: message.id }
     let .Some(root) = state.roots.get_view(key) else { return .None }
     if root.channel != message.channel || root.id != message.id || root.thread.is_some() || root.seq != message.seq {
         return .None
     }
-    .Some(root.to_owned())
+    .Some(root)
 }
 
-priv fn preview_copy_at(state: State, message: wire.Message) -> Option<wire.Message> {
-    if message.id.is_none() { return .None }
-    let target = MessageRef { channel: message.channel, thread: message.thread, message: message.id }
-    let .Some(entry) = preview_entry(state, target) else { return .None }
-    let .Some(copy) = entry.message else { return .None }
-    if copy.channel != message.channel || copy.id != message.id || copy.thread != message.thread || copy.seq != message.seq {
-        return .None
-    }
-    .Some(copy.clone())
+priv fn root_copy_at(state: State, message: wire.Message) -> Option<wire.Message> {
+    let root = root_copy_view(state, message) ?? return .None
+    .Some(root.to_owned())
 }
 
 priv fn copy_is_deleted(state: State, key: ThreadKey, message: wire.Message) -> bool {
@@ -254,9 +262,9 @@ priv fn has_deleted_copy(state: State, message: wire.Message) -> bool {
         if copy_is_deleted(state, main_key, message) { return true }
         let root_key = ThreadKey { channel: message.channel, thread: message.id }
         if root_key != main_key && copy_is_deleted(state, root_key, message) { return true }
-        if root_copy_at(state, message) is .Some(root) && root.deleted { return true }
+        if root_copy_view(state, message) is .Some(root) && root.deleted { return true }
     }
-    preview_copy_at(state, message) is .Some(copy) && copy.deleted
+    preview_deleted_copy(state, message)
 }
 
 priv fn delete_timeline_copy(
@@ -264,14 +272,16 @@ priv fn delete_timeline_copy(
     key: ThreadKey,
     message: wire.Message,
     mut changes: Vec<Change>,
-) -> bool {
-    let .Some(old) = timeline_copy_at(state, key, message) else { return false }
+) {
+    let .Some(old) = timeline_copy_at(state, key, message) else { return }
     let cleaned = deleted_form(old.clone())
     if message.deleted { cleaned.edited_at_ms = message.edited_at_ms }
-    if recount_everyone(mut state, key, cleaned) { push_change_once(mut changes, Change.Read { key }) }
+    if key == message_key(message) && recount_everyone(mut state, key, cleaned) {
+        push_change_once(mut changes, Change.Read { key })
+    }
     let sanitized = sanitize_incoming(mut state, key, cleaned)
-    if sanitized == old { return false }
-    let idx: u64 = state.timelines.index_of_opt(key) ?? return false
+    if sanitized == old { return }
+    let idx: u64 = state.timelines.index_of_opt(key) ?? return
     let seq: u64 = sanitized.seq
     let changed = false
     {
@@ -286,7 +296,19 @@ priv fn delete_timeline_copy(
         state.message_index.insert(MessageLocator { key, id: message.id }, seq)
         push_change_once(mut changes, Change.Timeline { key })
     }
-    changed
+}
+
+priv fn forget_deleted_reaction_opens(mut state: State, message: wire.Message) {
+    if message.id.is_none() { return }
+    let main_key = ThreadKey { channel: message.channel, thread: wire.NONE }
+    let _ = state.reaction_opens.remove(MessageLocator { key: main_key, id: message.id })
+    if message.thread.is_some() {
+        let thread_key = ThreadKey { channel: message.channel, thread: message.thread }
+        let _ = state.reaction_opens.remove(MessageLocator { key: thread_key, id: message.id })
+    } else {
+        let root_key = ThreadKey { channel: message.channel, thread: message.id }
+        let _ = state.reaction_opens.remove(MessageLocator { key: root_key, id: message.id })
+    }
 }
 
 priv fn reconcile_deletion(
@@ -300,8 +322,8 @@ priv fn reconcile_deletion(
         if message.deleted { return deleted_form(message) }
         return message
     }
-    if !message.deleted && !has_deleted_copy(state, message) { return message }
-    let copy_changed = false
+    let already_deleted = has_deleted_copy(state, message)
+    if !message.deleted && !already_deleted { return message }
     let target_existing: Option<wire.Message> = if target_root {
         if root_copy_at(state, message) is .Some(copy) {
             .Some(copy)
@@ -319,31 +341,34 @@ priv fn reconcile_deletion(
     }
     if message.thread.is_some() {
         let thread_key = ThreadKey { channel: message.channel, thread: message.thread }
-        if delete_timeline_copy(mut state, thread_key, message, mut changes) { copy_changed = true }
+        delete_timeline_copy(mut state, thread_key, message, mut changes)
     } else {
         let main_key = ThreadKey { channel: message.channel, thread: wire.NONE }
-        if delete_timeline_copy(mut state, main_key, message, mut changes) { copy_changed = true }
+        delete_timeline_copy(mut state, main_key, message, mut changes)
         let root_key = ThreadKey { channel: message.channel, thread: message.id }
-        if root_key != main_key && delete_timeline_copy(mut state, root_key, message, mut changes) {
-            copy_changed = true
+        if root_key != main_key {
+            delete_timeline_copy(mut state, root_key, message, mut changes)
         }
-        if root_copy_at(state, message) is .Some(old_root) {
+        let existing_root: Option<wire.Message> = match root_copy_view(state, message) {
+            .Some(root) => .Some(root.to_owned()),
+            .None => .None,
+        }
+        if existing_root is .Some(old_root) {
             let cleaned_root = deleted_form(old_root.clone())
             if message.deleted { cleaned_root.edited_at_ms = message.edited_at_ms }
             let sanitized = sanitize_incoming(mut state, root_key, cleaned_root)
             if sanitized != old_root {
                 state.roots.insert(root_key, sanitized)
-                copy_changed = true
             }
         }
     }
+    forget_deleted_reaction_opens(mut state, message)
     let target = MessageRef { channel: message.channel, thread: message.thread, message: message.id }
-    if preview_copy_at(state, message) is .Some(_) {
-        preview_put_missing(mut state, target)
+    if preview_delete_copy(mut state, message) {
         push_change_once(mut changes, Change.Preview { target })
     }
-    if copy_changed || target_root {
-        push_change_once(mut changes, Change.MessageDeleted { channel: message.channel, message: message.id })
+    if message.deleted && !already_deleted {
+        record_messages_deleted(mut changes, message.channel, message.id)
     }
     let base = match target_existing {
         .Some(copy) => copy,
