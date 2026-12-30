@@ -4,6 +4,8 @@ How each part behaves. The reasons are in `DECISIONS.md`, the code layout in `AR
 
 ## Threads
 
+**Reply with quote** (quotation marks) quotes a message in the current conversation or thread. **Reply in thread** (arrow) opens the thread.
+
 Any top-level message in a channel, group or direct message can start a thread. Replies do not appear in the main timeline; the root message shows reply count, recent participants, last reply time and an unread mark. Selecting it opens the thread in a side pane beside the conversation, or replaces the timeline on narrow windows.
 
 Threads are one level deep and inherit the channel's permissions. A reply can quote another message, and `reply_in_threads` is a separate permission from `send_messages`. Every message has a `thread_id` (`0` for top level, otherwise the root message ID) and replies use the channel's own sequence. The root stores `reply_count` and `last_reply_seq`. Read state is per user and channel for the main timeline and per user and thread for followed threads. Following happens by starting or replying to a thread, being mentioned in it, or choosing Follow; a mention always notifies. The Threads view lists followed threads, unread first. Deleting a root with replies leaves a tombstone.
@@ -37,6 +39,14 @@ Voice is encrypted between each person and the server, not end to end: the relay
 The microphone and **Hear yourself** use the same path. RNNoise suppression, on by default and optional, runs on two 10 ms blocks at a time. The app then levels speech, applies the microphone volume slider, limits peaks and encodes a 20 ms frame of mono Opus at 48 kHz. Each listener keeps a jitter buffer and Opus decoder per speaker, uses the decoder to cover short gaps, and mixes the speakers locally.
 
 Up to four people may each share a screen with the voice channel. Each screen has its own VP8 stream and the same encryption boundary as voice. Listeners decode the screens locally. Stopping one share leaves the others and voice running. Clicking a screen covers the whole window, sidebars included, with that one picture in its 16:9 proportions under a single bar. The bar keeps the microphone, camera and sharing controls in reach, because the sidebar is hidden. **Full screen** keeps the same view and asks the system for the whole display. Escape or a button steps back: full screen, then window, then the grid. Leaving the view, stopping the share, or ending the call restores the window's previous full-screen state. Messages behind the picture count as unseen.
+
+### Floating sharing controls
+
+On X11 and Windows, a small window appears when the first local screen frame arrives after the server accepts the share. Drag **Sharing** to move it. Hover over either icon to see its action in the same space. **Stop sharing** keeps the call running. **Leave voice** ends both. When the window has keyboard focus, Tab moves between the grip and buttons, the arrow keys move the grip and Enter activates a button.
+
+On X11, sharing an individual window reads its XComposite pixmap, so the separate controls stay out of that picture. A monitor or region share reads pixels from the root window with `xcb_get_image`. **Viewers can see the controls** where they overlap the captured area. Move them outside that area when possible. The window manager decides whether to honour the above, focus and taskbar hints.
+
+Windows requests capture exclusion [before showing the controls](WINDOWS.md). On Wayland, ordinary application windows cannot request a permanent layer above other apps. Hearth uses only the existing in-app controls there, including when `DISPLAY` also points to XWayland. The in-app controls also remain available if the desktop cannot open the floating window.
 
 Game sharing is planned as its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 

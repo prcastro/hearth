@@ -1,49 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <xcb/xcb.h>
-
-enum { ICON_HOST_WORDS = 64, ICON_HOST_BYTES = ICON_HOST_WORDS * 4 };
-
-static xcb_atom_t icon_atom(xcb_connection_t *conn, const char *name) {
-    xcb_intern_atom_cookie_t cookie = xcb_intern_atom(conn, 0, (uint16_t)strlen(name), name);
-    xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(conn, cookie, NULL);
-    if (!reply) return XCB_ATOM_NONE;
-    xcb_atom_t atom = reply->atom;
-    free(reply);
-    return atom;
-}
-
-static uint32_t icon_window_pid(xcb_connection_t *conn, xcb_window_t window, xcb_atom_t pid_atom) {
-    xcb_get_property_cookie_t cookie = xcb_get_property(conn, 0, window, pid_atom, XCB_ATOM_CARDINAL, 0, 1);
-    xcb_get_property_reply_t *reply = xcb_get_property_reply(conn, cookie, NULL);
-    if (!reply) return 0;
-    uint32_t pid = 0;
-    if (xcb_get_property_value_length(reply) >= 4) {
-        memcpy(&pid, xcb_get_property_value(reply), 4);
-    }
-    free(reply);
-    return pid;
-}
-
-static int icon_window_on_host(xcb_connection_t *conn, xcb_window_t window, const char *host) {
-    size_t host_len = strlen(host);
-    xcb_get_property_cookie_t cookie = xcb_get_property(conn, 0, window, XCB_ATOM_WM_CLIENT_MACHINE, XCB_ATOM_STRING, 0, ICON_HOST_WORDS);
-    xcb_get_property_reply_t *reply = xcb_get_property_reply(conn, cookie, NULL);
-    if (!reply) return 0;
-    int same = host_len > 0
-        && (size_t)xcb_get_property_value_length(reply) == host_len
-        && memcmp(xcb_get_property_value(reply), host, host_len) == 0;
-    free(reply);
-    return same;
-}
-
-static int icon_window_is_ours(xcb_connection_t *conn, xcb_window_t window, xcb_atom_t pid_atom, const char *host) {
-    return icon_window_pid(conn, window, pid_atom) == (uint32_t)getpid() && icon_window_on_host(conn, window, host);
-}
+#include "x11_identity.h"
 
 static xcb_window_t icon_find_window(xcb_connection_t *conn, xcb_window_t parent, xcb_atom_t pid_atom, const char *host, int depth) {
     if (depth <= 0) return XCB_WINDOW_NONE;
@@ -55,7 +12,7 @@ static xcb_window_t icon_find_window(xcb_connection_t *conn, xcb_window_t parent
     xcb_window_t found = XCB_WINDOW_NONE;
     for (int i = 0; i < count && found == XCB_WINDOW_NONE; i++) {
         xcb_window_t child = children[i];
-        if (icon_window_is_ours(conn, child, pid_atom, host)) {
+        if (x11_window_is_ours(conn, child, pid_atom, host)) {
             found = child;
         } else {
             found = icon_find_window(conn, child, pid_atom, host, depth - 1);
@@ -74,7 +31,7 @@ static xcb_window_t icon_own_window(xcb_connection_t *conn, xcb_window_t root, x
         if (count > 0) {
             xcb_window_t *windows = (xcb_window_t *)xcb_get_property_value(reply);
             for (int i = 0; i < count; i++) {
-                if (icon_window_is_ours(conn, windows[i], pid_atom, host)) {
+                if (x11_window_is_ours(conn, windows[i], pid_atom, host)) {
                     found = windows[i];
                     break;
                 }
@@ -120,7 +77,7 @@ uint64_t hearth_set_window_icon(const uint32_t *words, size_t count) {
     if (!words || count == 0 || !icon_stream_valid(words, count)) return 0;
     const char *display = getenv("DISPLAY");
     if (!display || display[0] == '\0') return 0;
-    char host[ICON_HOST_BYTES] = {0};
+    char host[X11_HOST_BYTES] = {0};
     if (gethostname(host, sizeof(host) - 1) != 0) return 0;
     int screen_number = 0;
     xcb_connection_t *conn = xcb_connect(display, &screen_number);
@@ -137,9 +94,9 @@ uint64_t hearth_set_window_icon(const uint32_t *words, size_t count) {
         return 0;
     }
     xcb_window_t root = iterator.data->root;
-    xcb_atom_t client_list = icon_atom(conn, "_NET_CLIENT_LIST");
-    xcb_atom_t pid_atom = icon_atom(conn, "_NET_WM_PID");
-    xcb_atom_t icon = icon_atom(conn, "_NET_WM_ICON");
+    xcb_atom_t client_list = x11_atom(conn, "_NET_CLIENT_LIST");
+    xcb_atom_t pid_atom = x11_atom(conn, "_NET_WM_PID");
+    xcb_atom_t icon = x11_atom(conn, "_NET_WM_ICON");
     if (pid_atom == XCB_ATOM_NONE || icon == XCB_ATOM_NONE) {
         xcb_disconnect(conn);
         return 0;

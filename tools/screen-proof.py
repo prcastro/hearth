@@ -203,7 +203,7 @@ def prove():
     click(cam, 485, 255)
     check_picture(cam, "enlarged", True, False)
     time.sleep(.8)
-    click(cam, 485, 255)
+    click(cam, 919, 20)
     check_picture(cam, "restored", True, True)
     time.sleep(.7)
     record(ann, "Ann   /   Stop sharing and stay in the call")
