@@ -8,6 +8,8 @@ Plain executables, no installer. Download the one for your computer and run it.
 
 **Voice and screen sharing:** upgrade the server and all callers together. Join a voice channel and choose **Share screen**. Everyone in the call can see what you choose. The server operator can also see it.
 
+**Going back to 0.4.1 or older:** version 0.4.2 changes the file that keeps your keys. Update the desktop app and the command line client together. After you send a private message with the new version, older versions can't sign in to that account and say "Hearth couldn't read or save your keys". Your keys are still there: don't delete your data or remove the server. Install the newer version again, and it will open them.
+
 **Windows:** the programs are not signed, so Windows may show "Windows protected your PC". Choose **More info**, then **Run anyway**. The Windows app is new and experimental.
 
 **Linux:** make the file executable first with `chmod +x FILE`. It needs a system as new as Ubuntu 24.04. The desktop app also uses the system's Vulkan driver and its Wayland, X11, font and sound libraries, which most desktops already have. To present on Wayland, use the system's ScreenCast portal with PipeWire, Python 3, PyGObject, GStreamer bindings and the GStreamer base and PipeWire plugins.
