@@ -2105,3 +2105,170 @@ test "a stale epoch on every try reports the final failure" {
         }
     }
 }
+
+priv fn queue_collect_inner(listener: std.os.Fd, deadline: u64) -> (u64, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
+    let accepted = accept_until(listener, deadline)
+    let fd: std.os.Fd = match move accepted {
+        .Some(found) => move found,
+        .None => return (0u64, false),
+    }
+    let sock: http.Socket = http.Socket.from_fd(move fd)?
+    defer sock.close_before(deadline)
+    let key: str = read_ws_request(mut sock, deadline)?
+    if key.len() == 0 { return (0u64, false) }
+    write_upgrade(mut sock, key, deadline)?
+    let rx = std.bytes.Bytes.new()
+    let count = 0u64
+    let ping = false
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096, deadline)?
+        if n == 0u64 { return (count, ping) }
+        rx.push_bytes(chunk.view_of())
+        let reading = true
+        while reading {
+            match http.ws_decode_frame(rx.view_of(), wire.MAX_FRAME) {
+                http.WsDecoded.Incomplete => reading = false,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return (count, ping),
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        count += 1u64
+                        let text: Option<str> = try {
+                            .Some(std.text.from_utf8_slice(frame.payload.view_of())?)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                        }
+                        match text {
+                            .Some(body) => {
+                                let decoded: Option<wire.Request> = try {
+                                    .Some(wire.decode_request(body)?)
+                                } catch {
+                                    std.json.Bad { .. } => .None,
+                                }
+                                if decoded is .Some(request) && request.op is .Ping { ping = true }
+                            },
+                            .None => (),
+                        }
+                    } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                        return (count, ping)
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn queue_collect(listener: std.os.Fd, deadline: u64) -> (u64, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let outcome: Result<(u64, bool), Failure> = try {
+        .Ok(queue_collect_inner(listener, deadline)?)
+    } catch {
+        _ => .Err(Failure.runtime("queue test server failed")),
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => (0u64, false),
+    }
+}
+
+test "a frame refused by a full link queue stays in the outbox and sends after the queue drains" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        client.Store.Memory,
+        std.sys.Stdio.Capture,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let deadline = http.read_deadline(std.sys.Clock.now(), 10_000)
+        let opened = link.open()?
+        let (net_client, worker, wake) = opened
+        for i in 0..128u64 {
+            assert net_client.send_text(1u64, "filler-${i}")
+        }
+        let cli = client.Client.new_for_server("ws://queue.test/gateway")
+        provide { client.Store.Memory, std.sys.Random.Fixed } {
+            cli.link_up(1u64)
+            assert cli.ask(.Ping) != 0u64
+        }
+        assert !cli.outbox.is_empty()
+        let conn = Conn {
+            net: net_client
+            wake
+            client: cli
+            conn: 1u64
+            online: true
+            down: .None
+            inbox: []
+            changes: []
+        }
+        let accepted: bool = try {
+            let _ = flush_outbox(mut conn)?
+            true
+        } catch {
+            Failure { .. } => false,
+        }
+        assert accepted
+        assert !conn.client.outbox.is_empty()
+        let config = link.Config {
+            url: "ws://127.0.0.1:${port}/ws"
+            allow_insecure: true
+            allow_private_ips: true
+            reconnect_min_ms: 20
+            reconnect_max_ms: 80
+            connect_timeout_ms: 3_000
+            idle_timeout_ms: 30_000
+        }
+        scope {
+            let network = fork { link.run(config, worker) }
+            let server_task = fork { queue_collect(listener, deadline) }
+            let until = now_ns() + 5_000_000_000u64
+            while !conn.client.outbox.is_empty() && now_ns() < until {
+                let failed: bool = try {
+                    let _ = pump(mut conn, 20)?
+                    false
+                } catch {
+                    Failure { .. } => true,
+                }
+                if failed { break }
+            }
+            assert conn.client.outbox.is_empty()
+            let closed = false
+            let stop = now_ns() + 5_000_000_000u64
+            while !closed && now_ns() < stop {
+                if conn.net.close_connection() {
+                    closed = true
+                    break
+                }
+                let failed: bool = try {
+                    let _ = pump(mut conn, 20)?
+                    false
+                } catch {
+                    Failure { .. } => true,
+                }
+                if failed { break }
+            }
+            assert closed
+            let _ = std.tasks.Task.join_ok(move network)
+            let outcome = match std.tasks.Task.join<(u64, bool), std.tasks.NoError>(move server_task) {
+                .Ok(value) => value,
+                .Err { .. } => (0u64, false),
+            }
+            link.release_worker(move worker)
+            let Conn { net: finished_net, wake: finished_wake, .. } = move conn
+            finished_net.deinit()
+            finished_wake.close()
+            assert outcome.0 == 129u64 && outcome.1
+        }
+    }
+}
