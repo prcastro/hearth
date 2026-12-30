@@ -47,6 +47,8 @@ priv struct Run {
     open_sealed: bool = false
     open_epoch: u64 = 1
     settling: bool = false
+    extended: bool = false
+    resume_wait: Option<u64> = .None
 }
 
 priv const CHATS: Vec<wire.Id> = [DM, wire.Id { raw: 601 }, wire.Id { raw: 602 }, wire.Id { raw: 603 }]
@@ -346,7 +348,7 @@ priv fn Run.check(mut run: Run) {
         }
     }
     for n in run.pair.a.state.pending_requests.keys() {
-        if run.pair.a.state.pending_requests.get_view(n) is .Some(.Resume { .. }) { continue }
+        if run.resume_wait == .Some(n) && run.pair.a.state.pending_requests.get_view(n) is .Some(.Resume { .. }) { continue }
         if !run.open.any({ asked => asked.n == n }) && !Run.outbox_has(run.pair.a, n) {
             let kind = match run.pair.a.state.pending_requests.get_cloned(n) {
                 .Some(op) => std.text.show(op),
@@ -502,8 +504,7 @@ priv fn Run.fail_open(mut run: Run) needs { Store, std.sys.Random } {
         }
     }
     let .Some(index) = at else { return }
-    let asked = run.open[index].clone()
-    let _ = std.mem.replace(mut run.open, [])
+    let .Some(asked) = run.open.try_remove(index) else { return }
     run.give(.Fault { n: asked.n, code: .Unavailable, message: "no", retry_ms: 0 })
 }
 
@@ -607,7 +608,7 @@ priv fn Run.reconnect_retry(mut run: Run, phase: u64) needs { Store, std.sys.Ran
     }
     if phase == 1 {
         run.pair.a.state.cursor = 0
-    } else if phase == 2 {
+    } else if phase == 2 || phase == 4 {
         run.pair.a.state.cursor = 19
     }
     run.pair.a.link_down(run.now_ms)
@@ -626,20 +627,31 @@ priv fn Run.reconnect_retry(mut run: Run, phase: u64) needs { Store, std.sys.Ran
     run.pair.a.link_up(run.conn)
     if phase == 1 {
         let n = fixture_resume_number(mut run.pair.a)
+        run.resume_wait = .Some(n)
         let _ = run.retry_open_failed()
+        run.resume_wait = .None
         run.give(.Reply { n, answer: .Session { session: Run.snapshot_session(run, .None) } })
         return
     }
-    let _resume = fixture_resume_number(mut run.pair.a)
+    let resume = fixture_resume_number(mut run.pair.a)
+    if phase == 4 {
+        run.resume_wait = .Some(resume)
+        let _ = run.retry_open_failed()
+        run.resume_wait = .None
+        run.give(.Reply { n: resume, answer: .Done })
+        return
+    }
     run.note("gets reset")
     run.hear(run.pair.a.receive_frame(.Reset, run.now_ms))
     let n = fixture_resume_number(mut run.pair.a)
+    run.resume_wait = .Some(n)
     let _ = run.retry_open_failed()
+    run.resume_wait = .None
     run.give(.Reply { n, answer: .Session { session: Run.snapshot_session(run, .None) } })
 }
 
 priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) needs { Store, std.sys.Random } {
-    let kind = run.pick(55)
+    let kind = if run.extended { run.pick(56) } else { run.pick(49) }
     if kind < 6 {
         run.speak()
         return
@@ -718,6 +730,7 @@ priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) n
         52 => { heal(disk); run.reconnect_retry(1) },
         53 => { heal(disk); run.reconnect_retry(2) },
         54 => { heal(disk); run.reconnect_retry(3) },
+        55 => { heal(disk); run.reconnect_retry(4) },
         _ => (),
     }
 }
@@ -748,7 +761,7 @@ priv fn Run.finish(mut run: Run) needs { Store, std.sys.Random } {
     if run.pair.a.outgoing.queues.any({ queue =>
         !queue.actions.is_empty() && !(queue.head is .Held | .Blocked { .. }) && run.pair.a.action_wait(queue.channel) is .None
     }) { run.broke("an action that waits for nothing") }
-    for _ in 0..200 + 4 * run.said.len() {
+    for _ in 0..4 + 2 * run.said.len() {
         if !run.broken.is_empty() { break }
         if run.pair.a.is_sealing() { run.help(false) }
         if Run.has_failed_open(run) {
@@ -772,21 +785,23 @@ priv fn Run.finish(mut run: Run) needs { Store, std.sys.Random } {
     if !run.pair.a.state.pending_requests.is_empty() { run.broke("a request stayed pending after settling") }
 }
 
-priv fn play(seed: u64, steps: u64) -> str fails { seal.letter.Error } {
+priv fn play(seed: u64, steps: u64, extended: bool) -> str fails { seal.letter.Error } {
     let state = std.sync.Shared.new_mutex<Trouble>(Trouble { full: false, inner: Map.new() })
     let shared = state.share()
     defer std.sync.Shared.release_mutex<Trouble>(move state)
     provide { Dice, FullDisk(shared) } {
-        let run = Run { pair: ready_pair(), seed, draw: seed }
+        let run = Run { pair: ready_pair(), seed, draw: seed, extended }
         for id in CHATS {
             let keys = seal.letter.DeviceKeys.new()?
             if id != DM { hub_put_device(mut run.pair.hub, test_device(id.raw + 200, wire.Id { raw: id.raw + 100 }, keys)) }
             run.happen(.ChannelSet { channel: run_chat(id, 1) })
         }
         run.happen(.ChannelSet { channel: run_open_chat(1, .Open) })
-        run.happen(.ChannelSet { channel: run_retry_chat(1) })
-        run.speak_open()
-        run.fail_open()
+        if extended {
+            run.happen(.ChannelSet { channel: run_retry_chat(1) })
+            run.speak_open()
+            run.fail_open()
+        }
         for _ in 0..steps { if run.broken.is_empty() { run.step(state) } }
         heal(state)
         if run.broken.is_empty() { run.finish() }
@@ -795,5 +810,9 @@ priv fn play(seed: u64, steps: u64) -> str fails { seal.letter.Error } {
 }
 
 test "random answers, failures and retries never break the sending rules" {
-    for seed in 1..9u64 { assert play(seed, 100)? == "" }
+    for seed in 1..9u64 { assert play(seed, 100, false)? == "" }
+}
+
+test "random retries in every connection state never break the sending rules" {
+    for seed in 1..9u64 { assert play(seed, 100, true)? == "" }
 }
