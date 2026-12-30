@@ -177,6 +177,183 @@ priv fn sanitize_incoming(mut state: State, key: ThreadKey, move message: wire.M
     result
 }
 
+priv fn deleted_form(move message: wire.Message) -> wire.Message {
+    message.deleted = true
+    message.body = ""
+    message.sealed = ""
+    message.mentions = []
+    message.reactions = []
+    message.attachments = []
+    message
+}
+
+priv fn push_change_once(mut changes: Vec<Change>, change: Change) {
+    if !changes.contains(change) { changes.push(change.clone()) }
+}
+
+priv fn timeline_copy_view(state: State, key: ThreadKey, message: wire.Message) -> Option<view wire.Message> from { state } {
+    if message.id.is_none() { return .None }
+    let .Some(timeline) = state.timelines.get_view(key) else { return .None }
+    let indexed = state.message_index.get_cloned(MessageLocator { key, id: message.id })
+    let seq: u64 = match indexed {
+        .Some(value) => value,
+        .None => {
+            if timeline.messages.is_empty() { return .None }
+            let .Some(first) = timeline.messages.get_view(0) else { return .None }
+            let .Some(last) = timeline.messages.get_view(timeline.messages.len() - 1) else { return .None }
+            if message.seq < first.seq || message.seq > last.seq { return .None }
+            message.seq
+        }
+    }
+    let at: u64 = locate_seq(timeline.messages.view_of(), seq)
+    if at >= timeline.messages.len() { return .None }
+    let .Some(row) = timeline.messages.get_view(at) else { return .None }
+    if row.id != message.id || row.seq != seq { return .None }
+    .Some(row)
+}
+
+priv fn timeline_copy_at(state: State, key: ThreadKey, message: wire.Message) -> Option<wire.Message> {
+    let row = timeline_copy_view(state, key, message) ?? return .None
+    if row.channel != message.channel || row.thread != message.thread || row.seq != message.seq { return .None }
+    .Some(row.to_owned())
+}
+
+priv fn root_copy_at(state: State, message: wire.Message) -> Option<wire.Message> {
+    if message.thread.is_some() || message.id.is_none() { return .None }
+    let key = ThreadKey { channel: message.channel, thread: message.id }
+    let .Some(root) = state.roots.get_view(key) else { return .None }
+    if root.channel != message.channel || root.id != message.id || root.thread.is_some() || root.seq != message.seq {
+        return .None
+    }
+    .Some(root.to_owned())
+}
+
+priv fn preview_copy_at(state: State, message: wire.Message) -> Option<wire.Message> {
+    if message.id.is_none() { return .None }
+    let target = MessageRef { channel: message.channel, thread: message.thread, message: message.id }
+    let .Some(entry) = preview_entry(state, target) else { return .None }
+    let .Some(copy) = entry.message else { return .None }
+    if copy.channel != message.channel || copy.id != message.id || copy.thread != message.thread || copy.seq != message.seq {
+        return .None
+    }
+    .Some(copy.clone())
+}
+
+priv fn copy_is_deleted(state: State, key: ThreadKey, message: wire.Message) -> bool {
+    let .Some(row) = timeline_copy_view(state, key, message) else { return false }
+    row.channel == message.channel && row.thread == message.thread && row.seq == message.seq && row.deleted
+}
+
+priv fn has_deleted_copy(state: State, message: wire.Message) -> bool {
+    if message.id.is_none() { return false }
+    if message.thread.is_some() {
+        let key = ThreadKey { channel: message.channel, thread: message.thread }
+        if copy_is_deleted(state, key, message) { return true }
+    } else {
+        let main_key = ThreadKey { channel: message.channel, thread: wire.NONE }
+        if copy_is_deleted(state, main_key, message) { return true }
+        let root_key = ThreadKey { channel: message.channel, thread: message.id }
+        if root_key != main_key && copy_is_deleted(state, root_key, message) { return true }
+        if root_copy_at(state, message) is .Some(root) && root.deleted { return true }
+    }
+    preview_copy_at(state, message) is .Some(copy) && copy.deleted
+}
+
+priv fn delete_timeline_copy(
+    mut state: State,
+    key: ThreadKey,
+    message: wire.Message,
+    mut changes: Vec<Change>,
+) -> bool {
+    let .Some(old) = timeline_copy_at(state, key, message) else { return false }
+    let cleaned = deleted_form(old.clone())
+    if message.deleted { cleaned.edited_at_ms = message.edited_at_ms }
+    if recount_everyone(mut state, key, cleaned) { push_change_once(mut changes, Change.Read { key }) }
+    let sanitized = sanitize_incoming(mut state, key, cleaned)
+    if sanitized == old { return false }
+    let idx: u64 = state.timelines.index_of_opt(key) ?? return false
+    let seq: u64 = sanitized.seq
+    let changed = false
+    {
+        let values: [Timeline] = state.timelines.values_view_mut()
+        let at: u64 = locate_seq(values[idx].messages.view_of(), seq)
+        if at < values[idx].messages.len() && values[idx].messages[at].seq == seq {
+            std.mem.replace(mut values[idx].messages[at], move sanitized)
+            changed = true
+        }
+    }
+    if changed {
+        state.message_index.insert(MessageLocator { key, id: message.id }, seq)
+        push_change_once(mut changes, Change.Timeline { key })
+    }
+    changed
+}
+
+priv fn reconcile_deletion(
+    mut state: State,
+    move message: wire.Message,
+    target_key: ThreadKey,
+    target_root: bool,
+    mut changes: Vec<Change>,
+) -> wire.Message {
+    if message.id.is_none() {
+        if message.deleted { return deleted_form(message) }
+        return message
+    }
+    if !message.deleted && !has_deleted_copy(state, message) { return message }
+    let copy_changed = false
+    let target_existing: Option<wire.Message> = if target_root {
+        if root_copy_at(state, message) is .Some(copy) {
+            .Some(copy)
+        } else {
+            timeline_copy_at(state, target_key, message)
+        }
+    } else {
+        if timeline_copy_at(state, target_key, message) is .Some(copy) {
+            .Some(copy)
+        } else if message.thread.is_none() {
+            root_copy_at(state, message)
+        } else {
+            .None
+        }
+    }
+    if message.thread.is_some() {
+        let thread_key = ThreadKey { channel: message.channel, thread: message.thread }
+        if delete_timeline_copy(mut state, thread_key, message, mut changes) { copy_changed = true }
+    } else {
+        let main_key = ThreadKey { channel: message.channel, thread: wire.NONE }
+        if delete_timeline_copy(mut state, main_key, message, mut changes) { copy_changed = true }
+        let root_key = ThreadKey { channel: message.channel, thread: message.id }
+        if root_key != main_key && delete_timeline_copy(mut state, root_key, message, mut changes) {
+            copy_changed = true
+        }
+        if root_copy_at(state, message) is .Some(old_root) {
+            let cleaned_root = deleted_form(old_root.clone())
+            if message.deleted { cleaned_root.edited_at_ms = message.edited_at_ms }
+            let sanitized = sanitize_incoming(mut state, root_key, cleaned_root)
+            if sanitized != old_root {
+                state.roots.insert(root_key, sanitized)
+                copy_changed = true
+            }
+        }
+    }
+    let target = MessageRef { channel: message.channel, thread: message.thread, message: message.id }
+    if preview_copy_at(state, message) is .Some(_) {
+        preview_put_missing(mut state, target)
+        push_change_once(mut changes, Change.Preview { target })
+    }
+    if copy_changed || target_root {
+        push_change_once(mut changes, Change.MessageDeleted { channel: message.channel, message: message.id })
+    }
+    let base = match target_existing {
+        .Some(copy) => copy,
+        .None => message.clone(),
+    }
+    let result = deleted_form(base)
+    if message.deleted { result.edited_at_ms = message.edited_at_ms }
+    result
+}
+
 pub fn set_reaction_open(
     mut state: State,
     key: ThreadKey,
@@ -470,7 +647,8 @@ priv fn apply_page(
     let messages: Vec<wire.Message> = Vec.with_capacity<wire.Message>(accepted.len())
     for message in move accepted {
         forget_displaced(mut state, key, message, mut changes)
-        messages.push(sanitize_incoming(mut state, key, move message))
+        let effective = reconcile_deletion(mut state, move message, key, false, mut changes)
+        messages.push(sanitize_incoming(mut state, key, effective))
     }
     for message in messages {
         if key.thread.is_some()
