@@ -524,3 +524,148 @@ test "a reset keeps conversation names until the new session has been compared" 
         assert app.servers[slot].channel_names.get_cloned(202) == .Some("Design crew")
     }
 }
+
+test "an open edit or reaction lost on disconnect keeps one notice after reconnect" {
+    for kind in 0..2u64 {
+        provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+            let app = en_app()
+            let slot = app.shown
+            let key = model.ThreadKey { channel: en_id(101), thread: wire.NONE }
+            an_open(mut app, key.channel)
+            let _ = app.servers[slot].client.take_outbox()
+            let _ = app.servers[slot].client.take_changes()
+            if kind == 0 {
+                let _ = app.servers[slot].client.edit(key, en_id(999), "after", [])
+            } else {
+                let _ = app.servers[slot].client.react(key, en_id(999), "yes", true)
+            }
+            assert app.servers[slot].client.take_outbox().len() == 1
+            let server_key = app.servers[slot].key
+            let epoch = app.servers[slot].net_epoch
+            assert app.handle_net_event(server_key, epoch, .Down { reason: "connection closed" })
+            let changes = app.servers[slot].client.take_changes()
+            assert changes.filter({ change => change is .SendFailed { channel, action, .. } && channel == key.channel && action != .Message }).len() == 1u64
+            app.refresh_server(slot, changes)
+            let expected: str = if kind == 0 {
+                "Your edit wasn’t confirmed. The connection was lost before the server replied. Check the conversation before you edit the message again."
+            } else {
+                "Your reaction wasn’t confirmed. The connection was lost before the server replied. Check the conversation before you try again."
+            }
+            assert app.servers[slot].action_failures.len() == 1
+            assert app.servers[slot].action_failures[0].text.contains(expected)
+            assert !app.servers[slot].action_failures[0].text.contains("no longer available")
+            app.now_ms = EN_NOW + 2_000
+            en_reconnect_adopt(mut app, slot, en_session())
+            assert app.servers[slot].action_failures.len() == 1
+            assert app.servers[slot].action_failures[0].text.contains(expected)
+            let w = ui.Scene.open<Msg>(1024, 1100.0, 720.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, en_draw)
+            let text = ui.key("root").child("app").child("connection").child("connection_row").child("text")
+            assert w.rect_of(text) is .Some(_)
+            assert w.a11y.speak(text).contains("The connection was lost before the server replied.")
+        }
+    }
+}
+
+priv fn an_copy_fail(mut app: App, channel: wire.Id, nonce: str, message: str, delivery: model.Delivery) needs { client.Store } {
+    en_refresh(mut app, .SendFailed {
+        channel
+        thread: wire.NONE
+        nonce: nonce.clone()
+        action: .Message
+        fault: model.FaultInfo { code: .Internal, message: message.clone() }
+        delivery
+    })
+}
+
+priv fn an_copy_text(app: App, nonce: str) -> str {
+    for item in app.servers[app.shown].action_failures {
+        if item.nonce == nonce { return item.text.clone() }
+    }
+    ""
+}
+
+test "two failed copies with the same text keep separate records and retry only their own outcome" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = en_app()
+        let channel = en_id(202)
+        an_open(mut app, channel)
+        an_copy_fail(mut app, channel, "first-copy", "slow down", .NotSent)
+        an_copy_fail(mut app, channel, "second-copy", "slow down", .NotSent)
+        assert app.servers[app.shown].action_failures.len() == 2u64
+        let w = ui.Scene.open<Msg>(2070, 720.0, 480.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, en_draw)
+        assert w.a11y.speak(an_text()).contains("(2 times)")
+        an_copy_fail(mut app, channel, "first-copy", "no permission", .NotSent)
+        an_copy_fail(mut app, channel, "first-copy", "no permission", .NotSent)
+        assert app.servers[app.shown].action_failures.len() == 2u64
+        assert an_copy_text(app, "first-copy").contains("no permission")
+        assert an_copy_text(app, "second-copy").contains("slow down")
+        let w2 = ui.Scene.open<Msg>(2071, 720.0, 480.0)
+        let sh2 = ui.FakeShell {}
+        let _ = w2.step_with(app, mut sh2, ui.OutlineText {}, en_draw)
+        let first_text = w2.a11y.speak(an_text())
+        assert first_text.contains("no permission") && !first_text.contains("(2 times)")
+        en_click(mut w2, mut app, mut sh2, an_next())
+        an_draw_once(app, mut w2)
+        assert w2.a11y.speak(an_text()).contains("slow down")
+        an_copy_fail(mut app, channel, "second-copy", "no permission", .NotSent)
+        an_copy_fail(mut app, channel, "second-copy", "no permission", .NotSent)
+        assert app.servers[app.shown].action_failures.len() == 2u64
+        assert app.servers[app.shown].action_failures[0].count == 1u64
+        assert app.servers[app.shown].action_failures[1].count == 1u64
+        let w3 = ui.Scene.open<Msg>(2072, 720.0, 480.0)
+        let sh3 = ui.FakeShell {}
+        let _ = w3.step_with(app, mut sh3, ui.OutlineText {}, en_draw)
+        assert w3.a11y.speak(an_text()).contains("no permission") && w3.a11y.speak(an_text()).contains("(2 times)")
+        en_refresh(mut app, .SendConfirmed { nonce: "first-copy", message: en_id(600), order: .None })
+        assert app.servers[app.shown].action_failures.len() == 1u64
+        assert an_copy_text(app, "second-copy").contains("no permission")
+        en_refresh(mut app, .SendConfirmed { nonce: "second-copy", message: en_id(601), order: .None })
+        assert app.servers[app.shown].action_failures.is_empty()
+    }
+}
+
+test "failed copies are bounded to the newest twenty with the older count shown" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = en_app()
+        let channel = en_id(202)
+        an_open(mut app, channel)
+        for i in 0..22u64 {
+            an_copy_fail(mut app, channel, "copy-${i}", "slow down", .NotSent)
+        }
+        assert app.servers[app.shown].action_failures.len() == 20u64
+        assert app.servers[app.shown].action_failures_dropped == 2u64
+        assert an_copy_text(app, "copy-0").is_empty()
+        assert an_copy_text(app, "copy-1").is_empty()
+        assert !an_copy_text(app, "copy-2").is_empty()
+        let w = ui.Scene.open<Msg>(2073, 720.0, 480.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, en_draw)
+        assert w.a11y.speak(an_text()).contains("(20 times)")
+        assert w.a11y.speak(an_position()).contains("2 older not shown")
+    }
+}
+
+test "dismissing a grouped failure notice dismisses every copy in it" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = en_app()
+        let channel = en_id(202)
+        an_open(mut app, channel)
+        an_copy_fail(mut app, channel, "first-copy", "slow down", .NotSent)
+        an_copy_fail(mut app, channel, "second-copy", "slow down", .NotSent)
+        an_copy_fail(mut app, channel, "other-copy", "no permission", .NotSent)
+        let w = ui.Scene.open<Msg>(2074, 720.0, 480.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, en_draw)
+        assert w.a11y.speak(an_position()).contains("1 of 2")
+        en_click(mut w, mut app, mut sh, an_dismiss())
+        assert app.servers[app.shown].action_failures.len() == 1u64
+        assert an_copy_text(app, "other-copy").contains("no permission")
+        an_draw_once(app, mut w)
+        assert w.a11y.speak(an_text()).contains("no permission")
+        assert !w.a11y.speak(an_text()).contains("slow down")
+    }
+}

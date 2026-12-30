@@ -93,7 +93,7 @@ test "messages written while the key file cannot be saved stay in order and are 
         assert failed_nonces(p.a.take_changes()) == [first.clone()]
         set_disk_full(state, false)
         p.a.link_down(3_000)
-        assert !p.a.retry(second) && p.a.retry(first)
+        assert (p.a.retry(second) is .Denied) && p.a.retry(first) is .Sent
         p.a.link_up(3)
         let n = fixture_snapshot_number(mut p.a)
         let changes = feed(mut p.a, .Reply { n, answer: .Session { session: pair_session(42, 9, "", 500) } })
@@ -120,7 +120,7 @@ test "a message held after a failure stays held through a reconnect until the pe
         let _ = feed(mut p.a, .Reply { n, answer: .Session { session: pair_session(42, 9, "", 500) } })
         assert hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 6_100, nonce).is_none()
         assert p.a.state.pending_sends[0].failed.is_some()
-        assert p.a.retry(nonce) && !p.a.retry(nonce)
+        assert p.a.retry(nonce) is .Sent && (p.a.retry(nonce) is .Denied)
         let _ = p.a.tick(6_200)
         let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 6_200)
         assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
@@ -222,6 +222,356 @@ test "stale epochs on an edit stop with one edit notice and no keyring duplicate
             assert !changes.any({ change => change is .KeyringProblem { .. } })
         }
         assert !p.a.is_sealing()
+    }
+}
+
+priv fn ot_open_channel(raw: u64) -> wire.Channel {
+    wire.Channel {
+        id: wire.Id { raw }
+        community: wire.NONE
+        kind: .Text
+        name: "open"
+        privacy: .Open
+        members: [ALICE, BOB]
+    }
+}
+
+priv fn ot_lost_change(changes: Vec<model.Change>, channel: wire.Id, kind: model.SendAction, delivery: model.Delivery) -> u64 {
+    let count = 0u64
+    for change in changes {
+        if change is .SendFailed { channel: got_channel, action, delivery: got_delivery, .. } {
+            if got_channel == channel && action == kind && got_delivery == delivery { count += 1 }
+        }
+    }
+    count
+}
+
+test "open edits and reactions lost with the connection report once and are not sent again" {
+    for action in 0..2u64 {
+        for handed_off in [false, true] {
+            provide { Store.Memory, std.sys.Random.Live } {
+                let p = ready_pair()
+                let open = ot_open_channel(610)
+                p.a.state.channels.insert(open.id, open.clone())
+                let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+                let _ = p.a.take_outbox()
+                let _ = p.a.take_changes()
+                let started: Option<str> = if action == 0 {
+                    p.a.edit(key, wire.Id { raw: 900 }, "after", [])
+                } else {
+                    p.a.react(key, wire.Id { raw: 900 }, "yes", true)
+                }
+                assert started is .None
+                if handed_off { assert p.a.take_outbox().len() == 1 }
+                p.a.link_down(5_000)
+                let changes = p.a.take_changes()
+                let kind: model.SendAction = if action == 0 { .Edit } else { .Reaction }
+                let expected: model.Delivery = if handed_off { .Unconfirmed } else { .NotSent }
+                assert ot_lost_change(changes, open.id, kind, expected) == 1
+                for change in changes {
+                    if change is .SendFailed { fault, delivery, action: found, .. } {
+                        assert found == kind && delivery == expected
+                        if handed_off {
+                            assert fault.message.contains("before the server replied")
+                        } else {
+                            assert fault.message.contains("before the change was sent")
+                        }
+                    }
+                }
+                assert p.a.state.pending_requests.is_empty()
+                assert p.a.take_outbox().is_empty()
+                p.a.link_up(3)
+                let out = p.a.take_outbox()
+                assert out.len() == 1
+                let resume = wire.decode_request(out[0])?
+                assert resume.op is .Resume { .. }
+                let _ = feed(mut p.a, .Reply { n: resume.n, answer: .Done })
+                assert p.a.take_outbox().is_empty()
+            }
+        }
+    }
+}
+
+test "open edits and reactions lost on a server reset report once and are not sent again" {
+    for action in 0..2u64 {
+        for handed_off in [false, true] {
+            provide { Store.Memory, std.sys.Random.Live } {
+                let p = ready_pair()
+                let open = ot_open_channel(611)
+                p.a.state.channels.insert(open.id, open.clone())
+                let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+                let _ = p.a.take_outbox()
+                let _ = p.a.take_changes()
+                let started: Option<str> = if action == 0 {
+                    p.a.edit(key, wire.Id { raw: 900 }, "after", [])
+                } else {
+                    p.a.react(key, wire.Id { raw: 900 }, "yes", true)
+                }
+                assert started is .None
+                if handed_off { assert p.a.take_outbox().len() == 1 }
+                let changes = feed(mut p.a, .Reset)
+                let kind: model.SendAction = if action == 0 { .Edit } else { .Reaction }
+                let expected: model.Delivery = if handed_off { .Unconfirmed } else { .NotSent }
+                assert ot_lost_change(changes, open.id, kind, expected) == 1
+                let still_edit = p.a.state.pending_requests.values_view().any({ op => op is .Edit { .. } || op is .React { .. } })
+                assert !still_edit
+                assert p.a.take_outbox().len() == 1
+            }
+        }
+    }
+}
+
+test "a private edit or reaction sent before a reset reports once" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let message = talk(mut p, "before")
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let .Some(edit) = p.a.edit(DMKEY, message.id, "after", []) else { assert false; return }
+        assert p.a.take_outbox().len() == 1
+        let changes = feed(mut p.a, .Reset)
+        assert changes.filter({ change => change is .SendFailed { action: .Edit, .. } }).len() == 1
+        assert changes.any({ change => match change {
+            .SendFailed { nonce, fault, .. } => nonce == edit && fault.message.contains("before the server replied"),
+            _ => false,
+        } })
+    }
+}
+
+priv fn ot_send_frames(outbox: Vec<str>, nonce: str) -> u64 {
+    let count = 0u64
+    for text in outbox {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+        if decoded is .Some(request) {
+            if request.op is .Send { nonce: got, .. } && got == nonce { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn ot_has_warning(changes: Vec<model.Change>, nonce: str) -> bool {
+    for change in changes {
+        if change is .SendFailed { nonce: got, fault, delivery, .. } {
+            if got == nonce && fault.message == model.SEND_REUSE_TEXT && delivery is .Unconfirmed { return true }
+        }
+    }
+    false
+}
+
+priv fn ot_resume_done(mut client: Client, at: u64, conn: u64) -> Vec<model.Change> needs { Store, std.sys.Random } fails { std.json.Bad } {
+    client.state.cursor = 19
+    client.link_down(at)
+    client.link_up(conn)
+    let out = client.take_outbox()
+    assert out.len() == 1
+    let resume = wire.decode_request(out[0])?
+    client.receive_frame(.Reply { n: resume.n, answer: .Done }, at)
+}
+
+test "consent lasts 23 hours for open private and forwarded sends" {
+    for kind in 0..4u64 {
+        provide { Store.Memory, std.sys.Random.Live } {
+            let p = ready_pair()
+            let _ = talk(mut p, "warm")
+            let _ = p.a.tick(1_000)
+            let _ = p.a.take_outbox()
+            let _ = p.a.take_changes()
+            let open = ot_open_channel(630)
+            p.a.state.channels.insert(open.id, open.clone())
+            let nonce: str = if kind <= 1 {
+                let channel: wire.Id = if kind == 0 { open.id } else { DM }
+                let key = model.ThreadKey { channel, thread: wire.NONE }
+                let .Some(started) = p.a.enqueue_message(key, "one", [], wire.NONE) else { assert false; return }
+                started
+            } else {
+                let source = forward_test_source(mut p.a, "copy")
+                let target: wire.Id = if kind == 2 { open.id } else { DM }
+                p.a.forward(target, "copy", source) catch { model.FaultInfo { .. } => { assert false; return } }
+            }
+            let first = p.a.take_outbox()
+            assert ot_send_frames(first, nonce) == 1
+            let t_warn = 1_000 + model.SEND_REUSE_AFTER_MS
+            let changes = ot_resume_done(mut p.a, t_warn, 2)?
+            assert ot_has_warning(changes, nonce)
+            assert ot_send_frames(p.a.take_outbox(), nonce) == 0
+            assert p.a.retry(nonce) is .Sent
+            let _ = p.a.tick(t_warn)
+            let .Some(retried) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, t_warn, nonce) else { assert false; return }
+            assert retried.op is .Send { nonce: got, .. } && got == nonce
+            let t_hour = t_warn + 60 * 60 * 1_000
+            let after_hour = ot_resume_done(mut p.a, t_hour, 3)?
+            assert !ot_has_warning(after_hour, nonce)
+            let .Some(again) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, t_hour, nonce) else { assert false; return }
+            assert again.op is .Send { nonce: got, .. } && got == nonce
+            let t_late = t_hour + model.SEND_REUSE_AFTER_MS
+            let late = ot_resume_done(mut p.a, t_late, 4)?
+            assert ot_has_warning(late, nonce)
+            assert ot_send_frames(p.a.take_outbox(), nonce) == 0
+        }
+    }
+}
+
+test "an old open message waits at the reuse limit after reconnect and Try again sends it" {
+    for over in [false, true] {
+        provide { Store.Memory, std.sys.Random.Live } {
+            let p = ready_pair()
+            let _ = p.a.tick(1_000)
+            let _ = p.a.take_outbox()
+            let _ = p.a.take_changes()
+            let open = ot_open_channel(620)
+            p.a.state.channels.insert(open.id, open.clone())
+            let key = model.ThreadKey { channel: open.id, thread: wire.NONE }
+            let .Some(nonce) = p.a.enqueue_message(key, "one", [], wire.NONE) else { assert false; return }
+            let first = p.a.take_outbox()
+            assert ot_send_frames(first, nonce) == 1
+            let at = if over { 1_000 + model.SEND_REUSE_AFTER_MS } else { 1_000 + model.SEND_REUSE_AFTER_MS - 1 }
+            p.a.state.cursor = 19
+            p.a.link_down(1_100)
+            p.a.link_up(2)
+            let reconnect = p.a.take_outbox()
+            assert reconnect.len() == 1
+            let resume = wire.decode_request(reconnect[0])?
+            let changes = p.a.receive_frame(.Reply { n: resume.n, answer: .Done }, at)
+            if over {
+                assert ot_has_warning(changes, nonce)
+                assert p.a.take_outbox().is_empty()
+                assert p.a.state.pending_sends[0].failed is .Some(fault) && fault.message == model.SEND_REUSE_TEXT
+                assert p.a.retry(nonce) is .Sent
+                let sent = p.a.take_outbox()
+                assert ot_send_frames(sent, nonce) == 1
+            } else {
+                assert !ot_has_warning(changes, nonce)
+                let sent = p.a.take_outbox()
+                assert ot_send_frames(sent, nonce) == 1
+            }
+        }
+    }
+}
+
+test "an old private message waits at the reuse limit after reconnect and Try again sends it" {
+    for over in [false, true] {
+        provide { Store.Memory, std.sys.Random.Live } {
+            let p = ready_pair()
+            let _ = talk(mut p, "warm")
+            let _ = p.a.tick(1_000)
+            let _ = p.a.take_outbox()
+            let _ = p.a.take_changes()
+            let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+            let first = p.a.take_outbox()
+            assert ot_send_frames(first, nonce) == 1
+            let at = if over { 1_000 + model.SEND_REUSE_AFTER_MS } else { 1_000 + model.SEND_REUSE_AFTER_MS - 1 }
+            p.a.state.cursor = 19
+            p.a.link_down(1_100)
+            p.a.link_up(3)
+            let resume = fixture_snapshot_number(mut p.a)
+            let changes = p.a.receive_frame(.Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } }, at)
+            if over {
+                assert ot_has_warning(changes, nonce)
+                assert p.a.take_outbox().is_empty()
+                assert p.a.state.pending_sends[0].failed is .Some(fault) && fault.message == model.SEND_REUSE_TEXT
+                assert p.a.retry(nonce) is .Sent
+                let _ = p.a.tick(at)
+                let .Some(sent) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, at, nonce) else { assert false; return }
+                assert sent.op is .Send { nonce: got, .. } && got == nonce
+            } else {
+                let .Some(sent) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, at, nonce) else { assert false; return }
+                assert sent.op is .Send { nonce: got, .. } && got == nonce
+            }
+        }
+    }
+}
+
+test "Try again after the reuse limit warns before sending a message held earlier" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let warm = talk(mut p, "warm")
+        let _ = p.a.tick(1_000)
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let first = p.a.take_outbox()
+        assert ot_send_frames(first, nonce) == 1
+        let request = wire.decode_request(first[0])?
+        let _ = p.a.receive_frame(.Reply { n: request.n, answer: .Sent { message: warm } }, 1_000)
+        assert p.a.state.pending_sends[0].failed is .Some(fault) && fault.message != model.SEND_REUSE_TEXT
+        let over = 1_000 + model.SEND_REUSE_AFTER_MS
+        let _ = p.a.tick(over)
+        assert p.a.state.pending_sends[0].failed is .Some(fault) && fault.message != model.SEND_REUSE_TEXT
+        let _ = p.a.take_changes()
+        assert p.a.retry(nonce) is .Warned
+        let changes = p.a.take_changes()
+        assert ot_has_warning(changes, nonce)
+        assert p.a.state.pending_sends[0].failed is .Some(fault) && fault.message == model.SEND_REUSE_TEXT
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(over + 1_000)
+        assert p.a.take_outbox().is_empty()
+        assert p.a.retry(nonce) is .Sent
+        let _ = p.a.tick(over + 1_000)
+        let sent = p.a.take_outbox()
+        assert ot_send_frames(sent, nonce) == 1
+    }
+}
+
+test "a late confirmation settles a private message held past the reuse limit" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm")
+        let _ = p.a.tick(1_000)
+        let _ = p.a.take_outbox()
+        let _ = p.a.take_changes()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else { assert false; return }
+        let first = p.a.take_outbox()
+        assert ot_send_frames(first, nonce) == 1
+        let request = wire.decode_request(first[0])?
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, request.op)
+        let .Sent { message: stored } = answer else { assert false; return }
+        let over = 1_000 + model.SEND_REUSE_AFTER_MS
+        p.a.state.cursor = 19
+        p.a.link_down(1_100)
+        p.a.link_up(4)
+        let reconnect = p.a.take_outbox()
+        assert reconnect.len() == 1
+        let resume = wire.decode_request(reconnect[0])?
+        let changes = p.a.receive_frame(.Reply { n: resume.n, answer: .Done }, over)
+        assert ot_has_warning(changes, nonce)
+        let confirmed = p.a.receive_frame(.Event { at: 0, event: .MessageSent { message: stored, nonce: nonce.clone() } }, over + 1)
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty()
+        assert !p.a.is_sealing()
+    }
+}
+
+test "an old forward waits at the reuse limit and Try again sends it" {
+    for private in [false, true] {
+        provide { Store.Memory, std.sys.Random.Live } {
+            let p = ready_pair()
+            let _ = talk(mut p, "warm")
+            let _ = p.a.tick(1_000)
+            let _ = p.a.take_outbox()
+            let _ = p.a.take_changes()
+            let open = ot_open_channel(621)
+            p.a.state.channels.insert(open.id, open.clone())
+            let source = forward_test_source(mut p.a, "copy")
+            let target: wire.Id = if private { DM } else { open.id }
+            let nonce = p.a.forward(target, "copy", source) catch { model.FaultInfo { .. } => { assert false; return } }
+            let first = p.a.take_outbox()
+            assert ot_send_frames(first, nonce) == 1
+            let at = 1_000 + model.SEND_REUSE_AFTER_MS
+            p.a.state.cursor = 19
+            p.a.link_down(1_100)
+            p.a.link_up(5)
+            let reconnect = p.a.take_outbox()
+            assert reconnect.len() == 1
+            let resume = wire.decode_request(reconnect[0])?
+            let changes = p.a.receive_frame(.Reply { n: resume.n, answer: .Done }, at)
+            assert ot_has_warning(changes, nonce)
+            assert ot_send_frames(p.a.take_outbox(), nonce) == 0
+            assert p.a.state.pending_sends[0].failed is .Some(fault) && fault.message == model.SEND_REUSE_TEXT
+            assert p.a.retry(nonce) is .Sent
+            let _ = p.a.tick(at)
+            let .Some(sent) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, at, nonce) else { assert false; return }
+            assert sent.op is .Send { nonce: got, .. } && got == nonce
+        }
     }
 }
 

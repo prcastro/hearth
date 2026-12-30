@@ -16,6 +16,13 @@ pub enum WaitReason {
 }
 
 @derive(Copy, Eq, Show)
+pub enum RetryOutcome {
+    Sent
+    Warned
+    Denied
+}
+
+@derive(Copy, Eq, Show)
 pub struct Wait {
     pub until_ms: u64
     pub reason: WaitReason
@@ -317,11 +324,14 @@ pub fn Client.forget_saved_session(mut client: Client) {
     client.access = .SignedOut
     let next = client.state.next_request
     let hello = client.state.hello.clone()
+    let now_ms = client.state.now_ms
+    client.pending_changes.clear()
     reset_session_state(mut client)
     client.outbox.clear()
     client.state = model.State.new()
     client.state.next_request = next
     client.state.hello = hello
+    client.state.now_ms = now_ms
 }
 
 pub fn Client.persist(mut client: Client) -> bool needs { Store, std.sys.Random } {
@@ -416,7 +426,7 @@ priv fn fail_pending_keyring_ops(mut client: Client) needs { Store, std.sys.Rand
     let ns: Vec<u64> = client.pending_keyring_ops.keys()
     for n in ns {
         if client.pending_keyring_ops.remove(n) is .Some(pending) {
-            if pending.deadline_ms.is_some() {
+            if timed_purpose(pending.purpose) {
                 retire_recovery_number(mut client, n)
                 if !(pending.purpose is .Ack) { finish_delivery(mut client, pending, .Retry { retry_ms: 0 }) }
                 continue
@@ -470,6 +480,7 @@ pub fn Client.link_down(mut client: Client, retry_at_ms: u64) needs { Store, std
     let lost_publish = client.pending_keyring_ops.values_view().any({ pending => pending.op is .PublishKeys { .. } })
     fail_pending_keyring_ops(mut client)
     reset_sending_after_loss(mut client)
+    report_lost_open_changes(mut client)
     client.state.unresolved_changes.clear()
     client.outbox.clear()
     client.publish_in_flight = false
@@ -488,22 +499,82 @@ pub fn Client.link_down(mut client: Client, retry_at_ms: u64) needs { Store, std
     model.disconnected(mut client.state)
 }
 
-pub fn Client.take_outbox(mut client: Client) -> Vec<str> {
-    let texts: Vec<str> = std.mem.take(mut client.outbox)
-    let allowed: Vec<str> = Vec.new()
-    for frame in texts {
+pub fn Client.flush_outbox(mut client: Client, now_ms: u64, accept: |str| -> bool) -> bool {
+    client.state.now_ms = now_ms
+    let frames = std.mem.take(mut client.outbox)
+    let kept: Vec<str> = Vec.new()
+    let accepted = false
+    let stopped = false
+    for i in 0..frames.len() {
+        let frame = frames[i].clone()
+        if stopped {
+            kept.push(frame)
+            continue
+        }
         let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
         let .Some(request) = decoded else { continue }
         if !outgoing_allowed(client, request.op) {
             settle_unsafe_request(mut client, request)
             continue
         }
-        mark_request_left(mut client, request)
-        allowed.push(frame.clone())
+        if flush_conversation_waiting(client, request, now_ms) {
+            kept.push(frame)
+            continue
+        }
+        let outcome = flush_send_outcome(mut client, request, now_ms)
+        if !(outcome is .Send) {
+            settle_expired_outbox_send(mut client, request, outcome)
+            continue
+        }
+        if !accept(frame) {
+            kept.push(frame)
+            stopped = true
+            continue
+        }
+        mark_request_left(mut client, request, now_ms)
+        mark_keyring_accepted(mut client, request.n, now_ms)
+        if client.status == .Online && client.access is .Authenticating(pending) {
+            client.access = .Authenticating(PendingLogin { unsent: .None, ..pending.clone() })
+        }
+        accepted = true
     }
-    if allowed.len() > 0 && client.status == .Online && client.access is .Authenticating(pending) {
-        client.access = .Authenticating(PendingLogin { unsent: .None, ..pending.clone() })
+    client.outbox = kept
+    accepted
+}
+
+pub fn Client.check_outbox(mut client: Client) {
+    let batch = RemovalBatch {}
+    prune_outbox(mut client, batch, true)
+}
+
+pub fn Client.take_closing_frames(mut client: Client) -> Vec<str> {
+    let frames = std.mem.take(mut client.outbox)
+    let closing: Vec<str> = Vec.new()
+    let kept: Vec<str> = Vec.new()
+    for i in 0..frames.len() {
+        let frame = frames[i].clone()
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(frame)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(request) = decoded else {
+            kept.push(frame)
+            continue
+        }
+        if request.op is .LeaveVoice || request.op is .Logout {
+            closing.push(frame)
+        } else {
+            kept.push(frame)
+        }
     }
+    client.outbox = kept
+    closing
+}
+
+pub fn Client.take_outbox(mut client: Client) -> Vec<str> {
+    let allowed: Vec<str> = Vec.new()
+    let now_ms = client.state.now_ms
+    client.flush_outbox(now_ms, { text =>
+        allowed.push(text.clone())
+        true
+    })
     allowed
 }
 
@@ -596,13 +667,14 @@ pub fn Client.ask(mut client: Client, op: wire.Op) -> u64 {
     request.n
 }
 
+priv fn timed_purpose(purpose: KeyPurpose) -> bool {
+    purpose is .RecoveryRequest { .. } || purpose is .RecoveryReply { .. } || purpose is .CatchUp { .. } || purpose is .Ack
+}
+
 priv fn send_keyring_op(mut client: Client, op: wire.Op, purpose: KeyPurpose) -> u64 {
     let request = model.begin(mut client.state, op, "", "")
     let issued_at = kr_list_clock(client)
-    let deadline_ms: Option<u64> = if purpose is .RecoveryRequest { .. } || purpose is .RecoveryReply { .. } || purpose is .CatchUp { .. } || purpose is .Ack {
-        .Some(retry_due(client.state.now_ms, RECOVERY_TIMEOUT_MS))
-    } else { .None }
-    client.pending_keyring_ops.insert(request.n, PendingKeyring { op: op.clone(), purpose: purpose.clone(), issued_at, deadline_ms })
+    client.pending_keyring_ops.insert(request.n, PendingKeyring { op: op.clone(), purpose: purpose.clone(), issued_at })
     client.queue(request)
     request.n
 }
