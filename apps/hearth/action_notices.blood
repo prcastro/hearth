@@ -1,0 +1,431 @@
+namespace hearth
+
+pub const MAX_ACTION_FAILURES: u64 = 20
+const TOP_BAR_DOT: f32 = 8.0
+const TOP_BAR_BUTTON: f32 = 26.0
+const TOP_BAR_PAD_Y: f32 = 5.0
+
+@derive(Eq, Show)
+pub struct ActionFailure {
+    pub id: u64
+    pub text: str
+    pub count: u64 = 1
+}
+
+@derive(Copy, Eq, Show)
+pub enum BarNoticeId {
+    Blocked
+    Connection
+    Keyring
+    Failure { id: u64 }
+}
+
+@derive(Eq, Show)
+pub enum BarMsg {
+    Show { server: ServerKey, id: BarNoticeId, key: str }
+    Dismiss { server: ServerKey, id: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BarFocus {
+    Ignore
+    Target(ui.Id)
+    Restore
+}
+
+priv struct BarNotice {
+    id: BarNoticeId
+    text: str
+    dismissible: bool
+}
+
+@derive(Copy)
+priv struct BarLayout {
+    controls_w: f32
+    text_w: f32
+    lines: u64
+    row_h: f32
+}
+
+priv fn action_failure_text(failure: ActionFailure) -> str {
+    if failure.count > 1 { "${failure.text} (${failure.count} times)" } else { failure.text.clone() }
+}
+
+pub fn Server.add_action_failure(mut server: Server, text: str) {
+    let clean = text.trim().clone()
+    if clean.is_empty() { return }
+    if server.action_failures.find_index({ item => item.text == clean }) is .Some(index) {
+        server.action_failures[index].count += 1
+        return
+    }
+    server.next_action_failure += 1
+    server.action_failures.push(ActionFailure {
+        id: server.next_action_failure
+        text: clean
+        count: 1
+    })
+    while server.action_failures.len() > MAX_ACTION_FAILURES {
+        let removed = server.action_failures[0].clone()
+        server.action_failures.drop_front(1)
+        server.action_failures_dropped += removed.count
+    }
+}
+
+pub fn Server.clear_action_failures(mut server: Server) {
+    server.action_failures.clear()
+    server.action_failures_dropped = 0
+    server.bar_notice = .None
+    server.bar_resume = .None
+}
+
+pub fn Server.sync_bar_status(mut server: Server) {
+    let wanted: Option<BarNoticeId> = if server.blocked {
+        .Some(.Blocked)
+    } else if !(server.client.status is .Online) {
+        .Some(.Connection)
+    } else {
+        .None
+    }
+    if wanted == server.bar_status { return }
+    let previous = server.bar_status
+    server.bar_status = wanted
+    match wanted {
+        .Some(id) => {
+            if previous is .None {
+                let plain = non_status_notices(server)
+                let selected: Option<BarNoticeId> = match server.bar_notice {
+                    .Some(choice) => if plain.any({ notice => notice.id == choice }) {
+                        .Some(choice)
+                    } else if plain.len() > 0u64 {
+                        .Some(plain[0].id)
+                    } else {
+                        .None
+                    },
+                    .None => if plain.len() > 0u64 { .Some(plain[0].id) } else { .None },
+                }
+                server.bar_resume = selected
+            }
+            server.bar_notice = .Some(id)
+        },
+        .None => {
+            let restore = server.bar_resume
+            server.bar_resume = .None
+            if restore is .Some(choice) && non_status_notices(server).any({ notice => notice.id == choice }) {
+                server.bar_notice = .Some(choice)
+            } else {
+                server.bar_notice = .None
+            }
+        },
+    }
+}
+
+priv fn remember_channel_name(mut server: Server, channel: wire.Id, name: str) {
+    let clean = safe_label(name)
+    if clean.is_empty() { return }
+    let raw = channel.raw
+    if !server.channel_names.contains(raw) && server.channel_names.len() >= 512 { return }
+    server.channel_names.insert(raw, clean)
+}
+
+priv fn channel_name_exists(server: Server, raw: u64) -> bool {
+    if server.client.state.channels.contains(wire.Id { raw }) { return true }
+    if server.sidebar.directs.any({ entry => entry.id.raw == raw }) { return true }
+    if server.sidebar.channels.any({ entry => entry.id.raw == raw }) { return true }
+    if server.sidebar.voices.any({ entry => entry.id.raw == raw }) { return true }
+    server.sidebar.threads.any({ entry => entry.channel.raw == raw })
+}
+
+pub fn Server.prune_channel_names(mut server: Server) {
+    if !server.client.ready() { return }
+    let names = server.channel_names.keys()
+    for raw in names {
+        if !channel_name_exists(server, raw) {
+            let _ = server.channel_names.remove(raw)
+        }
+    }
+}
+
+pub fn Server.remember_channel_names(mut server: Server) {
+    for entry in server.sidebar.directs { remember_channel_name(mut server, entry.id, entry.title.clone()) }
+    for entry in server.sidebar.channels { remember_channel_name(mut server, entry.id, entry.name.clone()) }
+    for entry in server.sidebar.voices { remember_channel_name(mut server, entry.id, entry.name.clone()) }
+    for entry in server.sidebar.threads { remember_channel_name(mut server, entry.channel, entry.channel_name.clone()) }
+    let state = server.client.state
+    for channel in state.channels.values_view() {
+        remember_channel_name(mut server, channel.id, channel_title(state, channel))
+    }
+}
+
+priv fn message_has_row(server: Server, channel: wire.Id, nonce: str) -> bool {
+    server.client.state.channels.contains(channel)
+        && server.client.state.pending_sends.any({ pending => pending.nonce == nonce })
+}
+
+priv fn forward_dialog_shows(server: Server, nonce: str) -> bool {
+    match server.overlay {
+        .Dialog(dialog) => dialog.kind is .Forward { .. } && dialog.forward.nonce == nonce && dialog.forward.failed,
+        _ => false,
+    }
+}
+
+pub fn Server.note_send_failure(
+    mut server: Server,
+    channel: wire.Id,
+    nonce: str,
+    action: model.SendAction,
+    fault: model.FaultInfo,
+    delivery: model.Delivery,
+) {
+    let reason = fault.message.trim().clone()
+    let name = safe_label(server.channel_names.get_cloned(channel.raw) ?? "")
+    if action is .Message {
+        if message_has_row(server, channel, nonce) || forward_dialog_shows(server, nonce) { return }
+        let text: str = if delivery is .Unconfirmed {
+            let base: str = if name.is_empty() { "Your message wasn’t confirmed." } else { "Your message to ${name} wasn’t confirmed." }
+            let advice: str = if server.client.state.channels.contains(channel) {
+                "Check the conversation before you send it again."
+            } else {
+                "You no longer have access to this conversation."
+            }
+            "${base} It may have been sent. ${advice}"
+        } else {
+            let cleaned = reason.replace("Your message was not sent.", "").trim().clone()
+            let base: str = if name.is_empty() { "Your message wasn’t sent." } else { "Your message to ${name} wasn’t sent." }
+            if cleaned.is_empty() { base } else { "${base} ${cleaned}" }
+        }
+        server.add_action_failure(text)
+        return
+    }
+    let base: str = if reason.is_empty() {
+        match action {
+            .Edit => "Your edit wasn’t sent.",
+            .Reaction => "Your reaction wasn’t sent.",
+            .Message => "Your message wasn’t sent.",
+        }
+    } else {
+        reason
+    }
+    let text: str = if name.is_empty() { base } else { "${name}: ${base}" }
+    server.add_action_failure(text)
+}
+
+priv fn non_status_notices(server: Server) -> Vec<BarNotice> {
+    let notices: Vec<BarNotice> = Vec.new()
+    for failure in server.action_failures {
+        notices.push(BarNotice { id: .Failure { id: failure.id }, text: action_failure_text(failure), dismissible: true })
+    }
+    if !server.keyring_problem.is_empty() {
+        notices.push(BarNotice { id: .Keyring, text: server.keyring_problem.clone(), dismissible: false })
+    }
+    notices
+}
+
+fn bar_notices(server: Server, now_ms: u64) -> Vec<BarNotice> {
+    let notices: Vec<BarNotice> = Vec.new()
+    if server.blocked {
+        notices.push(BarNotice { id: .Blocked, text: "This account is blocked on this server.", dismissible: false })
+    } else if !(server.client.status is .Online) {
+        notices.push(BarNotice { id: .Connection, text: connection_text(server.client.status, now_ms), dismissible: false })
+    }
+    for notice in non_status_notices(server) { notices.push(notice.clone()) }
+    notices
+}
+
+priv fn shown_bar_index(server: Server, notices: Vec<BarNotice>) -> u64 {
+    match server.bar_notice {
+        .Some(choice) => notices.find_index({ notice => notice.id == choice }) ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn bar_position(server: Server, index: u64, count: u64) -> str {
+    let base = "${index + 1} of ${count}"
+    if server.action_failures_dropped > 0 { "${base} · ${server.action_failures_dropped} older not shown" } else { base }
+}
+
+priv fn top_bar_font() -> ui.Font {
+    ui.Font {
+        size_pt: theme.TEXT_SIZE_METADATA
+        face: ui.FACE_SEMIBOLD
+        explicit_face: true
+        line_height: META_LINE
+        trim_line_height: false
+    }
+}
+
+priv fn bar_controls_width<Msg>(mut v: ui.View<Msg>, server: Server, notice: BarNotice, index: u64, count: u64) -> f32 {
+    let show_position = count > 1u64 || server.action_failures_dropped > 0u64
+    let width: f32 = 0.0
+    let parts: u64 = 0
+    if count > 1u64 {
+        width += TOP_BAR_BUTTON
+        parts += 1
+    }
+    if show_position {
+        if parts > 0 { width += theme.SPACE_4 }
+        let font = ui.Font { size_pt: theme.TEXT_SIZE_METADATA }
+        width += measure_text_runs(mut v, bar_position(server, index, count), font)
+        parts += 1
+    }
+    if count > 1u64 {
+        if parts > 0 { width += theme.SPACE_4 }
+        width += TOP_BAR_BUTTON
+        parts += 1
+    }
+    if notice.dismissible {
+        if parts > 0 { width += theme.SPACE_4 }
+        let font = ui.Font { size_pt: theme.TEXT_SIZE_METADATA, face: ui.FACE_SEMIBOLD }
+        width += measure_text_runs(mut v, "Dismiss", font) + 2.0 * theme.SPACE_4
+        parts += 1
+    }
+    width
+}
+
+priv fn bar_layout<Msg>(mut v: ui.View<Msg>, server: Server, notices: Vec<BarNotice>, index: u64) -> BarLayout {
+    let notice = notices[index]
+    let controls_w = bar_controls_width(mut v, server, notice, index, notices.len())
+    let total = v.width()
+    let available = total - 2.0 * theme.SPACE_16 - TOP_BAR_DOT - theme.SPACE_8
+    let text_w = std.num.max(available - (if controls_w > 0.0 { theme.SPACE_8 + controls_w } else { 0.0 }), 80.0)
+    let lines = std.num.max(emoji_text_lines(mut v, notice.text, text_w, top_bar_font()).len(), 1)
+    let text_h = lines.to_f32() * META_LINE
+    let inner = std.num.max(text_h, if controls_w > 0.0 { TOP_BAR_BUTTON } else { 0.0 })
+    let row_h = std.num.max(CONNECTION_BAR_H, inner + 2.0 * TOP_BAR_PAD_Y)
+    BarLayout { controls_w, text_w, lines, row_h }
+}
+
+pub fn top_bar_height<Msg>(mut v: ui.View<Msg>, app: App) -> f32 {
+    let server = app.servers[app.shown]
+    let notices = bar_notices(server, app.now_ms)
+    if notices.is_empty() { return 0.0 }
+    let index = shown_bar_index(server, notices)
+    bar_layout(mut v, server, notices, index).row_h
+}
+
+pub fn draw_top_bar(app: App, mut v: ui.View<Msg>) {
+    let server = app.servers[app.shown]
+    let notices = bar_notices(server, app.now_ms)
+    if notices.is_empty() { return }
+    let index = shown_bar_index(server, notices)
+    let notice = notices[index]
+    let count = notices.len()
+    let layout = bar_layout(mut v, server, notices.clone(), index)
+    let colors = app.theme
+    let waiting = server.client.status is .Waiting { .. }
+    let bg = v.style(ui.Style { bg: .Some(mixed(colors.panel, colors.raised, 0.85)), pad: ui.Insets.zero() })
+    let text_style = v.style(ui.Style { color: .Some(color(colors.text)), font: top_bar_font() })
+    let dot_style = v.style(dot(if waiting { colors.presence_away } else { colors.faint }))
+    let show_position = count > 1u64 || server.action_failures_dropped > 0u64
+    v.col("connection", ui.Box { style: bg, w: .Fill, h: .Hug }) { mut v =>
+        v.row(
+            "connection_row",
+            ui.Box {
+                w: .Fill
+                h: .Fixed { pt: layout.row_h }
+                align: .Center
+                gap: theme.SPACE_8
+                pad: ui.Insets { left: theme.SPACE_16, top: 0.0, right: theme.SPACE_16, bottom: 0.0 }
+            },
+        ) { mut v =>
+            v.rect("dot", ui.Box { style: dot_style, w: .Fixed { pt: TOP_BAR_DOT }, h: .Fixed { pt: TOP_BAR_DOT } })
+            text_box_runs(
+                mut v,
+                "text",
+                notice.text,
+                .Fixed { pt: layout.text_w },
+                .Fixed { pt: layout.lines.to_f32() * META_LINE },
+                text_style,
+            )
+            if layout.controls_w > 0.0 {
+                v.row("controls", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_4, align: .Center }) { mut v =>
+                    if count > 1u64 {
+                        let previous = Msg.Bar(.Show {
+                            server: server.key
+                            id: notices[(index + count - 1) % count].id
+                            key: "previous"
+                        })
+                        action_button(mut v, "previous", "‹", .Fixed { pt: TOP_BAR_BUTTON }, .Fixed { pt: TOP_BAR_BUTTON }, colors, .Icon, previous)
+                        v.describe_click_label("Previous notice")
+                    }
+                    if show_position {
+                        text_runs(mut v, "position", bar_position(server, index, count), v.style(meta(colors)))
+                    }
+                    if count > 1u64 {
+                        let next = Msg.Bar(.Show {
+                            server: server.key
+                            id: notices[(index + 1) % count].id
+                            key: "next"
+                        })
+                        action_button(mut v, "next", "›", .Fixed { pt: TOP_BAR_BUTTON }, .Fixed { pt: TOP_BAR_BUTTON }, colors, .Icon, next)
+                        v.describe_click_label("Next notice")
+                    }
+                    if notice.dismissible {
+                        if notice.id is .Failure { id } {
+                            let dismiss = Msg.Bar(.Dismiss { server: server.key, id })
+                            action_button(mut v, "dismiss", "Dismiss", .Hug, .Fixed { pt: TOP_BAR_BUTTON }, colors, .Ghost, dismiss, true, theme.TEXT_SIZE_METADATA, true)
+                        }
+                    }
+                }
+            }
+        }
+        v.describe_live_polite()
+        v.rect("connection_line", ui.Box { style: v.style(line(colors)), w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+pub fn App.on_bar(mut app: App, move msg: BarMsg) {
+    match move msg {
+        .Show { server, id, key: _ } => {
+            let .Some(slot) = app.server_slot(server) else { return }
+            if bar_notices(app.servers[slot], 0).any({ notice => notice.id == id }) {
+                app.servers[slot].bar_notice = .Some(id)
+            }
+        },
+        .Dismiss { server, id } => {
+            let .Some(slot) = app.server_slot(server) else { return }
+            let .Some(at) = app.servers[slot].action_failures.find_index({ item => item.id == id }) else { return }
+            let before = bar_notices(app.servers[slot], 0)
+            let old_index = shown_bar_index(app.servers[slot], before)
+            let _ = app.servers[slot].action_failures.try_remove(at)
+            let after = bar_notices(app.servers[slot], 0)
+            if after.is_empty() {
+                app.servers[slot].bar_notice = .None
+            } else {
+                let next_index = if old_index < after.len() { old_index } else { after.len() - 1 }
+                app.servers[slot].bar_notice = .Some(after[next_index].id)
+            }
+        },
+    }
+}
+
+pub fn bar_focus_after(app: App, msg: BarMsg) -> BarFocus {
+    let key = match msg {
+        .Show { server, key, .. } => server,
+        .Dismiss { server, .. } => server,
+    }
+    let .Some(slot) = app.server_slot(key) else { return .Ignore }
+    if app.servers[slot].key != app.servers[app.shown].key { return .Ignore }
+    let notices = bar_notices(app.servers[slot], 0)
+    if notices.is_empty() { return .Restore }
+    let index = shown_bar_index(app.servers[slot], notices)
+    let notice = notices[index]
+    match msg {
+        .Show { key: focus_key, .. } => {
+            let exists = if focus_key == "dismiss" { notice.dismissible } else if focus_key == "previous" || focus_key == "next" { notices.len() > 1u64 } else { false }
+            if exists { .Target(bar_control_id(focus_key)) } else { .Restore }
+        },
+        .Dismiss { .. } => {
+            if notice.dismissible {
+                .Target(bar_control_id("dismiss"))
+            } else if notices.len() > 1u64 {
+                .Target(bar_control_id("next"))
+            } else {
+                .Restore
+            }
+        },
+    }
+}
+
+pub fn bar_control_id(key: str) -> ui.Id {
+    ui.key("root").child("app").child("connection").child("connection_row").child("controls").child(key)
+}

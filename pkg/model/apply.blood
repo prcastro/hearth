@@ -9,6 +9,9 @@ pub fn apply(mut state: State, frame: wire.Frame) -> Vec<Change> {
         }
         .Reply { n, answer } => {
             let pending: Option<wire.Op> = state.pending_requests.remove(n)
+            if pending is .Some(.Edit { .. } | .React { .. }) && answer is .Done {
+                state.unresolved_changes.retain { left => left != n }
+            }
             if pending is .Some(op) && lookup_target(op) is .Some(target) {
                 apply_preview_answer(mut state, target, answer, mut changes)
             } else {
@@ -16,6 +19,8 @@ pub fn apply(mut state: State, frame: wire.Frame) -> Vec<Change> {
             }
         }
         .Fault { n, code, message, retry_ms } => {
+            resolve_request(mut state, n)
+            forget_send_fault(mut state, n)
             let pending: Option<wire.Op> = state.pending_requests.remove(n)
             let fault = FaultInfo { code, message: message.clone(), retry_ms }
             match pending {
@@ -25,7 +30,8 @@ pub fn apply(mut state: State, frame: wire.Frame) -> Vec<Change> {
                         if code is .StaleEpoch {
                             changes.push(Change.NeedsSealing { nonce: nonce.clone() })
                         } else {
-                            changes.push(Change.SendFailed { channel, thread, nonce: nonce.clone(), fault })
+                            let delivery = delivery_of(send_unresolved(state, nonce))
+                            changes.push(Change.SendFailed { channel, thread, nonce: nonce.clone(), action: .Message, fault, delivery })
                         }
                     } else {
                         changes.push(Change.Fault { n, fault })
@@ -81,7 +87,9 @@ priv fn apply_answer(
         .PasswordChanged { bots } => changes.push(Change.PasswordChanged { n, bots }),
         .Session { session } => {
             let removed_previews: Vec<MessageRef> = preview_refs_all(state)
+            let dropped = dropped_requests_missing(mut state, session)
             load_session(mut state, session, mut changes)
+            if !dropped.is_empty() { changes.push(Change.RequestsDropped { requests: dropped }) }
             push_preview_changes(removed_previews, mut changes)
         },
         .Made { id } => changes.push(Change.Made { n, id }),
@@ -200,6 +208,27 @@ priv fn apply_answer(
     }
 }
 
+pub fn pending_send_match(state: State, nonce: str, message: wire.Message) -> Option<SendMatch> {
+    if nonce.is_empty() { return .None }
+    let .Some(index) = find_pending_send(state, nonce) else { return .None }
+    let pending = state.pending_sends[index]
+    if message.id.is_none() || message.author != connected_id(state) || message.device != session_device(state)
+        || message.channel != pending.channel || message.thread != pending.thread {
+        return .None
+    }
+    if pending.private {
+        if message.sealed.is_empty() { return .None }
+        let digest = sealed_digest(message.sealed)
+        for attempt in pending.attempts {
+            if attempt.digest == digest {
+                return .Some(SendMatch { order: attempt.order })
+            }
+        }
+        return .None
+    }
+    .Some(SendMatch {})
+}
+
 priv fn apply_sent_answer(
     mut state: State,
     pending: Option<wire.Op>,
@@ -211,10 +240,15 @@ priv fn apply_sent_answer(
             if message.channel != channel || message.thread != thread { return }
             nonce.clone()
         },
-        _ => "",
+        _ => return,
     }
-    let confirmed = confirm_pending_send(mut state, nonce, message)
-    if confirmed { changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message.id }) }
+    let matched = pending_send_match(state, nonce, message)
+    let confirmed = matched is .Some(_) && take_pending_send(mut state, nonce).is_some()
+    let order: Option<u64> = match matched {
+        .Some(found) => found.order,
+        .None => .None,
+    }
+    if confirmed { changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message.id, order }) }
     if !confirmed && pending is .Some(.Send { sealed, .. }) && !sealed.is_empty() { return }
     let key = message_key(message)
     let seq: u64 = message.seq
@@ -222,17 +256,6 @@ priv fn apply_sent_answer(
         changes.push(Change.Timeline { key })
     }
     sync_stored_root(mut state, key, seq, mut changes)
-}
-
-priv fn confirm_pending_send(mut state: State, nonce: str, message: wire.Message) -> bool {
-    if nonce.is_empty() { return false }
-    let .Some(index) = find_pending_send(state, nonce) else { return false }
-    let pending = state.pending_sends[index]
-    if pending.private {
-        if message.id.is_none() || message.author != connected_id(state) || message.device != session_device(state)
-            || message.channel != pending.channel || message.thread != pending.thread { return false }
-    }
-    take_pending_send(mut state, nonce).is_some()
 }
 
 priv fn sync_root_for_message(
@@ -265,10 +288,15 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
                 store_user(mut state, author)
             }
             let key = message_key(message)
+            let matched = pending_send_match(state, nonce, message)
+            let order: Option<u64> = match matched {
+                .Some(found) => found.order,
+                .None => .None,
+            }
             if message.id.is_some() {
                 if message_location(state, message.id) is .Some(existing) && !same_message_place(existing, message) { return }
             }
-            let confirmed = confirm_pending_send(mut state, nonce, message)
+            let confirmed = matched is .Some(_) && take_pending_send(mut state, nonce).is_some()
             let seq: u64 = message.seq
             let channel_id: wire.Id = message.channel
             let author: wire.Id = message.author
@@ -294,7 +322,7 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
             }
             clear_typing_user(mut state, key, author, mut changes)
             if confirmed {
-                changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message_id })
+                changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message_id, order })
             }
             if incoming {
                 changes.push(Change.Incoming { key, id: message_id, author })
@@ -382,10 +410,21 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
         }
         .CommunityRemoved { community } => {
             let removed_previews: Vec<MessageRef> = preview_refs_for_community(state, community)
-            let ids: Vec<wire.Id> = apply_community_removed(mut state, community)
+            let ids: Vec<wire.Id> = channels_of_community(state, community)
+            let dropped: Vec<(wire.Id, Vec<DroppedSend>)> = []
+            let dropped_requests: Vec<DroppedRequest> = Vec.new()
             for channel in ids {
-                changes.push(Change.Channel { channel, removed: true })
+                dropped.push((channel, dropped_sends_for_channel(state, channel)))
+                for request in dropped_requests_for_channel(mut state, channel) { dropped_requests.push(request) }
             }
+            let _ = apply_community_removed(mut state, community)
+            for (channel, sends) in dropped {
+                changes.push(Change.Channel { channel, removed: true })
+                if !sends.is_empty() {
+                    changes.push(Change.SendsDropped { channel, sends: sends.clone() })
+                }
+            }
+            if !dropped_requests.is_empty() { changes.push(Change.RequestsDropped { requests: dropped_requests }) }
             changes.push(Change.Community { community, removed: true })
             push_preview_changes(removed_previews, mut changes)
         }
@@ -406,9 +445,15 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
         }
         .ChannelRemoved { community, channel } => {
             let removed_previews: Vec<MessageRef> = preview_refs_for_channel(state, channel)
+            let dropped = dropped_sends_for_channel(state, channel)
+            let dropped_requests = dropped_requests_for_channel(mut state, channel)
             remove_channel_from_community(mut state, community, channel)
             remove_channel_data(mut state, channel)
             changes.push(Change.Channel { channel, removed: true })
+            if !dropped.is_empty() {
+                changes.push(Change.SendsDropped { channel, sends: dropped })
+            }
+            if !dropped_requests.is_empty() { changes.push(Change.RequestsDropped { requests: dropped_requests }) }
             push_preview_changes(removed_previews, mut changes)
         }
         .RoleSet { role } => {

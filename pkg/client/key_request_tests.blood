@@ -47,7 +47,12 @@ priv fn posts(requests: Vec<wire.Op>) -> Vec<wire.Op> {
 }
 
 priv fn noticed(changes: Vec<model.Change>) -> bool {
-    changes.any { change => change is .KeyringProblem { .. } }
+    let shown = changes.any { change => match change {
+        .SendFailed { action, fault, .. } => !(action is .Message) && !fault.message.is_empty(),
+        _ => false,
+    } }
+    let duplicate = changes.any { change => change is .KeyringProblem { .. } }
+    shown && !duplicate
 }
 
 priv fn need_new_share(mut pair: Pair) needs { Store, std.sys.Random } {
@@ -437,8 +442,9 @@ priv fn answer_wrongly(kind: AskedRequest, answer: wire.Answer) needs { Store, s
     }
     assert told
     if failed_nonces(changes).contains(nonce) && !(kind is .Message) && !(kind is .Preparation(_)) {
-        assert changes.any({ change => change is .KeyringProblem { message: shown }
-            && shown.contains("Check the conversation") && !shown.contains("encrypted") && !shown.contains("wasn’t sent") })
+        assert changes.any({ change => change is .SendFailed { fault: fault, .. } && fault.message.contains("Check the conversation")
+            && !fault.message.contains("encrypted") && !fault.message.contains("wasn’t sent") })
+        assert !changes.any({ change => change is .KeyringProblem { .. } })
     }
 }
 
@@ -497,7 +503,9 @@ test "a full set of waiting key shares fails new actions visibly until one is fr
         let .Some(reaction) = p.a.react(key, wire.Id { raw: 333 }, "yes", true) else { assert false; return }
         let refused = exchange(mut p, 9_000)?
         assert failed_nonces(refused.changes) == [reaction]
-        assert refused.changes.any({ change => change is .KeyringProblem { message } && message.contains("other chats") && !message.contains("disk") })
+        assert refused.changes.any({ change => change is .SendFailed { action: .Reaction, fault, .. }
+            && fault.message.contains("other chats") && !fault.message.contains("disk") })
+        assert !refused.changes.any({ change => change is .KeyringProblem { .. } })
         let .Some(late) = p.a.enqueue_message(key, "late", [], wire.NONE) else { assert false; return }
         let _ = exchange(mut p, 9_500)?
         assert p.a.state.pending_sends[64].failed is .Some(fault) && fault.message.contains("other chats")
@@ -509,6 +517,53 @@ test "a full set of waiting key shares fails new actions visibly until one is fr
             let sent = exchange(mut p, 11_000)?
             assert sent.changes.any({ change => change is .SendConfirmed { nonce: done, .. } && done == nonce })
         }
+    }
+}
+
+test "seventy private groups with the same person all send each message once" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        for index in 0..70u64 { let _ = add_capacity_chat(mut p, index) }
+        let nonces: Vec<str> = []
+        for index in 0..70u64 {
+            let .Some(nonce) = p.a.enqueue_message(capacity_key(index), "one ${index}", [], wire.NONE) else { assert false; return }
+            nonces.push(nonce)
+        }
+        let changes: Vec<model.Change> = []
+        for round in 0..20u64 {
+            for change in exchange(mut p, 9_000 + round)?.changes { changes.push(change.clone()) }
+            for change in p.a.tick(9_000 + round) { changes.push(change.clone()) }
+        }
+        assert failed_nonces(changes).is_empty() && !p.a.is_sealing()
+        assert !changes.any({ change => change is .Blocked { .. } })
+        let confirmed: Vec<str> = []
+        for change in changes {
+            if change is .SendConfirmed { nonce, .. } { confirmed.push(nonce.clone()) }
+        }
+        assert confirmed.len() == 70u64
+        for nonce in nonces { assert confirmed.filter({ done => done == nonce }).len() == 1u64 }
+        assert p.hub.events.filter({ event => event is .MessageSent { .. } }).len() == 70u64
+    }
+}
+
+test "a chat blocks when key claims keep coming back without usable keys" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = add_capacity_chat(mut p, 0)
+        let .Some(nonce) = p.a.enqueue_message(capacity_key(0), "one", [], wire.NONE) else { assert false; return }
+        let asked: u64 = 0
+        let changes: Vec<model.Change> = []
+        for _ in 0..30u64 {
+            for text in p.a.take_outbox() {
+                let request = wire.decode_request(text)?
+                asked += 1
+                let answer: wire.Answer = if request.op is .ClaimKeys { .Bundles { bundles: [] } } else { hub_handle(mut p.hub, ALICE, ADEV, request.op) }
+                for change in p.a.receive_frame(.Reply { n: request.n, answer }, 9_000) { changes.push(change.clone()) }
+            }
+        }
+        assert changes.any({ change => change is .Blocked { nonce: blocked, .. } && blocked == nonce })
+        assert asked <= 4u64 && p.a.take_outbox().is_empty()
+        assert !changes.any({ change => change is .SendConfirmed { .. } })
     }
 }
 
@@ -1411,5 +1466,75 @@ test "handover remaining counts only history letters still to be accepted" {
         let posts: Vec<wire.Op> = [.PostLetters { letters: [letter.clone()] }, .PostLetters { letters: [letter] }]
         p.a.handovers.insert(target.id, Handover { target: target.clone(), remaining: posts })
         assert p.a.handover_remaining(target.id) == .Some(2)
+    }
+}
+
+test "a late limit for a removed chat still holds the chat after it returns" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let asks = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(lookup) = asks.find({ request => request.op is .ListDevices { .. } }) else {
+            assert false
+            return
+        }
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: DM } })
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: dm_channel(2) } })
+        let _ = p.a.receive_frame(.Fault { n: lookup.n, code: .RateLimited, message: "wait", retry_ms: 5_000 }, 10_000)
+        let .Some(two) = p.a.enqueue_message(DMKEY, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        assert two.len() > 0
+        assert p.a.action_wait(DM) == .Some(Wait { until_ms: 15_000, reason: .ServerLimit })
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(14_999)
+        assert p.a.take_outbox().is_empty()
+        let _ = p.a.tick(15_000)
+        assert !p.a.take_outbox().is_empty()
+        let _ = nonce
+    }
+}
+
+test "a late limit with no queue clears itself after the deadline" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(nonce) = p.a.enqueue_message(DMKEY, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let asks = p.a.take_outbox().map { text => wire.decode_request(text)? }
+        let .Some(lookup) = asks.find({ request => request.op is .ListDevices { .. } }) else {
+            assert false
+            return
+        }
+        let _ = p.a.receive_frame(.Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: DM } }, 10_000)
+        let _ = p.a.receive_frame(.Event { at: 0, event: .ChannelSet { channel: dm_channel(2) } }, 10_000)
+        let _ = p.a.receive_frame(.Fault { n: lookup.n, code: .RateLimited, message: "wait", retry_ms: 5_000 }, 10_000)
+        assert p.a.outgoing.queues.any({ queue => queue.channel == DM && queue.actions.is_empty() && queue.not_before_ms == 15_000 })
+        let _ = p.a.tick(14_999)
+        assert p.a.outgoing.queues.any({ queue => queue.channel == DM && queue.actions.is_empty() && queue.not_before_ms == 15_000 })
+        let _ = p.a.tick(15_000)
+        assert !p.a.outgoing.queues.any({ queue => queue.channel == DM && queue.actions.is_empty() && queue.not_before_ms == 15_000 })
+        let _ = nonce
+    }
+}
+
+test "removing a chat clears deferred split key requests" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let lists = say_to_wide_group(mut p)?
+        assert lists.len() == 2 && lists.all({ request => request.op is .ListDevices { .. } })
+        let _ = p.a.receive_frame(.Fault { n: lists[0].n, code: .RateLimited, message: "wait", retry_ms: 1_000 }, 10_000)
+        let _ = p.a.receive_frame(.Fault { n: lists[1].n, code: .TooLarge, message: "large" }, 10_000)
+        assert p.a.outgoing.queues.any({ queue => queue.channel == GROUP && queue.deferred_ops.len() > 0 })
+        let _ = p.a.receive_frame(.Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: GROUP } }, 10_000)
+        assert p.a.outgoing.queues.any({ queue =>
+            queue.channel == GROUP && queue.actions.is_empty() && queue.deferred_ops.is_empty()
+                && queue.not_before_ms == 11_000
+        })
     }
 }

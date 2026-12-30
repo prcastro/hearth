@@ -32,17 +32,36 @@ priv struct Run {
     due_ms: Map<wire.Id, u64> = Map.new()
     last_sent: Map<wire.Id, u64> = Map.new()
     posted: Set<str> = Set.new()
+    attempts: Map<str, Vec<str>> = Map.new()
+    stored: Map<str, wire.Message> = Map.new()
+    left: Map<str, Vec<u64>> = Map.new()
+    refused: Set<u64> = Set.new()
     burst: u64 = 0
     log: Vec<str> = []
     broken: str = ""
+    open_sealed: bool = false
+    open_epoch: u64 = 1
 }
 
 priv const CHATS: Vec<wire.Id> = [DM, wire.Id { raw: 601 }, wire.Id { raw: 602 }, wire.Id { raw: 603 }]
+priv const OPEN_CHAT: wire.Id = wire.Id { raw: 604 }
 priv const SECRET: str = "secret words"
 
 priv fn run_chat(id: wire.Id, epoch: u64) -> wire.Channel {
     if id == DM { return dm_channel(epoch) }
     wire.Channel { id, kind: .Group, members: [ALICE, BOB, wire.Id { raw: id.raw + 100 }], ..dm_channel(epoch) }
+}
+
+priv fn run_open_chat(epoch: u64, privacy: wire.Privacy) -> wire.Channel {
+    wire.Channel {
+        id: OPEN_CHAT
+        community: wire.NONE
+        kind: .Text
+        name: "open"
+        privacy
+        members: [ALICE, BOB]
+        epoch
+    }
 }
 
 priv fn heal(disk: std.sync.Shared<std.sync.Mutex<Trouble>>) {
@@ -62,13 +81,58 @@ priv fn Run.broke(mut run: Run, rule: str) {
 
 priv fn Run.note(mut run: Run, line: str) { run.log.push("${run.now_ms} ${line}") }
 
+priv fn Run.confirmed_sealed(run: Run, id: wire.Id) -> Option<str> {
+    for event in run.pair.hub.events {
+        if event is .MessageSent { message, .. } && message.id == id {
+            return .Some(message.sealed.clone())
+        }
+    }
+    .None
+}
+
+priv fn Run.expected_delivery(run: Run, nonce: str) -> model.Delivery {
+    for n in run.left.get_cloned(nonce.clone()) ?? [] {
+        if !run.refused.contains(n) { return .Unconfirmed }
+    }
+    .NotSent
+}
+
 priv fn Run.hear(mut run: Run, changes: Vec<model.Change>) {
     for change in changes {
-        let ended: str = match change {
-            .SendConfirmed { nonce, .. } | .ActionDone { nonce, .. } | .SendFailed { nonce, .. } => nonce.clone(),
+        let (ended, failed): (str, bool) = match change {
+            .SendConfirmed { nonce, message } => {
+                let sealed = run.confirmed_sealed(message) ?? {
+                    run.broke("a confirmation for a message nobody sent")
+                    ""
+                }
+                let sent = run.attempts.get_cloned(nonce.clone()) ?? []
+                if !sealed.is_empty() && !sent.contains(sealed.clone()) {
+                    run.broke("a confirmation by a ciphertext that was not sent for its nonce")
+                }
+                (nonce.clone(), false)
+            },
+            .ActionDone { nonce, .. } => (nonce.clone(), false),
+            .SendFailed { nonce, delivery, .. } => {
+                if !nonce.is_empty() {
+                    if delivery != run.expected_delivery(nonce) {
+                        run.broke("a failure report disagrees with the requests that were actually handed off")
+                    }
+                }
+                (nonce.clone(), true)
+            },
             _ => continue,
         }
-        for said in mut run.said { if said.nonce == ended { said.ended = true } }
+        if ended.is_empty() { continue }
+        let still_queued = run.pair.a.outgoing.queues.any({ queue => queue.actions.any({ action => action.nonce == ended }) })
+        if failed && still_queued { continue }
+        let repeated = false
+        for said in mut run.said {
+            if said.nonce == ended {
+                if said.ended { repeated = true }
+                said.ended = true
+            }
+        }
+        if repeated { run.broke("an action ended more than once") }
     }
 }
 
@@ -81,24 +145,85 @@ priv fn Run.check(mut run: Run) {
             .Send { channel, .. } | .Edit { channel, .. } | .React { channel, .. } => channel,
             _ => if asking_index(run.pair.a, request.n) is .Some(index) { run.pair.a.outgoing.queues[index].channel } else { wire.NONE },
         }
+        if !chat.is_none() && model.channel_is_sealed(run.pair.a.state, chat) && !outgoing_allowed(run.pair.a, request.op) {
+            run.broke("plain text left for an encrypted conversation")
+        }
         run.note("asks ${request.n} for ${chat.raw}: ${std.json.encode(request.op)[0..20]}")
         run.burst += 1
         if !chat.is_none() && run.now_ms < (run.due_ms.get_cloned(chat) ?? 0) { run.broke("a request before its deadline") }
         if request.op is .PostLetters { letters } {
             for letter in letters { if !run.posted.insert(letter.data.clone()) { run.broke("a letter posted twice") } }
         }
-        if request.op is .Send { nonce, .. } {
-            let place = run.said.find_index({ said => said.nonce == nonce }) ?? 0
-            if place < (run.last_sent.get_cloned(chat) ?? 0) { run.broke("messages out of order") }
-            run.last_sent.insert(chat, place)
+        let action_nonce: Option<str> = match request.op {
+            .Send { nonce, sealed, .. } => {
+                let place = run.said.find_index({ said => said.nonce == nonce }) ?? 0
+                if place < (run.last_sent.get_cloned(chat) ?? 0) { run.broke("messages out of order") }
+                run.last_sent.insert(chat, place)
+                let seen = run.attempts.get_cloned(nonce.clone()) ?? []
+                if !seen.contains(sealed.clone()) {
+                    seen.push(sealed.clone())
+                    run.attempts.insert(nonce.clone(), seen)
+                }
+                .Some(nonce.clone())
+            },
+            .Edit { .. } | .React { .. } => {
+                let found: Option<str> = .None
+                for queue in run.pair.a.outgoing.queues {
+                    if queue.head == (HeadState.Sent { n: request.n }) && !queue.actions.is_empty() {
+                        found = .Some(queue.actions[0].nonce.clone())
+                    }
+                }
+                found
+            },
+            _ => .None,
+        }
+        if action_nonce is .Some(nonce) {
+            let handed = run.left.get_cloned(nonce.clone()) ?? []
+            if !handed.contains(request.n) {
+                handed.push(request.n)
+                run.left.insert(nonce, handed)
+            }
         }
         run.open.push(Asked { n: request.n, op: request.op.clone(), chat })
+    }
+    for queue in run.pair.a.outgoing.queues {
+        if !queue.actions.is_empty() && !run.pair.a.state.channels.contains(queue.channel) {
+            run.broke("a waiting action for a channel that is gone")
+        }
+    }
+    for pending in run.pair.a.state.pending_sends {
+        if !run.pair.a.state.channels.contains(pending.channel) {
+            run.broke("a pending send for a channel that is gone")
+        }
+    }
+    for said in run.said {
+        if said.ended { continue }
+        let queued = run.pair.a.outgoing.queues.any({ queue => queue.actions.any({ action => action.nonce == said.nonce }) })
+        let pending = run.pair.a.state.pending_sends.any({ item => item.nonce == said.nonce })
+        if !queued && !pending { run.broke("an action vanished without a result") }
+    }
+    for queue in run.pair.a.outgoing.queues {
+        let .Some(action) = queue.actions.get_view(0) else { continue }
+        if queue.head is .Sent { n } && !run.open.any({ asked => asked.n == n }) {
+            run.broke("a sent action has no encoded frame or outstanding handoff")
+        }
+        if queue.head is .Held && !(action.work is .Send { forwarded: false, .. }) {
+            run.broke("a held action has no way forward")
+        }
+    }
+    for n in run.pair.a.state.pending_requests.keys() {
+        if run.pair.a.state.pending_requests.get_view(n) is .Some(.Send { .. }) {
+            if !run.open.any({ asked => asked.n == n }) {
+                run.broke("a send request has no encoded frame or outstanding handoff")
+            }
+        }
     }
     if invariant_broken(run.pair.a) is .Some(why) { run.broke(why) }
     if run.burst > 60 + 20 * run.said.len() { run.broke("too many requests without progress") }
 }
 
 priv fn Run.give(mut run: Run, frame: wire.Frame) needs { Store, std.sys.Random } {
+    if frame is .Fault { n, .. } { let _ = run.refused.insert(n) }
     let text = wire.encode_frame(frame)
     run.note("gets ${text[0..text.floor_char_boundary(std.num.min(90u64, text.len()))]}")
     run.hear(run.pair.a.receive_frame(frame, run.now_ms))
@@ -117,15 +242,29 @@ priv fn Run.wait(mut run: Run, ms: u64) needs { Store, std.sys.Random } {
     run.check()
 }
 
-priv fn Run.wrong_answer(mut run: Run) -> wire.Answer {
-    match run.pick(7) {
+priv fn Run.wrong_answer(mut run: Run, asked: Asked) -> wire.Answer {
+    match run.pick(8) {
         0 => .Done,
         1 => .Session { session: pair_session(43, 8, "wrong", 500) },
         2 => .Devices { devices: [] },
         3 => .Bundles { bundles: [] },
         4 => .Letters { skipped: [] },
         5 => .Letters { skipped: [BDEV, BDEV] },
-        _ => .Sent { message: sample_message(wire.Id { raw: 777 }, BOB) },
+        6 => .Sent { message: sample_message(wire.Id { raw: 777 }, BOB) },
+        _ => {
+            if asked.op is .Send { channel, thread, nonce, .. } {
+                let sent = run.attempts.get_cloned(nonce) ?? []
+                for event in run.pair.hub.events {
+                    if event is .MessageSent { message, .. }
+                        && message.channel == channel && message.thread == thread
+                        && message.author == ALICE && message.device == ADEV
+                        && !sent.contains(message.sealed.clone()) {
+                        return .Sent { message: message.clone() }
+                    }
+                }
+            }
+            .Sent { message: sample_message(wire.Id { raw: 777 }, BOB) }
+        },
     }
 }
 
@@ -148,10 +287,22 @@ priv fn Run.answer(mut run: Run, honest: bool) needs { Store, std.sys.Random } {
     let .Some(asked) = run.open.try_remove(at) else { return }
     let n = asked.n
     let kind = if honest { 9 } else { run.pick(16) }
-    let frame: wire.Frame = if kind < 4 { run.fault(asked) } else if kind < 6 { .Reply { n, answer: run.wrong_answer() } } else {
-        .Reply { n, answer: hub_handle(mut run.pair.hub, ALICE, ADEV, asked.op) }
+    let before = run.pair.hub.events.len()
+    let frame: wire.Frame = if kind < 4 { run.fault(asked) } else if kind < 6 {
+        .Reply { n, answer: run.wrong_answer(asked) }
+    } else {
+        let answer: wire.Answer = if asked.op is .Send { nonce, .. } && run.stored.get_cloned(nonce) is .Some(message) {
+            .Sent { message }
+        } else {
+            let fresh = hub_handle(mut run.pair.hub, ALICE, ADEV, asked.op)
+            if asked.op is .Send { nonce, .. } && fresh is .Sent { message } {
+                run.stored.insert(nonce.clone(), message.clone())
+            }
+            fresh
+        }
+        .Reply { n, answer }
     }
-    if kind == 6 && asked.op is .Send { .. } {
+    if kind == 6 && asked.op is .Send { .. } && run.pair.hub.events.len() > before {
         let echo = run.pair.hub.events[run.pair.hub.events.len() - 1].clone()
         run.happen(echo)
     }
@@ -184,8 +335,9 @@ priv fn Run.help(mut run: Run, cancel: bool) needs { Store, std.sys.Random } {
         if queue.head is .Held && !cancel && !run.pair.a.retry(action.nonce) { run.broke("a held message that cannot be retried") }
         if queue.head is .Blocked { devices, .. } && run.pair.a.outgoing.queues.any({ now => now == queue }) {
             if cancel {
-                run.hear([.SendFailed { channel: queue.channel, thread: action.thread, nonce: action.nonce.clone(), fault: keys_unavailable() }])
                 let _ = run.pair.a.cancel_blocked(queue.channel, action.nonce)
+                let delivery = run.expected_delivery(action.nonce)
+                run.hear([.SendFailed { channel: queue.channel, thread: action.thread, nonce: action.nonce.clone(), action: .Message, fault: keys_unavailable(), delivery }])
             } else if !devices.any({ device => run.pair.a.confirm_device(device, device_code(device), .AcceptContact) }) {
                 if !run.pair.a.refresh_blocked(queue.channel, action.nonce) { run.broke("a blocked chat that cannot be refreshed") }
             }
@@ -196,7 +348,7 @@ priv fn Run.help(mut run: Run, cancel: bool) needs { Store, std.sys.Random } {
     run.wait(1)
 }
 
-priv fn Run.reconnect(mut run: Run) needs { Store, std.sys.Random } {
+priv fn Run.reconnect(mut run: Run, omit: Option<u64> = .None) needs { Store, std.sys.Random } {
     run.note("reconnects")
     run.pair.a.link_down(run.now_ms)
     run.open.clear()
@@ -207,13 +359,26 @@ priv fn Run.reconnect(mut run: Run) needs { Store, std.sys.Random } {
     run.pair.a.link_up(run.conn)
     let n = fixture_snapshot_number(mut run.pair.a)
     let epoch = run.epoch
-    run.give(.Reply { n, answer: .Session { session: wire.Session { directs: CHATS.map { id => run_chat(id, epoch) }, ..pair_session(42, 9, "", 500) } } })
+    let directs: Vec<wire.Channel> = []
+    for index in 0..CHATS.len() {
+        if omit == .Some(index) { continue }
+        directs.push(run_chat(CHATS[index], epoch))
+    }
+    let privacy: wire.Privacy = if run.open_sealed { .Sealed } else { .Open }
+    directs.push(run_open_chat(run.open_epoch, privacy))
+    run.give(.Reply { n, answer: .Session { session: wire.Session { directs, ..pair_session(42, 9, "", 500) } } })
 }
 
 priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) needs { Store, std.sys.Random } {
-    let kind = run.pick(40)
-    if kind < 6 { run.speak(); return }
-    if kind < 26 { run.answer(false); return }
+    let kind = run.pick(43)
+    if kind < 6 {
+        run.speak()
+        return
+    }
+    if kind < 26 {
+        run.answer(false)
+        return
+    }
     match kind {
         26 | 27 | 28 => { let ms = 1 + run.pick(3_000); run.wait(ms) },
         29 | 30 => run.help(false),
@@ -227,8 +392,43 @@ priv fn Run.step(mut run: Run, disk: std.sync.Shared<std.sync.Mutex<Trouble>>) n
             let at = run.pick(CHATS.len())
             run.happen(.ChannelSet { channel: run_chat(CHATS[at], run.epoch) })
         },
-        38 => { heal(disk); run.reconnect() },
+        38 => {
+            heal(disk)
+            run.reconnect()
+        },
         39 => run.happen(.DevicesChanged { user: BOB }),
+        40 => {
+            let at = run.pick(CHATS.len())
+            let channel = CHATS[at]
+            run.note("removes channel ${channel.raw}")
+            run.happen(.ChannelRemoved { community: wire.NONE, channel })
+            run.happen(.ChannelSet { channel: run_chat(channel, run.epoch) })
+        },
+        41 => {
+            heal(disk)
+            run.reconnect(.Some(run.pick(CHATS.len())))
+        },
+        42 => {
+            if !run.open_sealed {
+                run.open_sealed = true
+                run.open_epoch += 1
+                let key = model.ThreadKey { channel: OPEN_CHAT, thread: wire.NONE }
+                if run.pick(2) == 0 {
+                    let started = run.pair.a.enqueue_message(key, SECRET, [], wire.NONE)
+                    if started is .Some(nonce) {
+                        run.said.push(Said { nonce: nonce.clone() })
+                    }
+                } else {
+                    let _ = run.pair.a.ask(.Edit { channel: OPEN_CHAT, message: wire.Id { raw: 333 }, body: SECRET.clone(), mentions: [] })
+                    let _ = run.pair.a.ask(.React { channel: OPEN_CHAT, message: wire.Id { raw: 333 }, emoji: SECRET.clone(), on: true })
+                }
+                run.burst = 0
+                run.happen(.ChannelSet { channel: run_open_chat(run.open_epoch, .Sealed) })
+            } else {
+                let ms = 1 + run.pick(3_000)
+                run.wait(ms)
+            }
+        },
         _ => (),
     }
 }
@@ -248,6 +448,9 @@ priv fn Run.finish(mut run: Run) needs { Store, std.sys.Random } {
         run.help(false)
         run.settle()
     }
+    if run.pair.a.outgoing.queues.any({ queue => queue.head is .Blocked { .. } && !queue.actions.is_empty() }) {
+        run.broke("a chat stayed blocked after the server recovered")
+    }
     if run.pair.a.is_sealing() { run.broke("an action that never ends") }
     if run.said.any({ said => !said.ended }) { run.broke("an action that ends without a result") }
 }
@@ -263,6 +466,7 @@ priv fn play(seed: u64, steps: u64) -> str fails { seal.letter.Error } {
             if id != DM { hub_put_device(mut run.pair.hub, test_device(id.raw + 200, wire.Id { raw: id.raw + 100 }, keys)) }
             run.happen(.ChannelSet { channel: run_chat(id, 1) })
         }
+        run.happen(.ChannelSet { channel: run_open_chat(1, .Open) })
         for _ in 0..steps { if run.broken.is_empty() { run.step(state) } }
         heal(state)
         if run.broken.is_empty() { run.finish() }
