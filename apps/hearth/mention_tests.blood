@@ -19,7 +19,7 @@ priv struct MentionWindow {
     open: Option<MentionMark>
     loaded: Option<(str, bool)>
     dialog: bool
-    dialog_searches: Vec<str>
+    resume: Option<u64>
     conn: u64
     cursor: u64
 }
@@ -36,6 +36,7 @@ priv struct MentionMark {
     query: str
     pick: MentionPick = .Default
     owed: bool = false
+    request: Option<u64> = .None
     seen: Vec<u64> = []
 }
 
@@ -110,7 +111,7 @@ priv fn mention_window(side: Side, here: u64 = 101) -> MentionWindow needs { cli
     let _ = app.servers[0].client.take_outbox()
     let h = MentionWindow {
         app, w: ui.Scene.open<Msg>(128u64, 720.0, 480.0), sh: ui.FakeShell {}, side, users, page: 10, people, roles
-        gone: [], waiting: [], sent: [], claimed: [], searches: [], open: .None, loaded: .None, dialog: false, dialog_searches: [], conn: 1, cursor: 10
+        gone: [], waiting: [], sent: [], claimed: [], searches: [], open: .None, loaded: .None, dialog: false, resume: .None, conn: 1, cursor: 10
     }
     h.draw()
     h.click(composer_id(side))
@@ -166,7 +167,13 @@ priv fn MentionWindow.collect(mut h: MentionWindow) {
                 h.searches.push(search.clone())
                 h.waiting.push(request)
             }
-            .Kick { .. } | .Ban { .. } | .Resume { .. } => h.waiting.push(request)
+            .Edit { body, sealed, mentions, .. } => {
+                assert sealed.is_empty()
+                h.sent.push(body.clone())
+                h.claimed = mentions.clone()
+            }
+            .Kick { .. } | .Ban { .. } => h.waiting.push(request)
+            .Resume { .. } => h.resume = .Some(request.n)
             _ => ()
         }
     }
@@ -270,32 +277,51 @@ priv fn MentionWindow.rename(mut h: MentionWindow, raw: u64, name: str, display:
     }
 }
 
-priv fn MentionWindow.resume_request(mut h: MentionWindow) -> u64 {
+priv fn MentionWindow.ready(h: MentionWindow) -> bool { h.app.servers[0].client.ready() }
+
+priv fn MentionWindow.take_resume(mut h: MentionWindow) -> u64 {
     h.collect()
-    let found = 0u64
-    for request in h.waiting {
-        if request.op is .Resume { .. } { found = request.n }
+    std.mem.replace(mut h.resume, .None) ?? {
+        assert false
+        0
     }
-    h.waiting.clear()
-    assert found != 0
-    found
 }
 
-priv fn MentionWindow.reconnect(mut h: MentionWindow) needs { client.Store, std.sys.Random } {
+priv fn MentionWindow.drop_link(mut h: MentionWindow) needs { client.Store, std.sys.Random } {
     let server = h.app.servers[0].key
     let epoch = h.app.servers[0].net_epoch
     h.conn += 1
-    h.loaded = .None
+    if h.open is .Some(found) && found.request is .Some(n) {
+        let lost = h.waiting.any({ request => request.n == n })
+        h.open = .Some(MentionMark { owed: lost, request: .None, ..found.clone() })
+    }
+    h.waiting.clear()
     assert h.app.handle_net_event(server, epoch, .Down { reason: "connection closed" })
     h.draw()
     assert h.app.handle_net_event(server, epoch, .Up { conn: h.conn })
-    let _ = h.resume_request()
-    h.receive(.Reset)
-    let n = h.resume_request()
-    h.cursor += 1
-    h.receive(.Reply { n, answer: .Session { session: mention_session(h.users, h.people, h.roles, h.cursor, "") } })
-    h.drop_lost_picks()
-    assert h.app.servers[0].client.ready()
+    h.draw()
+    assert !h.ready()
+    if h.app.servers[0].overlay is .None { h.focus_box() }
+}
+
+priv fn MentionWindow.sign_in_again(mut h: MentionWindow, snapshot: bool) needs { client.Store, std.sys.Random } {
+    let n = h.take_resume()
+    if snapshot {
+        h.loaded = .None
+        h.receive(.Reset)
+        let again = h.take_resume()
+        h.cursor += 1
+        h.receive(.Reply { n: again, answer: .Session { session: mention_session(h.users, h.people, h.roles, h.cursor, "") } })
+        h.drop_lost_picks()
+    } else {
+        h.receive(.Reply { n, answer: .Done })
+    }
+    assert h.ready()
+}
+
+priv fn MentionWindow.reconnect(mut h: MentionWindow) needs { client.Store, std.sys.Random } {
+    h.drop_link()
+    h.sign_in_again(true)
 }
 
 priv fn MentionWindow.open_dialog(mut h: MentionWindow, item: MenuItem) {
@@ -313,6 +339,17 @@ priv fn MentionWindow.close_dialog(mut h: MentionWindow) {
     if h.app.servers[0].overlay is .Dialog(_) { h.key(.Escape) }
     assert h.app.servers[0].overlay is .None
     if h.w.focused() != composer_id(h.side) { h.focus_box() }
+}
+
+priv fn MentionWindow.leave_dialog(mut h: MentionWindow) {
+    h.searches.clear()
+    h.dialog = false
+    h.close_dialog()
+}
+
+priv fn MentionWindow.refuse(mut h: MentionWindow) needs { client.Store, std.sys.Random } {
+    let request = h.waiting.remove(0) ?? { return }
+    h.receive(.Fault { n: request.n, code: .RateLimited, message: "no", retry_ms: 1000 })
 }
 
 priv fn MentionWindow.focus_box(mut h: MentionWindow) {
@@ -629,6 +666,8 @@ test "a role is the default once its whole name is typed or the letters are answ
                         _ => {
                             h.reconnect()
                             h.focus_box()
+                            assert h.selected().is_empty()
+                            h.answer_all()
                         }
                     }
                     assert h.selected() == [500u64]
@@ -1108,6 +1147,232 @@ test "the message box does not search while a dialog uses the member page" {
     }
 }
 
+test "a mention typed while signing in again is searched once and selects no role before the answer" {
+    for side in [Side.Main, Side.Thread] {
+        for snapshot in [false, true] {
+            for (query, person) in [("ben", 2u64), ("eve", 7), ("mod", 500)] {
+                provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+                    let h = mention_window(side)
+                    h.drop_link()
+                    h.write("hi @${query}")
+                    for _ in 0..3u64 { h.wait() }
+                    assert h.is_open()
+                    assert h.selected().is_empty()
+                    h.key(.Enter)
+                    h.key(.Tab)
+                    assert h.text() == "hi @${query}"
+                    assert h.searches.is_empty()
+                    h.sign_in_again(snapshot)
+                    h.focus_box()
+                    assert h.searches == [query.clone()]
+                    assert h.selected().is_empty()
+                    h.key(.Enter)
+                    assert h.text() == "hi @${query}"
+                    h.answer_all()
+                    for _ in 0..3u64 { h.wait() }
+                    assert h.searches == [query.clone()]
+                    assert h.selected() == [person]
+                    h.key(.Enter)
+                    assert h.text() == "hi <@${person}> "
+                    assert h.sent.is_empty()
+                    h.key(.Enter)
+                    assert h.sent == ["hi <@${person}>"]
+                    assert h.claimed == [mention_id(person)]
+                }
+            }
+        }
+    }
+}
+
+test "a lost connection keeps the open suggestions and the pick" {
+    for side in [Side.Main, Side.Thread] {
+        for snapshot in [false, true] {
+            for (query, raw) in [("chi", 4u64), ("eve", 100)] {
+                provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+                    let h = mention_window(side)
+                    h.write("hi @${query}")
+                    h.wait()
+                    h.answer_all()
+                    h.key(.Down)
+                    assert h.selected() == [raw]
+                    h.drop_link()
+                    assert h.selected() == [raw]
+                    h.sign_in_again(snapshot)
+                    h.focus_box()
+                    for _ in 0..3u64 { h.wait() }
+                    assert h.searches == [query.clone()]
+                    assert h.selected() == [raw]
+                    h.key(.Enter)
+                    assert h.text() == "hi <@${raw}> "
+                    assert h.sent.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "a search lost with the connection is sent once more, for the current letters only" {
+    for side in [Side.Main, Side.Thread] {
+        for snapshot in [false, true] {
+            for change in ["none", "letters", "close", "pick"] {
+                provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+                    let h = mention_window(side)
+                    h.write("hi @ev")
+                    h.wait()
+                    assert h.searches == ["ev"]
+                    h.drop_link()
+                    match change {
+                        "letters" => h.write("e")
+                        "close" => h.key(.Escape)
+                        "pick" => h.key(.Down)
+                        _ => ()
+                    }
+                    for _ in 0..3u64 { h.wait() }
+                    h.sign_in_again(snapshot)
+                    h.focus_box()
+                    for _ in 0..3u64 { h.wait() }
+                    let expected: Vec<str> = match change {
+                        "letters" => ["ev", "eve"]
+                        "close" => ["ev"]
+                        _ => ["ev", "ev"]
+                    }
+                    assert h.searches == expected
+                    assert h.selected() == if change == "pick" { [100u64] } else { [] }
+                    h.answer_all()
+                    for _ in 0..3u64 { h.wait() }
+                    assert h.searches == expected
+                    let selected: Vec<u64> = match change {
+                        "close" => []
+                        "pick" => [100]
+                        _ => [7]
+                    }
+                    assert h.selected() == selected
+                }
+            }
+        }
+    }
+}
+
+test "a refused search is not repeated, also after a reconnect" {
+    for side in [Side.Main, Side.Thread] {
+        for snapshot in [false, true] {
+            provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+                let h = mention_window(side)
+                h.drop_link()
+                h.write("hi @mod")
+                h.wait()
+                h.sign_in_again(snapshot)
+                h.focus_box()
+                assert h.selected().is_empty()
+                h.refuse()
+                assert h.selected() == [500u64]
+                h.reconnect()
+                h.focus_box()
+                for _ in 0..3u64 { h.wait() }
+                assert h.searches == ["mod"]
+                h.key(.Enter)
+                assert h.text() == "hi <@500> "
+            }
+        }
+    }
+}
+
+test "a private chat never searches after a reconnect" {
+    for side in [Side.Main, Side.Thread] {
+        for snapshot in [false, true] {
+            provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+                let h = mention_window(side, 200)
+                h.drop_link()
+                h.write("hi @b")
+                h.wait()
+                h.sign_in_again(snapshot)
+                h.focus_box()
+                for _ in 0..3u64 { h.wait() }
+                assert h.searches.is_empty()
+                assert h.selected() == [2u64]
+            }
+        }
+    }
+}
+
+test "a mention search waits for a dialog opened during a reconnect" {
+    for side in [Side.Main, Side.Thread] {
+        for snapshot in [false, true] {
+            for item in [MenuItem.Members { community: mention_id(100) }, MenuItem.Roles { community: mention_id(100) }] {
+                for early in [false, true] {
+                    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+                        let h = mention_window(side)
+                        h.drop_link()
+                        h.write("hi @eve")
+                        if !early { h.wait() }
+                        h.open_dialog(item)
+                        h.sign_in_again(snapshot)
+                        h.answer_all()
+                        for _ in 0..4u64 { h.wait() }
+                        assert !h.searches.contains("eve")
+                        h.close_dialog()
+                        for _ in 0..3u64 { h.wait() }
+                        assert h.searches.filter({ search => search == "eve" }).len() == 1
+                        h.answer_all()
+                        assert h.selected() == [7u64]
+                        h.key(.Enter)
+                        assert h.text() == "hi <@7> "
+                        assert h.sent.is_empty()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "an edit kept during a reconnect sends its open mention as text and searches only after typing" {
+    for side in [Side.Main, Side.Thread] {
+        for snapshot in [false, true] {
+            provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+                let h = mention_window(side)
+                let key = h.app.key(side)
+                let state = h.app.servers[0].client.state.clone()
+                match side {
+                    .Main => h.app.servers[0].main.composer.edit(key, mention_id(950), "hi", state)
+                    .Thread => h.app.servers[0].side.composer.edit(key, mention_id(950), "hi", state)
+                }
+                h.draw()
+                h.drop_link()
+                h.key(.End)
+                h.write(" @eve")
+                h.wait()
+                assert h.is_open()
+                h.key(.Enter)
+                assert h.text() == "hi @eve"
+                assert h.is_open()
+                h.input(.Key { key: .Enter, mods: ui.Mods { cmd: true } })
+                assert h.text() == "hi @eve"
+                assert h.draft().edit.is_some()
+                assert !h.is_open()
+                h.sign_in_again(snapshot)
+                h.focus_box()
+                for _ in 0..3u64 { h.wait() }
+                assert h.searches.is_empty()
+                assert h.sent.is_empty()
+                h.write("x")
+                h.key(.Backspace)
+                h.wait()
+                assert h.searches == ["eve"]
+                assert h.selected().is_empty()
+                h.answer_all()
+                h.key(.Enter)
+                assert h.text() == "hi <@7> "
+                assert h.sent.is_empty()
+                h.key(.Enter)
+                assert h.sent == ["hi <@7>"]
+                assert h.claimed == [mention_id(7)]
+                assert h.text().is_empty()
+                assert h.draft().edit.is_none()
+            }
+        }
+    }
+}
+
 priv fn mention_must(condition: bool, seed: u64, step: u64, message: str) needs { std.test.Asserts } {
     if !condition { std.test.fail_msg("mention seed=${seed} step=${step}: ${message}") }
 }
@@ -1150,6 +1415,7 @@ priv fn MentionWindow.note(mut h: MentionWindow, step: MentionStep) {
     if mark.query != query {
         mark.pick = .Default
         mark.owed = true
+        mark.request = .None
         mark.query = query
     }
     h.open = .Some(mark)
@@ -1190,7 +1456,7 @@ priv fn MentionWindow.check_offers(h: MentionWindow, seed: u64, step: u64) needs
 
 priv fn MentionWindow.is_answered(h: MentionWindow, mark: MentionMark) -> bool {
     if h.loaded is .Some((search, complete)) && (search == mark.query || (search.is_empty() && complete)) { return true }
-    !mark.owed && !h.waiting.any({ request => request.op is .Members { search, .. } && search == mark.query })
+    !mark.owed && !(mark.request is .Some(n) && h.waiting.any({ request => request.n == n }))
 }
 
 priv fn MentionWindow.may_be_default(h: MentionWindow, raw: u64, mark: MentionMark) -> bool {
@@ -1253,6 +1519,10 @@ priv fn MentionWindow.confirm(mut h: MentionWindow, key: ui.KeyIn, seed: u64, st
         if !selected.is_empty() { h.note(.Moved) }
     } else {
         h.note(.Other)
+        if !h.ready() {
+            mention_must(h.sent.len() == sent, seed, step, "a message was sent before signing in")
+            return
+        }
         let sent_text = if h.sent.len() > sent { h.sent[h.sent.len() - 1].clone() } else { h.text() }
         mention_must(sent_text == before.trim() || sent_text == before, seed, step, "a closed list changed the message")
         mention_must(h.sent.len() == sent || h.claimed == editing.mentions(before).map({ raw => mention_id(raw) }), seed, step, "'${before}' claims ${h.claimed}")
@@ -1265,6 +1535,7 @@ priv fn MentionWindow.confirm_and_send(mut h: MentionWindow, key: ui.KeyIn, seed
     let selected = h.selected()
     if !h.in_box() || selected.is_empty() { return }
     h.confirm(key, seed, step)
+    if !h.ready() { return }
     let sent = h.sent.len()
     h.key(.Enter)
     mention_must(h.sent.len() == sent + 1, seed, step, "the finished message was not sent once")
@@ -1319,10 +1590,10 @@ priv fn MentionWindow.settle(mut h: MentionWindow, text: str, seed: u64, step: u
 
 priv fn MentionWindow.pause(mut h: MentionWindow, seed: u64, step: u64)
     needs { client.Store, std.sys.Random, Measure, std.test.Asserts } {
-    let due = h.in_box() && h.searches.is_empty() && h.open is .Some(mark) && mark.owed
-        && !h.dialog_searches.contains(mark.query)
+    let due = h.in_box() && h.ready() && h.searches.is_empty() && h.open is .Some(mark) && mark.owed
     h.wait()
     mention_must(!due || h.searches == [h.query()], seed, step, "'${h.text()}' searched for ${h.searches}")
+    h.check_searches(seed, step)
 }
 
 priv fn MentionWindow.arrow(mut h: MentionWindow, key: ui.KeyIn) {
@@ -1353,7 +1624,7 @@ priv fn MentionWindow.click_row(mut h: MentionWindow, pick: u64, seed: u64, step
     let span = h.span()
     let sent = h.sent.len()
     h.press(x, y)
-    if pick % 3 == 0 {
+    if pick % 3 == 0 && h.ready() {
         h.remove_role(501)
     } else if !h.waiting.is_empty() {
         h.answer(0)
@@ -1411,7 +1682,7 @@ priv fn MentionWindow.look_up_members(mut h: MentionWindow, pick: u64)
         h.wait()
         h.answer_all()
     }
-    h.close_dialog()
+    h.leave_dialog()
 }
 
 priv fn MentionWindow.kick_someone(mut h: MentionWindow, pick: u64) needs { client.Store, std.sys.Random, Measure } {
@@ -1429,7 +1700,7 @@ priv fn MentionWindow.kick_someone(mut h: MentionWindow, pick: u64) needs { clie
         h.click(button)
         if !h.waiting.is_empty() { h.answer(h.waiting.len() - 1, pick % 4 != 3) }
     }
-    h.close_dialog()
+    h.leave_dialog()
 }
 
 priv fn MentionWindow.rename_someone(mut h: MentionWindow, pick: u64) needs { client.Store, std.sys.Random } {
@@ -1439,10 +1710,15 @@ priv fn MentionWindow.rename_someone(mut h: MentionWindow, pick: u64) needs { cl
     h.rename(raw, if pick % 2 == 0 { "user${raw}" } else { "chi${raw}" }, names[(pick / 2) % 4])
 }
 
-priv fn MentionWindow.come_back(mut h: MentionWindow, pick: u64) needs { client.Store, std.sys.Random } {
-    if pick % 3 == 0 { h.change_people(pick / 3) }
-    if pick % 3 == 1 && h.roles.contains(500) { h.roles = h.roles.filter { raw => raw != 500 } }
-    h.reconnect()
+priv fn MentionWindow.change_link(mut h: MentionWindow, pick: u64) needs { client.Store, std.sys.Random } {
+    if h.ready() {
+        h.drop_link()
+        if pick % 4 != 0 { return }
+    }
+    let snapshot = pick % 2 == 0
+    if snapshot && pick % 3 == 0 { h.change_people(pick / 3) }
+    if snapshot && pick % 3 == 1 && h.roles.contains(500) { h.roles = h.roles.filter { raw => raw != 500 } }
+    h.sign_in_again(snapshot)
     if h.app.servers[0].overlay is .None { h.focus_box() }
 }
 
@@ -1452,7 +1728,7 @@ priv fn MentionWindow.act(mut h: MentionWindow, action: u64, seed: u64, step: u6
     let texts: Vec<str> = [
         "@", "chi", "be", "n", " ", "mod", " @chi", "@be", "@eve", "c", " @moderator", " @Everyone", "ryone", ",", "erator"
     ]
-    match action % 42 {
+    match action % 47 {
         0 | 1 | 2 => h.settle([" @chi", " @be", " @mod", " @ch", " @eve", " @e"][pick % 6], seed, step)
         3 | 4 | 5 => h.enter(.Commit { text: texts[pick % texts.len()].clone() })
         6 => h.paste([" @chi", "@eve", "ve", "plain", "@mod", "@everyone"][pick % 6])
@@ -1473,24 +1749,26 @@ priv fn MentionWindow.act(mut h: MentionWindow, action: u64, seed: u64, step: u6
         25 | 26 | 27 => if !h.waiting.is_empty() { h.answer(pick % std.num.min(h.waiting.len(), 2u64)) }
         28 | 29 => h.look_up_members(pick)
         30 => if h.in_box() { h.open_dialog(.Roles { community: mention_id(100) }) }
-        31 | 32 => if h.app.servers[0].overlay is .Dialog(_) { h.close_dialog() }
+        31 | 32 => if h.app.servers[0].overlay is .Dialog(_) { h.leave_dialog() }
         33 => h.kick_someone(pick)
-        34 => h.remove_role(500 + pick % 2)
-        35 => h.rename_someone(pick)
+        34 => if h.ready() { h.remove_role(500 + pick % 2) }
+        35 => if h.ready() { h.rename_someone(pick) }
         36 => h.click_and_undo(pick, seed, step)
         37 | 38 => h.escape()
         39 | 40 => h.repeat_mention(pick, seed, step)
-        _ => h.come_back(pick)
+        41 => h.refuse()
+        _ => h.change_link(pick)
     }
 }
 
 priv fn MentionWindow.check_searches(mut h: MentionWindow, seed: u64, step: u64) needs { std.test.Asserts } {
     for search in h.searches {
-        if h.dialog {
-            h.dialog_searches.push(search.clone())
-        } else if h.open is .Some(mark) {
-            mention_must(mark.owed && mark.query == search, seed, step, "searched for '${search}' in '${h.text()}'")
-            h.open = .Some(MentionMark { owed: false, ..mark.clone() })
+        if h.dialog { continue }
+        let wanted = h.open is .Some(mark) && mark.owed && mark.query == search
+        mention_must(wanted, seed, step, "searched for '${search}' in '${h.text()}'")
+        if h.open is .Some(mark) {
+            let request = h.waiting.find({ request => request.op is .Members { search: asked, .. } && asked == search })
+            h.open = .Some(MentionMark { owed: false, request: request.map({ move found => found.n }), ..mark.clone() })
         }
     }
     h.searches.clear()
@@ -1512,6 +1790,21 @@ priv fn mention_run(actions: [u64], seed: u64) -> MentionWindow
     h
 }
 
+priv fn MentionWindow.finish(mut h: MentionWindow, seed: u64, step: u64)
+    needs { client.Store, std.sys.Random, Measure, std.test.Asserts } {
+    if step % 2 == 0 { return }
+    h.dialog = h.app.servers[0].overlay is .Dialog(_)
+    if !h.ready() { h.sign_in_again(false) }
+    if h.app.servers[0].overlay is .Dialog(_) { h.leave_dialog() }
+    h.check_searches(seed, step)
+    h.focus_box()
+    h.pause(seed, step)
+    h.answer_all()
+    for _ in 0..3u64 { h.wait() }
+    h.check_searches(seed, step)
+    h.check_list(seed, step)
+}
+
 priv fn mention_seeds(first: u64, count: u64, steps: u64) needs { std.test.Asserts } {
     for seed in first..first + count {
         let actions: Vec<u64> = []
@@ -1522,6 +1815,7 @@ priv fn mention_seeds(first: u64, count: u64, steps: u64) needs { std.test.Asser
             provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
                 let h = mention_run(actions, seed)
                 let key: ui.KeyIn = if value % 2 == 0 { .Enter } else { .Tab }
+                h.finish(seed, step)
                 if h.selected().is_empty() { h.confirm(key, seed, step) } else { h.confirm_and_send(key, seed, step) }
             }
         }

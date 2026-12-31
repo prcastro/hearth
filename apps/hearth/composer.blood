@@ -48,8 +48,11 @@ pub struct Mentions {
     community: wire.Id
     people: Vec<Candidate>
     picked: Option<wire.Id>
-    due_ms: Option<u64>
+    search: MentionSearch
 }
+
+@derive(Copy, Eq, Show)
+priv enum MentionSearch { Settled, Due { at_ms: u64 }, Wanted, Sent { n: u64 } }
 
 @derive(Copy, Eq, Show)
 priv enum TextEdit { Typed, Restored, Other }
@@ -403,7 +406,7 @@ priv fn Mentions.new(state: model.State, key: model.ThreadKey, start: u64) -> Me
         .Some(channel) => channel.community
         .None => wire.NONE
     }
-    let mentions = Mentions { start, query: "", community, people: [], picked: .None, due_ms: .None }
+    let mentions = Mentions { start, query: "", community, people: [], picked: .None, search: .Settled }
     mentions.learn(state)
     mentions
 }
@@ -412,7 +415,7 @@ priv fn Mentions.change_query(mut mentions: Mentions, state: model.State, move q
     if mentions.query == query { return }
     mentions.query = query
     mentions.picked = .None
-    if mentions.community.is_some() { mentions.due_ms = .Some(now_ms + MENTION_DELAY_MS) }
+    if mentions.community.is_some() { mentions.search = .Due { at_ms: now_ms + MENTION_DELAY_MS } }
     mentions.learn(state)
 }
 
@@ -442,11 +445,7 @@ priv fn Mentions.answered(mentions: Mentions, state: model.State) -> bool {
     if state.member_pages.get_view(mentions.community) is .Some(page) {
         if page.search == mentions.query || (page.search.is_empty() && !page.more) { return true }
     }
-    if mentions.due_ms.is_some() { return false }
-    for op in state.pending_requests.values_view() {
-        if op is .Members { community, search, .. } && community == mentions.community && search == mentions.query { return false }
-    }
-    true
+    mentions.search is .Settled
 }
 
 priv fn Mentions.list(mentions: Mentions, state: model.State, key: model.ThreadKey, now_ms: u64) -> Vec<Candidate> {
@@ -502,7 +501,16 @@ priv fn Mentions.move_choice(mut mentions: Mentions, list: [Candidate], up: bool
     mentions.picked = .Some(list[next].id)
 }
 
+priv fn Mentions.search_lost(mut mentions: Mentions) {
+    if mentions.search is .Sent { .. } { mentions.search = .Wanted }
+}
+
 priv fn Mentions.follow(mut mentions: Mentions, state: model.State, key: model.ThreadKey, change: model.Change) {
+    match change {
+        .Members { n, .. } | .Fault { n, .. } if mentions.search == .Sent { n } => mentions.search = .Settled
+        .Session { .. } => mentions.search_lost()
+        _ => ()
+    }
     if !state.channels.contains(key.channel) { return }
     mentions.people = mentions.people.map { person => person.current(state) }
     match change {
@@ -646,13 +654,29 @@ priv fn submit(mut draft: Draft, key: model.ThreadKey) -> Vec<Act> {
     if draft.edit is .Some {
         let message = match draft.edit { .Some(edit) => edit.id, .None => wire.NONE }
         acts.push(.SubmitEdit { key, message, body: body.clone(), mentions: ids })
-        draft.edit = .None
-        draft.before_edit = .None
     } else {
         let quote = match draft.quote { .Some(q) => q.id, .None => wire.NONE }
         acts.push(.Say { key, body: body.clone(), mentions: ids, quote })
         draft.quote = .None
+        draft.text = editing.Text.new()
+        draft.top = 0
+        draft.follow = true
     }
+    close_mentions(mut draft)
+    draft.last_typing_ms = .None
+    draft.preedit = ""
+    draft.note = ""
+    acts
+}
+
+pub fn Composer.edit_accepted(mut composer: Composer, key: model.ThreadKey, state: model.State) needs { Measure } {
+    let .Some(draft) = composer.drafts.remove(key) else { return }
+    if draft.edit is .None {
+        composer.drafts.insert(key, move draft)
+        return
+    }
+    draft.edit = .None
+    draft.before_edit = .None
     draft.text = editing.Text.new()
     draft.top = 0
     draft.follow = true
@@ -660,7 +684,8 @@ priv fn submit(mut draft: Draft, key: model.ThreadKey) -> Vec<Act> {
     draft.last_typing_ms = .None
     draft.preedit = ""
     draft.note = ""
-    acts
+    draft.sync_layout(state, mut composer.widths)
+    composer.drafts.insert(key, move draft)
 }
 
 priv fn after_edit(mut draft: Draft) {
@@ -995,21 +1020,44 @@ pub fn Composer.on(
 
 pub fn Composer.search_waiting(composer: Composer) -> bool {
     for draft in composer.drafts.values_view() {
-        if draft.mentions is .Some(mentions) && mentions.due_ms.is_some() { return true }
+        if draft.mentions is .Some(mentions) && mentions.search is .Due { .. } { return true }
     }
     false
 }
 
-pub fn Composer.take_search(mut composer: Composer, key: model.ThreadKey, now_ms: u64) -> Option<wire.Op> {
+pub fn Composer.search_due(mut composer: Composer, key: model.ThreadKey, now_ms: u64) {
+    composer.change_mentions(key) { mut mentions =>
+        if mentions.search is .Due { at_ms } && now_ms >= at_ms { mentions.search = .Wanted }
+    }
+}
+
+pub fn Composer.take_search(mut composer: Composer, state: model.State, key: model.ThreadKey) -> Option<wire.Op> {
     let search: Option<wire.Op> = .None
-    let _ = composer.drafts.modify(key, |mut draft: Draft| {
-        let .Some(mentions) = draft.mentions else { return }
-        let .Some(due) = mentions.due_ms else { return }
-        if now_ms < due { return }
+    composer.change_mentions(key) { mut mentions =>
+        if !(mentions.search is .Wanted) { return }
+        mentions.search = .Settled
+        if !community_member(state, mentions.community) { return }
         search = .Some(.Members { community: mentions.community, search: mentions.query.clone(), after: wire.NONE })
-        draft.mentions = .Some(Mentions { due_ms: .None, ..mentions.clone() })
-    })
+    }
     search
+}
+
+pub fn Composer.search_sent(mut composer: Composer, key: model.ThreadKey, n: u64) {
+    composer.change_mentions(key) { mut mentions => mentions.search = .Sent { n } }
+}
+
+pub fn Composer.connection_lost(mut composer: Composer) {
+    for key in composer.drafts.keys() {
+        composer.change_mentions(key) { mut mentions => mentions.search_lost() }
+    }
+}
+
+priv fn Composer.change_mentions(mut composer: Composer, key: model.ThreadKey, change: |mut Mentions|) {
+    let _ = composer.drafts.modify(key, |mut draft: Draft| {
+        let .Some(mentions) = std.mem.replace(mut draft.mentions, .None) else { return }
+        change(mut mentions)
+        draft.mentions = .Some(move mentions)
+    })
 }
 
 pub fn Composer.follow_change(mut composer: Composer, state: model.State, change: model.Change) {

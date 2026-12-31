@@ -1,0 +1,214 @@
+namespace hearth
+
+priv fn er_id(raw: u64) -> wire.Id { wire.Id { raw } }
+
+priv fn er_send_id(side: Side) -> ui.Id {
+    let rooms = ui.key("root").child("app").child("body").child("rooms")
+    let room = if side == .Main { rooms.child("main") } else { rooms.child("thread_pane").child("thread_body") }
+    room.child("composer").child("box").child("send")
+}
+
+priv fn er_draft(app: App, slot: u64, side: Side, key: model.ThreadKey) -> Draft {
+    let composer = if side is .Main { app.servers[slot].main.composer } else { app.servers[slot].side.composer }
+    composer.drafts.get_cloned(key) ?? Draft.new()
+}
+
+priv fn er_app() -> App needs { client.Store, std.sys.Random } {
+    let app = App.new(theme.Theme.default())
+    app.servers[app.shown].client.link_up(1)
+    let changes = window_fixture_sign_in(mut app.servers[app.shown].client, frame_test_session(), 0)
+    app.refresh(changes)
+    let _ = app.servers[app.shown].client.take_outbox()
+    app
+}
+
+priv fn er_update(mut app: App, move msg: Msg) needs { client.Store, std.sys.Random, Measure } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    app.update(move msg, mut cmds)
+}
+
+priv fn er_edits(outbox: Vec<str>) -> Vec<wire.Request> {
+    let edits: Vec<wire.Request> = Vec.new()
+    for text in outbox {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(request) = decoded else { continue }
+        if request.op is .Edit { .. } { edits.push(request) }
+    }
+    edits
+}
+
+priv fn er_resume_number(mut connection: client.Client) -> u64 {
+    for text in connection.take_outbox() {
+        if (try wire.decode_request(text)) is .Ok(request) && request.op is .Resume { .. } { return request.n }
+    }
+    assert false
+    0
+}
+
+priv fn er_reconnecting(mut app: App, slot: u64, cursor: u64, now_ms: u64) -> u64 needs { client.Store, std.sys.Random } {
+    app.now_ms = now_ms
+    app.servers[slot].client.state.cursor = cursor
+    app.servers[slot].client.link_down(now_ms + 5_000)
+    app.servers[slot].client.link_up(2)
+    er_resume_number(mut app.servers[slot].client)
+}
+
+test "sending an edit while reconnecting keeps the text and edit mode until it is accepted" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = er_app()
+        let slot = app.shown
+        let channel = er_id(101)
+        let key = model.ThreadKey { channel, thread: wire.NONE }
+        let message = wire.Message {
+            id: er_id(500), channel, seq: 5, author: er_id(1), sent_at_ms: 1_000, body: "before", info: .None
+        }
+        app.servers[slot].client.state.timelines.insert(key, model.Timeline { messages: [message.clone()], has_older: false })
+        st_act(mut app, .Open { channel })
+        let w = ui.Scene.open<Msg>(2048, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_click(mut w, mut app, mut sh, composer_id(.Main))
+        frame_test_key(mut w, mut app, mut sh, ui.Input.Commit { text: "draft" })
+        er_update(mut app, .Messages { side: .Main, msg: .Edit { id: message.id } })
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_key(mut w, mut app, mut sh, ui.Input.Commit { text: " changed" })
+        let draft = er_draft(app, slot, .Main, key)
+        assert draft.edit is .Some(info) && info.id == message.id
+        assert draft.text.text == "before changed"
+        let resume = er_reconnecting(mut app, slot, 19, 2_000)
+        assert app.servers[slot].client.status is .Online && !app.servers[slot].client.ready()
+        let _ = app.servers[slot].client.take_changes()
+        frame_test_click(mut w, mut app, mut sh, er_send_id(.Main))
+        let after = er_draft(app, slot, .Main, key)
+        assert after.edit is .Some(info) && info.id == message.id
+        assert after.text.text == "before changed"
+        match after.before_edit {
+            .Some(saved) => assert saved.text == "draft",
+            .None => assert false,
+        }
+        assert er_edits(app.servers[slot].client.take_outbox()).is_empty()
+        let _ = app.flush_outbox_at(slot)
+        assert app.servers[slot].action_failures.len() == 1
+        assert app.servers[slot].action_failures[0].text.contains("Reconnect to this server and try again.")
+        st_act(mut app, .Open { channel: er_id(102) })
+        st_act(mut app, .Open { channel })
+        let switched = er_draft(app, slot, .Main, key)
+        assert switched.edit is .Some(info) && info.id == message.id
+        assert switched.text.text == "before changed"
+        let server_key = app.servers[slot].key
+        assert app.receive_server(server_key, wire.encode_frame(.Reply { n: resume, answer: .Done }))
+        assert app.servers[slot].client.ready()
+        assert app.servers[slot].action_failures.len() == 1
+        assert er_edits(app.servers[slot].client.take_outbox()).is_empty()
+        let kept = er_draft(app, slot, .Main, key)
+        assert kept.edit is .Some(info) && info.id == message.id
+        assert kept.text.text == "before changed"
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_click(mut w, mut app, mut sh, er_send_id(.Main))
+        let cleared = er_draft(app, slot, .Main, key)
+        assert cleared.edit is .None && cleared.text.text == "" && cleared.before_edit is .None
+        let edits = er_edits(app.servers[slot].client.take_outbox())
+        assert edits.len() == 1
+        assert edits[0].op is .Edit { channel: got_channel, message: got_message, body: got_body, mentions: got_mentions }
+            && got_channel == channel && got_message == message.id
+            && got_body == "before changed" && got_mentions.len() == 0
+    }
+}
+
+test "a failed edit stays with its server across a server switch" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = st_two_servers()
+        let slot = 0
+        let channel = er_id(101)
+        let key = model.ThreadKey { channel, thread: wire.NONE }
+        let message = wire.Message {
+            id: er_id(510), channel, seq: 2, author: er_id(1), sent_at_ms: 1_000, body: "server before", info: .None
+        }
+        app.servers[slot].client.state.timelines.insert(key, model.Timeline { messages: [message.clone()], has_older: false })
+        st_act(mut app, .Open { channel })
+        let w = ui.Scene.open<Msg>(2049, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_click(mut w, mut app, mut sh, composer_id(.Main))
+        er_update(mut app, .Messages { side: .Main, msg: .Edit { id: message.id } })
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_key(mut w, mut app, mut sh, ui.Input.Commit { text: " changed" })
+        let resume = er_reconnecting(mut app, slot, 19, ST_NOW + 1_000)
+        let _ = app.servers[slot].client.take_changes()
+        frame_test_click(mut w, mut app, mut sh, er_send_id(.Main))
+        let after = er_draft(app, slot, .Main, key)
+        assert after.edit is .Some(info) && info.id == message.id
+        assert after.text.text == "server before changed"
+        let _ = app.flush_outbox_at(slot)
+        assert app.servers[slot].action_failures.len() == 1
+        let home = app.servers[slot].key
+        let other = app.servers[1].key
+        st_act(mut app, .SwitchServer { server: other })
+        st_act(mut app, .SwitchServer { server: home })
+        let back = er_draft(app, slot, .Main, key)
+        assert back.edit is .Some(info) && info.id == message.id
+        assert back.text.text == "server before changed"
+        let server_key = app.servers[slot].key
+        assert app.receive_server(server_key, wire.encode_frame(.Reply { n: resume, answer: .Done }))
+        assert app.servers[slot].client.ready()
+        assert app.servers[slot].action_failures.len() == 1
+        assert er_edits(app.servers[slot].client.take_outbox()).is_empty()
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_click(mut w, mut app, mut sh, er_send_id(.Main))
+        let cleared = er_draft(app, slot, .Main, key)
+        assert cleared.edit is .None && cleared.text.text == ""
+        let edits = er_edits(app.servers[slot].client.take_outbox())
+        assert edits.len() == 1
+        assert edits[0].op is .Edit { body: got_body, .. } && got_body == "server before changed"
+    }
+}
+
+test "sending a thread edit while reconnecting keeps the text in its thread pane" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = er_app()
+        let slot = app.shown
+        let channel = er_id(101)
+        let root = er_id(700)
+        let key = model.ThreadKey { channel, thread: root }
+        let message = wire.Message {
+            id: er_id(600), channel, thread: root, seq: 2, author: er_id(1), sent_at_ms: 1_000,
+            body: "thread before", info: .None
+        }
+        app.servers[slot].client.state.timelines.insert(key, model.Timeline { messages: [message.clone()], has_older: false })
+        assert app.open(app.servers[slot].key, .Thread { channel, root }, .Choose)
+        let w = ui.Scene.open<Msg>(2048, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_click(mut w, mut app, mut sh, composer_id(.Thread))
+        frame_test_key(mut w, mut app, mut sh, ui.Input.Key { key: .Up })
+        assert er_draft(app, slot, .Thread, key).edit is .Some(_)
+        frame_test_key(mut w, mut app, mut sh, ui.Input.Commit { text: " changed" })
+        let resume = er_reconnecting(mut app, slot, 19, 3_000)
+        let _ = app.servers[slot].client.take_changes()
+        frame_test_click(mut w, mut app, mut sh, er_send_id(.Thread))
+        let after = er_draft(app, slot, .Thread, key)
+        assert after.edit is .Some(info) && info.id == message.id
+        assert after.text.text == "thread before changed"
+        assert er_edits(app.servers[slot].client.take_outbox()).is_empty()
+        let _ = app.flush_outbox_at(slot)
+        assert app.servers[slot].action_failures.len() == 1
+        let server_key = app.servers[slot].key
+        assert app.receive_server(server_key, wire.encode_frame(.Reply { n: resume, answer: .Done }))
+        assert app.servers[slot].client.ready()
+        assert app.servers[slot].action_failures.len() == 1
+        assert er_edits(app.servers[slot].client.take_outbox()).is_empty()
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_click(mut w, mut app, mut sh, er_send_id(.Thread))
+        let cleared = er_draft(app, slot, .Thread, key)
+        assert cleared.edit is .None && cleared.text.text == ""
+        let edits = er_edits(app.servers[slot].client.take_outbox())
+        assert edits.len() == 1
+        assert edits[0].op is .Edit { message: got_message, body: got_body, .. }
+            && got_message == message.id && got_body == "thread before changed"
+    }
+}
