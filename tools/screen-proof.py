@@ -92,7 +92,7 @@ def hear(start, end, frequency):
 
 
 def choose(display, who):
-    click(display, 656, 95)
+    click(display, 724, 95)
     shot(display, f"{who}-picker")
     click(display, 465, 318)
     shot(display, f"{who}-selected")
@@ -111,7 +111,7 @@ def tile_grid(display, name, titles):
     tiles = []
     for i, title in enumerate(titles):
         row, column = divmod(i, 2)
-        crop = f"260x140+{395 + 340 * column}+{277 + 220 * row}"
+        crop = f"260x116+{395 + 340 * column}+{216 + 236 * row}"
         pixels = sp.check_output(["convert", out / f"{name}.png", "-crop", crop,
                                   "-resize", "79x43!", "-depth", "8", "rgb:-"])
         rgb = [sum(pixels[c::3]) / (79 * 43 * 255) for c in range(3)]
@@ -123,14 +123,14 @@ def tile_grid(display, name, titles):
 
 
 def open_lounge(display):
-    click(display, 110, 208)
+    click(display, 110, 159)
     click(display, 794, 24)
 
 
 def prove_four():
     eve = displays[-1]
     for display in displays[:-1]:
-        click(display, 656, 95)
+        click(display, 724, 95)
         click(display, 465, 318)
         click(display, 700, 552)
     time.sleep(2)
@@ -150,7 +150,7 @@ def prove_four():
         check_motion(first[i], [s[i] for s in samples], range(0, len(first[i]), 3), title)
     for tone in (440, 880, 660, 330):
         hear(start, end, tone)
-    click(eve, 656, 95)
+    click(eve, 724, 95)
     tile_grid(eve, "limit-reached", titles)
     click(ann, 1007, 18)
     time.sleep(1)

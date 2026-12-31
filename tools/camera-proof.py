@@ -13,8 +13,8 @@ ann, ben, cam = displays
 pids = {"ann": int(sys.argv[5]), "ben": int(sys.argv[6]), "cam": int(sys.argv[7])}
 playback = out / "cam.out"
 windows = {}
-ANNOUNCE = (836, 95)
-SHARE = (656, 95)
+ANNOUNCE = (888, 95)
+SHARE = (724, 95)
 CAMERA_CONFIRM = (690, 513)
 CAMERA_COLOR = (220, 40, 140)
 BEN_CAMERA_COLOR = (90, 40, 180)
@@ -126,7 +126,7 @@ def hear(start, end, frequency):
 
 
 def join_call(display):
-    click(display, 110, 208)
+    click(display, 110, 159)
     click(display, 794, 24)
     time.sleep(.5)
     click(display, 1007, 94)
