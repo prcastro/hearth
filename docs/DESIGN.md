@@ -72,6 +72,18 @@ Channel `epoch` grows when members or their devices change, and the server refus
 
 First use is accepted, both people can compare a safety number, and a new or changed device shows a notice in the conversation. The server still sees membership, group name, times, sizes, thread and quote IDs, and the mention list supplied by the sender. Server search, moderation by reading, link scanning and compliance export are not possible in sealed channels. A bot must be a member with its own keys. Calls in direct messages and groups are not in v1.
 
+## Console
+
+The desktop opens in Soot. The sun in the sidebar switches to Paper for the session, and the moon switches back. Geist Mono sets the conversation text. The Hearth name and section headings use Doto with round dots.
+
+The desktop embeds static instances made with fontTools 4.69.1 from Google Fonts: [Geist Mono 1.701](https://github.com/google/fonts/tree/48177d4aa431916eb111dd0c75a44bda435a71af/ofl/geistmono) at weights 400 (regular and italic) and 600 and [Doto 1.000](https://github.com/google/fonts/tree/638909beadb2b3ed442b5c248750684d1ef91263/ofl/doto) at weight 700 with `ROND=100`. The source licences live alongside the fonts in `assets/fonts`.
+
+At 1,100 points or wider, the right pane shows voice and members. Opening a thread replaces the pane with replies. The panel button hides it for more writing space. Ctrl+K opens the conversation switcher at any width.
+
+The globe opens the voice room. Its meter follows the sound sent to the speakers, and the dial adjusts playback volume. A screen share or camera takes priority over the globe in the room. An orange dotted soundwave marks each person speaking. The member list shows up to 64 people known to the client, grouped by presence. Browse members opens the searchable list.
+
+Tab and Shift+Tab scroll the call controls and member list into view. Direct chats show their encryption status in the conversation header. Hiding the panel keeps the draft and any selected message text.
+
 ## Security status
 
 Hearth is a prototype. The cryptography comes from Blood's `std.crypto` behind one internal interface and is tested with published vectors, but `std.crypto` is unaudited and is not for production use. End-to-end encryption is accepted for this prototype because of that limitation. The server can read community channels. In sealed channels the server can still see the metadata listed above. The client does not auto-fetch remote media; images and video load on click.

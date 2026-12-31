@@ -2,35 +2,73 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #ifdef __linux__
 #include <unistd.h>
 #include <sys/mman.h>
 #endif
 
-static const uint8_t hearth_emoji_font_data[] = {
+static const uint8_t hearth_font_emoji_data[] = {
 #embed "../../assets/fonts/NotoEmoji.ttf" suffix(,)
 };
 
-uint64_t hearth_emoji_font_len(void) {
-    return (uint64_t)sizeof(hearth_emoji_font_data);
+static const uint8_t hearth_font_geist_regular_data[] = {
+#embed "../../assets/fonts/GeistMono-Regular.ttf" suffix(,)
+};
+
+static const uint8_t hearth_font_geist_semibold_data[] = {
+#embed "../../assets/fonts/GeistMono-SemiBold.ttf" suffix(,)
+};
+
+static const uint8_t hearth_font_doto_bold_data[] = {
+#embed "../../assets/fonts/Doto-Bold.ttf" suffix(,)
+};
+
+static const uint8_t hearth_font_geist_italic_data[] = {
+#embed "../../assets/fonts/GeistMono-Italic.ttf" suffix(,)
+};
+
+typedef struct {
+    const uint8_t *data;
+    uint64_t len;
+    const char *memfd_name;
+} HearthFont;
+
+static const HearthFont hearth_fonts[] = {
+    { hearth_font_emoji_data, sizeof(hearth_font_emoji_data), "hearth-emoji-font" },
+    { hearth_font_geist_regular_data, sizeof(hearth_font_geist_regular_data), "hearth-geist-mono-regular" },
+    { hearth_font_geist_semibold_data, sizeof(hearth_font_geist_semibold_data), "hearth-geist-mono-semibold" },
+    { hearth_font_doto_bold_data, sizeof(hearth_font_doto_bold_data), "hearth-doto-bold" },
+    { hearth_font_geist_italic_data, sizeof(hearth_font_geist_italic_data), "hearth-geist-mono-italic" },
+};
+
+static const HearthFont *hearth_font(uint64_t font) {
+    if (font >= (uint64_t)(sizeof(hearth_fonts) / sizeof(hearth_fonts[0]))) return NULL;
+    return &hearth_fonts[font];
 }
 
-uint64_t hearth_emoji_font_copy(uint64_t at, uint8_t *dst, uint64_t n) {
-    uint64_t total = (uint64_t)sizeof(hearth_emoji_font_data);
-    if (!dst || at > total) return 0;
-    if (n > total - at) n = total - at;
-    for (uint64_t i = 0; i < n; i++) dst[i] = hearth_emoji_font_data[at + i];
+uint64_t hearth_font_len(uint64_t font) {
+    const HearthFont *entry = hearth_font(font);
+    return entry ? entry->len : 0;
+}
+
+uint64_t hearth_font_copy(uint64_t font, uint64_t at, uint8_t *dst, uint64_t n) {
+    const HearthFont *entry = hearth_font(font);
+    if (!entry || !dst || at > entry->len) return 0;
+    if (n > entry->len - at) n = entry->len - at;
+    for (uint64_t i = 0; i < n; i++) dst[i] = entry->data[at + i];
     return n;
 }
 
-int64_t hearth_emoji_font_memfd(void) {
+int64_t hearth_font_memfd(uint64_t font) {
 #ifdef __linux__
-    int fd = memfd_create("hearth-emoji-font", MFD_CLOEXEC);
+    const HearthFont *entry = hearth_font(font);
+    if (!entry) return -1;
+    int fd = memfd_create(entry->memfd_name, MFD_CLOEXEC);
     if (fd < 0) return -1;
-    uint64_t total = (uint64_t)sizeof(hearth_emoji_font_data);
     uint64_t at = 0;
-    while (at < total) {
-        ssize_t wrote = write(fd, hearth_emoji_font_data + at, (size_t)(total - at));
+    while (at < entry->len) {
+        ssize_t wrote = write(fd, entry->data + at, (size_t)(entry->len - at));
         if (wrote < 0) {
             if (errno == EINTR) continue;
             close(fd);
@@ -48,6 +86,7 @@ int64_t hearth_emoji_font_memfd(void) {
     }
     return (int64_t)fd;
 #else
+    (void)font;
     return -1;
 #endif
 }
