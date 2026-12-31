@@ -31,7 +31,7 @@ def click(display, x_pos, y_pos):
 def shot(display, name):
     path = out / f"{name}.png"
     sp.run(["import", "-display", display, "-window", windows[display], path], check=True)
-    data = sp.check_output(["convert", path, "-crop", "736x160+328+211", "-resize", "184x40!",
+    data = sp.check_output(["convert", path, "-crop", "736x492+328+170", "-resize", "184x123!",
                             "-depth", "8", "rgb:-"])
     teal = set()
     orange = set()
@@ -206,7 +206,7 @@ def prove():
         hear(start, end, tone)
     check_picture(ann, "ann-sees-ben", True, True)
     check_picture(ben, "ben-sees-ann", True, True)
-    click(cam, 485, 255)
+    click(cam, 550, 255)
     check_picture(cam, "enlarged", True, False)
     time.sleep(.8)
     click(cam, 919, 20)
