@@ -1,3 +1,5 @@
+**New in 0.6.0: Console.** On wide windows, see who's around, mute yourself, or adjust call volume while reading a conversation. An orange soundwave marks who's speaking. Click the dotted globe to open the voice room. Threads replace the voice and members pane until you close them. The sun or moon beside Hearth switches between Soot and Paper for the session.
+
 Plain executables, no installer. Download the one for your computer and run it.
 
 | Computer | Desktop app | Command line client | Server |
@@ -18,4 +20,4 @@ Plain executables, no installer. Download the one for your computer and run it.
 
 **Desktop updates:** keep the app in a folder you own. When a newer stable release is available, click the **down arrow** at the bottom of the community bar to download, verify and restart Hearth. This ends active calls. On Windows the previous executable stays beside the new one as a `.old` backup.
 
-Hearth is licensed under the [MIT License](https://github.com/prcastro/hearth/blob/main/LICENSE). The desktop app contains the Noto Emoji font, licensed under the [SIL Open Font License 1.1](https://openfontlicense.org), and color emoji artwork from [Twemoji](https://github.com/jdecked/twemoji) by Twitter and contributors, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The app also includes libopus, RNNoise and libvpx. See `Twemoji-LICENSE-GRAPHICS.txt`, `Twemoji-README.md`, `Opus-COPYING.txt`, `RNNoise-COPYING.txt`, `libvpx-LICENSE.txt` and `libvpx-PATENTS.txt` alongside the executables.
+Hearth is licensed under the [MIT License](https://github.com/prcastro/hearth/blob/main/LICENSE). The desktop app contains Geist Mono, Doto and Noto Emoji, licensed under the [SIL Open Font License 1.1](https://openfontlicense.org), and color emoji artwork from [Twemoji](https://github.com/jdecked/twemoji) by Twitter and contributors, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The app also includes libopus, RNNoise and libvpx. See `OFL.txt`, `Twemoji-LICENSE-GRAPHICS.txt`, `Twemoji-README.md`, `Opus-COPYING.txt`, `RNNoise-COPYING.txt`, `libvpx-LICENSE.txt` and `libvpx-PATENTS.txt` alongside the executables.

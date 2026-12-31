@@ -82,6 +82,7 @@ Window: one thread for drawing and state, one network thread per server, microph
 - `actions.blood`: what the person did. `events.blood`: what a server said.
 - `navigation.blood`: which server and conversation is shown. Opening one loads it, sizes the panes and settles the keyboard.
 - `frame.blood`, `sidebar.blood`, `messages.blood`, `composer.blood`, `dialog*.blood`: the parts on screen.
+- `layout.blood`: which panes fit. `console.blood` draws the voice and member pane, and `console_scroll.blood` keeps its keyboard focus in view. `voice_panel.blood` draws the full voice room. Both views use the same call and playback meter.
 - `message_parts.blood`: what a message row contains and how tall each part is, for heights, the height cache and drawing.
 - `message_layout.blood`: shared rich-text layout for drawing, text selection hit testing and copied text.
 - `device_notices.blood`: warnings about your own and your contacts' devices: how they combine, their limit, and removals. One per server, no I/O.

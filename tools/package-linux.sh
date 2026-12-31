@@ -68,9 +68,11 @@ cp "$ROOT/LICENSE" "$stage/"
 if [ -f "$ROOT/README.md" ]; then
     cp "$ROOT/README.md" "$stage/README.md"
 fi
-if [ -f "$ROOT/assets/fonts/NotoEmoji-OFL.txt" ]; then
-    cp "$ROOT/assets/fonts/NotoEmoji-OFL.txt" "$stage/NotoEmoji-OFL.txt"
-fi
+for license in NotoEmoji-OFL.txt GeistMono-OFL.txt Doto-OFL.txt; do
+    if [ -f "$ROOT/assets/fonts/$license" ]; then
+        cp "$ROOT/assets/fonts/$license" "$stage/$license"
+    fi
+done
 if [ -f "$ROOT/assets/emoji/LICENSE-GRAPHICS.txt" ]; then
     cp "$ROOT/assets/emoji/LICENSE-GRAPHICS.txt" "$stage/Twemoji-LICENSE-GRAPHICS.txt"
 fi

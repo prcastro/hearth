@@ -126,7 +126,8 @@ def hear(start, end, frequency):
 
 
 def join_call(display):
-    click(display, 110, 159)
+    click(display, 110, 208)
+    click(display, 794, 24)
     time.sleep(.5)
     click(display, 1007, 94)
     time.sleep(1.2)
@@ -185,6 +186,7 @@ def main():
     wait_fd(pids["cam"], 1)
     shot(cam, "cam-refused-picker")
     share_window(ben, 131)
+    wait_fd(pids["cam"], 0)
     wait_fd(pids["ann"], 1)
     wait_fd(pids["ben"], 1)
     camera_present(cam, "cam-four-videos", CAMERA_COLOR, True)
@@ -195,10 +197,6 @@ def main():
     time.sleep(1.8)
     hear(start, playback.stat().st_size, 440)
     hear(start, playback.stat().st_size, 880)
-    click(cam, *CAMERA_CONFIRM)
-    time.sleep(1.2)
-    wait_fd(pids["cam"], 0)
-    shot(cam, "cam-refused")
     assert fd_count(pids["ann"]) == 1 and fd_count(pids["ben"]) == 1
 
     click(ann, ANNOUNCE[0], 167)

@@ -2,17 +2,18 @@
 
 A group chat you host yourself, in the spirit of Discord and Slack. The server is one small program with one database file. The native desktop app and the server are written in [Blood](https://github.com/anomalyco/blood).
 
-![A channel with a table, code, and a thread open beside it](docs/images/chat.png)
+![Hearth Console with a conversation, voice controls and community members](docs/images/chat.png)
 
 > **This is a prototype.** Private chats are end-to-end encrypted, but the encryption has not passed an independent review. Do not use Hearth for anything private yet.
 
 ## What works
 
 - **Channels, direct messages and group chats,** with threads, mentions, reactions and community custom reactions, quotes, edits and unread marks
+- **Console:** switch between Soot and Paper with the sun or moon beside Hearth. On wide windows, the right pane shows the call and community members. An orange soundwave marks who’s speaking. Click the globe to open the call or turn the dial to adjust playback volume. A thread takes the place of that pane until you close it.
 - **Forward and Copy link** in the message’s **…** menu
 - **Rich text:** tables, lists, highlighted code, linked images and video that load only when you click
 - **Select and copy message text:** drag within a message to highlight the words as shown, then press **Ctrl+C** or **Cmd+C**. Table cells copy with tabs and rows with new lines. The message box keeps its own selection.
-- **Image messages:** click the plus button and choose a PNG or JPEG (up to 8 MiB and 16 megapixels), or copy an image and press **Ctrl+V** in the message box. Preview the resized copy and select **Send image**. If the clipboard also holds text, the text is pasted. On Wayland, pasting an image depends on the desktop sharing it with X11 apps. Community members need **Attach files** permission. Use the paper airplane or Enter to send text.
+- **Image messages:** click the plus button and choose a PNG or JPEG (up to 8 MiB and 16 megapixels), or copy an image and press **Ctrl+V** in the message box. Preview the resized copy and select **Send image**. If the clipboard also holds text, the text is pasted. On Wayland, pasting an image depends on the desktop sharing it with X11 apps. Community members need **Attach files** permission. Use the up arrow or Enter to send text.
 - **Voice channels** with automatic speech levels. Right-click someone in a call to change their volume for you. Click the gear at the bottom of the sidebar and choose **Voice settings**. **Noise suppression** starts on to reduce fan and keyboard noise, and adds about 20 ms. Use **Hear yourself** to check the result, and turn suppression off if it cuts sounds you want to keep.
 - **Video in calls.** Join a voice channel and use **Share screen** or **Turn on camera**. A call carries four live videos in total, screens and cameras together; one person can share a screen and a camera at once. Click a video to see only that one, as wide as the Hearth window allows in its real proportions. **Full screen** gives it the whole display. Escape leaves full screen, then returns to the call, as does **Back to call**. **Stop sharing** and **Turn off camera** keep you in the call. The camera opens only for the preview you asked for or while it is on, and closes when you cancel the preview, turn it off, leave or lose the call, or join another call. Leaving or losing the connection ends the share. Microphone mute leaves video running. Cameras use V4L2 on Linux and Media Foundation on Windows.
 - **Roles and permissions,** per community and per channel
@@ -121,4 +122,4 @@ tools/test-update.sh     # exercises download, retry, replacement and restart of
 
 ## Licences
 
-Hearth is licensed under the [MIT License](LICENSE). The bundled [Noto Emoji font](assets/fonts/NotoEmoji-OFL.txt) is licensed separately under the SIL Open Font License 1.1. Color emoji artwork comes from [Twemoji](https://github.com/jdecked/twemoji) by Twitter and contributors, licensed under [CC BY 4.0](assets/emoji/LICENSE-GRAPHICS.txt); version, source and checksum are in [assets/emoji/README.md](assets/emoji/README.md). The desktop app includes [Opus](licenses/Opus-COPYING.txt) and [RNNoise](licenses/RNNoise-COPYING.txt) under BSD licences.
+Hearth is licensed under the [MIT License](LICENSE). The bundled [Geist Mono](assets/fonts/GeistMono-OFL.txt), [Doto](assets/fonts/Doto-OFL.txt) and [Noto Emoji](assets/fonts/NotoEmoji-OFL.txt) fonts use the SIL Open Font License 1.1. Color emoji artwork comes from [Twemoji](https://github.com/jdecked/twemoji) by Twitter and contributors, licensed under [CC BY 4.0](assets/emoji/LICENSE-GRAPHICS.txt); version, source and checksum are in [assets/emoji/README.md](assets/emoji/README.md). The desktop app includes [Opus](licenses/Opus-COPYING.txt) and [RNNoise](licenses/RNNoise-COPYING.txt) under BSD licences.

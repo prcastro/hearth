@@ -121,6 +121,11 @@ def tile_row(display, name, titles, shift=0):
     return tiles
 
 
+def open_lounge(display):
+    click(display, 110, 208)
+    click(display, 794, 24)
+
+
 def prove_four():
     eve = displays[-1]
     for display in displays[:-1]:
@@ -128,7 +133,7 @@ def prove_four():
         click(display, 465, 318)
         click(display, 700, 552)
     time.sleep(2)
-    click(eve, 110, 159)
+    open_lounge(eve)
     check_picture(eve, "outside-call", False, False)
     click(eve, 1007, 94)
     time.sleep(2.2)
@@ -164,7 +169,7 @@ def prove():
     time.sleep(2)
     initial_callers = displays if len(displays) == 3 else displays[:-1]
     for display in initial_callers:
-        click(display, 110, 159)
+        open_lounge(display)
         click(display, 1007, 94)
     time.sleep(1)
     if len(displays) == 5:
