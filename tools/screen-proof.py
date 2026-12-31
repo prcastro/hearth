@@ -105,13 +105,14 @@ def check_motion(first, samples, pixels, source):
     assert changed > len(pixels) * .25, source
 
 
-def tile_row(display, name, titles, shift=0):
+def tile_grid(display, name, titles):
     hues = {"Aurora": 186, "Sunset": 15, "Forest": 120, "Twilight": 275, "Sky": 227}
     shot(display, name)
     tiles = []
-    step = 772 // len(titles)
     for i, title in enumerate(titles):
-        pixels = sp.check_output(["convert", out / f"{name}.png", "-crop", f"158x86+{329+step*i}+{177 + shift}",
+        row, column = divmod(i, 2)
+        crop = f"260x140+{395 + 340 * column}+{277 + 220 * row}"
+        pixels = sp.check_output(["convert", out / f"{name}.png", "-crop", crop,
                                   "-resize", "79x43!", "-depth", "8", "rgb:-"])
         rgb = [sum(pixels[c::3]) / (79 * 43 * 255) for c in range(3)]
         hue, saturation, value = colorsys.rgb_to_hsv(*rgb)
@@ -138,26 +139,26 @@ def prove_four():
     click(eve, 1007, 94)
     time.sleep(2.2)
     titles = ["Aurora", "Sunset", "Forest", "Twilight"]
-    first = tile_row(eve, "late-viewer", titles, 34)
+    first = tile_grid(eve, "late-viewer", titles)
     start = playback.stat().st_size
     samples = []
     for i in range(4):
         time.sleep(.6)
-        samples.append(tile_row(eve, f"four-{i}", titles, 34))
+        samples.append(tile_grid(eve, f"four-{i}", titles))
     end = playback.stat().st_size
     for i, title in enumerate(titles):
         check_motion(first[i], [s[i] for s in samples], range(0, len(first[i]), 3), title)
     for tone in (440, 880, 660, 330):
         hear(start, end, tone)
     click(eve, 656, 95)
-    tile_row(eve, "limit-reached", titles, 34)
+    tile_grid(eve, "limit-reached", titles)
     click(ann, 1007, 18)
     time.sleep(1)
-    tile_row(eve, "three", titles[1:])
+    tile_grid(eve, "three", titles[1:])
     choose(eve, "eve")
     click(eve, 700, 552)
     time.sleep(2.5)
-    tile_row(ann, "new-presenter", titles[1:] + ["Sky"], 34)
+    tile_grid(ann, "new-presenter", titles[1:] + ["Sky"])
     print("PASS: four live screens with voice, late join and presenter change", out)
 
 
