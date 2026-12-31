@@ -1,0 +1,231 @@
+namespace hearth
+
+priv const SOUNDS_PER_PAGE: u64 = 4
+
+@derive(Eq, Show)
+pub enum SoundboardMsg {
+    Open
+    Refresh
+    Page(u64)
+    Name(str)
+    Choose
+    Path(str)
+    LoadPath
+    Upload
+    Play(wire.Id)
+    Delete(wire.Id)
+    CancelDelete
+}
+
+@derive(Copy, Eq)
+priv enum SoundRequest { List, Upload, Delete, Play }
+
+pub struct Soundboard {
+    source: u32
+    sounds: Vec<wire.Sound> = []
+    manage: bool = false
+    speak: bool = false
+    loaded: bool = false
+    page: u64 = 0
+    confirm: wire.Id = wire.NONE
+    problem: str = ""
+    name: str = ""
+    file: str = ""
+    data: str = ""
+    fallback: bool = false
+    path: str = ""
+    loading: bool = false
+    job: u64 = 0
+    pending: Option<u64> = .None
+    request: SoundRequest = .List
+}
+
+fn Soundboard.busy(board: Soundboard) -> bool {
+    board.pending.is_some() || board.loading
+}
+
+fn App.soundboard_source(app: App) -> u32 {
+    let server: view Server = app.servers[app.shown]
+    if app.voice.call_started && app.voice.phase is .Live && app.voice.server == .Some(server.key)
+        && server.client.ready() && server.here == app.voice.channel {
+        return app.voice.screen.source
+    }
+    0
+}
+
+fn App.close_inactive_soundboard(mut app: App) {
+    let slot = app.voice_owner_slot() ?? app.shown
+    if app.servers[slot].overlay is .Soundboard(board)
+        && (slot != app.shown || board.source != app.soundboard_source()) {
+        app.end_overlay_at(slot)
+        app.reconcile_picker()
+    }
+}
+
+priv fn Soundboard.ask(mut board: Soundboard, mut server: Server, request: SoundRequest, op: wire.Op) {
+    board.request = request
+    board.pending = server.ask(op)
+    board.problem = if board.pending.is_none() { RECONNECTING_PROBLEM } else { "" }
+}
+
+priv fn Soundboard.contains(board: Soundboard, sound: wire.Id) -> bool {
+    board.sounds.any({ item => item.id == sound })
+}
+
+fn App.soundboard_action(mut app: App, action: SoundboardMsg) {
+    let source = app.soundboard_source()
+    let slot = app.shown
+    if source == 0 { return }
+    if action is .Open {
+        if !(app.servers[slot].overlay is .None) { return }
+        let board = Soundboard { source }
+        board.ask(mut app.servers[slot], .List, .ListSounds { source })
+        app.replace_overlay_at(slot, .Soundboard(move board))
+        return
+    }
+    if !(app.servers[slot].overlay is .Soundboard(open) && open.source == source && !open.busy())
+        || app.picker.active.is_some() { return }
+    let .Soundboard(board) = app.take_overlay(slot) else { return }
+    let confirm = board.confirm
+    board.confirm = wire.NONE
+    match action {
+        .Refresh => board.ask(mut app.servers[slot], .List, .ListSounds { source })
+        .Page(page) => {
+            if page <= board.sounds.len().saturating_sub(1) / SOUNDS_PER_PAGE { board.page = page }
+        }
+        .Play(sound) if board.speak && board.contains(sound) => {
+            board.ask(mut app.servers[slot], .Play, .PlaySound { source, sound })
+        }
+        .Delete(sound) if board.manage && board.contains(sound) => {
+            if sound == confirm {
+                board.ask(mut app.servers[slot], .Delete, .DeleteSound { source, sound })
+            } else {
+                board.confirm = sound
+            }
+        }
+        .Name(name) if board.manage => { board.name = name.clone() }
+        .Choose if board.manage => app.ask_picker(.Sound { source }, "Choose a WAV file")
+        .Path(path) if board.manage && board.fallback => { board.path = path.clone() }
+        .LoadPath if board.manage && board.fallback => {
+            let path = board.path.trim()
+            app.read_clip(mut board, path)
+        }
+        .Upload if board.manage => {
+            let name = board.name.trim()
+            if !wire.valid_sound_name(name) {
+                board.problem = "Use 1–32 letters A–Z, numbers, spaces, dashes or underscores."
+            } else if board.data.is_empty() {
+                board.problem = "Choose a WAV file first."
+            } else {
+                board.ask(mut app.servers[slot], .Upload, .UploadSound { source, name, data: board.data.clone() })
+            }
+        }
+        _ => ()
+    }
+    app.servers[slot].overlay = .Soundboard(move board)
+}
+
+fn App.soundboard_change(mut app: App, slot: u64, change: model.Change) {
+    let n = match change {
+        .Sounds { n, .. } | .Done { n } | .Fault { n, .. } => n
+        _ => return
+    }
+    if !(app.servers[slot].overlay is .Soundboard(open) && open.pending == .Some(n)) { return }
+    let .Soundboard(board) = app.take_overlay(slot) else { return }
+    board.pending = .None
+    match change {
+        .Sounds { source, sounds, manage, speak, .. } if source == board.source && board.request != .Play => {
+            board.loaded = true
+            board.manage = manage
+            board.speak = speak
+            board.sounds = sounds.clone()
+            board.page = std.num.min(board.page, board.sounds.len().saturating_sub(1) / SOUNDS_PER_PAGE)
+            if board.request == .Upload || !manage {
+                if board.request == .Upload {
+                    let name = board.name.trim()
+                    for i in 0..sounds.len() {
+                        if sounds[i].name == name { board.page = i / SOUNDS_PER_PAGE }
+                    }
+                }
+                board.name = ""
+                board.file = ""
+                board.data = ""
+                board.path = ""
+            }
+        }
+        .Done { .. } if board.request == .Play => ()
+        .Fault { fault, .. } => {
+            board.problem = if fault.code is .RateLimited {
+                "Wait a moment before trying again."
+            } else { fault.message.clone() }
+        }
+        _ => { board.problem = "The server did not confirm this action. Refresh the soundboard." }
+    }
+    app.servers[slot].overlay = .Soundboard(move board)
+}
+
+priv fn App.read_clip(mut app: App, mut board: Soundboard, path: str) {
+    if path.is_empty() || path.len() > MAX_PICK_PATH_BYTES {
+        board.problem = "Enter a path to a WAV file."
+        return
+    }
+    board.loading = true
+    board.problem = ""
+    board.data = ""
+    board.file = ""
+    board.path = path.clone()
+    app.errands.push(.ReadSound { server: app.servers[app.shown].key, source: board.source, path: path.clone() })
+}
+
+fn App.sound_picked(mut app: App, move event: PickEvent) {
+    let slot = app.shown
+    let .Soundboard(board) = app.take_overlay(slot) else { return }
+    match move event {
+        .Picked { path, .. } => app.read_clip(mut board, path)
+        .Cancelled { .. } => ()
+        .Failed { .. } | .Unavailable { .. } => {
+            board.fallback = true
+            board.file = ""
+            board.data = ""
+            board.problem = "File dialog unavailable. Enter the path to a WAV file."
+        }
+    }
+    app.servers[slot].overlay = .Soundboard(move board)
+}
+
+fn App.queue_sound(mut app: App, server: ServerKey, source: u32, path: str, mut hub: Hub) {
+    let slot = app.shown
+    if app.servers[slot].key != server || app.soundboard_source() != source { return }
+    if !(app.servers[slot].overlay is .Soundboard(open) && open.loading && open.job == 0
+        && open.path == path && open.source == source) { return }
+    let .Soundboard(board) = app.take_overlay(slot) else { return }
+    board.job = hub.enqueue(.ReadSound { path: path.clone() })
+    app.servers[slot].overlay = .Soundboard(move board)
+}
+
+priv fn read_sound(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SOUND_FILE) catch {
+        std.sys.IoError { .. } => return .Err("Choose a readable WAV file up to 1 MiB.")
+    }
+    sound_wav(bytes.view_of())
+}
+
+fn App.sound_loaded(mut app: App, job: u64, move result: Result<str, str>) {
+    let slot = app.shown
+    if job == 0 || !(app.servers[slot].overlay is .Soundboard(open) && open.job == job
+        && open.source == app.soundboard_source()) { return }
+    let .Soundboard(board) = app.take_overlay(slot) else { return }
+    board.job = 0
+    board.loading = false
+    match move result {
+        .Ok(data) => {
+            board.data = move data
+            let parts = board.path.replace("\\", "/").split("/")
+            board.file = parts[parts.len() - 1].clone()
+            board.fallback = false
+            board.path = ""
+        }
+        .Err(problem) => { board.problem = move problem }
+    }
+    app.servers[slot].overlay = .Soundboard(move board)
+}

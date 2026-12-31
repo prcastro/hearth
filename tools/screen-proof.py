@@ -92,7 +92,7 @@ def hear(start, end, frequency):
 
 
 def choose(display, who):
-    click(display, 656, 95)
+    click(display, 724, 95)
     shot(display, f"{who}-picker")
     click(display, 465, 318)
     shot(display, f"{who}-selected")
@@ -130,7 +130,7 @@ def open_lounge(display):
 def prove_four():
     eve = displays[-1]
     for display in displays[:-1]:
-        click(display, 656, 95)
+        click(display, 724, 95)
         click(display, 465, 318)
         click(display, 700, 552)
     time.sleep(2)
@@ -150,7 +150,7 @@ def prove_four():
         check_motion(first[i], [s[i] for s in samples], range(0, len(first[i]), 3), title)
     for tone in (440, 880, 660, 330):
         hear(start, end, tone)
-    click(eve, 656, 95)
+    click(eve, 724, 95)
     tile_grid(eve, "limit-reached", titles)
     click(ann, 1007, 18)
     time.sleep(1)

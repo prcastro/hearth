@@ -6,6 +6,23 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 
 `pkg/voice/packet.blood` defines the media header. For voice, `Audio` (stream 0) carries one 20 ms Opus packet (codec 2), 1–256 bytes. The clock is 48 kHz: the timestamp advances by 960 samples per frame. A jump of more than 24 sequence numbers starts a fresh talk spurt and resets decoder state. Listeners reject other codecs and durations. The relay forwards the compressed payload unchanged. There is no codec negotiation: upgrade everyone in a call together.
 
+## Soundboard
+
+Soundboard operations use the JSON WebSocket. Each takes the `source` from the active `MediaGrant` on this connection. The server checks the caller, channel visibility and `JOIN_VOICE` on each request. The community comes from that channel. Upgrade the server and clients together: older versions do not understand these operations or events.
+
+| Request | Permission beyond joining | Reply |
+| --- | --- | --- |
+| `ListSounds { source }` | None | `Sounds` |
+| `UploadSound { source, name, data }` | `MANAGE_COMMUNITY` in the community | `Sounds` |
+| `DeleteSound { source, sound }` | `MANAGE_COMMUNITY` in the community | `Sounds` |
+| `PlaySound { source, sound }` | `SPEAK` in the channel | `Done` |
+
+`Sounds { source, sounds, manage, speak }` lists `{ id, name }` entries ordered by name, with the caller's current permissions. `sound` is the entry's ID. Names are unique within a community, case-sensitive, and contain 1–32 ASCII letters, digits, spaces, underscores or hyphens. No leading or trailing spaces. The library holds 16 entries per community and 256 per server. Upload and delete cost two ordinary request units each.
+
+`data` is standard base64 of 1–24,000 signed 16-bit little-endian mono PCM samples at 12 kHz. The largest clip takes 64,000 ASCII characters. The desktop converts WAV files locally; paths and WAV headers stay on the device.
+
+The server sends `SoundPlayed { channel, source, data }` once at `at: 0` to the current voice connections in that channel, including the requesting connection. `source` identifies the person who pressed Play. A muted microphone does not prevent playback. A channel allows one play every two seconds; earlier attempts return `RateLimited`. The server never replays the event on resume or sends the clip to someone just viewing the channel.
+
 ## Video in voice calls
 
 On `JoinVoice`, the server sends the joining client live `VoiceSet` events for the current callers in that room. `VoiceMember.screen` and `VoiceMember.camera` are zero when idle. A member may publish one screen and one camera at the same time.

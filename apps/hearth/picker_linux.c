@@ -135,6 +135,7 @@ typedef struct {
 typedef struct PickerJob {
     uint64_t token;
     char *title;
+    bool wav;
     struct PickerJob *next;
 } PickerJob;
 
@@ -559,7 +560,7 @@ static bool append_filter(
     return api.iter_close_container(filters, &entry) != 0;
 }
 
-static bool append_filters_option(HNotifIter *options) {
+static bool append_filters_option(HNotifIter *options, bool wav) {
     static const char *const all_patterns[] = {
         "*.[pP][nN][gG]",
         "*.[jJ][pP][gG]",
@@ -572,6 +573,8 @@ static bool append_filters_option(HNotifIter *options) {
     static const uint32_t png_types[] = { 0, 1 };
     static const char *const jpeg_patterns[] = { "*.[jJ][pP][gG]", "*.[jJ][pP][eE][gG]", "image/jpeg" };
     static const uint32_t jpeg_types[] = { 0, 0, 1 };
+    static const char *const wav_patterns[] = { "*.[wW][aA][vV]" };
+    static const uint32_t wav_types[] = { 0 };
     HNotifIter entry;
     HNotifIter variant;
     if (!append_option_begin(options, "filters", "a(sa(us))", &entry, &variant)) {
@@ -581,10 +584,16 @@ static bool append_filters_option(HNotifIter *options) {
     if (api.iter_open_container(&variant, 'a', "(sa(us))", &filters) == 0) {
         return false;
     }
-    bool ok = append_filter(&filters, "Images", all_patterns, all_types, 5)
-        && append_filter(&filters, "PNG images", png_patterns, png_types, 2)
-        && append_filter(&filters, "JPEG images", jpeg_patterns, jpeg_types, 3)
-        && api.iter_close_container(&variant, &filters) != 0;
+    bool ok;
+    if (wav) {
+        ok = append_filter(&filters, "WAV audio", wav_patterns, wav_types, 1)
+            && api.iter_close_container(&variant, &filters) != 0;
+    } else {
+        ok = append_filter(&filters, "Images", all_patterns, all_types, 5)
+            && append_filter(&filters, "PNG images", png_patterns, png_types, 2)
+            && append_filter(&filters, "JPEG images", jpeg_patterns, jpeg_types, 3)
+            && api.iter_close_container(&variant, &filters) != 0;
+    }
     if (!ok) {
         return false;
     }
@@ -827,7 +836,7 @@ static bool send_open(PickerActive *active) {
         && append_string_option(&options, "handle_token", token)
         && append_bool_option(&options, "multiple", false)
         && append_bool_option(&options, "modal", true)
-        && append_filters_option(&options)
+        && append_filters_option(&options, active->job->wav)
         && api.iter_close_container(&iter, &options) != 0
         && api.send(active->conn, message, &active->serial) != 0;
     api.message_unref(message);
@@ -1317,7 +1326,7 @@ void hearth_picker_stop(void) {
     pthread_mutex_unlock(&picker_start_lock);
 }
 
-uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title, size_t title_len) {
+uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title, size_t title_len, uint64_t wav) {
     (void)host;
     if (token == 0 || token > PICKER_TOKEN_MASK) {
         return 0;
@@ -1337,6 +1346,7 @@ uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title,
     }
     job->token = token;
     job->title = copy_title(title, title_len);
+    job->wav = wav != 0;
     job->next = NULL;
     if (!job->title) {
         free(job);
