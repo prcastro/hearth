@@ -37,6 +37,9 @@ pub struct Draft {
     mention_query: str
     mention_due_ms: Option<u64>
     mention_sent: str
+    mention_wanted: bool
+    mention_request: Option<u64>
+    mention_deferred: bool
     pub mention_list: Vec<Candidate>
     pub last_typing_ms: Option<u64>
     pub preedit: str
@@ -105,6 +108,9 @@ fn Draft.new() -> Draft {
         mention_query: ""
         mention_due_ms: .None
         mention_sent: ""
+        mention_wanted: false
+        mention_request: .None
+        mention_deferred: false
         mention_list: []
         last_typing_ms: .None
         preedit: ""
@@ -450,6 +456,17 @@ priv fn close_mentions(mut draft: Draft) {
     draft.picked = 0
     draft.mention_due_ms = .None
     draft.mention_sent = ""
+    draft.mention_wanted = false
+    draft.mention_request = .None
+    draft.mention_deferred = false
+}
+
+priv fn Draft.clear_mention_due(mut draft: Draft, now_ms: u64) -> bool {
+    if !draft.mention_open { return false }
+    let .Some(due) = draft.mention_due_ms else { return false }
+    if now_ms < due { return false }
+    draft.mention_due_ms = .None
+    true
 }
 
 priv fn Draft.flush_mention_search(
@@ -459,14 +476,10 @@ priv fn Draft.flush_mention_search(
     now_ms: u64,
     mut acts: Vec<Act>,
 ) {
-    if !draft.mention_open { return }
-    let .Some(due) = draft.mention_due_ms else { return }
-    if now_ms < due { return }
-    draft.mention_due_ms = .None
+    if !draft.clear_mention_due(now_ms) { return }
+    if !draft.mention_wanted || draft.mention_request is .Some(_) { return }
     let .Some(channel) = state.channels.get_view(key.channel) else { return }
     if channel.community.is_none() { return }
-    if draft.mention_sent == draft.mention_query { return }
-    draft.mention_sent = draft.mention_query.clone()
     acts.push(.Ask(.Members { community: channel.community, search: draft.mention_query.clone(), after: wire.NONE }))
 }
 
@@ -484,8 +497,12 @@ priv fn refresh_mentions(mut draft: Draft, state: model.State, key: model.Thread
     let query = mention_query(text, start, caret)
     if !draft.mention_open || draft.mention_query != query {
         draft.mention_list = candidates(state, key, query, now_ms)
+        let wanted = query != draft.mention_sent
         draft.mention_query = query
         draft.mention_due_ms = .Some(now_ms + MENTION_DELAY_MS)
+        draft.mention_wanted = wanted
+        draft.mention_request = .None
+        draft.mention_deferred = false
         draft.picked = 0
     }
     if draft.mention_list.is_empty() { draft.picked = 0 }
@@ -587,13 +604,30 @@ priv fn submit(mut draft: Draft, key: model.ThreadKey) -> Vec<Act> {
     if draft.edit is .Some {
         let message = match draft.edit { .Some(edit) => edit.id, .None => wire.NONE }
         acts.push(.SubmitEdit { key, message, body: body.clone(), mentions: ids })
-        draft.edit = .None
-        draft.before_edit = .None
     } else {
         let quote = match draft.quote { .Some(q) => q.id, .None => wire.NONE }
         acts.push(.Say { key, body: body.clone(), mentions: ids, quote })
         draft.quote = .None
+        draft.text = editing.Text.new()
+        draft.top = 0
+        draft.follow = true
     }
+    close_mentions(mut draft)
+    draft.mention_query = ""
+    draft.last_typing_ms = .None
+    draft.preedit = ""
+    draft.note = ""
+    acts
+}
+
+pub fn Composer.edit_accepted(mut composer: Composer, key: model.ThreadKey, state: model.State) needs { Measure } {
+    let .Some(draft) = composer.drafts.remove(key) else { return }
+    if draft.edit is .None {
+        composer.drafts.insert(key, move draft)
+        return
+    }
+    draft.edit = .None
+    draft.before_edit = .None
     draft.text = editing.Text.new()
     draft.top = 0
     draft.follow = true
@@ -602,7 +636,8 @@ priv fn submit(mut draft: Draft, key: model.ThreadKey) -> Vec<Act> {
     draft.last_typing_ms = .None
     draft.preedit = ""
     draft.note = ""
-    acts
+    draft.sync_layout(state, mut composer.widths)
+    composer.drafts.insert(key, move draft)
 }
 
 priv fn after_edit(mut draft: Draft) {
@@ -955,28 +990,106 @@ pub fn Composer.search_waiting(composer: Composer) -> bool {
     false
 }
 
-pub fn Composer.searches_due(composer: Composer, key: model.ThreadKey, now_ms: u64) -> bool {
-    if composer.drafts.get_view(key) is .Some(draft) {
-        if !draft.mention_open { return false }
-        let .Some(due) = draft.mention_due_ms else { return false }
-        return now_ms >= due
+pub fn Composer.has_mention_want(composer: Composer, key: model.ThreadKey) -> bool {
+    match composer.drafts.get_view(key) {
+        .Some(draft) => draft.mention_open && draft.mention_wanted && draft.mention_due_ms is .None,
+        .None => false,
     }
-    false
 }
 
-pub fn Composer.due_searches(
-    mut composer: Composer,
-    state: model.State,
-    key: model.ThreadKey,
-    now_ms: u64,
-) -> Vec<Act> {
-    let acts: Vec<Act> = []
-    if composer.drafts.get_view(key) is .Some(_) {
-        let draft = composer.drafts.remove(key) ?? Draft.new()
-        draft.flush_mention_search(state, key, now_ms, mut acts)
-        composer.drafts.insert(key, move draft)
+pub fn Composer.mention_want_op(composer: Composer, state: model.State, key: model.ThreadKey) -> Option<wire.Op> {
+    let .Some(draft) = composer.drafts.get_view(key) else { return .None }
+    if !draft.mention_open || !draft.mention_wanted || draft.mention_due_ms is .Some(_)
+        || draft.mention_request is .Some(_) {
+        return .None
     }
-    acts
+    let .Some(channel) = state.channels.get_view(key.channel) else { return .None }
+    if channel.community.is_none() || !community_member(state, channel.community) { return .None }
+    .Some(.Members { community: channel.community, search: draft.mention_query.clone(), after: wire.NONE })
+}
+
+pub fn Composer.mark_mention_sent(mut composer: Composer, key: model.ThreadKey, op: wire.Op, n: u64) {
+    if n == 0u64 { return }
+    let .Members { search, .. } = op else { return }
+    let .Some(draft) = composer.drafts.get_view(key) else { return }
+    if draft.mention_request is .Some(_) || draft.mention_query != search { return }
+    let updated = composer.drafts.remove(key) ?? Draft.new()
+    updated.mention_request = .Some(n)
+    updated.mention_wanted = false
+    updated.mention_deferred = false
+    updated.mention_sent = updated.mention_query.clone()
+    composer.drafts.insert(key, move updated)
+}
+
+pub fn Composer.cancel_mention_want(mut composer: Composer, key: model.ThreadKey) {
+    let .Some(_) = composer.drafts.get_view(key) else { return }
+    let updated = composer.drafts.remove(key) ?? Draft.new()
+    updated.mention_wanted = false
+    updated.mention_deferred = false
+    composer.drafts.insert(key, move updated)
+}
+
+pub fn Composer.mark_mention_deferred(mut composer: Composer, key: model.ThreadKey) {
+    let .Some(draft) = composer.drafts.get_view(key) else { return }
+    if !draft.mention_open || (!draft.mention_wanted && draft.mention_request is .None) { return }
+    let updated = composer.drafts.remove(key) ?? Draft.new()
+    updated.mention_deferred = true
+    composer.drafts.insert(key, move updated)
+}
+
+pub fn Composer.mark_mentions_deferred(mut composer: Composer) {
+    let keys: Vec<model.ThreadKey> = composer.drafts.keys()
+    for key in keys { composer.mark_mention_deferred(key) }
+}
+
+pub fn Composer.mention_want_deferred(composer: Composer, key: model.ThreadKey) -> bool {
+    match composer.drafts.get_view(key) {
+        .Some(draft) => draft.mention_open && draft.mention_deferred,
+        .None => false,
+    }
+}
+
+pub fn Composer.flush_due_mentions(mut composer: Composer, key: model.ThreadKey, now_ms: u64) {
+    let .Some(_) = composer.drafts.get_view(key) else { return }
+    let updated = composer.drafts.remove(key) ?? Draft.new()
+    let _ = updated.clear_mention_due(now_ms)
+    composer.drafts.insert(key, move updated)
+}
+
+pub fn Composer.changed(mut composer: Composer, change: model.Change) {
+    match change {
+        .Fault { n, .. } => composer.resolve_mention_request(n),
+        .Members { n, .. } => composer.resolve_mention_request(n),
+        _ => ()
+    }
+}
+
+priv fn Composer.resolve_mention_request(mut composer: Composer, n: u64) {
+    let keys: Vec<model.ThreadKey> = composer.drafts.keys()
+    for key in keys {
+        let .Some(draft) = composer.drafts.get_view(key) else { continue }
+        if draft.mention_request != .Some(n) { continue }
+        let updated = composer.drafts.remove(key) ?? Draft.new()
+        updated.mention_request = .None
+        composer.drafts.insert(key, move updated)
+    }
+}
+
+pub fn Composer.connection_lost(mut composer: Composer) {
+    let keys: Vec<model.ThreadKey> = composer.drafts.keys()
+    for key in keys {
+        let .Some(draft) = composer.drafts.get_view(key) else { continue }
+        if draft.mention_request is .None && !draft.mention_wanted { continue }
+        let updated = composer.drafts.remove(key) ?? Draft.new()
+        if updated.mention_request is .Some(_) {
+            updated.mention_request = .None
+            updated.mention_wanted = updated.mention_open
+        }
+        if updated.mention_open && updated.mention_wanted {
+            updated.mention_deferred = true
+        }
+        composer.drafts.insert(key, move updated)
+    }
 }
 
 pub fn Composer.members_changed(mut composer: Composer, state: model.State, now_ms: u64) {
