@@ -41,7 +41,9 @@ Sharing a screen or camera requires **Speak** permission. Only the picture is sh
 
 Join a voice channel and open **Soundboard** in the call controls. Choose **Play** beside a sound to play it for everyone in the call, including yourself. You need Speak permission. You can keep your microphone muted. The channel can play one sound every two seconds. Deafen and **Mute everyone else** silence clips for you.
 
-With Manage community permission, enter a name, choose a WAV file and press **Upload**. Use a 16-bit PCM WAV, mono or stereo, 8–96 kHz, up to two seconds and 1 MiB. The community shares up to 16 sounds across its channels. Choose **Refresh** to see changes from other callers. To delete a clip for everyone, choose **Remove** and confirm.
+With **Manage community** permission, enter a unique name, choose a WAV file and press **Upload**. Names can use up to 32 characters: A–Z, a–z, numbers, spaces, hyphens and underscores. Use a 16-bit PCM WAV, mono or stereo, 8–96 kHz, up to two seconds and 1 MiB.
+
+The community shares up to 16 sounds across its channels. Choose **Refresh** to see changes from other callers. To delete a clip for everyone, choose **Remove** and confirm.
 
 ![Soundboard with four community sounds and the controls for uploading a WAV file](docs/images/soundboard.png)
 
