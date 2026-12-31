@@ -269,10 +269,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, defer_foc
             []
         }
         .Tick => {
-            let due: Vec<Act> = app.flush_searches(app.now_ms)
-            for act in due {
-                if act is .Ask(op) { let _ = app.ask_load_at(app.shown, op) }
-            }
+            let _ = app.flush_searches(app.now_ms)
             for i in 0..app.servers.len() {
                 let status = app.servers[i].client.status
                 let awaiting_sign_in = app.servers[i].client.awaiting_sign_in()
@@ -282,7 +279,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, defer_foc
                 app.acknowledge_handover_done_at(i, changes)
                 if changes.len() > 0 { app.refresh_server(i, changes) }
                 if !(app.servers[i].client.status is .Online) { app.connection_lost_at(i) }
-                app.flush_loads_at(i)
+                app.reconcile_requests_at(i)
             }
             app.try_voice_rejoin()
             []
@@ -374,18 +371,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, defer_foc
         }
         .Quit => [.Quit]
     }
-    let skip_dismiss = false
-    for act in acts {
-        if skip_dismiss {
-            skip_dismiss = false
-            if act is .Dismiss { continue }
-        }
-        let open_direct = act is .Ask(.OpenDirect { .. })
-        app.act(act, mut cmds)
-        if open_direct && app.servers[app.shown].overlay is .Switcher(_) {
-            skip_dismiss = true
-        }
-    }
+    for act in acts { app.act(act, mut cmds) }
     if opened_person is .Some(user) { cmds.focus(person_menu_focus_id(app.in_voice_call_with(user))) }
     app.reconcile_picker()
     let current_modal = app.servers[app.shown].overlay.focus_id()
@@ -794,7 +780,11 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
                 _ => ()
             }
             if op is .History { .. } || op is .Members { .. } || op is .ListCustomReactions { .. } {
-                let _ = app.ask_load_at(slot, op)
+                app.reconcile_loads_at(slot)
+                return
+            }
+            if op is .Typing {
+                let _ = app.servers[slot].ask(op)
                 return
             }
             let target: OpenTarget = match op {
@@ -815,9 +805,13 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
             match app.servers[slot].ask(op) {
                 .Some(n) => {
                     if dialog_asking { app.track_ask(n) }
-                    if !(target is .None) { let _ = app.servers[slot].add_pending_open(n, target) }
+                    if !(target is .None) { app.servers[slot].add_pending_open(n, target) }
                 },
-                .None => if dialog_asking { app.not_sent_dialog(slot) },
+                .None => if dialog_asking {
+                    let _ = app.not_sent_overlay(slot)
+                } else {
+                    app.servers[slot].note_not_sent()
+                },
             }
         }
         .Say { key, body, mentions, quote } => {
@@ -864,12 +858,8 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
         .ShowReactionPicker { key, message } => {
             let state = app.servers[slot].client.state
             if can_react(state, key.channel, state.now_ms) {
-                let community = reaction_community(state, key.channel)
-                let loaded = community.is_some() && state.custom_reactions.contains(community)
-                if community.is_some() && !loaded {
-                    let _ = app.ask_load_at(slot, .ListCustomReactions { community })
-                }
                 app.replace_overlay_at(slot, .ReactionPicker(ReactionPicker.new(key, message)))
+                app.reconcile_requests_at(slot)
             }
         }
         .Open { channel } => { let _ = app.open(app.servers[slot].key, .Channel { channel }, .Choose) }
@@ -892,25 +882,16 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
             if kind is .ResetPassword {
                 dialog.password.name = trimmed(app.servers[slot].door.name)
             }
-            let load: Option<wire.Op> = .None
             if kind is .Devices { user: target } {
                 dialog.devices.shown = app.servers[slot].client.devices(target)
-                let users = device_users(app.servers[slot].client.state, target)
-                load = .Some(.ListDevices { users })
             }
             if kind is .CustomReactions { community } {
-                if !app.servers[slot].client.state.custom_reactions.contains(community) {
-                    load = .Some(.ListCustomReactions { community })
-                }
+                dialog.reactions.loading = !app.servers[slot].client.state.custom_reactions.contains(community)
             }
             app.replace_overlay_at(slot, .Dialog(move dialog))
             if kind is .VoiceSettings {
                 app.voice.start_meter(app.servers[slot].key, app.voice.settings.clone())
                 reset_other_voice_settings(mut app, slot)
-            }
-            match load {
-                .Some(op) => { let _ = app.ask_load_at(slot, op) },
-                .None => ()
             }
             app.start_dialog_members()
             cmds.focus(app.servers[slot].overlay.focus_id())
@@ -1223,37 +1204,18 @@ pub fn clip_server_address(text: str) -> str {
     if text.len() <= 256 { text.clone() } else { text[0..text.floor_char_boundary(256)].clone() }
 }
 
-pub fn App.track_member_ask(mut app: App, n: u64) {
-    if n == 0u64 { return }
-    let overlay = app.take_overlay(app.shown)
-    match move overlay {
-        .Dialog(dialog) => {
-            if dialog.dialog_community(app.servers[app.shown].client.state) is .Some(_) {
-                dialog.track_member(n)
-            }
-            app.servers[app.shown].overlay = .Dialog(move dialog)
-        }
-        other => { app.servers[app.shown].overlay = move other }
-    }
-}
-
 pub fn App.start_dialog_members(mut app: App) {
     let overlay = app.take_overlay(app.shown)
-    let load: Option<wire.Op> = .None
     match move overlay {
         .Dialog(dialog) => {
             let d = dialog
             let community: Option<wire.Id> = d.dialog_community(app.servers[app.shown].client.state)
             match community {
-                .Some(id) => {
-                    let search = d.member_query(app.servers[app.shown].client.state)
-                    d.members.sent = search.clone()
+                .Some(_) => {
+                    d.members.after = wire.NONE
+                    d.members.wanted = true
                     d.members.loading = true
-                    load = .Some(.Members {
-                        community: id,
-                        search,
-                        after: wire.NONE
-                    })
+                    d.members.due_ms = .None
                 }
                 .None => ()
             }
@@ -1261,10 +1223,7 @@ pub fn App.start_dialog_members(mut app: App) {
         }
         other => { app.servers[app.shown].overlay = move other }
     }
-    match load {
-        .Some(op) => { let _ = app.ask_load_at(app.shown, op) },
-        .None => ()
-    }
+    app.reconcile_requests_at(app.shown)
 }
 
 pub fn App.flush_searches(mut app: App, now_ms: u64) -> Vec<Act> {
@@ -1285,30 +1244,19 @@ pub fn App.flush_searches(mut app: App, now_ms: u64) -> Vec<Act> {
         }
     }
     let overlay = app.take_overlay(slot)
-    let load: Option<wire.Op> = .None
     match move overlay {
         .Dialog(dialog) => {
             let d = dialog
             if d.member_due(now_ms) {
-                if d.dialog_community(app.servers[slot].client.state) is .Some(community) {
-                    let search: str = trimmed(d.members.filter)
-                    d.members.sent = search.clone()
-                    d.members.loading = true
-                    load = .Some(.Members {
-                        community,
-                        search,
-                        after: wire.NONE
-                    })
-                }
+                d.members.due_ms = .None
+                d.members.wanted = true
+                d.members.loading = true
             }
             app.servers[slot].overlay = .Dialog(move d)
         }
         other => { app.servers[slot].overlay = move other }
     }
-    match load {
-        .Some(op) => { let _ = app.ask_load_at(slot, op) },
-        .None => ()
-    }
+    app.reconcile_requests_at(slot)
     acts
 }
 
@@ -1345,13 +1293,13 @@ fn App.on_dialog(mut app: App, move msg: DialogMsg) -> Vec<Act> {
                 }
             }
             if msg is .RetryDevices && dialog.kind is .Devices { user } {
-                let users = device_users(app.servers[app.shown].client.state, user)
                 dialog.problem = ""
                 dialog.devices.failed = false
                 dialog.devices.reload = false
                 dialog.devices.loading = true
+                dialog.devices.wanted = true
                 app.servers[app.shown].overlay = .Dialog(move dialog)
-                let _ = app.ask_load_at(app.shown, .ListDevices { users })
+                app.reconcile_requests_at(app.shown)
                 return []
             }
             let status = app.servers[app.shown].client.status

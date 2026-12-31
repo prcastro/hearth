@@ -23,16 +23,54 @@ pub fn Server.enter(mut server: Server, hub: str, user: wire.Id, ticket: str, de
     sent_number(server.client.enter(hub, user, ticket, device))
 }
 
-pub fn Server.add_pending_open(mut server: Server, n: u64, target: OpenTarget, dialog_open: bool = false) -> bool {
-    if n == 0u64 { return false }
-    server.pending_opens.push(PendingOpen { n, target, dialog_open })
+pub fn Server.add_pending_open(mut server: Server, n: u64, target: OpenTarget) {
+    if n == 0u64 { return }
+    server.pending_opens.push(PendingOpen { n, target })
+}
+
+pub fn Server.note_not_sent(mut server: Server) {
+    server.add_action_failure(RECONNECTING_PROBLEM.clone())
+}
+
+priv fn same_users(a: Vec<wire.Id>, b: Vec<wire.Id>) -> bool {
+    if a.len() != b.len() { return false }
+    for user in a {
+        if !b.contains(user) { return false }
+    }
     true
 }
 
-@derive(Eq, Show)
-pub struct PendingLoad {
-    op: wire.Op
-    dialog: bool
+priv fn same_load(a: wire.Op, b: wire.Op) -> bool {
+    match a {
+        .History { channel, thread, before, after, .. } => match b {
+            .History { channel: other_channel, thread: other_thread, before: other_before, after: other_after, .. } =>
+                channel == other_channel && thread == other_thread && before == other_before && after == other_after,
+            _ => false,
+        },
+        .Members { community, search, after } => match b {
+            .Members { community: other_community, search: other_search, after: other_after } =>
+                community == other_community && search == other_search && after == other_after,
+            _ => false,
+        },
+        .ListDevices { users } => match b {
+            .ListDevices { users: other_users } => same_users(users, other_users),
+            _ => false,
+        },
+        .ListCustomReactions { community } => match b {
+            .ListCustomReactions { community: other_community } => community == other_community,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn pending_load(client: client.Client, op: wire.Op) -> Option<u64> {
+    for n in client.state.pending_requests.keys() {
+        if client.state.pending_requests.get_view(n) is .Some(pending) && same_load(pending, op) {
+            return .Some(n)
+        }
+    }
+    .None
 }
 
 priv fn dialog_takes_load(app: App, slot: u64, op: wire.Op) -> bool {
@@ -47,32 +85,6 @@ priv fn dialog_takes_load(app: App, slot: u64, op: wire.Op) -> bool {
         },
         .ListCustomReactions { community } => dialog.kind is .CustomReactions { community: target } && target == community,
         _ => false,
-    }
-}
-
-priv fn App.mark_load_waiting(mut app: App, slot: u64, op: wire.Op) {
-    if !dialog_takes_load(app, slot, op) { return }
-    let overlay = app.take_overlay(slot)
-    match move overlay {
-        .Dialog(dialog) => {
-            let d = dialog
-            d.problem = ""
-            match op {
-                .Members { .. } => {
-                    d.members.loading = true
-                    d.members.due_ms = .None
-                },
-                .ListDevices { .. } => {
-                    d.devices.loading = true
-                    d.devices.failed = false
-                    d.devices.reload = false
-                },
-                .ListCustomReactions { .. } => d.reactions.loading = true,
-                _ => ()
-            }
-            app.servers[slot].overlay = .Dialog(move d)
-        },
-        other => app.servers[slot].overlay = move other,
     }
 }
 
@@ -102,73 +114,159 @@ priv fn App.track_load_sent(mut app: App, slot: u64, op: wire.Op, n: u64) {
     }
 }
 
-pub fn App.ask_load_at(mut app: App, slot: u64, op: wire.Op) -> Option<u64> {
-    if slot >= app.servers.len() { return .None }
-    if app.servers[slot].client.ready() {
-        match app.servers[slot].ask(op) {
-            .Some(n) => {
-                app.track_load_sent(slot, op, n)
-                return .Some(n)
-            },
-            .None => ()
-        }
+priv fn App.send_dialog_load(mut app: App, slot: u64, op: wire.Op) {
+    if pending_load(app.servers[slot].client, op) is .Some(n) {
+        app.track_load_sent(slot, op, n)
+        return
     }
-    let dialog = dialog_takes_load(app, slot, op)
-    let present = app.servers[slot].pending_loads.any({ entry => entry.op == op })
-    if !present {
-        app.servers[slot].pending_loads.push(PendingLoad { op: op.clone(), dialog })
-    }
-    if dialog {
-        app.mark_load_waiting(slot, op)
-    }
-    .None
-}
-
-pub fn App.flush_loads_at(mut app: App, slot: u64) {
-    if slot >= app.servers.len() { return }
-    if !app.servers[slot].client.ready() { return }
-    if app.servers[slot].pending_loads.is_empty() { return }
-    let queued = std.mem.take(mut app.servers[slot].pending_loads)
-    let kept: Vec<PendingLoad> = []
-    for load in queued {
-        if load.dialog && !dialog_takes_load(app, slot, load.op) { continue }
-        match app.servers[slot].ask(load.op) {
-            .Some(n) => app.track_load_sent(slot, load.op, n),
-            .None => if !app.servers[slot].client.ready() {
-                kept.push(PendingLoad { op: load.op.clone(), dialog: load.dialog })
-            },
-        }
-    }
-    for load in move kept {
-        app.servers[slot].pending_loads.push(load)
+    if app.servers[slot].ask(op) is .Some(n) {
+        app.track_load_sent(slot, op, n)
     }
 }
 
-pub fn App.not_sent_dialog(mut app: App, slot: u64) {
-    let overlay = app.take_overlay(slot)
-    match move overlay {
-        .Dialog(dialog) => {
-            let d = dialog
-            d.not_sent()
-            app.servers[slot].overlay = .Dialog(move d)
+priv fn timeline_unloaded(state: model.State, key: model.ThreadKey) -> bool {
+    match state.timelines.get_view(key) {
+        .Some(timeline) => !timeline.loaded,
+        .None => true,
+    }
+}
+
+priv fn App.reconcile_history_at(mut app: App, slot: u64) {
+    if slot >= app.servers.len() || !app.servers[slot].client.ready() { return }
+    let channel = app.servers[slot].here
+    if channel.is_none() { return }
+    if !app.servers[slot].client.state.channels.contains(channel) { return }
+    if actions_channel_bits(app.servers[slot].client.state, channel) & access.VIEW == 0 { return }
+    let main_key = model.ThreadKey { channel, thread: wire.NONE }
+    let ops: Vec<wire.Op> = Vec.new()
+    if timeline_unloaded(app.servers[slot].client.state, main_key) {
+        ops.push(.History { channel, thread: wire.NONE })
+    }
+    let thread = app.servers[slot].thread
+    if thread.is_some() {
+        let side_key = model.ThreadKey { channel, thread }
+        if timeline_unloaded(app.servers[slot].client.state, side_key) {
+            ops.push(.History { channel, thread })
+        }
+    }
+    if Messages.pending_older_request(app.servers[slot].main.messages) is .Some(before) {
+        ops.push(.History { channel, thread: wire.NONE, before, after: 0, limit: HISTORY_LIMIT })
+    }
+    if thread.is_some() {
+        if Messages.pending_older_request(app.servers[slot].side.messages) is .Some(before) {
+            ops.push(.History { channel, thread, before, after: 0, limit: HISTORY_LIMIT })
+        }
+    }
+    for op in ops {
+        if pending_load(app.servers[slot].client, op) is .None {
+            let _ = app.servers[slot].ask(op)
+        }
+    }
+}
+
+priv fn community_accessible(state: model.State, community: wire.Id) -> bool {
+    let .Some(found) = state.communities.get_view(community) else { return false }
+    access.effective(found, .None, model.connected_id(state), state.now_ms) & access.VIEW != 0
+}
+
+priv fn App.reconcile_overlay_loads_at(mut app: App, slot: u64) {
+    if slot >= app.servers.len() || !app.servers[slot].client.ready() { return }
+    let state = app.servers[slot].client.state
+    let op: Option<wire.Op> = match app.servers[slot].overlay {
+        .Dialog(dialog) => match dialog.kind {
+            .Devices { user } => if dialog.devices.wanted {
+                .Some(.ListDevices { users: device_users(state, user) })
+            } else { .None },
+            .CustomReactions { community } => if dialog.reactions.loading
+                && community_accessible(state, community)
+                && !state.custom_reactions.contains(community) {
+                .Some(.ListCustomReactions { community })
+            } else { .None },
+            _ => dialog.member_load_op(state),
         },
-        other => app.servers[slot].overlay = move other,
+        .ReactionPicker(picker) => {
+            let community = reaction_community(state, picker.key.channel)
+            if can_react(state, picker.key.channel, state.now_ms)
+                && community.is_some() && !state.custom_reactions.contains(community) {
+                .Some(.ListCustomReactions { community })
+            } else { .None }
+        },
+        _ => .None,
+    }
+    match op {
+        .None => (),
+        .Some(load) => {
+            let owned_by_dialog = match app.servers[slot].overlay {
+                .Dialog(_) => true,
+                _ => false,
+            }
+            if owned_by_dialog {
+                app.send_dialog_load(slot, load)
+            } else if pending_load(app.servers[slot].client, load) is .None {
+                let _ = app.servers[slot].ask(load)
+            }
+        }
     }
 }
 
-pub fn App.not_sent_overlay(mut app: App, slot: u64) {
+priv fn App.send_owner_load_at(mut app: App, slot: u64, op: wire.Op) -> bool {
+    if pending_load(app.servers[slot].client, op) is .Some(_) { return true }
+    app.servers[slot].ask(op) is .Some(_)
+}
+
+priv fn App.reconcile_owner_loads_at(mut app: App, slot: u64) {
+    if slot >= app.servers.len() || !app.servers[slot].client.ready() { return }
+    let state = app.servers[slot].client.state.clone()
+    let main_key = app.key_at(slot, .Main)
+    if app.servers[slot].main.composer.wanted_member_op(state, main_key) is .Some(op) {
+        if app.send_owner_load_at(slot, op) {
+            app.servers[slot].main.composer.mark_member_sent(state, main_key, op)
+        }
+    }
+    if app.servers[slot].thread.is_some() {
+        let side_key = app.key_at(slot, .Thread)
+        if app.servers[slot].side.composer.wanted_member_op(state, side_key) is .Some(op) {
+            if app.send_owner_load_at(slot, op) {
+                app.servers[slot].side.composer.mark_member_sent(state, side_key, op)
+            }
+        }
+    }
+    if app.servers[slot].sidebar.wanted_member_op(state) is .Some(op) {
+        let _ = app.send_owner_load_at(slot, op)
+    }
+}
+
+pub fn App.reconcile_requests_at(mut app: App, slot: u64) {
+    if slot >= app.servers.len() || !app.servers[slot].client.ready() { return }
+    app.reconcile_overlay_loads_at(slot)
+    app.reconcile_owner_loads_at(slot)
+}
+
+pub fn App.reconcile_loads_at(mut app: App, slot: u64) {
+    if slot >= app.servers.len() || !app.servers[slot].client.ready() { return }
+    app.reconcile_history_at(slot)
+    app.reconcile_overlay_loads_at(slot)
+    app.reconcile_owner_loads_at(slot)
+}
+
+pub fn App.not_sent_overlay(mut app: App, slot: u64) -> bool {
     let overlay = app.take_overlay(slot)
     match move overlay {
         .Dialog(dialog) => {
             let d = dialog
             d.not_sent()
             app.servers[slot].overlay = .Dialog(move d)
+            true
         },
         .Switcher(switcher) => {
             let s = switcher
             s.problem = RECONNECTING_PROBLEM.clone()
             app.servers[slot].overlay = .Switcher(move s)
+            true
         },
-        other => app.servers[slot].overlay = move other,
+        other => {
+            app.servers[slot].overlay = move other
+            false
+        }
     }
 }
