@@ -41,12 +41,12 @@ cli() {
 }
 printf 'password123\n' >"$OUT/pw"
 cli ann --password-file "$OUT/pw" register ann "$(sed -n 's/^admin invite: //p' "$OUT/server.out")" --device Desktop >/dev/null
-club=$(cli ann create-community Club | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+club=$(cli ann create-community Club | json_field id)
 cli ann create-channel "$club" Lounge --kind voice >/dev/null
 for person in "${people[@]:1}"; do
     who=${person%:*}
     mkdir "$OUT/$who"
-    invite=$(cli ann invite "$club" | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])')
+    invite=$(cli ann invite "$club" | json_field code)
     cli "$who" --password-file "$OUT/pw" register "$who" "$invite" --device Desktop >/dev/null
 done
 unset WAYLAND_DISPLAY
@@ -60,8 +60,7 @@ for person in "${people[@]}"; do
     pids+=("$DISPLAY_PID")
     export DISPLAY="$DISPLAY_NAME"
     if [[ $who == ann ]]; then "$BIN/screen-window-test"; fi
-    ffmpeg -loglevel error -f lavfi -i "sine=frequency=${person#*:}:sample_rate=48000:duration=90" \
-        -af volume=2 -f s16le "$OUT/$who.in"
+    make_tone "$OUT/$who.in" "${person#*:}" 90
     if [[ $who != cam || ${#people[@]} == 5 ]]; then
         case "$who" in
             ann)
@@ -92,5 +91,5 @@ for person in "${people[@]}"; do
         "$BIN/hearth" "$URL" >"$OUT/$who.log" 2>&1 &
     pids+=("$!")
 done
-python3 "$ROOT/tools/screen-proof.py" "$OUT" "${displays[@]}"
+"$BIN/proof" screens "$OUT" "${displays[@]}"
 rm -rf "$BIN"

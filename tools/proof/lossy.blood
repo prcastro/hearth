@@ -1,0 +1,217 @@
+namespace proof
+
+pub const MAX_DELAY: u64 = 80_000_000
+priv const FIRST_MOVE: u64 = 2_500_000_000
+priv const SECOND_MOVE: u64 = 5_500_000_000
+priv const ADDRESSES: [str; 3] = ["127.0.0.3", "127.0.0.4", "127.0.0.5"]
+priv const LONGEST_RUN: u64 = 300_000_000_000
+priv const LOSS: f64 = 0.05
+priv const MILLISECOND: u64 = 1_000_000
+priv const MAX_DATAGRAM: u64 = 65535
+
+@derive(Copy, std.Json)
+pub struct Traffic {
+    pub audio: u64 = 0
+    pub keepalives: u64 = 0
+    pub challenges: u64 = 0
+    pub challenge_answers: u64 = 0
+    pub dropped: u64 = 0
+    pub reordered: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Summary {
+    pub moved_twice: u64
+    pub to_server: Traffic
+    pub to_clients: Traffic
+}
+
+priv struct Delayed {
+    due: u64
+    route: u64
+    packet: std.bytes.Bytes
+}
+
+pub struct Lane {
+    pub traffic: Traffic = Traffic {}
+    priv waiting: Vec<Delayed> = []
+    priv newest: Map<u32, u16> = Map.new()
+}
+
+priv linear struct Route {
+    client: std.sys.SocketAddr
+    address: u64
+    socket: std.os.Fd
+}
+
+pub linear struct LossyProxy {
+    pub listener: std.os.Fd
+    pub to_server: Lane
+    pub to_clients: Lane
+    priv server: std.sys.SocketAddr
+    priv routes: Vec<Route>
+    priv rng: std.rand.Rng
+    priv first_packet: Option<u64>
+}
+
+pub fn Traffic.tally(mut t: Traffic, packet: [u8]) fails { Failure } {
+    let header: voice.Header = voice.decode(packet) catch {
+        voice.PacketError.Truncated | voice.PacketError.BadStream => return
+        _ => fail Failure { message: "a packet has an unknown version or codec" }
+    }
+    if header.is_challenge() {
+        t.challenges += 1
+    } else if header.is_challenge_answer() {
+        t.challenge_answers += 1
+    } else if header.is_keepalive() {
+        t.keepalives += 1
+    } else if header.stream is .Audio {
+        if !(header.codec is .Opus) {
+            fail Failure { message: "a voice packet is not Opus" }
+        }
+        t.audio += 1
+    }
+}
+
+priv fn Lane.hold(mut l: Lane, mut rng: std.rand.Rng, now: u64, route: u64, move packet: std.bytes.Bytes) fails { Failure } {
+    l.traffic.tally(packet)?
+    let due = now + rng.below(MAX_DELAY)
+    if rng.unit() < LOSS {
+        l.traffic.dropped += 1
+    } else {
+        l.waiting.push(Delayed { due, route, packet })
+    }
+}
+
+pub fn Lane.note_order(mut l: Lane, packet: [u8]) {
+    let .Ok(header) = try voice.decode(packet) else { return }
+    if !(header.stream is .Audio) {
+        return
+    }
+    let newest = l.newest.get_cloned(header.source) ?? header.sequence
+    let behind = newest.wrapping_sub(header.sequence)
+    if behind > 0 && behind < 0x1000 {
+        l.traffic.reordered += 1
+    }
+    if behind == 0 || behind > 0x8000 {
+        l.newest.insert(header.source, header.sequence)
+    }
+}
+
+priv fn Lane.release(mut l: Lane, now: u64) -> Vec<Delayed> {
+    let due: Vec<Delayed> = []
+    let early: Vec<Delayed> = []
+    let waiting = std.mem.take(mut l.waiting)
+    for delayed in move waiting {
+        if delayed.due <= now { due.push(move delayed) } else { early.push(move delayed) }
+    }
+    l.waiting = early
+    due.sort_by_key { delayed => delayed.due }
+    for delayed in due {
+        l.note_order(delayed.packet)
+    }
+    due
+}
+
+priv fn bind(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.bind_udp(address)?
+    errdefer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    socket
+}
+
+priv fn receive(socket: std.os.Fd) -> Option<(std.sys.SocketAddr, std.bytes.Bytes)> needs { std.sys.Net } {
+    let packet = std.bytes.Bytes.new()
+    let info: std.sys.DatagramInfo = std.sys.Net.recv_from(socket, mut packet, MAX_DATAGRAM) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some((info.addr, packet))
+}
+
+pub fn LossyProxy.open(listen: std.sys.SocketAddr, server: std.sys.SocketAddr) -> LossyProxy needs { std.sys.Net } fails { std.sys.IoError } {
+    LossyProxy {
+        listener: bind(listen)?
+        to_server: Lane {}
+        to_clients: Lane {}
+        server
+        routes: Vec.new_linear()
+        rng: std.rand.seeded(7)
+        first_packet: .None
+    }
+}
+
+pub fn LossyProxy.close(move p: LossyProxy) needs { std.sys.Net } {
+    let LossyProxy { listener, routes, .. } = move p
+    std.sys.Net.close_quiet(move listener)
+    routes.drain_with { move route =>
+        let Route { socket, .. } = move route
+        std.sys.Net.close_quiet(move socket)
+    }
+}
+
+priv fn address_after(elapsed: u64) -> u64 {
+    if elapsed < FIRST_MOVE { 0 } else if elapsed < SECOND_MOVE { 1 } else { 2 }
+}
+
+priv fn LossyProxy.route_for(mut p: LossyProxy, client: std.sys.SocketAddr, now: u64) -> u64 needs {
+    std.sys.Net, std.sys.Stdio
+} fails { std.sys.IoError, std.Malformed } {
+    let first = p.first_packet ?? now
+    p.first_packet = .Some(first)
+    let address = address_after(now - first)
+    if p.routes.find_index({ route => route.client == client && route.address == address }) is .Some(known) {
+        return known
+    }
+    let socket = bind(std.sys.SocketAddr.parse_ip(ADDRESSES[address], 0)?)?
+    p.routes.push_linear(Route { client, address, socket })
+    let seconds = std.text.fmt_f64_fixed((now - first).to_f64() / 1_000_000_000.0, 3)
+    std.sys.Stdio.eprintln("$seconds s: ${client.text()} reaches the server from ${ADDRESSES[address]}")
+    p.routes.len() - 1
+}
+
+pub fn LossyProxy.step(mut p: LossyProxy, now: u64) needs {
+    std.sys.Net, std.sys.Stdio
+} fails { Failure, std.sys.IoError, std.Malformed } {
+    while receive(p.listener) is .Some((client, packet)) {
+        let route = p.route_for(client, now)?
+        p.to_server.hold(mut p.rng, now, route, move packet)?
+    }
+    for i in 0..p.routes.len() {
+        while receive(p.routes[i].socket) is .Some((_, packet)) {
+            p.to_clients.hold(mut p.rng, now, i, move packet)?
+        }
+    }
+    for delayed in p.to_server.release(now) {
+        let _ = try std.sys.Net.send_to(p.routes[delayed.route].socket, p.server, delayed.packet)
+    }
+    for delayed in p.to_clients.release(now) {
+        let _ = try std.sys.Net.send_to(p.listener, p.routes[delayed.route].client, delayed.packet)
+    }
+}
+
+priv fn LossyProxy.addresses_used(p: LossyProxy, client: std.sys.SocketAddr) -> u64 {
+    p.routes.count { route => route.client == client }
+}
+
+pub fn LossyProxy.summary(p: LossyProxy) -> Summary {
+    let moved_twice = p.routes.count { route => route.address == 0 && p.addresses_used(route.client) == ADDRESSES.len() }
+    Summary { moved_twice, to_server: p.to_server.traffic, to_clients: p.to_clients.traffic }
+}
+
+pub fn relay_voice(listen: std.sys.SocketAddr, server: std.sys.SocketAddr) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Signals, std.sys.Stdio
+} fails { Failure, std.sys.IoError, std.Malformed } {
+    let stop = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move stop)?
+    let proxy = LossyProxy.open(listen, server)?
+    defer LossyProxy.close(move proxy)
+    let deadline = std.sys.Clock.now() + LONGEST_RUN
+    while std.sys.Signals.wait(stop, .Some(MILLISECOND))?.is_none() {
+        let now = std.sys.Clock.now()
+        if now > deadline {
+            fail Failure { message: "nothing stopped the voice proxy within ${LONGEST_RUN / 1_000_000_000} s" }
+        }
+        proxy.step(now)?
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(proxy.summary())}\n"))?
+}

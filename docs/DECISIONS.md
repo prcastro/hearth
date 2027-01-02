@@ -105,6 +105,9 @@ Modelled on Google Chat's in-line threads.
 - Record stripped binary size, cold build time and rebuild time after a small edit at every review.
 - After each Opus review, look for ways to shrink the binaries. Keep a reduction only if benchmarks show no performance loss.
 
+## Development tools
+- Tools are shell or Blood, never Python, and `tools/check.sh` rejects it. People who test on Windows then need nothing installed, and the tools go through the same compiler and checks as the app. An unchecked Python script had also gone wrong unnoticed: the generator of an encryption test vector still wrote the old message format after the format gained a salt.
+
 ## Database layout
 - One SQLite database per deployed server. The hub has its own small one. Channels, roles and members carry their community ID; messages and reads carry only their channel ID, so splitting into one file per community needs a lookup through `channels`.
 - `sql` with the `sql.sqlite` adapter. Messages are clustered: `WITHOUT ROWID`, primary key `(channel_id, thread_id, seq)`. A secondary index with `ORDER BY ... LIMIT` reads the whole range in bsqlite, so hot paging must use the primary key. A test guards this.
