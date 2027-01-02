@@ -28,7 +28,7 @@ Requests:
 - `ListServers` → `Servers { servers }`.
 - `GetTicket { server }` → `Ticket { ticket, address }`. `NotFound` for an unknown server, `Unavailable` when it has never announced itself, `Forbidden` for a bot.
 - `Enter { ticket, device }` → `Session`, like `Login`. Sent to a server instead of `Login`.
-- `BlockPerson { user, blocked }` → `Done`. Admins only: disables or enables the account, ends its connections and drops its logins; works in solo mode too.
+- `BlockPerson { user, blocked }` → `Done`. Admins only: disables or enables the account, ends its connections and drops its logins; blocking also cancels the person's open invites. Works in solo mode too.
 
 Events: `ServerSet { server }`, `ServerRemoved { server }` to every hub user; `PersonBlocked { user, blocked }` to servers only.
 
@@ -42,7 +42,7 @@ Events: `ServerSet { server }`, `ServerRemoved { server }` to every hub user; `P
 - Only accounts made by a ticket can be entered or blocked by the hub. An account made by a ticket has no password on that server: `Login` never works for it. The node's own password accounts and bots are never affected by hub tickets or hub blocks.
 - A server keeps its own disabled accounts and the hub's blocked list apart: a ticket account is shut out when either says so; a local password account or bot only by the local block. The hub sends its disabled accounts as the `blocked` list; a node's own admin block stays local. Solo mode ignores the hub list, and forgetting the hub clears it.
 - A connection that announced itself is a server, not a person: it may send nothing but `Announce` and `Ping`, and receives only `PersonBlocked`.
-- Blocking an account at the hub ends that person's connections and logins on every connected server, and on the others when they connect again.
+- Blocking an account at the hub ends that person's connections and logins, and cancels their open invites, on every connected server. The others do the same when they connect again, if the person is still blocked then.
 - Used tickets are kept for a day after their end time, so a clock that steps back by less than that cannot make one valid again.
 - `Announce`, `Enter`, `GetTicket` and per-person entries are limited like `Login`.
 - A server that loses the hub tries again with growing pauses (1 s to 60 s, with jitter) and never stops serving meanwhile.
