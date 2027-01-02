@@ -2,7 +2,7 @@
 
 Several agents build and test here at the same time. The [README](../README.md#try-it) has the toolchain setup and [CODING_STANDARDS.md](../CODING_STANDARDS.md) the code and test rules.
 
-Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. It builds the pinned Opus, RNNoise and VP8 libraries. `tools/build.sh` and `tools/check.sh` do this for you.
+Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. It builds the pinned Opus, RNNoise, VP8 and MP3 libraries. `tools/build.sh` and `tools/check.sh` do this for you.
 
 ## Test screen sharing without a desktop
 

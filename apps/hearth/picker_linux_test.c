@@ -27,7 +27,7 @@
 
 int32_t hearth_picker_start(void);
 void hearth_picker_stop(void);
-uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title, size_t title_len, uint64_t wav);
+uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title, size_t title_len, uint64_t sound);
 void hearth_picker_cancel(uint64_t token);
 uint64_t hearth_picker_take(uint64_t *out, size_t cap);
 uint64_t hearth_picker_result_len(uint64_t token);
@@ -217,6 +217,7 @@ typedef struct {
     bool png_mime;
     bool jpeg_mime;
     bool wav_glob;
+    bool mp3_glob;
     bool bad_pair;
 } OpenChecks;
 
@@ -237,6 +238,8 @@ static void note_filter_pair(OpenChecks *checks, uint32_t kind, const char *patt
         checks->jpeg_mime = true;
     } else if (kind == 0u && strcmp(pattern, "*.[wW][aA][vV]") == 0) {
         checks->wav_glob = true;
+    } else if (kind == 0u && strcmp(pattern, "*.[mM][pP]3") == 0) {
+        checks->mp3_glob = true;
     } else {
         checks->bad_pair = true;
     }
@@ -290,7 +293,7 @@ static bool parse_filters(TApi *api, TDBusIter *variant, OpenChecks *checks) {
     return true;
 }
 
-static bool validate_openfile(TApi *api, void *message, char *handle_token, size_t token_cap, bool wav) {
+static bool validate_openfile(TApi *api, void *message, char *handle_token, size_t token_cap, bool sound) {
     TDBusIter iter;
     if (api->iter_init(message, &iter) == 0) {
         return false;
@@ -308,7 +311,7 @@ static bool validate_openfile(TApi *api, void *message, char *handle_token, size
     }
     const char *title = NULL;
     api->iter_get_basic(&iter, &title);
-    const char *expected_title = wav ? "Choose a sound" : "Choose an image";
+    const char *expected_title = sound ? "Choose a sound" : "Choose an image";
     if (!title || strcmp(title, expected_title) != 0) {
         fprintf(stderr, "fake: bad title [%s]\n", title ? title : "(null)");
         return false;
@@ -384,11 +387,11 @@ static bool validate_openfile(TApi *api, void *message, char *handle_token, size
             break;
         }
     }
-    bool bad_filters = wav
-        ? checks.filter_groups != 1 || checks.bad_pair || !checks.wav_glob
+    bool bad_filters = sound
+        ? checks.filter_groups != 1 || checks.bad_pair || !checks.wav_glob || !checks.mp3_glob
             || checks.png_glob || checks.jpg_glob || checks.jpeg_glob
             || checks.png_mime || checks.jpeg_mime
-        : checks.filter_groups != 3 || checks.bad_pair || checks.wav_glob
+        : checks.filter_groups != 3 || checks.bad_pair || checks.wav_glob || checks.mp3_glob
             || !checks.png_glob || !checks.jpg_glob || !checks.jpeg_glob
             || !checks.png_mime || !checks.jpeg_mime;
     if (bad || !checks.token || !checks.multiple || !checks.modal || !checks.filters || bad_filters) {
@@ -565,7 +568,7 @@ static int run_fake(const char *scenario) {
         }
         api.exit_on_disconnect(spoof, 0);
     }
-    bool wav = strcmp(scenario, "wav") == 0;
+    bool sound = strcmp(scenario, "sound") == 0;
     bool stall_open = strcmp(scenario, "stall-openfile") == 0 || strcmp(scenario, "open-timeout") == 0;
     bool stall_response = strcmp(scenario, "stall-response") == 0;
     bool cancel_active = strcmp(scenario, "cancel") == 0;
@@ -594,7 +597,7 @@ static int run_fake(const char *scenario) {
                     && strcmp(path, TEST_PATH) == 0) {
                     char token[128];
                     token[0] = '\0';
-                    if (!validate_openfile(&api, message, token, sizeof(token), wav)) {
+                    if (!validate_openfile(&api, message, token, sizeof(token), sound)) {
                         result = 1;
                         done = true;
                         api.message_unref(message);
@@ -700,8 +703,8 @@ static int run_fake(const char *scenario) {
                             uri = "file:///tmp/a%2.png";
                         } else if (strcmp(scenario, "bad-nul") == 0) {
                             uri = "file:///tmp/a%00b.png";
-                        } else if (wav) {
-                            uri = "file:///tmp/My%20Sound%20%C3%A9.wav";
+                        } else if (sound) {
+                            uri = "file:///tmp/My%20Sound%20%C3%A9.mp3";
                         }
                         if (!send_response(&api, conn, active_handle, 0, uri, 1)) {
                             result = 1;
@@ -796,10 +799,10 @@ static bool wait_event(uint64_t token, int timeout_ms, PickOutcome *out) {
     return false;
 }
 
-static int open_picker(uint64_t *open_ms, bool wav) {
+static int open_picker(uint64_t *open_ms, bool sound) {
     long long before = monotonic_ms();
-    const char *title = wav ? "Choose a sound" : "Choose an image";
-    uint64_t opened = hearth_picker_open(TEST_TOKEN, 0u, (const uint8_t *)title, strlen(title), wav ? 1u : 0u);
+    const char *title = sound ? "Choose a sound" : "Choose an image";
+    uint64_t opened = hearth_picker_open(TEST_TOKEN, 0u, (const uint8_t *)title, strlen(title), sound ? 1u : 0u);
     long long after = monotonic_ms();
     if (open_ms) {
         *open_ms = opened ? (uint64_t)(after - before) : 0u;
@@ -813,7 +816,7 @@ static int client_normal(const char *scenario) {
         return 1;
     }
     uint64_t open_ms = 0;
-    if (open_picker(&open_ms, strcmp(scenario, "wav") == 0) != 0) {
+    if (open_picker(&open_ms, strcmp(scenario, "sound") == 0) != 0) {
         fprintf(stderr, "client %s: open failed\n", scenario);
         hearth_picker_stop();
         return 1;
@@ -859,8 +862,8 @@ static int client_normal(const char *scenario) {
         expected_path = "/tmp/a b.png";
     } else if (strcmp(scenario, "spoof") == 0) {
         expected_path = "/tmp/real.png";
-    } else if (strcmp(scenario, "wav") == 0) {
-        expected_path = "/tmp/My Sound \xC3\xA9.wav";
+    } else if (strcmp(scenario, "sound") == 0) {
+        expected_path = "/tmp/My Sound \xC3\xA9.mp3";
     } else if (strcmp(scenario, "response1") == 0 || strcmp(scenario, "cancel") == 0) {
         expected = TEST_STATUS_CANCELLED;
     } else if (strcmp(scenario, "response2") == 0 || strcmp(scenario, "no-chooser") == 0
@@ -1016,7 +1019,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         const char *normal[] = {
             "ok",
-            "wav",
+            "sound",
             "localhost",
             "response1",
             "response2",
