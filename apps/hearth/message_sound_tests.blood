@@ -21,12 +21,12 @@ priv fn ms_send(mut world: WindowWorld, slot: u64, at: u64, message: wire.Messag
     assert accepted
 }
 
-priv fn ms_open_main(mut world: WindowWorld, slot: u64, channel: wire.Id) {
+priv fn ms_open_main(mut world: WindowWorld, slot: u64, channel: wire.Id) needs { client.Store, std.sys.Random, Measure } {
     let key = world.app.servers[slot].key
     let _ = world.open(.Channel { channel }, .Background, key)
 }
 
-priv fn ms_open_thread(mut world: WindowWorld, slot: u64, channel: wire.Id, root: wire.Id) {
+priv fn ms_open_thread(mut world: WindowWorld, slot: u64, channel: wire.Id, root: wire.Id) needs { client.Store, std.sys.Random, Measure } {
     let key = world.app.servers[slot].key
     let _ = world.open(.Thread { channel, root }, .Background, key)
 }
@@ -57,6 +57,17 @@ priv fn ms_batch(mut world: WindowWorld, first: u64, count: u64) needs { client.
     }
 }
 
+priv fn ms_batch_grouped(mut world: WindowWorld, first: u64, count: u64) needs { client.Store, std.sys.Random } {
+    let changes: Vec<model.Change> = []
+    for i in 0..count {
+        let seq = first + i
+        let message = ms_message(101, wire.NONE, 3000 + seq, seq, "batched row")
+        let text = wire.encode_frame(.Event { at: seq, event: .MessageSent { message, nonce: "" } })
+        for change in world.app.servers[0].client.receive(text, ST_NOW) { changes.push(change.clone()) }
+    }
+    world.app.refresh_at(0, changes)
+}
+
 priv fn ms_read_world(channel: wire.Id, seq: u64, latest: u64) -> WindowWorld needs { client.Store, std.sys.Random, Measure } {
     let session = window_default_session()
     session.reads = [wire.ReadMark { channel, seq, mentions: 0, following: true, latest }]
@@ -65,8 +76,22 @@ priv fn ms_read_world(channel: wire.Id, seq: u64, latest: u64) -> WindowWorld ne
 
 priv fn ms_answer_history(mut world: WindowWorld, slot: u64, channel: wire.Id, messages: Vec<wire.Message>) needs { client.Store, std.sys.Random, Measure } {
     let server = world.app.servers[slot].key
-    let request = world.request(server, "History", { op => op is .History { channel: c, .. } && c == channel })
-    assert world.answer(request.n, .Page { messages: messages.clone(), users: [], more: false }, server)
+    let sent = world.sent_on(server)
+    let found = false
+    let n = 0u64
+    for request in sent {
+        match request.op {
+            .History { channel: actual, .. } => {
+                if actual == channel && !found {
+                    found = true
+                    n = request.n
+                }
+            }
+            _ => ()
+        }
+    }
+    assert found
+    assert world.answer(n, .Page { messages: messages.clone(), users: [], more: false }, server)
 }
 
 
@@ -283,13 +308,14 @@ test "a message on another server still requests a sound" {
         let second_key = world.add_signed_in_server("ws://127.0.0.1:18191/gateway")
         let .Some(second_slot) = world.app.server_slot(second_key) else { assert false; return }
         ms_open_main(mut world, second_slot, ms_id(101))
-        assert world.open(.Server, .Browse, world.app.servers[0].key)
+        let first_key = world.app.servers[0].key
+        assert world.open(.Server, .Browse, first_key)
         ms_send(mut world, second_slot, 1, ms_message(101, wire.NONE, 509, 1, "other server"))
         assert world.app.take_alert_requests() == 1u64
     }
 }
 
-test "several messages applied together are silent at the end and sound when scrolled up" {
+test "single messages applied one at a time are silent at the end and sound when scrolled up" {
     provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
         let world = WindowWorld.start()
         ms_open_main(mut world, 0, ms_id(101))
@@ -304,11 +330,26 @@ test "several messages applied together are silent at the end and sound when scr
     }
 }
 
+test "several messages applied together are silent at the end and sound when scrolled up" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let world = WindowWorld.start()
+        ms_open_main(mut world, 0, ms_id(101))
+        ms_batch_grouped(mut world, 1, 40)
+        assert world.app.servers[0].main.messages.rows.len() == 40u64
+        assert world.app.servers[0].main.messages.timeline.pinned()
+        assert world.app.take_alert_requests() == 0u64
+        let _ = world.app.servers[0].on_messages(.Main, .Scroll { delta: -400, width: 860, height: 400 })
+        ms_batch_grouped(mut world, 41, 3)
+        assert !world.app.servers[0].main.messages.timeline.pinned()
+        assert world.app.take_alert_requests() == 3u64
+    }
+}
+
 test "a message taller than the pane keeps the end in view and does not request a sound" {
     provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
         let world = WindowWorld.start()
         ms_open_main(mut world, 0, ms_id(101))
-        ms_batch(mut world, 1, 5)
+        ms_batch_grouped(mut world, 1, 5)
         let body = ""
         for _ in 0..80u64 { body.push("tall line\n") }
         ms_send(mut world, 0, 6, ms_message(101, wire.NONE, 4000, 6, body))
@@ -329,9 +370,11 @@ test "a conversation hidden by a focused screen requests a sound and stays unrea
         assert world.app.take_alert_requests() == 1u64
         provide { Measure.Fixed } { world.app.mark_seen() }
         assert ms_mark_seqs(mut world, 0).is_empty()
-        world.send(.Watch(.ShowGrid))
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        world.app.update(.Watch(.ShowGrid), mut cmds)
         let seqs = ms_mark_seqs(mut world, 0)
         assert seqs.len() == 1 && seqs[0] == 1
+        window_finish_turn(mut world, mut cmds)
     }
 }
 
@@ -449,10 +492,12 @@ test "a message behind a dialog stays unread and is marked read once when the di
         assert !world.app.servers[0].main.messages.rows.any({ row => row.show_new })
         provide { Measure.Fixed } { world.app.mark_seen() }
         assert ms_mark_seqs(mut world, 0).is_empty()
-        world.send(.Dismiss)
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        world.app.update(.Dismiss, mut cmds)
         assert world.app.servers[0].overlay is .None
         let seqs = ms_mark_seqs(mut world, 0)
         assert seqs.len() == 1 && seqs[0] == 2
+        window_finish_turn(mut world, mut cmds)
         provide { Measure.Fixed } { world.app.mark_seen() }
         assert ms_mark_seqs(mut world, 0).is_empty()
         let _ = world.event(3, .ReadMoved { mark: wire.ReadMark { channel: ms_id(101), seq: 2, mentions: 0, following: true, latest: 2 } })
@@ -480,9 +525,11 @@ test "a message behind a dialog does not move the New line and the badge clears 
         assert world.app.servers[0].sidebar.channels.any({ entry => entry.id == ms_id(101) && entry.counts.unread })
         provide { Measure.Fixed } { world.app.mark_seen() }
         assert ms_mark_seqs(mut world, 0).is_empty()
-        world.send(.Dismiss)
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        world.app.update(.Dismiss, mut cmds)
         let seqs = ms_mark_seqs(mut world, 0)
         assert seqs.len() == 1 && seqs[0] == 11
+        window_finish_turn(mut world, mut cmds)
         assert world.app.servers[0].main.messages.rows.any({ row => row.show_new && row.message_seq == 4 })
         let _ = world.event(12, .ReadMoved { mark: wire.ReadMark { channel: ms_id(101), seq: 11, mentions: 0, following: true, latest: 11 } })
         assert !model.unread_main(world.app.servers[0].client.state, ms_id(101)).unread
@@ -521,10 +568,12 @@ test "every modal overlay covering the conversation keeps new messages unread un
             assert world.app.take_alert_requests() == 1u64
             provide { Measure.Fixed } { world.app.mark_seen() }
             assert ms_mark_seqs(mut world, 0).is_empty()
-            world.send(.Dismiss)
+            let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+            world.app.update(.Dismiss, mut cmds)
             assert world.app.servers[0].overlay is .None
             let seqs = ms_mark_seqs(mut world, 0)
             assert seqs.len() == 1 && seqs[0] == seq
+            window_finish_turn(mut world, mut cmds)
         }
         assert world.app.take_alert_requests() == 0u64
     }
@@ -573,10 +622,12 @@ test "closing a dialog over a scrolled-up conversation keeps it unread" {
         world.send(.Sidebar(.Pick(.Profile)))
         ms_send(mut world, 0, 100, ms_message(101, wire.NONE, 2000, 41, "below the view behind dialog"))
         assert world.app.take_alert_requests() == 1u64
-        world.send(.Dismiss)
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        world.app.update(.Dismiss, mut cmds)
         assert world.app.servers[0].overlay is .None
         provide { Measure.Fixed } { world.app.mark_seen() }
         assert ms_mark_seqs(mut world, 0).is_empty()
+        window_finish_turn(mut world, mut cmds)
         assert model.unread_main(world.app.servers[0].client.state, ms_id(101)).unread
     }
 }
@@ -641,9 +692,13 @@ test "a notification click while unfocused does not activate the window and focu
         let session = window_default_session()
         session.reads = [wire.ReadMark { channel: ms_id(101), seq: 0, mentions: 0, following: true, latest: 1 }]
         world.sign_in(target, session)
-        world.draw()
         world.focus_window(false)
+        assert world.open(.Channel { channel: ms_id(101) }, .Browse, target)
+        ms_answer_history(mut world, 1, ms_id(101), [ms_message(101, wire.NONE, 500, 1, "waiting in cached channel")])
+        let first_key = world.app.servers[0].key
+        assert world.open(.Server, .Browse, first_key)
         let _ = world.sent_on(target)
+        assert ms_mark_seqs(mut world, 1).is_empty()
         world.app.notices.add(NoticeBinding {
             token: 5
             target: NoticeTarget { server: target, channel: ms_id(101), thread: wire.NONE, message: ms_id(500) }
@@ -651,7 +706,6 @@ test "a notification click while unfocused does not activate the window and focu
         world.send(.NoticeClick { token: 5 })
         assert world.app.shown == 1 && world.app.servers[1].here == ms_id(101)
         assert !world.app.window_focused
-        ms_answer_history(mut world, 1, ms_id(101), [ms_message(101, wire.NONE, 500, 1, "waiting in cached channel")])
         assert ms_mark_seqs(mut world, 1).is_empty()
         world.focus_window(true)
         let seqs = ms_mark_seqs(mut world, 1)
@@ -713,15 +767,19 @@ test "widening a window past a covering thread marks the revealed channel read o
         ms_open_main(mut world, 0, ms_id(101))
         ms_answer_history(mut world, 0, ms_id(101), [ms_message(101, wire.NONE, 400, 1, "Earlier")])
         ms_open_thread(mut world, 0, ms_id(101), ms_id(1000))
-        world.resize(600.0, 720.0)
+        let narrow: ui.Cmds<Msg> = ui.Cmds.new()
+        world.app.update(.WindowFocus { focused: true, width: 600.0, height: 720.0 }, mut narrow)
+        window_finish_turn(mut world, mut narrow)
         let _ = world.sent_on(world.app.servers[0].key)
         ms_send(mut world, 0, 2, ms_message(101, wire.NONE, 500, 2, "covered by the thread"))
         assert world.app.take_alert_requests() == 1u64
         provide { Measure.Fixed } { world.app.mark_seen() }
         assert ms_mark_seqs(mut world, 0).is_empty()
-        world.resize(1100.0, 720.0)
+        let wide: ui.Cmds<Msg> = ui.Cmds.new()
+        world.app.update(.WindowFocus { focused: true, width: 1100.0, height: 720.0 }, mut wide)
         let seqs = ms_mark_seqs(mut world, 0)
         assert seqs.len() == 1 && seqs[0] == 2
+        window_finish_turn(mut world, mut wide)
     }
 }
 
@@ -730,7 +788,7 @@ test "a device check opened normally keeps messages unread until submit or dismi
         provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
             let world = ms_read_world(en_id(101), 1, 1)
             let phone = en_signed_device(902, en_id(1), "Phone", 21u8, 22u8)
-            let n = world.ask(.ListDevices { users: [en_id(1)] })
+            let n = world.client_ask(.ListDevices { users: [en_id(1)] })
             let _ = world.sent_on(world.app.servers[world.app.shown].key)
             let _ = world.answer(n, .Devices { devices: [phone.clone()] })
             ms_open_main(mut world, 0, en_id(101))
@@ -743,14 +801,16 @@ test "a device check opened normally keeps messages unread until submit or dismi
             assert world.app.take_alert_requests() == 1u64
             provide { Measure.Fixed } { world.app.mark_seen() }
             assert ms_mark_seqs(mut world, 0).is_empty()
+            let cmds: ui.Cmds<Msg> = ui.Cmds.new()
             if submit {
-                world.send(.Encryption(.SubmitDeviceCheck { shown: shown.clone() }))
+                world.app.update(.Encryption(.SubmitDeviceCheck { shown: shown.clone() }), mut cmds)
             } else {
-                world.send(.Dismiss)
+                world.app.update(.Dismiss, mut cmds)
             }
             assert !(world.app.servers[world.app.shown].overlay is .DeviceCheck(_))
             let seqs = ms_mark_seqs(mut world, 0)
             assert seqs.len() == 1 && seqs[0] == 2
+            window_finish_turn(mut world, mut cmds)
         }
     }
 }
@@ -787,15 +847,30 @@ test "a notice opening a cached channel from focused video marks it read after t
         let server = world.app.servers[0].key
         world.app.voice.server_host = "chat.example"
         world.act(.Ask(.JoinVoice { channel: vid(103) }))
-        let join = world.request(server, "JoinVoice", { op => op is .JoinVoice { .. } })
+        let join = world.only_request(server)
+        assert join.op is .JoinVoice { .. }
         assert world.answer(join.n, .Media { grant: voice_test_grant() }, server)
         let _ = world.app.take_voice_snapshot(VoiceSnapshot { phase: .Live })
         let _ = world.open(.Channel { channel: vid(103) }, .Background)
         let member = wire.VoiceMember { user: vid(2), channel: vid(103), source: 7, screen: 2 }
         let _ = world.event(0, .VoiceSet { member })
+        world.focus_window(false)
+        let _ = world.open(.Channel { channel: vid(101) }, .Background)
+        ms_answer_history(mut world, 0, vid(101), [wire.Message {
+            id: vid(5001)
+            channel: vid(101)
+            seq: 1
+            author: vid(2)
+            sent_at_ms: VNOW
+            body: "cached message"
+            info: .None
+        }])
+        let _ = world.open(.Channel { channel: vid(103) }, .Background)
+        world.focus_window(true)
+        let _ = world.sent_on(server)
+        assert ms_mark_seqs(mut world, 0).is_empty()
         world.app.voice.watch.focus = 7
         world.app.voice.watch.focus_track = call.VideoTrack { source: 7, screen: 2 }
-        let _ = world.sent_on(server)
         world.app.notices.add(NoticeBinding {
             token: 9
             target: NoticeTarget {
@@ -808,15 +883,6 @@ test "a notice opening a cached channel from focused video marks it read after t
         world.send(.NoticeClick { token: 9 })
         assert !world.app.voice.watch.covers_window()
         assert world.app.servers[world.app.shown].here == vid(101)
-        ms_answer_history(mut world, 0, vid(101), [wire.Message {
-            id: vid(5001)
-            channel: vid(101)
-            seq: 1
-            author: vid(2)
-            sent_at_ms: VNOW
-            body: "cached message"
-            info: .None
-        }])
         let seqs = ms_mark_seqs(mut world, 0)
         assert seqs.len() == 1 && seqs[0] == 1
     }
