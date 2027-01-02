@@ -38,6 +38,16 @@ Sharing a screen or camera requires **Speak** permission. Only the picture is sh
 - **Forward** sends a separate copy to another channel or an existing DM or group chat on this server. Choose a destination, check the audience, then select **Forward**. A copy of a private message in a community channel is not encrypted: everyone who can read the channel and the server can read it. Private copies follow the same device checks as ordinary messages, and the destination group shows which members were left out. Forwarded copies keep the original formatting and images without sending new mention notifications. You can delete a copy, but you can’t edit it. Later edits and deletions of the original won’t change it.
 - **Copy link** puts a Hearth link on the clipboard. Paste it into a conversation to preview the first link in the draft. When you send it, each reader sees an excerpt only if they can read the original. This works across communities and between servers in the same fleet when the reader is signed in to both with the same account. A link can’t grant access or connect anyone to a server.
 
+## Soundboard
+
+Join a voice channel and open **Soundboard** in the call controls. Choose **Play** beside a sound to play it for everyone in the call, including yourself. You need Speak permission. You can keep your microphone muted. The channel can play one sound every two seconds. Deafen and **Mute everyone else** silence clips for you.
+
+With **Manage community** permission, enter a unique name, choose a WAV file and press **Upload**. Names can use up to 32 characters: A–Z, a–z, numbers, spaces, hyphens and underscores. Use a 16-bit PCM WAV, mono or stereo, 8–96 kHz, up to two seconds and 1 MiB.
+
+The community shares up to 16 sounds across its channels. Choose **Refresh** to see changes from other callers. To delete a clip for everyone, choose **Remove** and confirm.
+
+![Soundboard with four community sounds and the controls for uploading a WAV file](docs/images/soundboard.png)
+
 ## Small and fast
 
 | | |
