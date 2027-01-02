@@ -60,13 +60,14 @@ wait_online() {
 
 start_hub() {
     "$HEARTHD" --config "$RUN/hub.conf" >> "$RUN/hub.log" 2>&1 &
-    echo $!
+    hub=$!
+    PIDS="$PIDS $hub"
 }
 
 start_node() {
-    name=$1
-    "$HEARTHD" --config "$RUN/$name.conf" >> "$RUN/$name.log" 2>&1 &
-    echo $!
+    "$HEARTHD" --config "$RUN/$1.conf" >> "$RUN/$1.log" 2>&1 &
+    node=$!
+    PIDS="$PIDS $node"
 }
 
 stop_pid() {
@@ -85,7 +86,8 @@ printf 'release binaries: hearthd %s bytes, hearth-cli %s bytes\n' "$(wc -c < "$
 printf 'password123\n' > "$RUN/password"
 printf 'password123\n' > "$RUN/password2"
 
-RH=$(free_ports 1); RN=$(free_ports 1)
+free_ports 2 > "$RUN/ports"
+read -r RH RN < "$RUN/ports"
 printf 'mode = hub\nname = RetryHub\nlisten = 127.0.0.1:%s\nmedia_port = 0\ndata_dir = %s/retry-hub-data\nallow_plain = true\n' "$RH" "$RUN" > "$RUN/retry-hub.conf"
 "$HEARTHD" --config "$RUN/retry-hub.conf" > "$RUN/retry-hub.log" 2>&1 &
 retry_hub=$!
@@ -132,13 +134,13 @@ forget_out=$("$HEARTHD" --forget-hub --data-dir "$RUN/retry-node-data")
 printf '%s\n' "$forget_out" | grep -q "forgot hub key" || fail "forget-hub output"
 printf '%s\n' "ok: --forget-hub prints one line"
 
-HUB=$(free_ports 1); NA=$(free_ports 1); NB=$(free_ports 1)
+free_ports 3 > "$RUN/ports"
+read -r HUB NA NB < "$RUN/ports"
 HUB_URL="ws://127.0.0.1:$HUB/gateway"
 NODE_A_URL="ws://127.0.0.1:$NA/gateway"
 NODE_B_URL="ws://127.0.0.1:$NB/gateway"
 printf 'mode = hub\nname = FleetHub\nlisten = 127.0.0.1:%s\nmedia_port = 0\ndata_dir = %s/hub-data\nallow_plain = true\n' "$HUB" "$RUN" > "$RUN/hub.conf"
-hub=$(start_hub)
-PIDS="$PIDS $hub"
+start_hub
 wait_for "$RUN/hub.log" "admin invite:" 10 || fail "hub start"
 hub_invite=$(sed -n 's/.*admin invite: \([^ ]*\).*/\1/p' "$RUN/hub.log" | head -1)
 "$CLI" "$HUB_URL" --state "$RUN/hub.state" --password-file "$RUN/password" register admin "$hub_invite" > "$RUN/admin.json"
@@ -154,9 +156,9 @@ token_a=$(json_field token < "$RUN/node-a-server.json")
 token_b=$(json_field token < "$RUN/node-b-server.json")
 printf 'mode = node\nname = NodeA\nlisten = 127.0.0.1:%s\nmedia_port = 0\ndata_dir = %s/node-a-data\nhub_address = %s\nhub_token = %s\npublic_address = %s\n' "$NA" "$RUN" "$HUB_URL" "$token_a" "$NODE_A_URL" > "$RUN/node-a.conf"
 printf 'mode = node\nname = NodeB\nlisten = 127.0.0.1:%s\nmedia_port = 0\ndata_dir = %s/node-b-data\nhub_address = %s\nhub_token = %s\npublic_address = %s\n' "$NB" "$RUN" "$HUB_URL" "$token_b" "$NODE_B_URL" > "$RUN/node-b.conf"
-node_a=$(start_node node-a)
-node_b=$(start_node node-b)
-PIDS="$PIDS $node_a $node_b"
+start_node node-a
+start_node node-b
+node_b=$node
 wait_for "$RUN/node-a.log" "listening on" 10 || fail "node A start"
 wait_for "$RUN/node-b.log" "listening on" 10 || fail "node B start"
 wait_online 20 || fail "nodes did not come online"
@@ -207,8 +209,7 @@ printf '%s\n' "ok: encrypted hub DM between two people both connected to node A"
 stop_pid "$node_b"
 "$CLI" "$HUB_URL" --state "$RUN/hub.state" raw "{\"n\":1,\"op\":{\"t\":\"BlockPerson\",\"user\":\"$bob_id\",\"blocked\":true}}" > "$RUN/block-bob.json"
 grep -q 'Done' "$RUN/block-bob.json" || fail "hub block request failed"
-node_b=$(start_node node-b)
-PIDS="$PIDS $node_b"
+start_node node-b
 wait_for "$RUN/node-b.log" "listening on" 10 || fail "node B restart"
 wait_online 20 || fail "nodes did not come online after node B restart"
 sleep 1
@@ -226,8 +227,7 @@ if "$CLI" "$NODE_A_URL" --state "$RUN/localuser.state" whoami > /dev/null 2>&1; 
     fail "locally blocked user still active"
 fi
 stop_pid "$hub"
-hub=$(start_hub)
-PIDS="$PIDS $hub"
+start_hub
 wait_for "$RUN/hub.log" "listening on" 10 || fail "hub restart for local block"
 wait_online 25 || fail "nodes did not reconnect after hub restart"
 sleep 1
@@ -247,8 +247,7 @@ printf '%s\n' "hub stopped for 120 s"
 sleep 120
 "$CLI" "$NODE_A_URL" --state "$RUN/localadmin.state" whoami > /dev/null || fail "node did not serve while hub was down"
 kill -0 "$watch_pid" 2>/dev/null || fail "idle connection dropped during hub outage"
-hub=$(start_hub)
-PIDS="$PIDS $hub"
+start_hub
 wait_for "$RUN/hub.log" "listening on" 10 || fail "hub restart after two minute outage"
 wait_online 90 || fail "nodes did not reconnect after two minute outage"
 printf '%s\n' "ok: hub down for 120 s and back, nodes online again"
