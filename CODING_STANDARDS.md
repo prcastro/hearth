@@ -48,6 +48,8 @@ Keep one-off layouts in the feature. When two panes need the same interaction, s
 
 **Example: Ctrl+K.** The [switcher](apps/hearth/switcher.blood) keeps focus in the query field while the arrow keys move the selection. Both single-server and multi-server searches use `Switcher.navigate`. The highlight, accessible selection and Enter action must agree on the same result.
 
+Lists that move a chosen row while rows change use [list_choice.blood](apps/hearth/list_choice.blood). Callers pass the rows' identities and the default rule; the module owns movement, wrapping, grid columns, a vanished row and the visible rows.
+
 ### Add a form
 
 - Add a `DialogKind` and the needed `DialogMsg` cases in [dialog.blood](apps/hearth/dialog.blood). Group feature fields in a form such as `ChannelForm` in `dialog_<feature>.blood`. Reuse the dialog’s busy state, inline problem, request tracking and footer.

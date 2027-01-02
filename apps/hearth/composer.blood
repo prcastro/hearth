@@ -47,7 +47,7 @@ pub struct Mentions {
     query: str
     community: wire.Id
     people: Vec<Candidate>
-    picked: Option<wire.Id>
+    choice: ListChoice
     search: MentionSearch
 }
 
@@ -402,22 +402,27 @@ priv fn Candidate.matches(person: Candidate, folded_query: str) -> bool {
     name_matches(person.name, folded_query) || name_matches(person.detail, folded_query)
 }
 
-priv fn Mentions.new(state: model.State, key: model.ThreadKey, start: u64) -> Mentions {
+priv fn Mentions.new(state: model.State, key: model.ThreadKey, start: u64, now_ms: u64) -> Mentions {
     let community = match state.channels.get_view(key.channel) {
         .Some(channel) => channel.community
         .None => wire.NONE
     }
-    let mentions = Mentions { start, query: "", community, people: [], picked: .None, search: .Settled }
+    let mentions = Mentions { start, query: "", community, people: [], choice: ListChoice.new(1), search: .Settled }
     mentions.learn(state)
+    mentions.sync_choice(state, key, now_ms)
     mentions
 }
 
-priv fn Mentions.change_query(mut mentions: Mentions, state: model.State, move query: str, now_ms: u64) {
-    if mentions.query == query { return }
+priv fn Mentions.change_query(mut mentions: Mentions, state: model.State, key: model.ThreadKey, move query: str, now_ms: u64) {
+    if mentions.query == query {
+        mentions.sync_choice(state, key, now_ms)
+        return
+    }
     mentions.query = query
-    mentions.picked = .None
+    mentions.choice.start_over()
     if mentions.community.is_some() { mentions.search = .Due { at_ms: now_ms + MENTION_DELAY_MS } }
     mentions.learn(state)
+    mentions.sync_choice(state, key, now_ms)
 }
 
 priv fn Mentions.learn(mut mentions: Mentions, state: model.State) {
@@ -428,7 +433,7 @@ priv fn Mentions.learn(mut mentions: Mentions, state: model.State) {
         if page.search == mentions.query {
             mentions.people.retain { person =>
                 let missing = !page.more && !page.members.any({ member => member.user == person.id })
-                !candidate_index(found, person.id).is_some() && !(missing && person.current(state).matches(folded))
+                !found.any({ candidate => candidate.id == person.id }) && !(missing && person.current(state).matches(folded))
             }
             for person in mentions.people { found.push(person.clone()) }
             mentions.people.clear()
@@ -436,8 +441,8 @@ priv fn Mentions.learn(mut mentions: Mentions, state: model.State) {
     } else if state.communities.get_view(mentions.community) is .Some(community) {
         for member in community.members { add_person(mut found, state, member.user, folded) }
     }
-    for person in found {
-        if candidate_index(mentions.people, person.id) is .None { mentions.people.push(person.clone()) }
+    for candidate in found {
+        if !mentions.people.any({ person => person.id == candidate.id }) { mentions.people.push(candidate.clone()) }
     }
     mentions.people.truncate(REMEMBERED_PEOPLE)
 }
@@ -480,21 +485,6 @@ priv fn can_mention_everyone(
     access.effective(community, .Some(channel.clone()), me, now_ms) & access.MENTION_ALL != 0
 }
 
-priv fn Mentions.selected(mentions: Mentions, list: [Candidate]) -> Option<u64> {
-    if mentions.picked is .Some(id) { return candidate_index(list, id) }
-    list.find_index { item => item.may_default }
-}
-
-priv fn Mentions.move_choice(mut mentions: Mentions, list: [Candidate], up: bool) {
-    if list.is_empty() { return }
-    let last = list.len() - 1
-    let next = match mentions.selected(list) {
-        .Some(at) => if up { if at == 0 { last } else { at - 1 } } else { if at == last { 0 } else { at + 1 } }
-        .None => if up { last } else { 0 }
-    }
-    mentions.picked = .Some(list[next].id)
-}
-
 priv fn Mentions.search_lost(mut mentions: Mentions) {
     if mentions.search is .Sent { .. } { mentions.search = .Wanted }
 }
@@ -520,16 +510,30 @@ priv fn Mentions.follow(mut mentions: Mentions, state: model.State, key: model.T
         }
         _ => ()
     }
-    if mentions.picked is .Some(id) && candidate_index(mentions.list(state, key, state.now_ms), id) is .None {
-        mentions.picked = .Some(wire.NONE)
-    }
+    mentions.sync_choice(state, key, state.now_ms)
 }
 
-priv fn candidate_index(list: [Candidate], id: wire.Id) -> Option<u64> {
-    for i in 0..list.len() {
-        if list[i].id == id { return .Some(i) }
+priv fn candidate_key(item: Candidate) -> u64 {
+    row_key(if item.role { 0x202 } else { 0x201 }, item.id.raw)
+}
+
+priv fn candidate_keys(list: [Candidate]) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for item in list { keys.push(candidate_key(item)) }
+    keys
+}
+
+priv fn candidate_default_key(list: [Candidate]) -> Option<u64> {
+    for item in list {
+        if item.may_default { return .Some(candidate_key(item)) }
     }
     .None
+}
+
+priv fn Mentions.sync_choice(mut mentions: Mentions, state: model.State, key: model.ThreadKey, now_ms: u64) {
+    let list = mentions.list(state, key, now_ms)
+    let keys = candidate_keys(list)
+    mentions.choice.follow_default(keys, candidate_default_key(list))
 }
 
 pub fn Draft.suggestions(draft: Draft, state: model.State, key: model.ThreadKey, now_ms: u64) -> Vec<Candidate> {
@@ -551,10 +555,10 @@ priv fn Draft.follow_mention(
         .Some(found) if found.start == start => found
         _ => {
             if !(edit is .Typed) { return }
-            Mentions.new(state, key, start)
+            Mentions.new(state, key, start, now_ms)
         }
     }
-    mentions.change_query(state, query, now_ms)
+    mentions.change_query(state, key, query, now_ms)
     draft.mentions = .Some(move mentions)
 }
 
@@ -719,14 +723,24 @@ priv fn Draft.apply_key(
     }
     if draft.mentions is .Some(open) && !cmd {
         let list = open.list(state, key, now_ms)
+        let keys = candidate_keys(list)
+        let default = candidate_default_key(list)
         if key_in == .Up || key_in == .Down {
             let moved = open.clone()
-            moved.move_choice(list, key_in == .Up)
+            moved.choice.follow_default(keys, default)
+            if key_in == .Up { moved.choice.up(keys) } else { moved.choice.down(keys) }
             draft.mentions = .Some(moved)
             return
         }
         if (key_in == .Enter || key_in == .Tab) && !mods.shift {
-            if open.selected(list) is .Some(at) { draft.insert_mention(list[at].id, now_ms) }
+            let moved = open.clone()
+            moved.choice.follow_default(keys, default)
+            if moved.choice.selected(keys) is .Some(at) {
+                draft.mentions = .Some(moved)
+                draft.insert_mention(list[at].id, now_ms)
+            } else {
+                draft.mentions = .Some(moved)
+            }
             return
         }
     }
@@ -975,7 +989,8 @@ pub fn Composer.on(
             let _ = draft.text.apply(.MoveTo { offset, extend })
         }
         .PickMention { id } => {
-            if candidate_index(draft.suggestions(state, key, now_ms), id).is_some() { draft.insert_mention(id, now_ms) }
+            let list = draft.suggestions(state, key, now_ms)
+            if list.any({ item => item.id == id }) { draft.insert_mention(id, now_ms) }
         }
         .Quote { id, author, excerpt } => {
             draft.edit = .None
@@ -1169,7 +1184,10 @@ pub fn Composer.draw(composer: Composer, app: App, side: Side, mut v: ui.View<Ms
         }
         if draft.mentions is .Some(mentions) {
             let list = mentions.list(app.servers[app.shown].client.state, key, app.now_ms)
-            draw_mentions(mut v, app, side, list, mentions.selected(list))
+            let keys = candidate_keys(list)
+            let selected = mentions.choice.selected(keys)
+            let window = mentions.choice.visible(keys, MENTION_ROWS)
+            draw_mentions(mut v, app, side, list, selected, window)
         }
         draw_box(mut v, app, side, draft)
     }
@@ -1249,7 +1267,9 @@ priv fn draw_edit(mut v: ui.View<Msg>, app: App, side: Side) {
     }
 }
 
-priv fn draw_mentions(mut v: ui.View<Msg>, app: App, side: Side, list: [Candidate], selected: Option<u64>) {
+priv fn draw_mentions(
+    mut v: ui.View<Msg>, app: App, side: Side, list: [Candidate], selected: Option<u64>, window: ListWindow,
+) {
     let palette = app.theme
     let popup_style = v.style(ui.Style {
         bg: .Some(color(palette.panel))
@@ -1265,9 +1285,6 @@ priv fn draw_mentions(mut v: ui.View<Msg>, app: App, side: Side, list: [Candidat
                 text_runs(mut v, "text", "No people or roles found", none_style)
             }
         } else {
-            let picked = selected ?? 0
-            let first = if picked >= MENTION_ROWS { picked + 1 - MENTION_ROWS } else { 0 }
-            let last = if first + MENTION_ROWS < list.len() { first + MENTION_ROWS } else { list.len() }
             let name_on = v.style(ui.Style {
                 font: ui.Font.sized(theme.TEXT_SIZE_LABEL, GEIST_BOLD)
                 color: .Some(color(palette.text))
@@ -1277,7 +1294,7 @@ priv fn draw_mentions(mut v: ui.View<Msg>, app: App, side: Side, list: [Candidat
                 color: .Some(color(palette.text))
             })
             let tag_style = v.style(ink(palette.muted, theme.TEXT_SIZE_METADATA))
-            for i in first..last {
+            for i in window.first..window.end {
                 let item = list[i]
                 let on = selected == .Some(i)
                 let label = if item.role && !item.everyone { "@${item.name}" } else { item.name.clone() }
