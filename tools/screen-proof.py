@@ -31,7 +31,7 @@ def click(display, x_pos, y_pos):
 def shot(display, name):
     path = out / f"{name}.png"
     sp.run(["import", "-display", display, "-window", windows[display], path], check=True)
-    data = sp.check_output(["convert", path, "-crop", "736x160+328+211", "-resize", "184x40!",
+    data = sp.check_output(["convert", path, "-crop", "736x492+328+170", "-resize", "184x123!",
                             "-depth", "8", "rgb:-"])
     teal = set()
     orange = set()
@@ -111,7 +111,7 @@ def tile_grid(display, name, titles):
     tiles = []
     for i, title in enumerate(titles):
         row, column = divmod(i, 2)
-        crop = f"260x140+{395 + 340 * column}+{277 + 220 * row}"
+        crop = f"260x116+{395 + 340 * column}+{216 + 236 * row}"
         pixels = sp.check_output(["convert", out / f"{name}.png", "-crop", crop,
                                   "-resize", "79x43!", "-depth", "8", "rgb:-"])
         rgb = [sum(pixels[c::3]) / (79 * 43 * 255) for c in range(3)]
@@ -123,7 +123,7 @@ def tile_grid(display, name, titles):
 
 
 def open_lounge(display):
-    click(display, 110, 208)
+    click(display, 110, 159)
     click(display, 794, 24)
 
 
@@ -206,7 +206,7 @@ def prove():
         hear(start, end, tone)
     check_picture(ann, "ann-sees-ben", True, True)
     check_picture(ben, "ben-sees-ann", True, True)
-    click(cam, 485, 255)
+    click(cam, 550, 255)
     check_picture(cam, "enlarged", True, False)
     time.sleep(.8)
     click(cam, 919, 20)

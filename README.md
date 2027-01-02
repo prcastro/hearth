@@ -9,12 +9,13 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 ## What works
 
 - **Channels, direct messages and group chats,** with threads, mentions, reactions and community custom reactions, quotes, edits and unread marks
-- **Console:** switch between Soot and Paper with the sun or moon beside Hearth. On wide windows, the right pane shows the call and community members. An orange soundwave marks who’s speaking. Click the globe to open the call or turn the dial to adjust playback volume. A thread takes the place of that pane until you close it.
+- **Console:** open the settings gear beside your name and choose **Use light theme** (Paper) or **Use dark theme** (Soot). On wide windows, the right pane shows your call alongside a conversation. Click the globe to open the call or turn the dial to adjust playback volume. A thread takes the place of that pane until you close it.
 - **Forward and Copy link** in the message’s **…** menu
 - **Rich text:** tables, lists, highlighted code, linked images and video that load only when you click
 - **Select and copy message text:** drag within a message to highlight the words as shown, then press **Ctrl+C** or **Cmd+C**. Table cells copy with tabs and rows with new lines. The message box keeps its own selection.
 - **Image messages:** click the plus button and choose a PNG or JPEG (up to 8 MiB and 16 megapixels), or copy an image and press **Ctrl+V** in the message box. Preview the resized copy and select **Send image**. If the clipboard also holds text, the text is pasted. On Wayland, pasting an image depends on the desktop sharing it with X11 apps. Community members need **Attach files** permission. Use the up arrow or Enter to send text.
-- **Voice channels** with automatic speech levels. Right-click someone in a call to change their volume for you. Click the gear at the bottom of the sidebar and choose **Voice settings**. **Noise suppression** starts on to reduce fan and keyboard noise, and adds about 20 ms. Use **Hear yourself** to check the result, and turn suppression off if it cuts sounds you want to keep.
+- **Voice channels:** the center pane lists everyone in the channel. An orange soundwave marks who’s speaking. Select a person to adjust their volume or send a direct message. Live video appears above the list.
+- **Voice settings:** click the gear at the bottom of the sidebar and choose **Voice settings**. Hearth adjusts speech levels automatically. **Noise suppression** starts on to reduce fan and keyboard noise, and adds about 20 ms. Use **Hear yourself** to check the result, and turn suppression off if it cuts sounds you want to keep.
 - **Video in calls.** Join a voice channel and use **Share screen** or **Turn on camera**. A call carries four live videos in total, screens and cameras together; one person can share a screen and a camera at once. Click a video to see only that one, as wide as the Hearth window allows in its real proportions. **Full screen** gives it the whole display. Escape leaves full screen, then returns to the call, as does **Back to call**. **Stop sharing** and **Turn off camera** keep you in the call. The camera opens only for the preview you asked for or while it is on, and closes when you cancel the preview, turn it off, leave or lose the call, or join another call. Leaving or losing the connection ends the share. Microphone mute leaves video running. Cameras use V4L2 on Linux and Media Foundation on Windows.
 - **Roles and permissions,** per community and per channel
 - **Custom reactions:** in the community menu, open **Roles** and turn on **Upload reactions** for a role. Members with that role can open **Custom reactions**, enter a name, choose a PNG or JPEG and select **Add reaction**. **Manage community** lets people add and remove reactions.
@@ -28,6 +29,8 @@ Sharing a screen or camera requires **Speak** permission. Only the picture is sh
 | Voice channel | Quick switcher |
 |---|---|
 | ![Four people in a voice channel, with mute, deafen, settings and hang-up controls beside your name](docs/images/call.png) | ![Finding a channel or person by name](docs/images/switcher.png) |
+
+Compare voice channels before joining, during a call and with live video in Soot and Paper: [1440×900](docs/images/voice-wide.png) · [720×480](docs/images/voice-narrow.png).
 
 ![Choosing between two servers linked to one central server](docs/images/fleet.png)
 
