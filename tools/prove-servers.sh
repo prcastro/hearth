@@ -107,12 +107,12 @@ click 400 245 1.2
 shot 03-enter-offer
 click 707 430 3
 grep -q "127.0.0.1:${N1_PORT}" "$OUT/ann/hearth/servers.json"
-click 110 152 1
+click 110 103 1
 shot 04-node-north
 wide; shot 04-node-north-wide
 narrow; shot 04-node-north-narrow
 wide
-click 30 79 1.2
+click 30 30 1.2
 account_menu
 click 400 658
 sleep 0.5
@@ -120,45 +120,45 @@ click 400 293 1.2
 click 707 430 3
 grep -q "127.0.0.1:${N2_PORT}" "$OUT/ann/hearth/servers.json"
 grep -q "127.0.0.1:${N1_PORT}" "$OUT/ann/hearth/servers.json"
-click 110 152 1
+click 110 103 1
 wide; shot 05-multi-wide
 narrow; shot 05-multi-narrow
 wide
-south 307 307
-click 110 152 1
+south 258 258
+click 110 103 1
 shot 06-south
 kill "$HUB"
 sleep 2
 shot 07-hub-down-south
-click 30 77 1.2
+click 30 28 1.2
 shot 08-hub-reconnecting
-south 334 307
-click 110 152 1
+south 285 258
+click 110 103 1
 shot 09-south-while-hub-down
 kill "$APP"
 sleep 0.8
 XDG_DATA_HOME="$OUT/ann" XDG_CONFIG_HOME="$OUT/cfg" "$W" "$HUB_URL" > "$OUT/app2.log" 2>&1 & APP=$!
 sleep 3
 WINDOW=$(xdotool search --name '^Hearth$' | head -1)
-south 334 307
-click 110 152 1
+south 285 258
+click 110 103 1
 shot 09b-saved-node-with-hub-down
-click 30 77 1.0
+click 30 28 1.0
 account_menu
 click 400 658 1
 shot 09c-fleet-hub-down
 xdotool key Escape
 sleep 0.5
-south 334 307
-click 110 152 1
+south 285 258
+click 110 103 1
 "$D" --config "$OUT/hub.conf" >> "$OUT/hub.log" 2>&1 & HUB=$!
 sleep 12
-click 30 77 1.2
+click 30 28 1.2
 shot 10-hub-restored
 kill "$NODE2"
 sleep 2
-south 307 334
-click 110 179 1
+south 258 285
+click 110 130 1
 shot 11-node-down
 "$D" --config "$OUT/node2.conf" >> "$OUT/node2.log" 2>&1 & NODE2=$!
 sleep 12
