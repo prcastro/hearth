@@ -247,10 +247,10 @@ require_running "$PROXY_PID" "the voice proxy" "$OUT"
 WA=$(DISPLAY="$DISPLAY_A" xdotool search --name Hearth | head -1)
 WB=$(DISPLAY="$DISPLAY_B" xdotool search --name Hearth | head -1)
 DISPLAY="$DISPLAY_A" xdotool windowfocus "$WA"; sleep 0.2
-DISPLAY="$DISPLAY_A" xdotool mousemove 110 208 click 1 sleep 0.8 mousemove 794 24 click 1 sleep 0.8
+DISPLAY="$DISPLAY_A" xdotool mousemove 110 159 click 1 sleep 0.8 mousemove 794 24 click 1 sleep 0.8
 DISPLAY="$DISPLAY_A" xdotool mousemove 1007 94 click 1
 DISPLAY="$DISPLAY_B" xdotool windowfocus "$WB"; sleep 0.2
-DISPLAY="$DISPLAY_B" xdotool mousemove 110 208 click 1 sleep 0.8 mousemove 794 24 click 1 sleep 0.8
+DISPLAY="$DISPLAY_B" xdotool mousemove 110 159 click 1 sleep 0.8 mousemove 794 24 click 1 sleep 0.8
 DISPLAY="$DISPLAY_B" xdotool mousemove 1007 94 click 1
 sleep 1.6
 DISPLAY="$DISPLAY_A" import -window "$WA" "$OUT/live/01-ann-before-move.png"
