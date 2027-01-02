@@ -44,7 +44,7 @@ So tests run the real logic with memory storage and a fixed clock, and a new dat
 | | `seal` | Message and letter formats |
 | | `keyring` | Keys on this device, which devices are trusted, who is in each chat |
 | Voice | `voice` | Packets, video fragmentation and recovery, speech levels, jitter buffer and mixing. Pure |
-| | `call`, `sound` | A running call, Opus, RNNoise and VP8; microphone, speaker, screen and camera capture |
+| | `call`, `sound` | A running call, Opus, RNNoise, VP8 and MP3 decoding; microphone, speaker, screen and camera capture |
 
 ## A message, from key press to screen
 

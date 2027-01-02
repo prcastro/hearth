@@ -2,7 +2,7 @@
 
 Several agents build and test here at the same time. The [README](../README.md#try-it) has the toolchain setup and [CODING_STANDARDS.md](../CODING_STANDARDS.md) the code and test rules.
 
-Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. It builds the pinned Opus, RNNoise and VP8 libraries. `tools/build.sh` and `tools/check.sh` do this for you.
+Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. It builds the pinned Opus, RNNoise, VP8 and MP3 libraries and unpacks the pinned PipeWire headers. `tools/build.sh` and `tools/check.sh` do this for you.
 
 ## Test screen sharing without a desktop
 
@@ -15,6 +15,8 @@ Run `tools/prove-screens.sh` on Linux with Xvfb, xdotool, ImageMagick, Python 3,
 The proof first checks that closing a selected X11 window and reusing its ID cannot redirect a share. Three release clients then join a local server on separate X displays. Two share different windows with changing colours and clocks. The proof checks the third display before confirmation, checks that both pictures change, and measures the two microphone tones in the third client's speaker output during that interval. It then checks stopping one share while still speaking, and leaving the call with the other share active. The MP4 is silent. `tools/prove-voice.sh` separately exercises packet loss, reordering and address changes.
 
 Run `tools/prove-screens.sh --four` to test the limit. A fifth client joins after four presenters start. The test checks all four moving pictures and microphone tones, tries to start a fifth share, then checks that the new caller can take a slot when a presenter stops. This mode saves screenshots without recording a video.
+
+Run `tools/prove-wayland.sh` for Wayland. It needs Docker and builds an Ubuntu 26.04 image, so nothing is installed on the machine. Inside, Hearth uses the real portal, PipeWire and a Sway desktop without a GPU. The test checks colours in all eight monitor orientations, a still and a moving screen, a refused choice, stopping while the choice is pending, an unplugged monitor, a stream that never starts and a crashed portal. The portal version in the image crashes when a monitor changes resolution, so resizing is not covered. Then one desktop app shares its screen and a second one watches it.
 
 ## Test cameras without hardware
 
