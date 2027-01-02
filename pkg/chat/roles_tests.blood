@@ -74,6 +74,23 @@ priv fn member_of(community: wire.Community, user: wire.Id) -> Option<wire.Membe
     .None
 }
 
+priv fn timeout_invite(mut world: World, owner: Peer, community: wire.Id) -> str needs { Ports } fails { Problem } {
+    let answer = world.answer(owner, .CreateInvite { community, uses: 10, ttl_s: 3600 })?
+    let .Invite { code } = answer else { fail Problem.Broken { reason: "expected invite" } }
+    code
+}
+
+priv fn timeout_joined_me(mut world: World, conn: u64) -> wire.Member fails { Problem } {
+    let events = world.events(conn)
+    let added = events.find({ event => event is .CommunityAdded { .. } })
+    let shown = match added {
+        .Some(.CommunityAdded { community: found }) => found,
+        _ => fail Problem.Broken { reason: "no community added" },
+    }
+    let .Some(me) = shown.me else { fail Problem.Broken { reason: "no me" } }
+    me
+}
+
 test "roles are created, updated and deleted with events and persistence" {
     provide { Memory } {
         let world = World.new()?
@@ -518,12 +535,12 @@ test "moderation ends calls in its own community and leaves calls elsewhere alon
         let far = world.made(ann, .CreateChannel { community: other.id, name: "far", kind: .Voice })?
 
         let _ = world.answer(ben, .JoinVoice { channel: far })?
-        let _ = world.answer(ann, .Timeout { community: home.id, user: ben.user, until_ms: world.clock_ms + 60_000 })?
+        let _ = world.answer(ann, .Timeout { community: home.id, user: ben.user, for_s: 60 })?
         assert world.engine.speakers.len() == 1
-        let _ = world.answer(ann, .Timeout { community: home.id, user: ben.user, until_ms: 0 })?
+        let _ = world.answer(ann, .Timeout { community: home.id, user: ben.user, for_s: 0 })?
 
         let _ = world.answer(ben, .JoinVoice { channel: near })?
-        let _ = world.answer(ann, .Timeout { community: home.id, user: ben.user, until_ms: world.clock_ms + 60_000 })?
+        let _ = world.answer(ann, .Timeout { community: home.id, user: ben.user, for_s: 60 })?
         assert world.engine.speakers.is_empty()
 
         let _ = world.answer(ben, .JoinVoice { channel: far })?
@@ -543,10 +560,10 @@ test "timeout masks a member, ends their voice and can be cleared" {
         let _ = world.answer(ann, .GrantRole { user: cat.user, role: admin_role })?
         seat(mut world, ben, voice, 9)
         quiet(mut world, [ann.clone(), ben.clone(), cat.clone()])
-        assert world.refusal(ben, .Timeout { community: community.id, user: cat.user, until_ms: START_MS + 5_000 })? == .Forbidden
-        assert world.refusal(ann, .Timeout { community: community.id, user: cat.user, until_ms: START_MS + 5_000 })? == .Forbidden
-        assert world.refusal(ann, .Timeout { community: community.id, user: ben.user, until_ms: START_MS + access.MAX_TIMEOUT_MS + 1 })? == .BadRequest
-        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, until_ms: START_MS + 5_000 })?
+        assert world.refusal(ben, .Timeout { community: community.id, user: cat.user, for_s: 5 })? == .Forbidden
+        assert world.refusal(ann, .Timeout { community: community.id, user: cat.user, for_s: 5 })? == .Forbidden
+        assert world.refusal(ann, .Timeout { community: community.id, user: ben.user, for_s: access.MAX_TIMEOUT_MS / 1000 + 1 })? == .BadRequest
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, for_s: 5 })?
         assert world.events(ben.conn).any({ event => event == .VoiceGone { channel: voice.id, user: ben.user } })
         assert world.events(cat.conn).any({ event => event == .VoiceGone { channel: voice.id, user: ben.user } })
         assert world.engine.speakers.is_empty()
@@ -558,12 +575,145 @@ test "timeout masks a member, ends their voice and can be cleared" {
         let channel = saved.channels[0].clone()
         assert access.effective(saved, .Some(channel.clone()), ben.user, START_MS + 1_000) == access.VIEW
         quiet(mut world, [ann.clone(), ben.clone(), cat.clone()])
-        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, until_ms: 0 })?
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, for_s: 0 })?
         let cleared = world.events(ben.conn)
         assert cleared.any({ event => event == .MemberSet { member: wire.Member { community: community.id, user: ben.user, roles: [], timeout_until_ms: 0 }, user: wire.User { id: ben.user, name: "ben", display: "ben", kind: .Person, presence: .Online } } })
         let engine = reload()?
         let .Some(saved) = engine.communities.get_cloned(community.id) else { fail Problem.Broken { reason: "community missing" } }
         assert access.effective(saved, .Some(channel), ben.user, START_MS + 1_000) == access.DEFAULT_EVERYONE
+    }
+}
+
+test "a timed out member who leaves and rejoins is still timed out" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let code = timeout_invite(mut world, ann, community.id)?
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, for_s: 60 })?
+        quiet(mut world, [ann.clone(), ben.clone()])
+        assert world.answer(ben, .LeaveCommunity { community: community.id })? == .Done
+        assert world.answer(ben, .JoinCommunity { invite: code.clone() })? == .Done
+        let me = timeout_joined_me(mut world, ben.conn)?
+        assert me.user == ben.user
+        assert me.timeout_until_ms == world.clock_ms + 60_000
+        assert world.refusal(ben, .Send { channel, body: "still blocked" })? == .Forbidden
+        world.wait(60_001)?
+        let sent = world.answer(ben, .Send { channel, body: "free now" })?
+        assert sent is .Sent { .. }
+    }
+}
+
+test "a kicked timed out member who rejoins is still timed out" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let code = timeout_invite(mut world, ann, community.id)?
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, for_s: 60 })?
+        quiet(mut world, [ann.clone(), ben.clone()])
+        assert world.answer(ann, .Kick { community: community.id, user: ben.user })? == .Done
+        assert world.answer(ben, .JoinCommunity { invite: code.clone() })? == .Done
+        let me = timeout_joined_me(mut world, ben.conn)?
+        assert me.user == ben.user
+        assert me.timeout_until_ms == world.clock_ms + 60_000
+        assert world.refusal(ben, .Send { channel, body: "still blocked" })? == .Forbidden
+    }
+}
+
+test "a time-out survives an engine reload while the member is away" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let code = timeout_invite(mut world, ann, community.id)?
+        let until = world.clock_ms + 60_000
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, for_s: 60 })?
+        quiet(mut world, [ann.clone(), ben.clone()])
+        assert world.answer(ann, .Kick { community: community.id, user: ben.user })? == .Done
+        world.engine = Engine.load(world.engine.settings, wire.NONE, world.clock_ms) catch { e => fail broken(e) }
+        let ben_again = world.device_of(ben.user)?
+        assert world.answer(ben_again, .JoinCommunity { invite: code.clone() })? == .Done
+        let me = timeout_joined_me(mut world, ben_again.conn)?
+        assert me.user == ben.user
+        assert me.timeout_until_ms == until
+        assert world.refusal(ben_again, .Send { channel, body: "still blocked" })? == .Forbidden
+    }
+}
+
+test "a cleared or expired time-out does not come back after rejoining" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let code = timeout_invite(mut world, ann, community.id)?
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, for_s: 60 })?
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, for_s: 0 })?
+        quiet(mut world, [ann.clone(), ben.clone()])
+        assert world.answer(ben, .LeaveCommunity { community: community.id })? == .Done
+        assert world.answer(ben, .JoinCommunity { invite: code.clone() })? == .Done
+        let cleared = timeout_joined_me(mut world, ben.conn)?
+        assert cleared.timeout_until_ms == 0
+        let sent = world.answer(ben, .Send { channel, body: "after clear" })?
+        assert sent is .Sent { .. }
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, for_s: 1 })?
+        quiet(mut world, [ann.clone(), ben.clone()])
+        assert world.answer(ben, .LeaveCommunity { community: community.id })? == .Done
+        world.wait(1_001)?
+        assert world.answer(ben, .JoinCommunity { invite: code.clone() })? == .Done
+        let expired = timeout_joined_me(mut world, ben.conn)?
+        assert expired.timeout_until_ms == 0
+        let sent_again = world.answer(ben, .Send { channel, body: "after expiry" })?
+        assert sent_again is .Sent { .. }
+    }
+}
+
+test "time-out duration follows the server clock and rejects excessive values" {
+    provide { Memory } {
+        let world = World.new()?
+        let (ann, ben, cat, community) = team(mut world)?
+        world.wait(5_000)?
+        quiet(mut world, [ann.clone(), ben.clone(), cat.clone()])
+        let _ = world.answer(ann, .Timeout { community: community.id, user: ben.user, for_s: 90 })?
+        let events = world.events(ben.conn)
+        let member_set = events.find({ event => event is .MemberSet { .. } })
+        let member = match member_set {
+            .Some(.MemberSet { member: found, .. }) => found,
+            _ => fail Problem.Broken { reason: "no member set" },
+        }
+        assert member.timeout_until_ms == world.clock_ms + 90_000
+        let too_long = access.MAX_TIMEOUT_MS / 1000 + 1
+        assert world.refusal(ann, .Timeout { community: community.id, user: cat.user, for_s: too_long })? == .BadRequest
+        let huge = std.u64.MAX - 1
+        assert world.refusal(ann, .Timeout { community: community.id, user: cat.user, for_s: huge })? == .BadRequest
+        assert world.refusal(ann, .Timeout { community: community.id, user: cat.user, for_s: std.u64.MAX })? == .BadRequest
+        let longest = access.MAX_TIMEOUT_MS / 1000
+        assert world.answer(ann, .Timeout { community: community.id, user: cat.user, for_s: longest })? == .Done
+    }
+}
+
+test "a time-out in one community has no effect in another" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let home = world.community([ann.clone(), ben.clone()])?
+        let other = world.community([ann.clone(), ben.clone()])?
+        let _ = world.answer(ann, .Timeout { community: home.id, user: ben.user, for_s: 60 })?
+        assert world.refusal(ben, .Send { channel: home.channels[0].id, body: "home blocked" })? == .Forbidden
+        let sent = world.answer(ben, .Send { channel: other.channels[0].id, body: "other free" })?
+        assert sent is .Sent { .. }
+        let .Some(shown) = world.engine.communities.get_cloned(other.id) else { fail Problem.Broken { reason: "community missing" } }
+        let .Some(member) = member_of(shown, ben.user) else { fail Problem.Broken { reason: "member missing" } }
+        assert member.timeout_until_ms == 0
     }
 }
 
