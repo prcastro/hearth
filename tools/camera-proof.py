@@ -126,7 +126,7 @@ def hear(start, end, frequency):
 
 
 def join_call(display):
-    click(display, 110, 208)
+    click(display, 110, 159)
     click(display, 794, 24)
     time.sleep(.5)
     click(display, 1007, 94)

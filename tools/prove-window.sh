@@ -100,9 +100,9 @@ start_window() {
   sleep 3
 }
 open_dm() {
-  xdotool mousemove 25 81 click 1
+  xdotool mousemove 25 32 click 1
   sleep 0.6
-  xdotool mousemove 160 127 click 1 sleep 0.5 mousemove 794 24 click 1
+  xdotool mousemove 160 78 click 1 sleep 0.5 mousemove 794 24 click 1
   sleep 1.5
 }
 send_from_window() {
