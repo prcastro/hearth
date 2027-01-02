@@ -28,10 +28,6 @@ build_programs "$RUN/bin" \
     hearthd hearthd.main --release \
     hearth-cli hearth_cli.main --release
 
-json_field() {
-    python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
-}
-
 wait_for() {
     file=$1
     needle=$2
@@ -52,7 +48,7 @@ wait_online() {
     i=0
     while [ "$i" -lt $((limit * 5)) ]; do
         if out=$("$CLI" "$HUB_URL" --state "$RUN/hub.state" servers 2>/dev/null); then
-            if printf '%s\n' "$out" | python3 -c 'import json,sys; rows=[json.loads(x) for x in sys.stdin if x.strip()]; sys.exit(0 if len(rows)==2 and all(r["online"] for r in rows) else 1)'; then
+            if printf '%s\n' "$out" | jq -es 'length == 2 and all(.online)' >/dev/null; then
                 return 0
             fi
         fi
@@ -99,15 +95,14 @@ retry_invite=$(sed -n 's/.*admin invite: \([^ ]*\).*/\1/p' "$RUN/retry-hub.log" 
 "$CLI" "ws://127.0.0.1:$RH/gateway" --state "$RUN/retry-hub.state" --password-file "$RUN/password" register admin "$retry_invite" > "$RUN/retry-register.json"
 "$CLI" "ws://127.0.0.1:$RH/gateway" --state "$RUN/retry-hub.state" add-server retry-node > "$RUN/retry-add.json"
 retry_token=$(json_field token < "$RUN/retry-add.json")
-retry_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["server"]["id"])' "$RUN/retry-add.json")
+retry_id=$(json_field server.id < "$RUN/retry-add.json")
 stop_pid "$retry_hub"
-python3 - "$RUN/retry-hub-data/hearth.db" "$retry_id" <<'PY'
-import hashlib, sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-con.execute("update fleet_servers set token_hash=? where id=?", (hashlib.sha256(b"wrong").hexdigest(), int(sys.argv[2])))
-con.commit()
-con.close()
-PY
+accept_token() {
+    token_hash=$(printf '%s' "$1" | sha256sum)
+    sqlite3 -cmd '.timeout 5000' "$RUN/retry-hub-data/hearth.db" \
+        "UPDATE fleet_servers SET token_hash = '${token_hash%% *}' WHERE id = $retry_id;"
+}
+accept_token wrong
 "$HEARTHD" --config "$RUN/retry-hub.conf" > "$RUN/retry-hub.log" 2>&1 &
 retry_hub=$!
 PIDS="$PIDS $retry_hub"
@@ -118,13 +113,7 @@ retry_node=$!
 PIDS="$PIDS $retry_node"
 wait_for "$RUN/retry-node.log" "listening on" 10 || fail "retry node start"
 wait_for "$RUN/retry-node.log" "hub refused announce" 10 || fail "expected refused announce"
-python3 - "$RUN/retry-hub-data/hearth.db" "$retry_id" "$retry_token" <<'PY'
-import hashlib, sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-con.execute("update fleet_servers set token_hash=? where id=?", (hashlib.sha256(sys.argv[3].encode()).hexdigest(), int(sys.argv[2])))
-con.commit()
-con.close()
-PY
+accept_token "$retry_token"
 recovered=0
 i=0
 while [ "$i" -lt 100 ]; do
@@ -157,7 +146,7 @@ hub_community=$("$CLI" "$HUB_URL" --state "$RUN/hub.state" create-community Flee
 hub_invite_code=$("$CLI" "$HUB_URL" --state "$RUN/hub.state" invite "$hub_community" | json_field code)
 bob_hub_state="$RUN/bob-hub.state"
 "$CLI" "$HUB_URL" --state "$bob_hub_state" --password-file "$RUN/password" register bob "$hub_invite_code" > "$RUN/bob.json"
-bob_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$RUN/bob.json")
+bob_id=$(json_field id < "$RUN/bob.json")
 for name in node-a node-b; do
     "$CLI" "$HUB_URL" --state "$RUN/hub.state" add-server "$name" > "$RUN/$name-server.json"
 done
@@ -177,7 +166,7 @@ local_community=$("$CLI" "$NODE_A_URL" --state "$RUN/localadmin.state" create-co
 local_channel=$("$CLI" "$NODE_A_URL" --state "$RUN/localadmin.state" create-channel "$local_community" general | json_field id)
 local_invite=$("$CLI" "$NODE_A_URL" --state "$RUN/localadmin.state" invite "$local_community" | json_field code)
 "$CLI" "$NODE_A_URL" --state "$RUN/localuser.state" --password-file "$RUN/password" register localuser "$local_invite" > "$RUN/localuser.json"
-localuser_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$RUN/localuser.json")
+localuser_id=$(json_field id < "$RUN/localuser.json")
 
 "$CLI" "$HUB_URL" --state "$RUN/bob-a1.state" enter "$bob_hub_state" node-a > "$RUN/bob-a1.json"
 "$CLI" "$HUB_URL" --state "$RUN/bob-a2.state" enter "$bob_hub_state" node-a > "$RUN/bob-a2.json"
@@ -202,15 +191,13 @@ kill -0 "$bob_node_watch" 2>/dev/null || fail "bob node connection did not stay 
 hub_dm_channel=$(json_field channel < "$RUN/hub-dm.json")
 "$CLI" "$HUB_URL" --state "$bob_hub_state" read "$hub_dm_channel" --limit 10 > "$RUN/hub-dm-read.jsonl"
 grep -F -q '"body":"sealed over hub while both on node-a"' "$RUN/hub-dm-read.jsonl" || fail "bob could not decrypt the hub DM"
-python3 - "$RUN/hub-data/hearth.db" "$hub_dm_channel" <<'PY'
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-row = con.execute("select body, sealed from messages where channel_id=? order by seq desc limit 1", (int(sys.argv[2]),)).fetchone()
-assert row is not None, "hub DM message missing"
-assert row[0] == "", "hub stored the DM body in plaintext"
-assert len(row[1]) > 0, "hub DM message is not sealed"
-con.close()
-PY
+stored=$(sqlite3 "$RUN/hub-data/hearth.db" "
+    SELECT CASE
+        WHEN body <> '' THEN 'in plaintext'
+        WHEN length(sealed) > 0 THEN 'sealed'
+        ELSE 'without its text' END
+    FROM messages WHERE channel_id = $hub_dm_channel ORDER BY seq DESC LIMIT 1;")
+[ "$stored" = sealed ] || fail "the hub stored the DM ${stored:-nowhere}"
 kill -0 "$admin_node_watch" 2>/dev/null || fail "hub admin node connection dropped during DM"
 kill -0 "$bob_node_watch" 2>/dev/null || fail "bob node connection dropped during DM"
 stop_pid "$admin_node_watch"

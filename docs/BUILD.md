@@ -4,13 +4,19 @@ Several agents build and test here at the same time. The [README](../README.md#t
 
 Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. It builds the pinned Opus, RNNoise, VP8 and MP3 libraries and unpacks the pinned PipeWire headers. `tools/build.sh` and `tools/check.sh` do this for you.
 
+## Drive the real programs
+
+`tools/e2e.sh`, `tools/fleet-run.sh` and `tools/prove-*.sh` build the real programs, start them and check them from outside. Besides the normal build dependencies, `prove-wayland.sh` needs Docker and the others need jq. Those that open a window also need Xvfb, xdotool and ImageMagick, `prove-voice.sh` needs FFmpeg, and `prove-window.sh` and `fleet-run.sh` need the `sqlite3` command. They take screenshots at fixed times, so run one at a time on a quiet machine.
+
+The parts that are too long for shell are in [tools/proof](../tools/proof), which the scripts build first. Every place they click has a name in [positions.blood](../tools/proof/positions.blood). When a button moves, change it there.
+
 ## Test screen sharing without a desktop
 
 To test just the floating window, build `blood build hearth_demo.main --dev -o bin/hearth-demo` after preparing audio libraries. The test needs Xvfb (`Xvfb` and `xvfb-run`), `xauth`, `openbox`, `xdotool`, `xprop` and `xmessage` (both in `x11-utils` on Ubuntu), ImageMagick (`import`, `convert`, `compare`) and `timeout`.
 
 Run `timeout 40 tools/test-share-panel.sh bin/hearth-demo`. The `share-panel` demo supplies a local frame and an active call without using hardware or a server. The test checks focus, movement, stacking above another app, both actions and dismissal. It prints the directory containing the screenshots and logs.
 
-Run `tools/prove-screens.sh` on Linux with Xvfb, xdotool, ImageMagick, Python 3, FFmpeg (including ffplay, libx264 and drawtext), DejaVu fonts and the normal desktop build dependencies. The script prints a temporary directory containing the recording `screens.mp4`, screenshots, logs and raw audio. Keep the test accounts and server data in that directory private.
+Run `tools/prove-screens.sh` on Linux with Xvfb, xdotool, ImageMagick, jq, FFmpeg (including ffplay, libx264 and drawtext), DejaVu fonts and the normal desktop build dependencies. The script prints a temporary directory containing the recording `screens.mp4`, screenshots, logs and raw audio. Keep the test accounts and server data in that directory private.
 
 The proof first checks that closing a selected X11 window and reusing its ID cannot redirect a share. Three release clients then join a local server on separate X displays. Two share different windows with changing colours and clocks. The proof checks the third display before confirmation, checks that both pictures change, and measures the two microphone tones in the third client's speaker output during that interval. It then checks stopping one share while still speaking, and leaving the call with the other share active. The MP4 is silent. `tools/prove-voice.sh` separately exercises packet loss, reordering and address changes.
 

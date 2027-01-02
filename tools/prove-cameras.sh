@@ -9,13 +9,11 @@ fi
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/hearth-cameras.XXXXXX")
 echo "proof files: $OUT"
 BIN="$OUT/bin"
-mkdir -p "$BIN"
-export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
-export BLOOD_CC="${BLOOD_CC:-$ROOT/tools/cc}"
+build_programs "$BIN" \
+    hearthd hearthd.main --release \
+    hearth-cli hearth_cli.main --release
 "$ROOT/tools/audio-libs.sh" linux >/dev/null
 (cd "$ROOT" && timeout 300 "$ROOT/tools/build-gui.sh" "$BIN/hearth" --test-camera >/dev/null)
-(cd "$ROOT" && timeout 300 blood build hearthd.main --release -o "$BIN/hearthd" >/dev/null)
-(cd "$ROOT" && timeout 300 blood build hearth_cli.main --release -o "$BIN/hearth-cli" >/dev/null)
 read -r PORT MEDIA < <(free_ports 2)
 URL="ws://127.0.0.1:$PORT/gateway"
 pids=()
@@ -42,10 +40,10 @@ cli() {
 }
 printf 'password123\n' >"$OUT/pw"
 cli ann --password-file "$OUT/pw" register ann "$(sed -n 's/^admin invite: //p' "$OUT/server.out")" --device Desktop >/dev/null
-club=$(cli ann create-community Club | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+club=$(cli ann create-community Club | json_field id)
 cli ann create-channel "$club" Lounge --kind voice >/dev/null
 for who in ben cam; do
-    invite=$(cli ann invite "$club" | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])')
+    invite=$(cli ann invite "$club" | json_field code)
     cli "$who" --password-file "$OUT/pw" register "$who" "$invite" --device Desktop >/dev/null
 done
 unset WAYLAND_DISPLAY
@@ -56,8 +54,7 @@ for person in ann:440 ben:880 cam:660; do
     displays+=("$DISPLAY_NAME")
     pids+=("$DISPLAY_PID")
     export DISPLAY="$DISPLAY_NAME"
-    ffmpeg -loglevel error -f lavfi -i "sine=frequency=${person#*:}:sample_rate=48000:duration=90" \
-        -af volume=2 -f s16le "$OUT/$who.in"
+    make_tone "$OUT/$who.in" "${person#*:}" 90
     if [[ $who == ann || $who == ben ]]; then
         if [[ $who == ann ]]; then
             title=Aurora
@@ -82,6 +79,6 @@ for person in ann:440 ben:880 cam:660; do
     app_pid[$who]=$!
     pids+=("$!")
 done
-python3 "$ROOT/tools/camera-proof.py" "$OUT" "${displays[@]}" \
+"$BIN/proof" cameras "$OUT" "${displays[@]}" \
     "${app_pid[ann]}" "${app_pid[ben]}" "${app_pid[cam]}"
 rm -rf "$BIN"
