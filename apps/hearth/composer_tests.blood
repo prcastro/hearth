@@ -1425,6 +1425,272 @@ test "an edit accepted after moving to another edit leaves the new edit alone" {
     }
 }
 
+priv fn app_requests(mut app: App) -> Vec<wire.Request> {
+    let out: Vec<wire.Request> = Vec.new()
+    for text in app.servers[app.shown].client.take_outbox() {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(request) = decoded else { continue }
+        out.push(request)
+    }
+    out
+}
+
+priv fn sent_counts(requests: Vec<wire.Request>) -> (u64, u64) {
+    let sends = 0u64
+    let edits = 0u64
+    for request in requests {
+        if request.op is .Send { .. } { sends += 1 }
+        if request.op is .Edit { .. } { edits += 1 }
+    }
+    (sends, edits)
+}
+
+priv fn feed_key_event(mut app: App, side: Side, key: ui.KeyIn, mods: ui.Mods, repeat: bool) needs {
+    client.Store,
+    std.sys.Random,
+    Measure,
+} {
+    let draft = er_draft(app, app.shown, side, app.key(side))
+    let can_escape = draft.mentions.is_some() || !draft.is_plain() || draft.text.has_selection()
+    let mention_open = draft.mentions.is_some()
+    let text_empty = draft.text.is_empty()
+    let event = ui.InputEvent {
+        kind: .Key { key, repeat }
+        x: 0.0
+        y: 0.0
+        rect: ui.Rect.new(0.0, 0.0, 402.0, 24.0)
+        mods: mods
+        time_ns: 0
+    }
+    let reply = composer_input(move event, side, can_escape, mention_open, text_empty)
+    match move reply {
+        .Send(msg) => {
+            let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+            app.update(move msg, mut cmds)
+        },
+        _ => (),
+    }
+}
+
+priv fn hold_edit_app(side: Side) -> (App, model.ThreadKey, wire.Id) needs {
+    client.Store,
+    std.sys.Random,
+    Measure,
+} {
+    let app = er_app()
+    let slot = app.shown
+    let channel = er_id(101)
+    let root = er_id(700)
+    let thread = if side is .Main { wire.NONE } else { root }
+    let key = model.ThreadKey { channel, thread }
+    let message_id = if side is .Main { er_id(500) } else { er_id(600) }
+    let message = wire.Message { id: message_id, channel, thread, seq: 5, author: er_id(1), sent_at_ms: 1_000, body: "before", info: .None }
+    app.servers[slot].client.state.timelines.insert(key, model.Timeline { messages: [message], has_older: false })
+    if side is .Main {
+        st_act(mut app, .Open { channel })
+    } else {
+        assert app.open(app.servers[slot].key, .Thread { channel, root }, .Choose)
+    }
+    er_update(mut app, .Composer { side, msg: .Insert { text: "do not send yet", width_milli: 0 } })
+    er_update(mut app, .Messages { side, msg: .Edit { id: message_id } })
+    (app, key, message_id)
+}
+
+priv fn hold_mention_app(side: Side) -> (App, model.ThreadKey) needs {
+    client.Store,
+    std.sys.Random,
+    Measure,
+} {
+    let app = er_app()
+    let slot = app.shown
+    let channel = er_id(101)
+    let home = er_id(100)
+    let root = er_id(700)
+    let _ = app.servers[slot].client.state.communities.modify(home, |mut community: wire.Community| {
+        community.members = [
+            wire.Member { community: home, user: er_id(1) },
+            wire.Member { community: home, user: er_id(2) },
+        ]
+    })
+    let key = if side is .Main { model.ThreadKey { channel, thread: wire.NONE } } else { model.ThreadKey { channel, thread: root } }
+    if side is .Main {
+        st_act(mut app, .Open { channel })
+    } else {
+        let message = wire.Message { id: er_id(600), channel, thread: root, seq: 1, author: er_id(1), sent_at_ms: 1_000, body: "in thread", info: .None }
+        app.servers[slot].client.state.timelines.insert(key, model.Timeline { messages: [message], has_older: false })
+        assert app.open(app.servers[slot].key, .Thread { channel, root }, .Choose)
+    }
+    er_update(mut app, .Composer { side, msg: .Insert { text: "@", width_milli: 0 } })
+    (app, key)
+}
+
+test "holding Enter to save an edit does not send the restored draft" {
+    for side in [Side.Main, Side.Thread] {
+        for mods in [ui.Mods {}, ui.Mods { ctrl: true }] {
+            provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+                let (app, key, _) = hold_edit_app(side)
+                assert er_draft(app, app.shown, side, key).is_editing()
+                feed_key_event(mut app, side, .Enter, mods, false)
+                let restored = er_draft(app, app.shown, side, key)
+                assert !restored.is_editing() && restored.text.text == "do not send yet"
+                feed_key_event(mut app, side, .Enter, mods, true)
+                let (sends, edits) = sent_counts(app_requests(mut app))
+                assert edits == 1 && sends == 0
+            }
+        }
+    }
+}
+
+test "holding Enter to pick a mention does not send the message" {
+    for side in [Side.Main, Side.Thread] {
+        provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+            let (app, key) = hold_mention_app(side)
+            assert er_draft(app, app.shown, side, key).mentions.is_some()
+            feed_key_event(mut app, side, .Enter, ui.Mods {}, false)
+            let picked = er_draft(app, app.shown, side, key)
+            assert picked.mentions.is_none() && picked.text.text == "<@1> "
+            feed_key_event(mut app, side, .Enter, ui.Mods {}, true)
+            let (sends, _) = sent_counts(app_requests(mut app))
+            assert sends == 0
+        }
+    }
+}
+
+test "a repeated Enter never sends a typed message" {
+    for side in [Side.Main, Side.Thread] {
+        for mods in [ui.Mods {}, ui.Mods { ctrl: true }] {
+            provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+                let app = er_app()
+                let slot = app.shown
+                let channel = er_id(101)
+                let root = er_id(700)
+                let key = if side is .Main {
+                    model.ThreadKey { channel, thread: wire.NONE }
+                } else {
+                    model.ThreadKey { channel, thread: root }
+                }
+                if side is .Main {
+                    st_act(mut app, .Open { channel })
+                } else {
+                    let message = wire.Message { id: er_id(600), channel, thread: root, seq: 1, author: er_id(1), sent_at_ms: 1_000, body: "in thread", info: .None }
+                    app.servers[slot].client.state.timelines.insert(key, model.Timeline { messages: [message], has_older: false })
+                    assert app.open(app.servers[slot].key, .Thread { channel, root }, .Choose)
+                }
+                er_update(mut app, .Composer { side, msg: .Insert { text: "keep this", width_milli: 0 } })
+                feed_key_event(mut app, side, .Enter, mods, true)
+                let (sends, _) = sent_counts(app_requests(mut app))
+                assert sends == 0
+                assert er_draft(app, app.shown, side, key).text.text == "keep this"
+            }
+        }
+    }
+}
+
+test "a repeated Enter still adds lines with Shift and inside a code fence" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = er_app()
+        let channel = er_id(101)
+        let key = model.ThreadKey { channel, thread: wire.NONE }
+        st_act(mut app, .Open { channel })
+        er_update(mut app, .Composer { side: .Main, msg: .Insert { text: "a", width_milli: 0 } })
+        feed_key_event(mut app, .Main, .Enter, ui.Mods { shift: true }, true)
+        feed_key_event(mut app, .Main, .Enter, ui.Mods { shift: true }, true)
+        assert er_draft(app, app.shown, .Main, key).text.text == "a\n\n"
+        er_update(mut app, .Composer { side: .Main, msg: .Insert { text: "```", width_milli: 0 } })
+        feed_key_event(mut app, .Main, .Enter, ui.Mods {}, true)
+        feed_key_event(mut app, .Main, .Enter, ui.Mods {}, true)
+        assert er_draft(app, app.shown, .Main, key).text.text == "a\n\n```\n\n"
+    }
+}
+
+test "saving an edit ends a mouse drag in the box" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, Measure.Fixed } {
+        let app = er_app()
+        let slot = app.shown
+        let channel = er_id(101)
+        let key = model.ThreadKey { channel, thread: wire.NONE }
+        let message = wire.Message { id: er_id(500), channel, seq: 5, author: er_id(1), sent_at_ms: 1_000, body: "before", info: .None }
+        app.servers[slot].client.state.timelines.insert(key, model.Timeline { messages: [message.clone()], has_older: false })
+        st_act(mut app, .Open { channel })
+        let w = ui.Scene.open<Msg>(2048, 1100.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_click(mut w, mut app, mut sh, composer_id(.Main))
+        frame_test_key(mut w, mut app, mut sh, ui.Input.Commit { text: "unsent" })
+        er_update(mut app, .Messages { side: .Main, msg: .Edit { id: message.id } })
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        let .Some(rect) = w.rect_of(composer_id(.Main)) else { assert false; return }
+        let start_x = rect.x + rect.w - 4.0
+        let left_x = rect.x + 1.0
+        let y = rect.y + rect.h * 0.5
+        w.input_with(mut app, .Move { x: start_x, y }, frame_test_draw, frame_test_on)
+        w.input_with(mut app, .Down { x: start_x, y }, frame_test_draw, frame_test_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_key(mut w, mut app, mut sh, ui.Input.Key { key: .Enter })
+        w.input_with(mut app, .Move { x: left_x, y }, frame_test_draw, frame_test_on)
+        w.input_with(mut app, .Up { x: left_x, y }, frame_test_draw, frame_test_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, frame_test_draw)
+        frame_test_key(mut w, mut app, mut sh, ui.Input.Commit { text: "X" })
+        assert er_draft(app, slot, .Main, key).text.text == "unsentX"
+    }
+}
+
+test "cancelling an edit while writing is blocked drops the edited layout and link preview" {
+    provide { std.sys.Random.Live } {
+        provide { Measure.Fixed } {
+            let h = signed_in()
+            let key = h.app.key(.Main)
+            let host = "a".repeat(64)
+            let link = "hearth://message/${host}/0/101/0/1"
+            let body = "first line\n${link}\nlast line"
+            seed_timeline(mut h, 101, [message(500, 101, 1, body.clone())])
+            let width = milli_from_points(editor_width(900.0, false, .Main))
+            let state = h.app.servers[h.app.shown].client.state.clone()
+            let _ = h.app.servers[h.app.shown].main.composer.on(
+                .Insert { text: "typed", width_milli: 0 }, state.clone(), .Online, key, .Main, 1000,
+            )
+            let _ = h.app.servers[h.app.shown].main.composer.on(
+                .Width { milli: width }, state.clone(), .Online, key, .Main, 1000,
+            )
+            let _ = h.app.servers[h.app.shown].main.composer.on(
+                .Edit { id: id_of(500), body: body.clone() }, state.clone(), .Online, key, .Main, 1000,
+            )
+            let w = ui.Scene.open<Msg>(64, 900.0, 600.0)
+            step(h, mut w)
+            let card = ui.key("root").child("app").child("body").child("rooms").child("main")
+                .child("composer").child("message_preview")
+            assert w.rect_of(card) is .Some(_)
+            let _ = h.app.servers[h.app.shown].main.composer.on(
+                .CancelMode, state.clone(), .Waiting { retry_at_ms: 2_000_000 }, key, .Main, 1000,
+            )
+            w.invalidate()
+            step(h, mut w)
+            let draft = draft_of(h.app.servers[h.app.shown].main.composer, key)
+            assert draft.text.text == "typed"
+            assert draft.layout.total == 1
+            assert w.rect_of(card) is .None
+        }
+    }
+}
+
+test "saving an edit does not reset the typing notice interval" {
+    provide { std.sys.Random.Live } {
+        let h = signed_in()
+        let key = h.app.key(.Main)
+        let composer = h.app.servers[h.app.shown].main.composer.clone()
+        let state = h.app.servers[h.app.shown].client.state.clone()
+        let first = composer.apply(.Insert { text: "a", width_milli: 0 }, state, .Online, key, .Main, 1000)
+        assert first.len() == 1
+        let _ = composer.apply(.Edit { id: id_of(500), body: "edited" }, state, .Online, key, .Main, 2000)
+        provide { Measure.Fixed } { composer.edit_accepted(key, id_of(500), state) }
+        let second = composer.apply(.Insert { text: "b", width_milli: 0 }, state, .Online, key, .Main, 3000)
+        assert second.len() == 0
+        let third = composer.apply(.Insert { text: "c", width_milli: 0 }, state, .Online, key, .Main, 6000)
+        assert third.len() == 1
+    }
+}
+
 test "picker labels people with their handle and calls the broadcast everyone here" {
         provide { std.sys.Random.Live } {
     provide { Measure.Fixed } {
