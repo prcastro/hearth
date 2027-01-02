@@ -45,6 +45,7 @@ Modelled on Google Chat's in-line threads.
 ## Permissions
 - Roles with bitmasks and per-channel overwrites. Deny beats allow within the role layer. Owner and admin bypass. Timeout masks last.
 - Nobody grants what they lack or edits a role at or above their own.
+- A login stores the scopes it was created with. A new permission therefore needs a migration that adds its bit to people's full logins, or those already signed in can neither use nor grant it. Bots and limited logins keep what they were given.
 
 ## Accounts
 - Argon2id, hashed opaque token per device, invite-only sign-up, single-use first-admin token. Bots are accounts with `kind = bot` and scoped tokens.
@@ -89,8 +90,8 @@ Modelled on Google Chat's in-line threads.
 - Game sharing will be its own session with per-person view, controller and keyboard/mouse grants, revocable by the host.
 
 ## Soundboard
-- A community keeps a shared library in SQLite. During a call, community managers can add and remove clips. Anyone with Speak in that channel can play one, even with a muted microphone. A two-second cooldown shared by the channel prevents callers from stacking sounds.
-- Accept 16-bit PCM WAV, mono or stereo at 8–96 kHz, up to two seconds and 1 MiB. The desktop media worker converts it to mono 12 kHz PCM. This bounds each clip at 48,000 bytes and fits the base64 payload in one existing 65,536-byte WebSocket frame. A limit of 16 clips per community and 256 per server bounds the stored audio at about 16 MiB including base64.
+- A community keeps a shared library in SQLite. During a call, anyone with the community-wide **Add sounds** permission can add clips. It starts off, because every clip is shared and the library is small. Only community managers can remove clips, and they can also add them without the separate permission. Anyone with Speak in that channel can play one, even with a muted microphone. A two-second cooldown shared by the channel prevents callers from stacking sounds.
+- Accept MP3, or 16-bit PCM WAV at 8–96 kHz, mono or stereo, up to two seconds and 1 MiB. MP3 is decoded on the uploader's device by a pinned [dr_mp3](https://github.com/mackron/dr_libs), linked statically; the server never parses audio files. It drops the silence that encoders record in the file, so a two-second clip still fits. The file's first bytes decide the format, not its name. The desktop media worker converts either one to mono 12 kHz PCM. This bounds each clip at 48,000 bytes and fits the base64 payload in one existing 65,536-byte WebSocket frame. A limit of 16 clips per community and 256 per server bounds the stored audio at about 16 MiB including base64.
 - The server sends a live event to the connections in the call, including the sender. This keeps the clip out of message history, the microphone and speech processing. The listener mixes it with voice at the triggering participant's volume and the master playback volume. Deafen, mute everyone else, a lost connection or leaving drops the clip. A newer play replaces any remaining audio from the last one.
 
 ## Crypto

@@ -41,11 +41,11 @@ Sharing a screen or camera requires **Speak** permission. Only the picture is sh
 
 Join a voice channel and open **Soundboard** in the call controls. Choose **Play** beside a sound to play it for everyone in the call, including yourself. You need Speak permission. You can keep your microphone muted. The channel can play one sound every two seconds. Deafen and **Mute everyone else** silence clips for you.
 
-With **Manage community** permission, enter a unique name, choose a WAV file and press **Upload**. Names can use up to 32 characters: A–Z, a–z, numbers, spaces, hyphens and underscores. Use a 16-bit PCM WAV, mono or stereo, 8–96 kHz, up to two seconds and 1 MiB.
+With the **Add sounds** permission, enter a unique name, choose an MP3 or WAV file and press **Upload**. Turn the permission on for a role in the community’s **Roles** window; it starts off for everyone. Community managers can always upload. Names can use up to 32 characters: A–Z, a–z, numbers, spaces, hyphens and underscores. Use an MP3 or a 16-bit PCM WAV at 8–96 kHz, mono or stereo, up to two seconds and 1 MiB.
 
-The community shares up to 16 sounds across its channels. Choose **Refresh** to see changes from other callers. To delete a clip for everyone, choose **Remove** and confirm.
+The community shares up to 16 sounds across its channels. Choose **Refresh** to see changes from other callers. To delete a clip for everyone, choose **Remove** and confirm. This needs **Manage community**.
 
-![Soundboard with four community sounds and the controls for uploading a WAV file](docs/images/soundboard.png)
+![Soundboard with four community sounds and the controls for uploading a sound file](docs/images/soundboard.png)
 
 ## Small and fast
 
@@ -61,7 +61,7 @@ Measured on one 16-core ARM Linux machine with release builds; the test clients 
 
 ## Try it
 
-You need Linux, Blood 0.0.25, Clang 19 or newer, CMake, Make and curl. `lld` is used when installed and makes builds faster. The first desktop build downloads and checks pinned sources for Opus, RNNoise (including the suppression model) and libvpx, and links them into the app.
+You need Linux, Blood 0.0.25, Clang 19 or newer, CMake, Make and curl. `lld` is used when installed and makes builds faster. The first desktop build downloads and checks pinned sources for Opus, RNNoise (including the suppression model), libvpx and dr_mp3, and links them into the app.
 
 ```sh
 export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
@@ -132,4 +132,4 @@ tools/test-update.sh     # exercises download, retry, replacement and restart of
 
 ## Licences
 
-Hearth is licensed under the [MIT License](LICENSE). The bundled [Geist Mono](assets/fonts/GeistMono-OFL.txt), [Doto](assets/fonts/Doto-OFL.txt) and [Noto Emoji](assets/fonts/NotoEmoji-OFL.txt) fonts use the SIL Open Font License 1.1. Color emoji artwork comes from [Twemoji](https://github.com/jdecked/twemoji) by Twitter and contributors, licensed under [CC BY 4.0](assets/emoji/LICENSE-GRAPHICS.txt); version, source and checksum are in [assets/emoji/README.md](assets/emoji/README.md). The desktop app includes [Opus](licenses/Opus-COPYING.txt) and [RNNoise](licenses/RNNoise-COPYING.txt) under BSD licences.
+Hearth is licensed under the [MIT License](LICENSE). The bundled [Geist Mono](assets/fonts/GeistMono-OFL.txt), [Doto](assets/fonts/Doto-OFL.txt) and [Noto Emoji](assets/fonts/NotoEmoji-OFL.txt) fonts use the SIL Open Font License 1.1. Color emoji artwork comes from [Twemoji](https://github.com/jdecked/twemoji) by Twitter and contributors, licensed under [CC BY 4.0](assets/emoji/LICENSE-GRAPHICS.txt); version, source and checksum are in [assets/emoji/README.md](assets/emoji/README.md). The desktop app includes [Opus](licenses/Opus-COPYING.txt) and [RNNoise](licenses/RNNoise-COPYING.txt) under BSD licences, and [dr_mp3](https://github.com/mackron/dr_libs), which is in the public domain.
