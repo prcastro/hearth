@@ -1,0 +1,342 @@
+namespace hearth
+
+priv const ST_NOW: u64 = 1_800_000_000_000
+priv const ST_ADDR_A: str = "ws://127.0.0.1:18101/gateway"
+priv const ST_ADDR_B: str = "ws://127.0.0.1:18102/gateway"
+priv const ST_ADDR_HUB: str = "ws://127.0.0.1:18103/gateway"
+priv const ST_ADDR_NODE: str = "ws://127.0.0.1:18104/gateway"
+
+pub struct WindowWorld {
+    pub app: App
+    priv session: ui.Session<Msg>
+    priv shell: ui.FakeShell
+    priv heard: bool
+    priv sent: Map<ServerKey, Vec<wire.Request>> = Map.new()
+    priv turn: Option<TurnStart> = .None
+}
+
+pub fn WindowWorld.start() -> WindowWorld needs { client.Store, std.sys.Random, Measure } {
+    WindowWorld.start_with(window_default_session())
+}
+
+pub fn WindowWorld.start_with(session: wire.Session) -> WindowWorld needs { client.Store, std.sys.Random, Measure } {
+    WindowWorld.start_at(DEFAULT_ADDRESS, session)
+}
+
+pub fn WindowWorld.start_at(address: str, session: wire.Session) -> WindowWorld
+    needs { client.Store, std.sys.Random, Measure } {
+    let world = window_world_of(App.new(theme.Theme.default()))
+    world.send(.Door(.Address(address.clone())))
+    world.send(.Door(.Name(session.user.name.clone())))
+    world.send(.Door(.Password("fixture password")))
+    world.send(.Door(.Enter))
+    assert world.app.servers[0].address == world.app.servers[0].client.store_key()
+    assert world.app.servers[0].door.address == world.app.servers[0].client.store_key()
+    let key = world.app.servers[0].key
+    let _ = world.sign_in(key, session)
+    world
+}
+
+pub fn WindowWorld.start_signed_out() -> WindowWorld needs { std.sys.Random } {
+    let world = window_world_of(App.new(theme.Theme.default()))
+    world.draw()
+    world
+}
+
+pub fn WindowWorld.start_from_saved(root: str, address: str) -> WindowWorld
+    needs { client.Store, std.sys.Random, std.sys.Fs } {
+    let world = window_world_of(App.new(theme.Theme.default()))
+    world.app.load_saved_servers(root, address)
+    world
+}
+
+pub fn WindowWorld.into_app(move world: WindowWorld) -> App { world.app }
+
+pub fn WindowWorld.add_server(mut world: WindowWorld, address: str, hub: str = "") -> ServerKey
+    needs { client.Store, std.sys.Random } {
+    let key = world.app.add_server_at(address, hub)
+    assert !key.is_none()
+    key
+}
+
+pub fn WindowWorld.add_signed_in_server(
+    mut world: WindowWorld, address: str, session: wire.Session = window_default_session(), hub: str = "",
+) -> ServerKey needs { client.Store, std.sys.Random, Measure } {
+    let key = world.add_server(address, hub)
+    let slot = world.app.server_slot(key) ?? 0
+    world.app.begin_sign_in(slot, .Login { name: session.user.name.clone(), password: "fixture password", device: "fixture device" })
+    let _ = world.sign_in(key, session)
+    key
+}
+
+pub fn WindowWorld.sign_in(mut world: WindowWorld, server: ServerKey, session: wire.Session) -> Vec<wire.Request>
+    needs { client.Store, std.sys.Random, Measure } {
+    let key = window_server(world, server)
+    let slot = world.app.server_slot(key) ?? 0
+    assert world.app.servers[slot].enter is .SignIn { .. }
+    window_begin_turn(mut world)
+    world.heard = true
+    window_sign_in_at(mut world.app, slot, session, slot + 1)
+    world.end_turn()
+    world.sent_on(key)
+}
+
+pub fn WindowWorld.login_ended(mut world: WindowWorld, reason: str, server: ServerKey = ServerKey.none())
+    needs { client.Store, std.sys.Random, Measure } {
+    window_begin_turn(mut world)
+    world.app.login_ended(world.app.server_slot(window_server(world, server)) ?? 0, reason)
+    world.end_turn()
+}
+
+pub fn WindowWorld.event(mut world: WindowWorld, at: u64, move event: wire.Event, server: ServerKey = ServerKey.none()) -> bool
+    needs { client.Store, std.sys.Random, Measure } {
+    window_network_turn(mut world, server, .Event { at, event })
+}
+
+pub fn WindowWorld.answer(mut world: WindowWorld, n: u64, move answer: wire.Answer, server: ServerKey = ServerKey.none()) -> bool
+    needs { client.Store, std.sys.Random, Measure } {
+    window_network_turn(mut world, server, .Reply { n, answer })
+}
+
+pub fn WindowWorld.refuse(
+    mut world: WindowWorld, n: u64, code: wire.FaultCode, message: str, retry_ms: u64 = 0, server: ServerKey = ServerKey.none(),
+) -> bool needs { client.Store, std.sys.Random, Measure } {
+    window_network_turn(mut world, server, .Fault { n, code, message: message.clone(), retry_ms })
+}
+
+pub fn WindowWorld.disconnect(
+    mut world: WindowWorld, server: ServerKey = ServerKey.none(), move reason: str = "",
+) -> bool needs { client.Store, std.sys.Random, Measure } {
+    let key = window_server(world, server)
+    let slot = world.app.server_slot(key) ?? 0
+    window_begin_turn(mut world)
+    window_collect(mut world)
+    world.heard = true
+    let handled = world.app.handle_net_event(key, world.app.servers[slot].net_epoch, .Down { reason })
+    window_turn(mut world, handled)
+}
+
+pub fn WindowWorld.reconnect(
+    mut world: WindowWorld, server: ServerKey = ServerKey.none(), conn: u64 = 2,
+) -> bool needs { client.Store, std.sys.Random, Measure } {
+    let key = window_server(world, server)
+    let slot = world.app.server_slot(key) ?? 0
+    let epoch = world.app.servers[slot].net_epoch
+    window_begin_turn(mut world)
+    world.heard = true
+    let up = world.app.handle_net_event(key, epoch, .Up { conn })
+    let _ = world.app.handle_net_event(key, epoch, .Text(wire.encode_frame(.Welcome { version: 1, server: "Test" })))
+    window_turn(mut world, up)
+}
+
+pub fn WindowWorld.resume(
+    mut world: WindowWorld, server: ServerKey = ServerKey.none(), conn: u64 = 2,
+) -> wire.Request needs { client.Store, std.sys.Random, Measure } {
+    let key = window_server(world, server)
+    assert world.reconnect(key, conn)
+    let request = world.only_request(key)
+    assert request.op is .Resume { .. }
+    request
+}
+
+pub fn WindowWorld.client_ask(mut world: WindowWorld, op: wire.Op, server: ServerKey = ServerKey.none()) -> u64 {
+    let key = window_server(world, server)
+    world.app.servers[world.app.server_slot(key) ?? 0].client.ask(op)
+}
+
+pub fn WindowWorld.sent_on(mut world: WindowWorld, server: ServerKey) -> Vec<wire.Request> {
+    assert !server.is_none()
+    let slot = world.app.server_slot(server) ?? 0
+    assert world.app.servers[slot].key == server
+    window_collect(mut world)
+    world.sent.shift_remove(server) ?? []
+}
+
+pub fn WindowWorld.only_request(mut world: WindowWorld, server: ServerKey) -> wire.Request {
+    let requests = world.sent_on(server)
+    assert requests.len() == 1
+    requests[0].clone()
+}
+
+priv fn window_collect(mut world: WindowWorld) {
+    for i in 0..world.app.servers.len() {
+        let key = world.app.servers[i].key
+        let held = world.sent.shift_remove(key) ?? []
+        for request in move window_requests(mut world.app.servers[i].client) { held.push(request) }
+        world.sent.insert(key, move held)
+    }
+}
+
+priv fn window_begin_turn(mut world: WindowWorld) { if world.turn is .None { world.turn = .Some(turn_start(world.app)) } }
+
+pub fn WindowWorld.open(mut world: WindowWorld, to: Destination, intent: Intent = .Choose, server: ServerKey = ServerKey.none()) -> bool
+    needs { client.Store, std.sys.Random, Measure } {
+    let key = window_server(world, server)
+    let opened = world.app.open(key, to, intent)
+    window_turn(mut world, opened)
+}
+
+pub fn WindowWorld.act(mut world: WindowWorld, act: Act) needs { client.Store, std.sys.Random, Measure } {
+    let floor = world.session.cmd_floor()
+    let cmds = world.session.take_cmds()
+    world.app.act(act, mut cmds)
+    window_run_cmds(mut world, move cmds, floor)
+    world.end_turn()
+}
+
+pub fn WindowWorld.send(mut world: WindowWorld, move msg: Msg) needs { client.Store, std.sys.Random, Measure } {
+    world.deliver(move msg)
+    world.end_turn()
+}
+
+pub fn WindowWorld.draw(mut world: WindowWorld) {
+    world.session.scene.invalidate()
+    let _ = world.session.scene.step_with(world.app, mut world.shell, ui.OutlineText {}, frame_test_draw)
+}
+
+pub fn WindowWorld.input(mut world: WindowWorld, ev: ui.Input) needs { client.Store, std.sys.Random, Measure } {
+    world.session.scene.input_with(mut world.app, ev, frame_test_draw, frame_test_on)
+    world.end_turn()
+}
+
+pub fn WindowWorld.resize(mut world: WindowWorld, width: f32, height: f32)
+    needs { client.Store, std.sys.Random, Measure } { world.set_window(world.app.window_focused, width, height) }
+
+pub fn WindowWorld.focus_window(mut world: WindowWorld, focused: bool)
+    needs { client.Store, std.sys.Random, Measure } { world.set_window(focused, world.app.window_w, world.app.window_h) }
+
+pub fn WindowWorld.move_mouse(mut world: WindowWorld, x: f32, y: f32) needs { client.Store, std.sys.Random, Measure } { world.input(.Move { x, y }) }
+
+pub fn WindowWorld.mouse_down(mut world: WindowWorld, x: f32, y: f32) needs { client.Store, std.sys.Random, Measure } { world.input(.Down { x, y }) }
+
+pub fn WindowWorld.mouse_up(mut world: WindowWorld, x: f32, y: f32) needs { client.Store, std.sys.Random, Measure } { world.input(.Up { x, y }) }
+
+pub fn WindowWorld.click_at(mut world: WindowWorld, x: f32, y: f32) needs { client.Store, std.sys.Random, Measure } {
+    world.move_mouse(x, y)
+    world.mouse_down(x, y)
+    world.mouse_up(x, y)
+}
+
+pub fn WindowWorld.click(mut world: WindowWorld, id: ui.Id) needs { client.Store, std.sys.Random, Measure } {
+    let rect = world.bounds(id) ?? ui.Rect.zero()
+    assert world.bounds(id) is .Some(_)
+    world.click_at(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+}
+
+pub fn WindowWorld.activate(mut world: WindowWorld, id: ui.Id) needs { client.Store, std.sys.Random, Measure } { world.input(.Activate { id }) }
+
+pub fn WindowWorld.focus_on(mut world: WindowWorld, id: ui.Id) needs { client.Store, std.sys.Random, Measure } { world.input(.Focus { id }) }
+
+pub fn WindowWorld.key(mut world: WindowWorld, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { client.Store, std.sys.Random, Measure } { world.input(.Key { key, mods }) }
+
+pub fn WindowWorld.bounds(world: WindowWorld, id: ui.Id) -> Option<ui.Rect> { world.session.scene.rect_of(id) }
+
+pub fn WindowWorld.focused(world: WindowWorld) -> ui.Id { world.session.scene.focused() }
+
+priv fn window_world_of(move app: App) -> WindowWorld {
+    let world = WindowWorld { app, session: ui.Session.open<Msg>(2048, 1100.0, 720.0), shell: ui.FakeShell {}, heard: false }
+    world.app.now_ms = ST_NOW
+    world.app.window_w = 1100.0
+    world.app.window_h = 720.0
+    world
+}
+
+priv fn window_sign_in_at(mut app: App, slot: u64, session: wire.Session, conn: u64) needs { client.Store, std.sys.Random } {
+    let expected = match app.servers[slot].enter {
+        .SignIn { op, .. } => op.clone(),
+        _ => {
+            assert false
+            return
+        }
+    }
+    let key = app.servers[slot].key
+    let epoch = app.servers[slot].net_epoch
+    assert app.handle_net_event(key, epoch, .Up { conn })
+    let welcome = wire.encode_frame(.Welcome { version: 1, server: session.server.clone() })
+    assert app.handle_net_event(key, epoch, .Text(welcome))
+    let sent = window_requests(mut app.servers[slot].client)
+    assert sent.len() == 1 && sent[0].op == expected
+    let login_n = sent[0].n
+    assert app.handle_net_event(key, epoch, .Text(wire.encode_frame(.Reply { n: login_n, answer: .Session { session: session.clone() } })))
+    assert app.servers[slot].client.ready()
+}
+
+priv fn window_server(world: WindowWorld, server: ServerKey) -> ServerKey {
+    if server.is_none() { return world.app.servers[world.app.shown].key }
+    assert world.app.server_slot(server) is .Some(_)
+    server
+}
+
+pub fn WindowWorld.receive(mut world: WindowWorld, key: ServerKey, frame: wire.Frame) -> bool
+    needs { client.Store, std.sys.Random } {
+    window_begin_turn(mut world)
+    let .Some(slot) = world.app.server_slot(key) else { return false }
+    world.heard = true
+    let epoch = world.app.servers[slot].net_epoch
+    world.app.handle_net_event(key, epoch, .Text(wire.encode_frame(frame)))
+}
+
+priv fn window_turn(mut world: WindowWorld, result: bool) -> bool needs { client.Store, std.sys.Random, Measure } {
+    world.end_turn()
+    result
+}
+
+priv fn window_network_turn(mut world: WindowWorld, server: ServerKey, frame: wire.Frame) -> bool
+    needs { client.Store, std.sys.Random, Measure } {
+    let key = window_server(world, server)
+    let handled = world.receive(key, frame)
+    window_turn(mut world, handled)
+}
+
+pub fn WindowWorld.deliver(mut world: WindowWorld, move msg: Msg) needs { client.Store, std.sys.Random, Measure } {
+    if msg is .NoticeClick { .. } || msg is .Picker(_) || msg is .NetReady { window_begin_turn(mut world) }
+    let floor = world.session.cmd_floor()
+    let cmds = world.session.take_cmds()
+    world.app.update(move msg, mut cmds)
+    window_run_cmds(mut world, move cmds, floor)
+}
+
+priv fn window_run_cmds(mut world: WindowWorld, move cmds: ui.Cmds<Msg>, floor: u64)
+    needs { client.Store, std.sys.Random, Measure } {
+    world.session.queue_cmds(move cmds)
+    while world.session.next_send(floor) is .Some(msg) {
+        let more = world.session.take_cmds()
+        world.app.update(msg, mut more)
+        world.session.queue_cmds(move more)
+    }
+}
+
+priv fn window_send_focus(mut world: WindowWorld) needs { client.Store, std.sys.Random, Measure } {
+    if !(world.app.focus_pending is .None) { world.deliver(.NetReady) }
+}
+
+priv fn window_run_connects(mut world: WindowWorld) needs { client.Store } {
+    for errand in move std.mem.take(mut world.app.errands) {
+        if errand is .Connect { server, address, op: _ } {
+            finish_connect(mut world.app, server, address)
+        } else {
+            world.app.errands.push(move errand)
+        }
+    }
+}
+
+pub fn WindowWorld.end_turn(mut world: WindowWorld) needs { client.Store, std.sys.Random, Measure } {
+    window_begin_turn(mut world)
+    let start = world.turn ?? turn_start(world.app)
+    window_send_focus(mut world)
+    window_collect(mut world)
+    window_run_connects(mut world)
+    window_send_focus(mut world)
+    let toggled = finish_turn(mut world.app, start, world.heard)
+    if toggled { ui.engine.Backend.fullscreen(mut world.shell) }
+    window_collect(mut world)
+    world.turn = .None
+    world.heard = false
+    world.draw()
+}
+
+priv fn WindowWorld.set_window(mut world: WindowWorld, focused: bool, width: f32, height: f32)
+    needs { client.Store, std.sys.Random, Measure } {
+    world.session.scene.input_with(mut world.app, .Resize { width, height }, frame_test_draw, frame_test_on)
+    world.send(.WindowFocus { focused, width, height })
+}
