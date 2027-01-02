@@ -65,7 +65,7 @@ tools/test-update.sh
 tools/test-update.sh --manual
 ```
 
-The automated test uses Python 3, Xvfb, xauth and xdotool on Linux. It runs a temporary copy of Hearth with isolated settings, serves GitHub-shaped responses on loopback, clicks the down arrow, sends a damaged file, retries with a good file and verifies that the new executable starts with the same arguments. The replacement is the fixture executable with a marker appended so the test can check its exact bytes.
+The Linux test needs Xvfb, xauth and xdotool. It runs a temporary copy of Hearth with isolated settings, serves GitHub-shaped responses on loopback, clicks the down arrow, sends a damaged file, retries with a good file and verifies that the new executable starts with the same arguments. The replacement is the fixture executable with a marker appended so the test can check its exact bytes.
 
 ![Community bar during the automated test: update available, downloading, and retry after a failed verification](images/update.png)
 

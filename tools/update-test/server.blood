@@ -1,0 +1,203 @@
+namespace update_test
+
+pub const LATEST_PATH: str = "/repos/prcastro/hearth/releases/latest"
+pub const ASSET_PATH: str = "/repos/prcastro/hearth/releases/assets/42"
+pub const DOWNLOAD_PATH: str = "/download"
+pub const MAX_REQUEST_BYTES: u64 = 8192
+priv const STALL_SECONDS: i64 = 45
+
+@derive(Eq)
+pub struct Request {
+    pub path: str
+    pub authorization: str = ""
+    pub accept: str = ""
+}
+
+@derive(Eq)
+pub enum Parsed {
+    Incomplete
+    Complete(Request)
+    Refused(str)
+}
+
+pub fn parse_request(raw: [u8]) -> Parsed {
+    let end = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+    if end == raw.len() {
+        return if raw.len() < MAX_REQUEST_BYTES { .Incomplete } else { .Refused("413 Content Too Large") }
+    }
+    let head: str = std.text.from_utf8_slice(raw[0..end]) catch {
+        std.Malformed { .. } => return .Refused("400 Bad Request")
+    }
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[0] != "GET" || !words[2].starts_with("HTTP/1.") {
+        return .Refused("400 Bad Request")
+    }
+    let request = Request { path: words[1].clone() }
+    let names: Vec<str> = []
+    for i in 1..lines.len() {
+        let header = std.text.split_once(lines[i], ":") catch {
+            NotFound => return .Refused("400 Bad Request")
+        }
+        let name = std.text.ascii_lower_str(header.before)
+        if names.contains(name) {
+            return .Refused("400 Bad Request")
+        }
+        match name {
+            "authorization" => request.authorization = header.after.trim()
+            "accept" => request.accept = header.after.trim()
+            _ => {}
+        }
+        names.push(name)
+    }
+    .Complete(request)
+}
+
+pub fn asset_name(os: std.os.Os, arch: std.os.CpuArch) -> str {
+    if os is .Windows {
+        return "hearth-windows-x86_64.exe"
+    }
+    if arch is .Aarch64 { "hearth-linux-arm64" } else { "hearth-linux-x86_64" }
+}
+
+pub fn release_json(asset: str, update: [u8]) -> str {
+    let digest = std.enc.hex_32(std.crypto.sha256(update))
+    """
+    {"tag_name":"v0.0.2","draft":false,"prerelease":false,"assets":[
+        {"name":"$asset","state":"uploaded","id":42,"size":${update.len()},"digest":"sha256:$digest"}
+    ]}
+    """
+}
+
+pub struct Releases {
+    pub update: Vec<u8>
+    pub asset: str
+    pub port: u16
+    pub manual: bool
+    pub announced: bool = false
+    pub damaged: bool = false
+}
+
+pub struct Reply {
+    pub status: str
+    pub location: str = ""
+    pub body: Vec<u8> = []
+    pub event: Option<str> = .None
+}
+
+pub fn Releases.answer(mut r: Releases, request: Request) -> Reply {
+    if !request.authorization.is_empty() {
+        return Reply { status: "403 Forbidden" }
+    }
+    if request.path == LATEST_PATH {
+        let json = if r.announced {
+            "{\"tag_name\":\"v0.0.1\",\"draft\":false,\"prerelease\":false,\"assets\":[]}"
+        } else {
+            release_json(r.asset, r.update)
+        }
+        r.announced = true
+        return Reply { status: "200 OK", body: std.bytes.of_str(json), event: .Some(LATEST_PATH) }
+    }
+    if request.path == ASSET_PATH && request.accept == "application/octet-stream" {
+        return Reply { status: "302 Found", location: "http://127.0.0.1:${r.port}$DOWNLOAD_PATH" }
+    }
+    if request.path == DOWNLOAD_PATH {
+        let body = r.update.clone()
+        if !r.manual && !r.damaged {
+            let last = body.len() - 1
+            body[last] = '!'
+            r.damaged = true
+        }
+        return Reply { status: "200 OK", body, event: .Some(DOWNLOAD_PATH) }
+    }
+    Reply { status: "404 Not Found" }
+}
+
+pub fn Reply.to_bytes(r: Reply) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256 + r.body.len())
+    out.push_str("HTTP/1.1 ${r.status}\r\n")
+    if !r.location.is_empty() {
+        out.push_str("Location: ${r.location}\r\n")
+    }
+    out.push_str("Content-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(r.body)
+    out
+}
+
+pub linear struct Server {
+    listener: std.os.Fd
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+    pub releases: Releases
+}
+
+pub fn Server.open(asset: str, move update: Vec<u8>, manual: bool) -> Server needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let poller = std.sys.Poll.open()?
+    errdefer close_poller(mut poller)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    Server { listener, poller, events: [], releases: Releases { update, asset: asset.clone(), port, manual } }
+}
+
+priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = std.sys.Poll.close(mut poller) ?? ()
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { listener, poller, .. } = move s
+    close_poller(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn read_request(connection: std.os.Fd) -> Parsed needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let parsed = parse_request(raw)
+        if !(parsed is .Incomplete) || std.sys.Net.recv_upto(connection, mut raw, MAX_REQUEST_BYTES - raw.len())? == 0 {
+            return parsed
+        }
+    }
+}
+
+priv fn Releases.serve(mut r: Releases, connection: std.os.Fd) -> Option<str> needs {
+    std.sys.Net, std.sys.Clock, std.tasks.Tasks
+} fails { std.sys.IoError, std.tasks.Timeout } {
+    let parsed: Parsed = with_timeout(std.time.seconds(STALL_SECONDS)) { read_request(connection)? }
+    let reply = match parsed {
+        .Complete(request) => r.answer(request)
+        .Refused(status) => Reply { status }
+        .Incomplete => return .None
+    }
+    if r.manual && reply.event == .Some(DOWNLOAD_PATH) {
+        std.sys.Clock.sleep(std.time.seconds(2))
+    }
+    let bytes = reply.to_bytes()
+    with_timeout(std.time.seconds(STALL_SECONDS)) { std.sys.Net.send(connection, bytes)? }
+    reply.event.clone()
+}
+
+pub fn Server.next_event(mut s: Server, wait: std.time.Duration) -> Option<str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks
+} fails { std.sys.IoError, std.tasks.Timeout } {
+    let deadline = std.sys.Clock.now() + wait.ns.to_u64()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .None
+        }
+        if std.sys.Poll.wait(mut s.poller, mut s.events, .Some(deadline - now))? == 0 {
+            continue
+        }
+        let connection = std.sys.Net.accept(s.listener)?
+        defer std.sys.Net.close_quiet(move connection)
+        let event: Option<str> = s.releases.serve(connection) catch {
+            std.sys.IoError { .. } => .None
+            _ => ?
+        }
+        if event is .Some(_) {
+            return event
+        }
+    }
+}
