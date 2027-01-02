@@ -205,45 +205,95 @@ fn decode_logged(entry: store.Entry) -> wire.Event fails { Problem } {
     event
 }
 
-fn Engine.hydrate_replayed(engine: Engine, user: wire.Id, scopes: u64, event: wire.Event) -> Option<wire.Event> {
+fn Engine.hydrate_replayed(
+    engine: Engine, user: wire.Id, scopes: u64, event: wire.Event, messages: Map<wire.Id, wire.Message>,
+) -> Option<wire.Event> {
     match event {
         .CommunityAdded { community } => {
             let .Some(fresh) = engine.community_light_by_id(community.id, user, scopes) else { return .None }
             .Some(.CommunityAdded { community: fresh })
         }
+        .MessageSent { message, author, nonce } => {
+            let .Some(current) = messages.get_cloned(message.id) else { return .None }
+            .Some(.MessageSent { message: current, author: author.clone(), nonce: nonce.clone() })
+        }
+        .MessageChanged { message } => {
+            let .Some(current) = messages.get_cloned(message.id) else { return .None }
+            .Some(.MessageChanged { message: current })
+        }
         other => .Some(other.clone()),
     }
 }
 
-fn Engine.replay_needs_reset(engine: Engine, peer: Peer, cursor: u64) -> bool needs { store.Log } fails { Problem } {
+fn Engine.missed_events(engine: Engine, peer: Peer, cursor: u64) -> Option<Vec<wire.Frame>>
+    needs { store.Log, store.Messages, store.Reads } fails { Problem } {
     let oldest = store.Log.oldest() catch { e => fail broken(e) }
     let newest = store.Log.newest() catch { e => fail broken(e) }
-    if oldest == 0 || cursor > newest { return true }
-    if oldest > 1 && cursor < oldest - 1 { return true }
-    if newest - cursor > MAX_REPLAY { return true }
+    if oldest == 0 || cursor > newest { return .None }
+    if oldest > 1 && cursor < oldest - 1 { return .None }
+    if newest - cursor > MAX_REPLAY { return .None }
     let at = cursor
     let bytes: u64 = 0
-    let continue_scan = true
-    while continue_scan {
+    let frames: Vec<wire.Frame> = []
+    let touched: Vec<(wire.Id, wire.Id)> = []
+    let scanning = true
+    while scanning {
         let entries = store.Log.since(at, RESUME_CHUNK) catch { e => fail broken(e) }
         let count = entries.len()
         if count == 0 { break }
+        let decoded: Vec<(store.Entry, wire.Event)> = Vec.with_capacity(count)
+        let ids: Vec<wire.Id> = []
         for entry in move entries {
-            let decoded: Option<wire.Event> = try { .Some(decode_logged(entry)?) } catch { Problem.Broken { .. } => .None, Problem.Refused { .. } => .None }
-            let .Some(raw) = decoded else { return true }
-            let hydrated: Option<wire.Event> = engine.hydrate_replayed(peer.user, peer.scopes, raw.clone())
+            let decoded_event: Option<wire.Event> = try { .Some(decode_logged(entry)?) } catch {
+                Problem.Broken { .. } => .None,
+                Problem.Refused { .. } => .None,
+            }
+            let .Some(raw) = decoded_event else { return .None }
+            if engine.audience_visible(peer, entry.audience) {
+                match raw {
+                    .MessageSent { message, .. } => ids.push(message.id),
+                    .MessageChanged { message } => ids.push(message.id),
+                    _ => (),
+                }
+            }
+            decoded.push((entry, raw))
+        }
+        let messages: Map<wire.Id, wire.Message> = Map.new()
+        if !ids.is_empty() {
+            let loaded = store.Messages.many(ids) catch { e => fail broken(e) }
+            for message in move loaded { messages.insert(message.id, move message) }
+        }
+        for item in move decoded {
+            let (entry, raw) = item
+            let hydrated = engine.hydrate_replayed(peer.user, peer.scopes, raw, messages)
             let .Some(event) = hydrated else { at = entry.at; continue }
-            let size = wire.encode_frame(wire.Frame.Event { at: entry.at, event: event.clone() }).len()
-            if engine.event_changes_access(peer.user, entry.audience, raw) { return true }
+            let frame = wire.Frame.Event { at: entry.at, event: event.clone() }
+            let size = wire.encode_frame(frame).len()
+            if engine.event_changes_access(peer.user, entry.audience, raw) { return .None }
             if engine.event_visible(peer, entry.audience, event) {
                 bytes += size
-                if bytes > MAX_REPLAY_BYTES { return true }
+                if bytes > MAX_REPLAY_BYTES { return .None }
+                if event is .ReadMoved { mark } {
+                    let timeline = (mark.channel, mark.thread)
+                    if !touched.contains(timeline) { touched.push(timeline) }
+                }
+                frames.push(frame)
             }
             at = entry.at
         }
         if count < RESUME_CHUNK.to_u64() { break }
     }
-    false
+    for timeline in touched {
+        let (channel, thread) = timeline
+        if !engine.can_see_channel(peer, channel) { continue }
+        let current = engine.current_mark(peer.user, channel, thread)?
+        let .Some(mark) = current else { continue }
+        let frame = wire.Frame.Event { at: 0, event: .ReadMoved { mark } }
+        bytes += wire.encode_frame(frame).len()
+        if bytes > MAX_REPLAY_BYTES { return .None }
+        frames.push(frame)
+    }
+    .Some(frames)
 }
 
 fn Engine.audience_visible(engine: Engine, peer: Peer, audience: store.Audience) -> bool {
@@ -261,27 +311,6 @@ fn Engine.event_visible(engine: Engine, peer: Peer, audience: store.Audience, ev
         .ChannelSet { channel } => engine.can_see_channel(peer, channel.id),
         .UserChanged { user } => engine.may_know(peer.user, user.id),
         _ => true,
-    }
-}
-
-fn Engine.replay_events(mut engine: Engine, peer: Peer, cursor: u64) needs { store.Log } fails { Problem } {
-    let at = cursor
-    let scanning = true
-    while scanning {
-        let entries = store.Log.since(at, RESUME_CHUNK) catch { e => fail broken(e) }
-        let count = entries.len()
-        if count == 0 { break }
-        for entry in move entries {
-            let raw = decode_logged(entry)?
-            let hydrated: Option<wire.Event> = engine.hydrate_replayed(peer.user, peer.scopes, raw)
-            if hydrated is .Some(event) {
-                if engine.event_visible(peer, entry.audience, event.clone()) {
-                    engine.send_frame([peer.conn], .Event { at: entry.at, event })
-                }
-            }
-            at = entry.at
-        }
-        if count < RESUME_CHUNK.to_u64() { break }
     }
 }
 
