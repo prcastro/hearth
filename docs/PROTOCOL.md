@@ -116,7 +116,7 @@ Sealed channels take emoji only. `React` with an `image` is refused there, and a
 
 ## Sealed channels
 - `Direct` and `Group` channels are always sealed, whatever their `privacy` field says. A channel update never opens one, and a client refuses content for a channel it does not know rather than treating it as open.
-- `Send` and `Edit` need `sealed`, an empty `body` and the channel's current `epoch`; otherwise `BadRequest` or `StaleEpoch`. In open channels `sealed` must be empty. A sealed `React` carries ciphertext in `emoji` and the server refuses a plain one.
+- `Send` and `Edit` need `sealed`, an empty `body` and the channel's current `epoch`; otherwise `BadRequest` or `StaleEpoch`. In open channels `sealed` must be empty. A sealed `React` carries ciphertext in `emoji` and the server refuses a plain one. The same 256-byte `emoji` limit applies as in open channels.
 - One gate guards every outgoing frame: a plain `Send`, `Edit` or `React` for a sealed channel cannot be queued. The window's edits and reactions use the sealing path; `Client.ask` refuses them.
 - Edits use the authenticated original's thread and quote. Reactions bind the target message and its thread. An edited note still authenticates the actual signer, author, channel, thread, purpose and target ID.
 - A sealed channel ID is remembered for its server address and account. A reset, reconnect, restart or later metadata change cannot reopen it. If the sealed set cannot be read or written, sealed sending fails; changing a channel kind clears its old timelines.
