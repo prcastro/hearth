@@ -23,7 +23,7 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 
 Not built yet: general file sharing, search, game streaming, and apps for macOS and phones. A Windows app builds from Linux but has not been tried on a real Windows PC yet; see [WINDOWS.md](docs/WINDOWS.md).
 
-Sharing a screen or camera requires **Speak** permission. Only the picture is shared; the microphone works as usual. On X11, sharing a window requires the Composite extension. On Wayland, choose the source in the system screen picker. That path needs the ScreenCast portal, PipeWire, `/usr/bin/python3` with PyGObject and GStreamer bindings, and GStreamer's base and PipeWire plugins. Watching a share needs none of the capture tools.
+Sharing a screen or camera requires **Speak** permission. Only the picture is shared; the microphone works as usual. On X11, sharing a window requires the Composite extension. On Wayland, choose the source in the system screen picker. That path needs the desktop's ScreenCast portal and PipeWire, which most Wayland desktops include. Watching a share needs neither.
 
 | Voice channel | Quick switcher |
 |---|---|
@@ -62,7 +62,7 @@ Measured on one 16-core ARM Linux machine with release builds; the test clients 
 
 ## Try it
 
-You need Linux, Blood 0.0.25, Clang 19 or newer, CMake, Make and curl. `lld` is used when installed and makes builds faster. The first desktop build downloads and checks pinned sources for Opus, RNNoise (including the suppression model), libvpx and dr_mp3, and links them into the app.
+You need Linux, Blood 0.0.25, Clang 19 or newer, CMake, Make and curl. `lld` is used when installed and makes builds faster. The first desktop build downloads and checks pinned sources for Opus, RNNoise (including the suppression model), libvpx and dr_mp3, and links them into the app. It also downloads the PipeWire headers.
 
 ```sh
 export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
