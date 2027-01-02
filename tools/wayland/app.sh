@@ -51,10 +51,11 @@ launch HEADLESS-3 mpv --no-config --really-quiet --no-audio --vo=wlshm --fs av:/
 launch HEADLESS-1 start_hearth ann
 launch HEADLESS-2 start_hearth ben
 for left in 0 2000; do
-    click $((left + 110)) 159
+    click $((left + 110)) 208
+    click $((left + 794)) 24
     click $((left + 1007)) 94
 done
-click 850 95
+click 724 95
 grim -o HEADLESS-1 /out/picker.png
 click 550 372
 click 696 444
