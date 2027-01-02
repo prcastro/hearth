@@ -29,20 +29,23 @@ export INCLUDE="$root/tools/windows/include;$sdk/generic-w64-mingw32/include;$(e
 cd "$root"
 if $fixture; then
     tools/build-gui.sh "$out/fixture.exe" --test-update --target x86_64-pc-windows-msvc
-    cp tools/test-update.py "$out/"
-    exit
+    blood build update_test.main --release --target x86_64-pc-windows-msvc -o "$out/test-update.exe"
+else
+    tools/build-gui.sh "$out/hearth.exe" --target x86_64-pc-windows-msvc
+    blood build hearth_cli.main --release --target x86_64-pc-windows-msvc -o "$out/hearth-cli.exe"
 fi
-tools/build-gui.sh "$out/hearth.exe" --target x86_64-pc-windows-msvc
-blood build hearth_cli.main --release --target x86_64-pc-windows-msvc -o "$out/hearth-cli.exe"
 
 system_dlls='^(kernel32|user32|gdi32|ole32|oleaut32|imm32|dwmapi|dwrite|dcomp|dxgi|d3d12|bcrypt|ws2_32|api-ms-win-(core|crt)-.*)\.dll$'
-for exe in "$out"/hearth.exe "$out"/hearth-cli.exe; do
+for exe in "$out"/*.exe; do
     imports=$("$sdk/bin/llvm-readobj" --coff-imports "$exe" | sed -n 's/^  Name: //p' | tr 'A-Z' 'a-z')
     if extra=$(grep -Ev "$system_dlls" <<<"$imports"); then
         echo "$(basename "$exe") needs libraries that Windows does not include: $extra" >&2
         exit 1
     fi
 done
+if $fixture; then
+    exit
+fi
 
 cp LICENSE assets/fonts/NotoEmoji-OFL.txt assets/fonts/GeistMono-OFL.txt assets/fonts/Doto-OFL.txt "$out/"
 cp assets/emoji/LICENSE-GRAPHICS.txt "$out/Twemoji-LICENSE-GRAPHICS.txt"

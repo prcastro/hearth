@@ -18,8 +18,6 @@ if [ -z "${BLOOD_CC:-}" ] && [ -f "$ROOT/tools/cc" ]; then
     export BLOOD_CC
 fi
 
-"$ROOT/tools/audio-libs.sh" linux
-
 check_comments() {
     list=$(mktemp "${TMPDIR:-/tmp}/hearth-comments.XXXXXX")
     find "$ROOT" \( -name .git -o -name .blood -o -name bin \) -prune -o -type f -name '*.blood' -print | sort > "$list"
@@ -139,8 +137,38 @@ check_comments() {
     return "$status"
 }
 
+check_python() {
+    found=$(mktemp "${TMPDIR:-/tmp}/hearth-interpreter.XXXXXX")
+    find . \( -name .git -o -name .blood -o -name .hearth -o -name bin -o -path ./pkg/call/native \) -prune -o -type f \
+        \( -name '*.py' -print \
+        -o -name '*.blood' -exec grep -HnE '(^|[^a-z0-9_])pytho[n]3|/pytho[n]([^a-z0-9_./-]|$)|command\("pytho[n]' {} + \
+        -o \( -path './tools/*' -o -path './.github/*' -o -name '*.sh' -o -name '*.[ch]' -o -name '*Dockerfile*' -o -name Makefile \) \
+            -exec grep -HnE '(^|[^A-Za-z0-9_])(pytho[n]|PYTHO[N]|Pytho[n](3|\.h|\.exe))' {} + \) | sort > "$found"
+    if [ -s "$found" ]; then
+        printf '%s\n' "use shell or Blood instead, see Development tools in docs/DECISIONS.md:" >&2
+        cat "$found" >&2
+        rm -f "$found"
+        return 1
+    fi
+    rm -f "$found"
+    printf '%s\n' "ok: tools are shell and Blood only"
+}
+
+check_vector() {
+    made=$("$ROOT/tools/vectors/sender.sh")
+    tested=$(sed -n 's/^ *assert sealed == "\(.*\)"$/\1/p' "$ROOT/pkg/seal/sender_tests.blood")
+    if [ "$made" != "$tested" ]; then
+        printf '%s\n' "tools/vectors/sender.sh no longer makes the message in pkg/seal/sender_tests.blood" >&2
+        return 1
+    fi
+    printf '%s\n' "ok: the sealed test message matches its generator"
+}
+
 cd "$ROOT"
+check_comments
+check_python
+check_vector
+"$ROOT/tools/audio-libs.sh" linux
 blood check
 blood lint
 blood test
-check_comments
