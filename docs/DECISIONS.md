@@ -47,6 +47,7 @@ Modelled on Google Chat's in-line threads.
 - Nobody grants what they lack or edits a role at or above their own.
 - A login stores the scopes it was created with. A new permission therefore needs a migration that adds its bit to people's full logins, or those already signed in can neither use nor grant it. Bots and limited logins keep what they were given.
 - A ban or kick cancels every open invite the person made for that community, and a block cancels all of them, in the same transaction. Otherwise an old invite would bring them back with a new account. Leaving does not cancel invites, because it is not a moderation action. The limit of 100 open invites is counted in the database, so a used or cancelled invite frees its place and a restart does not reset it.
+- A time-out is a duration measured on the server's clock, so a moderator's clock cannot change it. It belongs to the person in the community rather than the membership row, so leaving is not a way out.
 
 ## Accounts
 - Argon2id, hashed opaque token per device, invite-only sign-up, single-use first-admin token. Bots are accounts with `kind = bot` and scoped tokens.

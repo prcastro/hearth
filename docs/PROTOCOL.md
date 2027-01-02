@@ -165,6 +165,7 @@ Sealed channels take emoji only. `React` with an `image` is refused there, and a
 - `CreateChannel.private` makes a channel that only its maker sees until they let others in.
 - `OpenDirect` needs a shared community with every person, unless the direct channel already exists.
 - `AckLetters` ignores letters that are already gone, so it can be repeated. Letters are never in the event log; waiting ones are sent on resume.
+- `Timeout` takes `for_s`, a length in seconds that the server adds to its own clock; 0 clears the time-out. It lasts at most 28 days. It still applies when the person leaves or is removed and joins again.
 
 ## Large communities
 Nothing the server sends on its own may grow with the number of members. One rule for every size, so small servers test what large ones use.
