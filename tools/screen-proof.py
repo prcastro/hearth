@@ -92,7 +92,7 @@ def hear(start, end, frequency):
 
 
 def choose(display, who):
-    click(display, 850, 95)
+    click(display, 724, 95)
     shot(display, f"{who}-picker")
     click(display, 465, 318)
     shot(display, f"{who}-selected")
@@ -105,13 +105,14 @@ def check_motion(first, samples, pixels, source):
     assert changed > len(pixels) * .25, source
 
 
-def tile_row(display, name, titles):
+def tile_grid(display, name, titles):
     hues = {"Aurora": 186, "Sunset": 15, "Forest": 120, "Twilight": 275, "Sky": 227}
     shot(display, name)
     tiles = []
-    step = 772 // len(titles)
     for i, title in enumerate(titles):
-        pixels = sp.check_output(["convert", out / f"{name}.png", "-crop", f"158x86+{329+step*i}+177",
+        row, column = divmod(i, 2)
+        crop = f"260x140+{395 + 340 * column}+{277 + 220 * row}"
+        pixels = sp.check_output(["convert", out / f"{name}.png", "-crop", crop,
                                   "-resize", "79x43!", "-depth", "8", "rgb:-"])
         rgb = [sum(pixels[c::3]) / (79 * 43 * 255) for c in range(3)]
         hue, saturation, value = colorsys.rgb_to_hsv(*rgb)
@@ -121,38 +122,43 @@ def tile_row(display, name, titles):
     return tiles
 
 
+def open_lounge(display):
+    click(display, 110, 208)
+    click(display, 794, 24)
+
+
 def prove_four():
     eve = displays[-1]
     for display in displays[:-1]:
-        click(display, 850, 95)
+        click(display, 724, 95)
         click(display, 465, 318)
         click(display, 700, 552)
     time.sleep(2)
-    click(eve, 110, 159)
+    open_lounge(eve)
     check_picture(eve, "outside-call", False, False)
     click(eve, 1007, 94)
     time.sleep(2.2)
     titles = ["Aurora", "Sunset", "Forest", "Twilight"]
-    first = tile_row(eve, "late-viewer", titles)
+    first = tile_grid(eve, "late-viewer", titles)
     start = playback.stat().st_size
     samples = []
     for i in range(4):
         time.sleep(.6)
-        samples.append(tile_row(eve, f"four-{i}", titles))
+        samples.append(tile_grid(eve, f"four-{i}", titles))
     end = playback.stat().st_size
     for i, title in enumerate(titles):
         check_motion(first[i], [s[i] for s in samples], range(0, len(first[i]), 3), title)
     for tone in (440, 880, 660, 330):
         hear(start, end, tone)
-    click(eve, 850, 95)
-    tile_row(eve, "limit-reached", titles)
+    click(eve, 724, 95)
+    tile_grid(eve, "limit-reached", titles)
     click(ann, 1007, 18)
     time.sleep(1)
-    tile_row(eve, "three", titles[1:])
+    tile_grid(eve, "three", titles[1:])
     choose(eve, "eve")
     click(eve, 700, 552)
     time.sleep(2.5)
-    tile_row(ann, "new-presenter", titles[1:] + ["Sky"])
+    tile_grid(ann, "new-presenter", titles[1:] + ["Sky"])
     print("PASS: four live screens with voice, late join and presenter change", out)
 
 
@@ -164,7 +170,7 @@ def prove():
     time.sleep(2)
     initial_callers = displays if len(displays) == 3 else displays[:-1]
     for display in initial_callers:
-        click(display, 110, 159)
+        open_lounge(display)
         click(display, 1007, 94)
     time.sleep(1)
     if len(displays) == 5:
@@ -203,7 +209,7 @@ def prove():
     click(cam, 485, 255)
     check_picture(cam, "enlarged", True, False)
     time.sleep(.8)
-    click(cam, 485, 255)
+    click(cam, 919, 20)
     check_picture(cam, "restored", True, True)
     time.sleep(.7)
     record(ann, "Ann   /   Stop sharing and stay in the call")

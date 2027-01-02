@@ -44,6 +44,8 @@ for exe in "$out"/hearth.exe "$out"/hearth-cli.exe; do
     fi
 done
 
-cp LICENSE assets/fonts/NotoEmoji-OFL.txt "$out/"
+cp LICENSE assets/fonts/NotoEmoji-OFL.txt assets/fonts/GeistMono-OFL.txt assets/fonts/Doto-OFL.txt "$out/"
+cp assets/emoji/LICENSE-GRAPHICS.txt "$out/Twemoji-LICENSE-GRAPHICS.txt"
+cp assets/emoji/README.md "$out/Twemoji-README.md"
 cp licenses/Opus-COPYING.txt licenses/RNNoise-COPYING.txt licenses/libvpx-LICENSE.txt licenses/libvpx-PATENTS.txt "$out/"
 ls -l "$out"

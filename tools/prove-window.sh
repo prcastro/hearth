@@ -100,9 +100,9 @@ start_window() {
   sleep 3
 }
 open_dm() {
-  xdotool mousemove 25 32 click 1
+  xdotool mousemove 25 81 click 1
   sleep 0.6
-  xdotool mousemove 160 78 click 1
+  xdotool mousemove 160 127 click 1 sleep 0.5 mousemove 794 24 click 1
   sleep 1.5
 }
 send_from_window() {
@@ -135,7 +135,7 @@ echo "PASS window edit sealed dm"
 
 xdotool mousemove 450 630
 sleep 0.5
-xdotool mousemove 890 555 click 1
+xdotool mousemove 1017 555 click 1
 sleep 0.8
 import -window root "$OUT/window-reaction-picker.png"
 xdotool key Return
@@ -200,12 +200,15 @@ sleep 0.6
 import -window root "$OUT/window-misplaced-device-click.png"
 assert_phone_waiting
 xdotool key Escape
-xdotool mousemove 90 71 click 1
+xdotool mousemove 200 78 click 1
 sleep 0.6
 import -window root "$OUT/window-compare-devices.png"
 assert_phone_waiting
 xdotool key Tab Return
-sleep 1.2
+for attempt in {1..60}; do
+  if [ "$(sqlite3 "$OUT/server/hearth.db" "SELECT count(*) FROM letters WHERE to_device_id=$PHONE_ID;")" -gt 0 ]; then break; fi
+  sleep 0.2
+done
 test "$(sqlite3 "$OUT/server/hearth.db" "SELECT vouched_by FROM devices WHERE id=$PHONE_ID;")" = "$ANN_DEVICE"
 test "$(sqlite3 "$OUT/server/hearth.db" "SELECT count(*) FROM letters WHERE to_device_id=$PHONE_ID;")" -gt 0
 import -window root "$OUT/window-history-approved.png"

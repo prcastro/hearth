@@ -1,7 +1,30 @@
 namespace client
 
+@derive(Copy, Eq, Show)
+priv struct DevicePacing {
+    last_ms: u64
+    tries: u64
+}
+
+priv const DEVICE_PACING_FORGET_MS: u64 = 60_000
+priv const MAX_DEVICE_PACING_USERS: u64 = 4_096
+priv const MAX_DEVICE_PACING_TRIES: u64 = 32
+
 pub fn Client.devices(client: Client, user: wire.Id) -> Vec<wire.Device> {
     kr_devices_for(client, user)
+}
+
+pub fn Client.pending_background_devices(client: Client, users: Vec<wire.Id>) -> Option<u64> {
+    if users.len() != 1 { return .None }
+    let user = users[0]
+    if user.is_none() || !client.requested_users.contains(user) { return .None }
+    for n in client.state.pending_requests.keys() {
+        if client.state.pending_requests.get_view(n) is .Some(.ListDevices { users: pending })
+            && pending.len() == 1 && pending[0] == user {
+            return .Some(n)
+        }
+    }
+    .None
 }
 
 priv fn same_key(a: wire.Device, b: wire.Device) -> bool {
@@ -112,30 +135,9 @@ pub fn Client.safety_number(client: Client, user: wire.Id) -> Option<str> {
     .Some(seal.letter.safety_number(mine, theirs))
 }
 
-@derive(Copy)
-priv struct SentSource {
-    channel: wire.Id
-    thread: wire.Id
-    quote: wire.Id
-    order: u64
-    forwarded: bool
-}
-
-priv fn record_sent_source(mut client: Client, nonce: str, message: wire.Message, order: u64) {
-    if message.id.is_none() { return }
-    for channel in client.sending {
-        if channel.actions.get_view(0) is .Some(.Send { nonce: head, channel: target, thread, quote, forwarded, .. })
-            && head == nonce && target == message.channel && thread == message.thread {
-            if client.sent_sources.len() >= 4096 { client.sent_sources.clear() }
-            client.sent_sources.insert(message.id, SentSource { channel: target, thread, quote, order, forwarded })
-            return
-        }
-    }
-}
-
 pub fn Client.needs_refresh(client: Client) -> bool {
     client.pending_changes.len() > 0 || client.device_refresh.len() > 0 || client.handovers.len() > 0
-        || client.sending.any({ sending => sending.retry is .At { .. } }) || recovery_work_pending(client)
+        || outgoing_needs_tick(client) || recovery_work_pending(client)
 }
 
 priv fn invalidate_rosters(mut client: Client) {
@@ -162,7 +164,103 @@ priv fn flush_device_refresh(mut client: Client) {
     }
 }
 
+pub fn Client.refresh_devices(mut client: Client, users: Vec<wire.Id>) -> bool {
+    if !client.ready() { return false }
+    for user in users {
+        client.device_refresh.retain({ refresh => refresh != user })
+        if client.requested_users.contains(user) { continue }
+        request_devices_for(mut client, user)
+    }
+    true
+}
+
+priv fn note_device_change(mut client: Client, user: wire.Id, now_ms: u64) needs { std.sys.Random } {
+    let old: Option<std.SecureMap<u64, DevicePacing>> = std.mem.replace(mut client.device_pacing, .None)
+    let map: std.SecureMap<u64, DevicePacing> = match old {
+        .Some(value) => value,
+        .None => std.SecureMap.new<u64, DevicePacing>() catch { std.sys.IoError { .. } => return },
+    }
+    let keys = map.keys<u64, DevicePacing>()
+    for key in keys {
+        if map.get_cloned(key) is .Some(entry) && now_ms >= entry.last_ms.saturating_add(DEVICE_PACING_FORGET_MS) {
+            let _ = map.remove(key)
+        }
+    }
+    if !map.contains(user.raw) && map.len() >= MAX_DEVICE_PACING_USERS {
+        let keys = map.keys<u64, DevicePacing>()
+        let oldest: u64 = keys[0]
+        let earliest = map.get_cloned(oldest) ?? DevicePacing { last_ms: std.u64.MAX, tries: 1 }
+        let quiet_at = earliest.last_ms
+        for key in keys {
+            if map.get_cloned(key) is .Some(entry) && entry.last_ms < quiet_at {
+                oldest = key
+                quiet_at = entry.last_ms
+            }
+        }
+        let _ = map.remove(oldest)
+    }
+    let tries = match map.get_cloned(user.raw) {
+        .Some(previous) => std.num.min(previous.tries.saturating_add(1), MAX_DEVICE_PACING_TRIES),
+        .None => 1u64,
+    }
+    map.insert(user.raw, DevicePacing { last_ms: now_ms, tries })
+    client.device_pacing = .Some(map)
+}
+
+priv fn pacing_until(client: Client, user: wire.Id, now_ms: u64) -> Option<u64> {
+    let .Some(map) = client.device_pacing else { return .None }
+    let entry = map.get_cloned(user.raw) ?? return .None
+    if now_ms >= entry.last_ms.saturating_add(DEVICE_PACING_FORGET_MS) { return .None }
+    if entry.tries <= 1 { return .None }
+    let due = entry.last_ms.saturating_add(backoff_delay_ms(entry.tries - 1))
+    if due > now_ms { .Some(due) } else { .None }
+}
+
+priv fn list_wait_until(client: Client, users: [wire.Id], now_ms: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    for user in users {
+        if pacing_until(client, user, now_ms) is .Some(at) {
+            due = match due {
+                .Some(old) => .Some(std.num.max(old, at)),
+                .None => .Some(at),
+            }
+        }
+    }
+    due
+}
+
+priv fn ops_wait_until(client: Client, ops: [wire.Op], now_ms: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    for op in ops {
+        let .ListDevices { users } = op else { continue }
+        if list_wait_until(client, users.view_of(), now_ms) is .Some(at) {
+            due = match due {
+                .Some(old) => .Some(std.num.max(old, at)),
+                .None => .Some(at),
+            }
+        }
+    }
+    due
+}
+
+priv fn pending_list_wait(client: Client, users: [wire.Id], now_ms: u64) -> Option<u64> {
+    let waiting: Vec<wire.Id> = Vec.new()
+    for user in users {
+        if !client.listed_users.contains(user) { waiting.push(user) }
+    }
+    list_wait_until(client, waiting.view_of(), now_ms)
+}
+
 priv fn invalidate_device_lookups(mut client: Client, user: wire.Id) {
+    for index in 0..client.outgoing.queues.len() {
+        let touches: bool = client.outgoing.queues[index].deferred_ops.any({ op =>
+            match op {
+                .ListDevices { users } => users.contains(user),
+                _ => false,
+            }
+        })
+        if touches { client.outgoing.queues[index].deferred_ops.clear() }
+    }
     client.requested_users.retain({ entry => entry != user })
     for n in client.pending_keyring_ops.keys() {
         let .Some(pending) = client.pending_keyring_ops.get_cloned(n) else { continue }
@@ -176,9 +274,14 @@ priv fn invalidate_device_lookups(mut client: Client, user: wire.Id) {
         }
         let _ = client.pending_keyring_ops.remove(n)
         let _ = client.state.pending_requests.remove(n)
-        if client.retired_device_lookups.len() >= 512 { client.retired_device_lookups.drop_front(1) }
-        client.retired_device_lookups.push(n)
-        if pending.purpose is .Channel { channel } { release_channel_op(mut client, channel, n) }
+        let channel: Option<wire.Id> = if pending.purpose is .Outgoing { channel } { .Some(channel) } else { .None }
+        if outbox_waits(client, n) {
+            remove_outbox_number(mut client, n)
+            retire_action_number(mut client, n)
+        } else {
+            retire_lookup(mut client, n, channel)
+        }
+        settle_key_request(mut client, n, .Superseded)
         if pending.purpose is .Handover { device } && client.handovers.get_cloned(device) is .Some(transfer) {
             transfer.wait = .Ready
             client.handovers.insert(device, transfer)

@@ -5,6 +5,7 @@ priv const PREVIEW_LIMIT: u64 = 128
 priv struct PreviewEntry {
     target: MessageRef
     message: Option<wire.Message> = .None
+    deleted_seq: Option<u64> = .None
     excerpt: str = ""
     ready: bool = false
     open_state: Option<OpenState> = .None
@@ -179,11 +180,40 @@ priv fn preview_put(mut state: State, move entry: PreviewEntry) {
     state.previews.push(move entry)
 }
 
+priv fn preview_put_deleted(mut state: State, target: MessageRef, seq: u64) {
+    if preview_index(state, target) is .Some(at) && state.previews[at].deleted_seq is .Some(_) { return }
+    preview_put(mut state, PreviewEntry { target, deleted_seq: .Some(seq) })
+}
+
 priv fn preview_put_missing(mut state: State, target: MessageRef) {
+    if preview_index(state, target) is .Some(at) && state.previews[at].deleted_seq is .Some(_) { return }
     preview_put(mut state, PreviewEntry { target })
 }
 
+priv fn preview_deleted_copy(state: State, message: wire.Message) -> bool {
+    if message.id.is_none() { return false }
+    let target = MessageRef { channel: message.channel, thread: message.thread, message: message.id }
+    let .Some(entry) = preview_entry(state, target) else { return false }
+    if entry.deleted_seq is .Some(seq) && seq == message.seq { return true }
+    let .Some(copy) = entry.message else { return false }
+    copy.channel == message.channel && copy.id == message.id && copy.thread == message.thread
+        && copy.seq == message.seq && copy.deleted
+}
+
+priv fn preview_delete_copy(mut state: State, message: wire.Message) -> bool {
+    if message.id.is_none() { return false }
+    let target = MessageRef { channel: message.channel, thread: message.thread, message: message.id }
+    let .Some(entry) = preview_entry(state, target) else { return false }
+    let .Some(copy) = entry.message else { return false }
+    if copy.channel != message.channel || copy.id != message.id || copy.thread != message.thread || copy.seq != message.seq {
+        return false
+    }
+    preview_put_deleted(mut state, target, copy.seq)
+    true
+}
+
 priv fn preview_faulted(mut state: State, target: MessageRef, fault: FaultInfo) {
+    if preview_index(state, target) is .Some(at) && state.previews[at].deleted_seq is .Some(_) { return }
     if fault.code is .RateLimited | .Unavailable | .Internal {
         let delay = std.num.max(2_000u64, fault.retry_ms)
         let wait_for_change = preview_index(state, target).is_some()
@@ -194,7 +224,12 @@ priv fn preview_faulted(mut state: State, target: MessageRef, fault: FaultInfo) 
 }
 
 priv fn cache_preview(mut state: State, target: MessageRef, message: wire.Message) {
-    if message.deleted || !preview_channel_readable(state, target.channel) {
+    if preview_index(state, target) is .Some(at) && state.previews[at].deleted_seq is .Some(_) { return }
+    if message.deleted {
+        preview_put_deleted(mut state, target, message.seq)
+        return
+    }
+    if !preview_channel_readable(state, target.channel) {
         preview_put_missing(mut state, target)
         return
     }
@@ -220,20 +255,28 @@ priv fn apply_preview_answer(
     mut changes: Vec<Change>,
 ) {
     if !preview_target_valid(target) { return }
-    changes.push(.Preview { target })
+    push_change_once(mut changes, .Preview { target })
     let key = ThreadKey { channel: target.channel, thread: target.thread }
-    if answer is .MessageFound { message, users }
-        && message.channel == target.channel && message.thread == target.thread && message.id == target.message
-        && !message.deleted && preview_channel_readable(state, target.channel) {
-        if locate_message(state, key, message.id) is .Some((_, loaded)) && !preview_same_version(loaded, message) {
-            preview_put_missing(mut state, target)
-            return
+    if answer is .MessageFound { message, users } {
+        let shape_ok = message.channel == target.channel && message.thread == target.thread && message.id == target.message
+        if shape_ok {
+            let effective = reconcile_deletion(mut state, message.clone(), key, false, mut changes)
+            if effective.deleted {
+                preview_put_deleted(mut state, target, effective.seq)
+                return
+            }
+            if preview_channel_readable(state, target.channel) {
+                if locate_message(state, key, message.id) is .Some((_, loaded)) && !preview_same_version(loaded, message) {
+                    preview_put_missing(mut state, target)
+                    return
+                }
+                for user in users {
+                    if user.id == message.author { store_user(mut state, user) }
+                }
+                cache_preview(mut state, target, message)
+                return
+            }
         }
-        for user in users {
-            if user.id == message.author { store_user(mut state, user) }
-        }
-        cache_preview(mut state, target, message)
-        return
     }
     preview_put_missing(mut state, target)
 }
@@ -245,8 +288,11 @@ priv fn preview_on_message_changed(mut state: State, message: wire.Message) -> O
     if index.is_none() && needs_preview(state, target) { return .None }
     state.pending_requests.retain({ _, op => lookup_target(op) != .Some(target) })
     if message.deleted {
-        preview_put_missing(mut state, target)
+        preview_put_deleted(mut state, target, message.seq)
     } else if index is .Some(at) {
+        if state.previews[at].deleted_seq is .Some(_) {
+            return .None
+        }
         if state.previews[at].message.is_some() {
             cache_preview(mut state, target, message)
         } else if state.previews[at].retry_at_ms != 0 {

@@ -1,0 +1,114 @@
+namespace chat
+
+priv fn qk_request(text: str) -> Option<wire.Request> {
+    let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+    decoded
+}
+
+priv fn qk_requests(texts: Vec<str>) -> Vec<wire.Request> {
+    let out: Vec<wire.Request> = Vec.new()
+    for text in texts {
+        if qk_request(text) is .Some(request) { out.push(request) }
+    }
+    out
+}
+
+test "an open message delivered before an offline kick is unconfirmed after reset and snapshot" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben_id = world.engine.new_id()
+        let ben_user = wire.User { id: ben_id, name: "ben", display: "Ben" }
+        let account = store.Account { user: ben_user.clone(), password: "hash" }
+        store.Accounts.add(account) catch { e => fail broken(e) }
+        world.engine.people.insert(ben_id, account)
+        world.engine.names.insert("ben", ben_id)
+        let ben_device = world.engine.new_id()
+        let token = "ben-kick-token"
+        let login = store.Login {
+            token_hash: vault.token_hash(token)
+            user: ben_id
+            device: ben_device
+            scopes: access.ALL
+            created_at_ms: world.clock_ms
+            seen_at_ms: world.clock_ms
+        }
+        store.Accounts.add_login(login) catch { e => fail broken(e) }
+        let ben_peer = Peer { conn: 0, address: "", opened_at_ms: world.clock_ms, user: ben_id }
+        let community = world.community([ann.clone(), ben_peer])?
+        let channel = community.channels[0].id
+        let login_conn = world.open()?
+        let login_peer = Peer { conn: login_conn, address: "192.0.2.1", opened_at_ms: world.clock_ms }
+        let initial = world.answer(login_peer, .Resume { token: token.clone(), cursor: 0 })?
+        let .Session { session } = initial else { assert false; return }
+        let mut_session = session.clone()
+        mut_session.token = token.clone()
+        provide { client.Store.Memory } {
+            let c = client.Client.new_for_server("ws://kick-test/gateway")
+            c.link_up(1)
+            let n = c.ask(.Login { name: "ben", password: "fixture password", device: "Ben laptop" })
+            assert n != 0
+            let _ = c.take_outbox()
+            let _ = c.receive_frame(.Reply { n, answer: .Session { session: mut_session.clone() } }, world.clock_ms)
+            assert c.ready()
+            let key = model.ThreadKey { channel, thread: wire.NONE }
+            let .Some(nonce) = c.enqueue_message(key, "hello after", [], wire.NONE) else { assert false; return }
+            let sent: Option<str> = .None
+            for text in c.take_outbox() {
+                if qk_request(text) is .Some(request) && request.op is .Send { nonce: got, .. } && got == nonce {
+                    sent = .Some(text.clone())
+                }
+            }
+            let .Some(send_text) = sent else { assert false; return }
+            world.give(.Text { conn: login_peer.conn, text: send_text })?
+            let server_answers = world.take(login_peer.conn)
+            assert server_answers.any({ frame => frame is .Reply { answer: .Sent { .. }, .. } })
+            c.link_down(world.clock_ms + 5_000)
+            let _ = world.answer(ann, .Kick { community: community.id, user: ben_id })?
+            c.state.cursor = 1
+            c.link_up(2)
+            let first_out = c.take_outbox()
+            let first = qk_requests(first_out)
+            let .Some(resume) = first.find({ request => request.op is .Resume { .. } }) else { assert false; return }
+            let next_conn = world.open()?
+            world.give(.Text { conn: next_conn, text: wire.encode_request(resume) })?
+            let reset_frames = world.take(next_conn)
+            assert reset_frames.any({ frame => frame is .Reset })
+            for frame in reset_frames.clone() { let _ = c.receive_frame(frame, world.clock_ms) }
+            let second_out = c.take_outbox()
+            let second = qk_requests(second_out)
+            let .Some(snapshot) = second.find({ request => request.op is .Resume { cursor: 0, .. } }) else { assert false; return }
+            world.give(.Text { conn: next_conn, text: wire.encode_request(snapshot) })?
+            let snapshot_frames = world.take(next_conn)
+            assert snapshot_frames.any({ frame => frame is .Reply { answer: .Session { .. }, .. } })
+            let reports: Vec<model.Change> = Vec.new()
+            for frame in snapshot_frames {
+                let changes = c.receive_frame(frame, world.clock_ms)
+                for change in changes { reports.push(change.clone()) }
+            }
+            let failures = reports.filter { change => match change {
+                .SendFailed { nonce: got, .. } => got == nonce,
+                _ => false,
+            } }
+            assert failures.len() == 1
+            match failures[0] {
+                .SendFailed { delivery, fault, .. } => {
+                    assert delivery is .Unconfirmed
+                    assert !fault.message.contains("was not sent")
+                    assert !fault.message.contains("wasn’t sent")
+                },
+                _ => assert false,
+            }
+            assert !c.state.pending_sends.any({ pending => pending.nonce == nonce })
+            for text in c.take_outbox() {
+                if qk_request(text) is .Some(request) {
+                    assert !(request.op is .Send { nonce: got, .. } && got == nonce)
+                }
+            }
+            match world.answer(ann, .History { channel, thread: wire.NONE, before: 0, after: 0, limit: 20 })? {
+                .Page { messages, .. } => assert messages.any({ message => message.body == "hello after" }),
+                _ => assert false,
+            }
+        }
+    }
+}

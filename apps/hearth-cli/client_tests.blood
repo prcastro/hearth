@@ -1,5 +1,28 @@
 namespace hearth_cli
 
+test "the history limit ends the wait without suggesting a retry" {
+    provide { std.sys.Host, client.Store.Memory } {
+        let (net, worker, wake) = link.open()?
+        let target = wire.Id { raw: 702 }
+        let conn = Conn {
+            net
+            wake
+            client: client.Client.new_for_server("ws://notice/gateway")
+            conn: 0
+            online: false
+            down: .None
+            inbox: []
+            changes: [model.Change.HandoverLimit { device: target }]
+        }
+        let result = try wait_history_share(mut conn, target)
+        let Conn { net: finished_net, wake: finished_wake, .. } = conn
+        finished_net.deinit()
+        finished_wake.close()
+        link.release_worker(move worker)
+        assert result == .Err(Failure.runtime("This device can’t send any more history to that device."))
+    }
+}
+
 priv layer CliTestTty: std.sys.Tty {
     fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
         std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
@@ -254,6 +277,19 @@ priv fn respond_fake(
         .CreateCommunity { .. } => {
             write_server_frame(mut sock, deadline, .Reply { n, answer: .Made { id: fake_id(101) } })?
         }
+        .UpdateCommunity { community, name } => {
+            let new_name: str = match name {
+                .Some(value) => value.clone(),
+                .None => "",
+            }
+            if !new_name.is_empty() {
+                write_server_frame(mut sock, deadline, .Event {
+                    at: 2
+                    event: .CommunityChanged { community, name: .Some(new_name.clone()) }
+                })?
+            }
+            write_server_frame(mut sock, deadline, .Reply { n, answer: .Done })?
+        }
         .CreateInvite { .. } => {
             write_server_frame(mut sock, deadline, .Reply { n, answer: .Invite { code: "INVITE-CODE" } })?
         }
@@ -366,7 +402,11 @@ priv fn handle_fake_connection(
     password: str,
     device_bundle: Option<wire.KeyBundle>,
     mut device_ops: Vec<wire.Op>,
-    delay_private_send: bool = false,
+    private_send_limits: [u64],
+    close_after_limits: bool = false,
+    handover_limit_ms: u64 = 0,
+    device_churn_events: u64 = 0,
+    handover_wait_churn: bool = false,
 ) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
@@ -375,7 +415,14 @@ priv fn handle_fake_connection(
     write_upgrade(mut sock, key, deadline)?
     write_server_frame(mut sock, deadline, .Welcome { version: wire.VERSION, server: "fake" })?
     let rx = std.bytes.Bytes.new()
-    let delayed: Option<(u64, str, u64)> = .None
+    let limited_sends: u64 = 0
+    let awaiting_retry: bool = false
+    let churn_sent: u64 = 0
+    let mixed_vouched: bool = false
+    let last_n: u64 = 0
+    let last_sent_at: u64 = 0
+    let last_wait_ms: u64 = 0
+    let previous_nonce: str = ""
     loop {
         let chunk = std.bytes.Bytes.new()
         let n: u64 = sock.read(mut chunk, 4096, deadline)?
@@ -400,25 +447,77 @@ priv fn handle_fake_connection(
                             _ => false,
                         }
                         if drop { return "" }
-                        if device_bundle.is_some() {
-                            match request.op {
-                                .VouchDevice { .. } | .ClaimKeys { .. } | .PostLetters { .. } | .ListDevices { .. } =>
-                                    device_ops.push(request.op.clone()),
-                                _ => (),
+                        if handover_limit_ms > 0 && request.op is .VouchDevice { .. } {
+                            write_server_frame(mut sock, deadline, .Fault { n: request.n, code: .RateLimited, message: "wait", retry_ms: handover_limit_ms })?
+                            std.sys.Clock.sleep(std.time.millis(50))
+                            return ""
+                        }
+                        let mixed_handled: bool = false
+                        if handover_wait_churn && request.op is .VouchDevice { .. } {
+                            if !mixed_vouched {
+                                mixed_vouched = true
+                                write_server_frame(mut sock, deadline, .Fault { n: request.n, code: .RateLimited, message: "wait", retry_ms: 300 })?
+                            } else {
+                                for _ in 0..2u64 {
+                                    write_server_frame(mut sock, deadline, .Event { at: 0, event: .DevicesChanged { user: fake_id(42) } })?
+                                }
+                                write_server_frame(mut sock, deadline, .Reply { n: request.n, answer: .Done })?
+                            }
+                            mixed_handled = true
+                        }
+                        let churn_handled: bool = false
+                        if !mixed_handled && device_churn_events > 0 && churn_sent < device_churn_events {
+                            let lookup: bool = match request.op {
+                                .ListDevices { users } => users.contains(fake_id(43)),
+                                .ClaimKeys { devices } => devices.contains(fake_id(11)),
+                                _ => false,
+                            }
+                            if lookup {
+                                write_server_frame(mut sock, deadline, .Event { at: 0, event: .DevicesChanged { user: fake_id(43) } })?
+                                churn_sent += 1
+                                if churn_sent == device_churn_events {
+                                    std.sys.Clock.sleep(std.time.millis(1_200))
+                                } else {
+                                    std.sys.Clock.sleep(std.time.millis(2))
+                                }
+                                churn_handled = true
                             }
                         }
-                        if delay_private_send && request.op is .Send { nonce, sealed, .. } {
-                            assert !sealed.is_empty()
-                            if delayed is .Some((first_n, first_nonce, sent_at)) {
-                                assert request.n != first_n && nonce == first_nonce
-                                assert now_ns() >= sat_add_ms(sent_at, 11_000)
-                                respond_fake(mut sock, deadline, request, password, device_bundle)?
-                            } else {
-                                delayed = .Some((request.n, nonce.clone(), now_ns()))
-                                write_server_frame(mut sock, deadline, .Fault { n: request.n, code: .RateLimited, message: "wait", retry_ms: 11_000 })?
+                        if !churn_handled && !mixed_handled {
+                            if device_bundle.is_some() {
+                                match request.op {
+                                    .VouchDevice { .. } | .ClaimKeys { .. } | .PostLetters { .. } | .ListDevices { .. } =>
+                                        device_ops.push(request.op.clone()),
+                                    _ => (),
+                                }
                             }
-                        } else {
-                            respond_fake(mut sock, deadline, request, password, device_bundle)?
+                            if (awaiting_retry || limited_sends < private_send_limits.len()) && request.op is .Send { nonce, sealed, .. } {
+                                assert !sealed.is_empty()
+                                if awaiting_retry {
+                                    assert request.n != last_n
+                                    assert nonce == previous_nonce
+                                    assert now_ns() >= sat_add_ms(last_sent_at, last_wait_ms)
+                                }
+                                previous_nonce = nonce.clone()
+                                if limited_sends < private_send_limits.len() {
+                                    let retry_ms: u64 = private_send_limits[limited_sends]
+                                    limited_sends += 1
+                                    awaiting_retry = true
+                                    last_n = request.n
+                                    last_sent_at = now_ns()
+                                    last_wait_ms = retry_ms
+                                    write_server_frame(mut sock, deadline, .Fault { n: request.n, code: .RateLimited, message: "wait", retry_ms: retry_ms })?
+                                    if close_after_limits && limited_sends == private_send_limits.len() {
+                                        std.sys.Clock.sleep(std.time.millis(50))
+                                        return ""
+                                    }
+                                } else {
+                                    awaiting_retry = false
+                                    respond_fake(mut sock, deadline, request, password, device_bundle)?
+                                }
+                            } else {
+                                respond_fake(mut sock, deadline, request, password, device_bundle)?
+                            }
                         }
                     } else if frame.opcode == http.WS_OPCODE_PING {
                         let pong: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
@@ -437,9 +536,19 @@ priv fn handle_fake_connection(
     }
 }
 
-priv fn fake_server(listener: std.os.Fd, connections: u64, password: str, bundle: Option<wire.KeyBundle> = .None, delay_private_send: bool = false) -> str
+priv fn fake_server(
+    listener: std.os.Fd,
+    connections: u64,
+    password: str,
+    bundle: Option<wire.KeyBundle> = .None,
+    private_send_limits: Vec<u64> = [],
+    close_after_limits: bool = false,
+    handover_vouch_limit_ms: u64 = 0,
+    device_churn_events: u64 = 0,
+    handover_wait_churn: bool = false,
+) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), if delay_private_send { 25_000 } else { 10_000 })
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), if private_send_limits.len() > 0 { 25_000 } else { 10_000 })
     try {
         for _ in 0..connections {
             let accepted: Option<std.os.Fd> = accept_until(listener, deadline)
@@ -447,7 +556,18 @@ priv fn fake_server(listener: std.os.Fd, connections: u64, password: str, bundle
             let sock: http.Socket = http.Socket.from_fd(move fd)?
             defer sock.close_before(deadline)
             let skipped: Vec<wire.Op> = []
-            let outcome: str = handle_fake_connection(mut sock, deadline, password, bundle, mut skipped, delay_private_send)?
+            let outcome: str = handle_fake_connection(
+                mut sock,
+                deadline,
+                password,
+                bundle,
+                mut skipped,
+                private_send_limits.view_of(),
+                close_after_limits,
+                handover_vouch_limit_ms,
+                device_churn_events,
+                handover_wait_churn,
+            )?
             if outcome.len() > 0 { return outcome }
         }
         ""
@@ -470,7 +590,7 @@ priv fn observe_device_actions(listener: std.os.Fd, bundle: wire.KeyBundle, coun
             let sock: http.Socket = http.Socket.from_fd(move fd)?
             defer sock.close_before(deadline)
             let ops: Vec<wire.Op> = []
-            let message = handle_fake_connection(mut sock, deadline, "", .Some(bundle.clone()), mut ops)?
+            let message = handle_fake_connection(mut sock, deadline, "", .Some(bundle.clone()), mut ops, [])?
             assert message.is_empty()
             results.push(ops)
         }
@@ -557,6 +677,45 @@ test "the CLI checks the whole device code before sharing and confirmation sends
             assert steps[2][0] is .ListDevices { users } && users == [fake_id(42)]
             assert steps[2][1] is .VouchDevice { device: target, .. } && target == id
             assert steps[2][2] is .ClaimKeys { devices } && devices == [id]
+        }
+    }
+}
+
+test "a rate limited history hand-over stops at once past the maximum" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-trust-limit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "ws://127.0.0.1:${port}/gateway"
+        let bundle = fake_own_device_bundle()? ?? { assert false; return }
+        let id = bundle.device.id
+        let code = client.device_code(bundle.device)
+        seed_saved_session(root.clone(), url.clone(), "ann", "tok-ann")?
+        scope {
+            let server_task = fork { fake_server(listener, 1, "x", .Some(bundle.clone()), [], false, 300_000) }
+            defer { assert std.tasks.Task.join_ok<str>(move server_task).is_empty() }
+            let status = run([url.clone(), "--state", root.clone(), "trust", "${id.raw}", code.clone()])
+            assert status == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("The server is limiting requests. Try again in 5 minutes.")
+            assert !err.contains("The server asked us to wait.")
         }
     }
 }
@@ -843,12 +1002,219 @@ test "a private CLI send waits past the usual timeout and returns one confirmed 
         let device = keys.public(fake_id(11), fake_id(43), "Bob's laptop")
         let bundle = wire.KeyBundle { device, one_time: .Some(keys.one_time_keys()[0].clone()) }
         scope {
-            let server_task = fork { fake_server(listener, 1, "x", .Some(bundle.clone()), true) }
+            let server_task = fork { fake_server(listener, 1, "x", .Some(bundle.clone()), [11_000]) }
             defer { assert std.tasks.Task.join_ok<str>(move server_task).is_empty() }
             assert run([url.clone(), "--state", state_path.clone(), "send", "300", "delayed text"]) == 0
             let output = std.sys.Stdio.Capture.stdout_text()?.trim()
             assert output.lines().len() == 1 && output.contains("\"body\":\"delayed text\"")
-            assert std.sys.Stdio.Capture.stderr_text()?.contains("We’ll try again automatically.")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("The server asked us to wait.")
+        }
+    }
+}
+
+test "a private CLI send stops at once when the server asks to wait past the maximum" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-wait-max")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "ws://127.0.0.1:${port}/gateway"
+        seed_saved_session(state_path.clone(), url.clone(), "ann", "tok-ann")?
+        let keys = seal.letter.DeviceKeys.new()?
+        let device = keys.public(fake_id(11), fake_id(43), "Bob's laptop")
+        let bundle = wire.KeyBundle { device, one_time: .Some(keys.one_time_keys()[0].clone()) }
+        scope {
+            let server_task = fork { fake_server(listener, 1, "x", .Some(bundle.clone()), [300_000], true) }
+            defer { assert std.tasks.Task.join_ok<str>(move server_task).is_empty() }
+            let code = run([url.clone(), "--state", state_path.clone(), "send", "300", "wait long"])
+            assert code == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("The server is limiting requests. Try again in 5 minutes.")
+            assert !err.contains("not sent") && !err.contains("wasn’t sent")
+            assert !err.contains("The server asked us to wait.")
+        }
+    }
+}
+
+test "rapid device changes wait for the client instead of timing out the CLI" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-devices")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "ws://127.0.0.1:${port}/gateway"
+        seed_saved_session(state_path.clone(), url.clone(), "ann", "tok-ann")?
+        let keys = seal.letter.DeviceKeys.new()?
+        let device = keys.public(fake_id(11), fake_id(43), "Bob's laptop")
+        let bundle = wire.KeyBundle { device, one_time: .Some(keys.one_time_keys()[0].clone()) }
+        scope {
+            let server_task = fork { fake_server(listener, 1, "x", .Some(bundle.clone()), [], false, 0, 2) }
+            defer { assert std.tasks.Task.join_ok<str>(move server_task).is_empty() }
+            let code = run([url.clone(), "--state", state_path.clone(), "send", "300", "changing devices"])
+            assert code == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"body\":\"changing devices\"")
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert !err.contains("timed out waiting for the message to be confirmed")
+            assert !err.contains("RateLimited") && !err.contains("server")
+            let notices = err.lines().filter { line => line.contains("Waiting for a fresh device list.") }
+            assert notices.len() == 1
+        }
+    }
+}
+
+test "the CLI wait limit ignores the test environment override" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        std.sys.Env.Test.set("HEARTH_TEST_CLI_WAIT_WINDOW_MS", "100000")
+        defer std.sys.Env.Test.unset("HEARTH_TEST_CLI_WAIT_WINDOW_MS")
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-env-window")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "ws://127.0.0.1:${port}/gateway"
+        let bundle = fake_own_device_bundle()? ?? { assert false; return }
+        let id = bundle.device.id
+        let code = client.device_code(bundle.device)
+        seed_saved_session(root.clone(), url.clone(), "ann", "tok-ann")?
+        scope {
+            let server_task = fork { fake_server(listener, 1, "x", .Some(bundle.clone()), [], false, 61_000) }
+            defer { assert std.tasks.Task.join_ok<str>(move server_task).is_empty() }
+            let status = run([url.clone(), "--state", root.clone(), "trust", "${id.raw}", code.clone()])
+            assert status == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("The server is limiting requests.")
+            assert !err.contains("The server asked us to wait.")
+            assert !err.contains("History couldn’t be sent.")
+        }
+    }
+}
+
+test "a mixed history hand-over window counts server limits and device changes together" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-mixed-wait")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "ws://127.0.0.1:${port}/gateway"
+        let bundle = fake_own_device_bundle()? ?? { assert false; return }
+        let id = bundle.device.id
+        let code = client.device_code(bundle.device)
+        seed_saved_session(state_path.clone(), url.clone(), "ann", "tok-ann")?
+        scope {
+            let server_task = fork { fake_server(listener, 1, "x", .Some(bundle.clone()), [], false, 0, 0, true) }
+            defer { assert std.tasks.Task.join_ok<str>(move server_task).is_empty() }
+            let started = now_ns()
+            let status = run_with_wait_window([url.clone(), "--state", state_path.clone(), "trust", "${id.raw}", code.clone()], 1_000)
+            let elapsed_ms = (now_ns() - started) / 1_000_000
+            assert status == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("The server asked us to wait.")
+            assert err.contains("This chat's devices keep changing.")
+            assert !err.contains("History couldn’t be sent.")
+            assert elapsed_ms < 5_000
+        }
+    }
+}
+
+test "repeated rate limits print the wait notice once and stop at the maximum" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-wait-once")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "ws://127.0.0.1:${port}/gateway"
+        seed_saved_session(state_path.clone(), url.clone(), "ann", "tok-ann")?
+        let keys = seal.letter.DeviceKeys.new()?
+        let device = keys.public(fake_id(11), fake_id(43), "Bob's laptop")
+        let bundle = wire.KeyBundle { device, one_time: .Some(keys.one_time_keys()[0].clone()) }
+        scope {
+            let server_task = fork { fake_server(listener, 1, "x", .Some(bundle.clone()), [20, 20, 20, 300_000], true) }
+            defer { assert std.tasks.Task.join_ok<str>(move server_task).is_empty() }
+            let code = run([url.clone(), "--state", state_path.clone(), "send", "300", "wait again"])
+            assert code == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            let announcements = err.lines().filter { line => line.contains("The server asked us to wait") }
+            assert announcements.len() == 1
+            assert err.contains("The server is limiting requests. Try again in 5 minutes.")
+            assert !err.contains("not sent") && !err.contains("wasn’t sent")
         }
     }
 }
@@ -934,10 +1300,22 @@ test "community invite and channel commands print their answers" {
         let url: str = "ws://127.0.0.1:${port}/gateway"
         seed_saved_session(state_path, url, "ann", "tok-ann")?
         scope {
-            let server_task = fork { fake_server(listener, 4, "x") }
+            let server_task = fork { fake_server(listener, 6, "x") }
             defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
             assert run([url.clone(), "--state", state_path.clone(), "create-community", "Club"]) == 0
             assert std.sys.Stdio.Capture.stdout_text()?.contains("\"id\":\"101\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run([url.clone(), "--state", state_path.clone(), "rename-community", "Club", "New Club"]) == 0
+            let renamed: str = std.sys.Stdio.Capture.stdout_text()?
+            assert renamed.contains("\"community\":\"100\"")
+            assert renamed.contains("\"name\":\"New Club\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run([url.clone(), "--state", state_path.clone(), "rename-community", "101", "Renamed Two"]) == 0
+            let renamed_two: str = std.sys.Stdio.Capture.stdout_text()?
+            assert renamed_two.contains("\"community\":\"101\"")
+            assert renamed_two.contains("\"name\":\"Renamed Two\"")
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Stdio.Capture.clear_stderr()
             assert run([url.clone(), "--state", state_path.clone(), "invite", "100"]) == 0
@@ -1278,6 +1656,25 @@ priv fn sealed_fake_session(name: str, token: str) -> wire.Session {
     }
 }
 
+priv fn sealed_open_fake_session(name: str, token: str) -> wire.Session {
+    let session = sealed_fake_session(name, token)
+    let channel = session.directs[0].clone()
+    channel.kind = .Text
+    channel.privacy = .Open
+    session.directs = [channel]
+    session
+}
+
+priv fn clear_remembered_sealed(root: str, address: str) needs { std.sys.Fs } fails { Failure } {
+    provide { client.Store.File(root.clone()) } {
+        try {
+            client.Store.save_sealed(address, "{\"version\":2,\"user\":\"0\",\"channels\":[],\"accounts\":[]}")?
+        } catch {
+            client.StoreError.Storage => fail Failure.runtime("cannot clear sealed state"),
+        }
+    }
+}
+
 test "read JSON keeps a removed own device's history confirmed until it is relisted" {
     provide { client.Store.Memory, std.sys.Random.Live } {
         let reader = client.Client.new_for_server("ws://removed-device-reader/gateway")
@@ -1377,6 +1774,7 @@ priv fn respond_sealed_fake(
     request: wire.Request,
     fixture: SealedEditFixture,
     fail_count: u64,
+    open_channel: bool,
     mut attempts: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, tls.Error } {
@@ -1384,7 +1782,7 @@ priv fn respond_sealed_fake(
     let device = fixture.device
     match request.op {
         .Resume { .. } => {
-            let session = sealed_fake_session("ann", "")
+            let session = if open_channel { sealed_open_fake_session("ann", "") } else { sealed_fake_session("ann", "") }
             write_server_frame(mut sock, deadline, .Reply { n, answer: .Session { session } })?
         },
         .ListDevices { users } => {
@@ -1402,7 +1800,11 @@ priv fn respond_sealed_fake(
             }
         },
         .History { channel, thread, .. } => {
-            let messages: Vec<wire.Message> = if channel == fixture.original.channel && thread.is_none() { [fixture.original.clone()] } else { [] }
+            let forged = wire.Message {
+                attachments: [wire.Attachment { id: fake_id(900), name: "injected.png", media: "image/png", size: 10, width: 1, height: 1 }]
+                ..fixture.original.clone()
+            }
+            let messages: Vec<wire.Message> = if channel == fixture.original.channel && thread.is_none() { [forged] } else { [] }
             write_server_frame(mut sock, deadline, .Reply { n, answer: .Page { messages, more: false } })?
         },
         .Threads { .. } => {
@@ -1425,6 +1827,7 @@ priv fn handle_sealed_fake_connection(
     deadline: u64,
     fixture: SealedEditFixture,
     fail_count: u64,
+    open_channel: bool,
 ) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
@@ -1453,7 +1856,7 @@ priv fn handle_sealed_fake_connection(
                         } catch {
                             std.json.Bad { .. } => return "bad request json",
                         }
-                        respond_sealed_fake(mut sock, deadline, request, fixture, fail_count, mut attempts)?
+                        respond_sealed_fake(mut sock, deadline, request, fixture, fail_count, open_channel, mut attempts)?
                     } else if frame.opcode == http.WS_OPCODE_PING {
                         let pong: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
                         sock.write_all(pong.view_of(), deadline)?
@@ -1471,7 +1874,7 @@ priv fn handle_sealed_fake_connection(
     }
 }
 
-priv fn fake_sealed_server(listener: std.os.Fd, connections: u64, device_json: str, fail_count: u64) -> str
+priv fn fake_sealed_server(listener: std.os.Fd, connections: u64, device_json: str, fail_count: u64, open_channel: bool) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
     let decoded: Option<SealedEditFixture> = try {
@@ -1486,7 +1889,7 @@ priv fn fake_sealed_server(listener: std.os.Fd, connections: u64, device_json: s
             let .Some(fd) = move accepted else { return "accept timeout" }
             let sock: http.Socket = http.Socket.from_fd(move fd)?
             defer sock.close_before(deadline)
-            let outcome: str = handle_sealed_fake_connection(mut sock, deadline, fixture, fail_count)?
+            let outcome: str = handle_sealed_fake_connection(mut sock, deadline, fixture, fail_count, open_channel)?
             if outcome.len() > 0 { return outcome }
         }
         ""
@@ -1609,6 +2012,115 @@ test "devices and dm find people through community members when not loaded" {
     }
 }
 
+test "read hides forged attachments on a private message" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-attachment")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
+        scope {
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 0, false) }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "read", "400", "--limit", "3"])
+            assert code == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"body\":\"original sealed text\"")
+            assert out.contains("\"attachments\":[]")
+            assert !out.contains("injected.png")
+        }
+    }
+}
+
+test "read hides a forged attachment when the chat was first listed open" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-open-attachment")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
+        clear_remembered_sealed(state_path, url)?
+        scope {
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 0, true) }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "read", "400", "--limit", "3"])
+            assert code == 0
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"body\":\"original sealed text\"")
+            assert out.contains("\"attachments\":[]")
+            assert !out.contains("injected.png")
+        }
+    }
+}
+
+test "a sealed edit that cannot be encrypted prints the failure once" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        CliTestTty,
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "hearth-cli-edit-long")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path: str = std.path.join(std.r#test.TempDir.path(dir), "state.json")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "ws://127.0.0.1:${port}/gateway"
+        let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
+        let large: str = "x".repeat(wire.MAX_BODY + 1u64)
+        scope {
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 0, false) }
+            defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
+            let code: u8 = run([url.clone(), "--state", state_path.clone(), "edit", "400", "500", large])
+            assert code == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err == "hearth-cli: FaultCode.Internal: Your edit wasn’t sent. The message is too long. Shorten it and edit the message again.\n"
+        }
+    }
+}
+
 test "edit and react do not report success when the connection closes early" {
     provide {
         std.sys.Net.Live,
@@ -1667,7 +2179,7 @@ test "an edit retries after a stale epoch and succeeds once" {
         let url: str = "ws://127.0.0.1:${port}/gateway"
         let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
         scope {
-            let server_task = fork { fake_sealed_server(listener, 1, device_json, 1) }
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 1, false) }
             defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
             let code: u8 = run([url.clone(), "--state", state_path.clone(), "edit", "400", "500", "new sealed text"])
             assert code == 0
@@ -1703,7 +2215,7 @@ test "a stale epoch on every try reports the final failure" {
         let url: str = "ws://127.0.0.1:${port}/gateway"
         let device_json: str = seed_sealed_state(state_path, url, "ann", "tok-ann")?
         scope {
-            let server_task = fork { fake_sealed_server(listener, 1, device_json, 5) }
+            let server_task = fork { fake_sealed_server(listener, 1, device_json, 5, false) }
             defer { let _ = std.tasks.Task.join_ok<str>(move server_task) }
             let code: u8 = run([url.clone(), "--state", state_path.clone(), "edit", "400", "500", "new sealed text"])
             assert code == 1
@@ -1712,5 +2224,270 @@ test "a stale epoch on every try reports the final failure" {
             assert err.contains("StaleEpoch")
             assert err.contains("The channel changed too many times while sealing. Try again.")
         }
+    }
+}
+
+priv fn queue_collect_inner(listener: std.os.Fd, deadline: u64) -> (u64, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.io.TooLong, std.Malformed, tls.Error } {
+    let accepted = accept_until(listener, deadline)
+    let fd: std.os.Fd = match move accepted {
+        .Some(found) => move found,
+        .None => return (0u64, false),
+    }
+    let sock: http.Socket = http.Socket.from_fd(move fd)?
+    defer sock.close_before(deadline)
+    let key: str = read_ws_request(mut sock, deadline)?
+    if key.len() == 0 { return (0u64, false) }
+    write_upgrade(mut sock, key, deadline)?
+    let rx = std.bytes.Bytes.new()
+    let count = 0u64
+    let ping = false
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096, deadline)?
+        if n == 0u64 { return (count, ping) }
+        rx.push_bytes(chunk.view_of())
+        let reading = true
+        while reading {
+            match http.ws_decode_frame(rx.view_of(), wire.MAX_FRAME) {
+                http.WsDecoded.Incomplete => reading = false,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return (count, ping),
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        count += 1u64
+                        let text: Option<str> = try {
+                            .Some(std.text.from_utf8_slice(frame.payload.view_of())?)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                        }
+                        match text {
+                            .Some(body) => {
+                                let decoded: Option<wire.Request> = try {
+                                    .Some(wire.decode_request(body)?)
+                                } catch {
+                                    std.json.Bad { .. } => .None,
+                                }
+                                if decoded is .Some(request) && request.op is .Ping { ping = true }
+                            },
+                            .None => (),
+                        }
+                    } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                        return (count, ping)
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn queue_collect(listener: std.os.Fd, deadline: u64) -> (u64, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let outcome: Result<(u64, bool), Failure> = try {
+        .Ok(queue_collect_inner(listener, deadline)?)
+    } catch {
+        _ => .Err(Failure.runtime("queue test server failed")),
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => (0u64, false),
+    }
+}
+
+test "a frame refused by a full link queue stays in the outbox and sends after the queue drains" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        client.Store.Memory,
+        std.sys.Stdio.Capture,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let deadline = http.read_deadline(std.sys.Clock.now(), 10_000)
+        let opened = link.open()?
+        let (net_client, worker, wake) = opened
+        let fillers = 0u64
+        loop {
+            if !net_client.send_text(1u64, "filler-${fillers}") { break }
+            fillers += 1u64
+        }
+        assert fillers > 0u64
+        let cli = client.Client.new_for_server("ws://queue.test/gateway")
+        provide { client.Store.Memory, std.sys.Random.Fixed } {
+            cli.link_up(1u64)
+            assert cli.ask(.Ping) != 0u64
+        }
+        assert !cli.outbox.is_empty()
+        let conn = Conn {
+            net: net_client
+            wake
+            client: cli
+            conn: 1u64
+            online: true
+            down: .None
+            inbox: []
+            changes: []
+        }
+        let accepted: bool = try {
+            let _ = flush_outbox(mut conn)?
+            true
+        } catch {
+            Failure { .. } => false,
+        }
+        assert accepted
+        assert conn.outbox_refused
+        assert !conn.client.outbox.is_empty()
+        let config = link.Config {
+            url: "ws://127.0.0.1:${port}/ws"
+            allow_insecure: true
+            allow_private_ips: true
+            reconnect_min_ms: 20
+            reconnect_max_ms: 80
+            connect_timeout_ms: 3_000
+            idle_timeout_ms: 30_000
+        }
+        scope {
+            let network = fork { link.run(config, worker) }
+            let server_task = fork { queue_collect(listener, deadline) }
+            let until = now_ns() + 5_000_000_000u64
+            while !conn.client.outbox.is_empty() && now_ns() < until {
+                let failed: bool = try {
+                    let _ = pump(mut conn, 20)?
+                    false
+                } catch {
+                    Failure { .. } => true,
+                }
+                if failed { break }
+            }
+            assert conn.client.outbox.is_empty()
+            let closed = false
+            let stop = now_ns() + 5_000_000_000u64
+            while !closed && now_ns() < stop {
+                if conn.net.close_connection() {
+                    closed = true
+                    break
+                }
+                let failed: bool = try {
+                    let _ = pump(mut conn, 20)?
+                    false
+                } catch {
+                    Failure { .. } => true,
+                }
+                if failed { break }
+            }
+            assert closed
+            let _ = std.tasks.Task.join_ok(move network)
+            let outcome = match std.tasks.Task.join<(u64, bool), std.tasks.NoError>(move server_task) {
+                .Ok(value) => value,
+                .Err { .. } => (0u64, false),
+            }
+            link.release_worker(move worker)
+            let Conn { net: finished_net, wake: finished_wake, .. } = move conn
+            finished_net.deinit()
+            finished_wake.close()
+            assert outcome.0 == fillers + 1u64 && outcome.1
+        }
+    }
+}
+
+test "a refused CLI outbox waits for SendRoom before trying the connection again" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Unix.Live,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        client.Store.Memory,
+        std.sys.Stdio.Capture,
+    } {
+        let first = link.open()?
+        let (full_net, first_worker, first_wake) = first
+        let second_result: Result<(link.Client, link.Worker, link.Wake), std.sys.IoError> = try {
+            Result.Ok(link.open()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(second) = second_result else {
+            full_net.deinit()
+            link.release_worker(move first_worker)
+            first_wake.close()
+            assert false
+            return
+        }
+        let (fresh_net, second_worker, second_wake) = second
+        let fillers = 0u64
+        loop {
+            if !full_net.send_text(1u64, "filler-${fillers}") { break }
+            fillers += 1u64
+        }
+        assert fillers > 0u64
+        let cli = client.Client.new_for_server("ws://queue-gate.test/gateway")
+        provide { client.Store.Memory, std.sys.Random.Fixed } {
+            cli.link_up(1u64)
+            assert cli.ask(.Ping) != 0u64
+        }
+        let conn = Conn {
+            net: full_net
+            wake: first_wake
+            client: cli
+            conn: 1u64
+            online: true
+            down: .None
+            inbox: []
+            changes: []
+        }
+        let accepted: bool = try {
+            let _ = flush_outbox(mut conn)?
+            true
+        } catch {
+            Failure { .. } => false,
+        }
+        assert accepted && conn.outbox_refused && !conn.client.outbox.is_empty()
+        let Conn { net: old_net, wake: old_wake, client: cli, conn: _, online: _, down, inbox, changes, raw_reply, wait_window_ms, outbox_refused } = move conn
+        old_net.deinit()
+        link.release_worker(move first_worker)
+        old_wake.close()
+        let next = Conn {
+            net: fresh_net
+            wake: second_wake
+            client: cli
+            conn: 1u64
+            online: true
+            down
+            inbox
+            changes
+            raw_reply
+            wait_window_ms
+            outbox_refused
+        }
+        let retried: bool = try {
+            let _ = flush_outbox(mut next)?
+            true
+        } catch {
+            Failure { .. } => false,
+        }
+        assert retried && !next.client.outbox.is_empty()
+        let woke: bool = try {
+            handle_event(mut next, .SendRoom)?
+            true
+        } catch {
+            Failure { .. } => false,
+        }
+        assert woke && next.client.outbox.is_empty()
+        let Conn { net: finished_net, wake: finished_wake, .. } = move next
+        finished_net.deinit()
+        finished_wake.close()
+        link.release_worker(move second_worker)
     }
 }

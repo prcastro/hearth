@@ -15,12 +15,30 @@ pub fn App.needs_tick(app: App) -> bool {
 
 pub fn App.search_waiting(app: App) -> bool {
     let server: view Server = app.servers[app.shown]
-    if server.main.composer.search_waiting() || server.side.composer.search_waiting() { return true }
-    server.overlay is .Dialog(dialog) && dialog.members.due_ms.is_some()
+    if server.overlay is .Dialog(dialog) { return dialog.members.due_ms.is_some() }
+    server.main.composer.search_waiting() || server.side.composer.search_waiting()
+}
+
+priv fn App.wait_due_ms(app: App) -> Option<u64> {
+    let due: Option<u64> = .None
+    for i in 0..app.servers.len() {
+        let .Some(wait) = app.servers[i].client.next_wait() else { continue }
+        due = match due {
+            .Some(current) => if wait.until_ms < current { .Some(wait.until_ms) } else { .Some(current) },
+            .None => .Some(wait.until_ms),
+        }
+    }
+    due
 }
 
 pub fn App.tick_ms(app: App) -> u64 {
-    if app.search_waiting() { 100 } else if app.needs_tick() { 1000 } else { 0 }
+    if app.search_waiting() { return 100 }
+    let due = app.wait_due_ms()
+    if due is .Some(until) && !app.needs_tick() {
+        let delay = until.saturating_sub(app.now_ms)
+        return std.num.max(delay, 1)
+    }
+    if app.needs_tick() { 1000 } else { 0 }
 }
 
 pub fn App.refresh_server(mut app: App, slot: u64, changes: Vec<model.Change>) needs { client.Store } {
@@ -34,22 +52,19 @@ pub fn App.receive_server(mut app: App, key: ServerKey, text: str) -> bool needs
     let .Some(frame) = decoded else { return false }
     let previous = app.servers[slot].client.state.session.clone()
     let changes = app.servers[slot].client.receive_frame(frame, app.now_ms)
+    app.servers[slot].sync_bar_status()
     let accepted = changes.any({ change => change is .Session { .. } })
     if previous.is_some() && app.servers[slot].client.state.session.is_none() { clear_account_view(mut app, slot) }
     let fleet_changed = false
     let logged_in = false
     match frame.clone() {
             .Reply { n, answer: .Servers { servers } } => {
-                if app.servers[slot].client.ready() && app.servers[slot].fleet_request == .Some(n) {
-                    app.servers[slot].fleet_request = .None
-                    let capped: Vec<wire.FleetServer> = if servers.len() > 1024 {
-                        servers.slice(0, 1024)
-                    } else { servers }
-                    app.servers[slot].fleet = capped
-                    app.servers[slot].fleet_loaded = true
-                    app.servers[slot].fleet_supported = true
-                    app.servers[slot].fleet_problem = ""
-                    fleet_changed = true
+                if app.servers[slot].client.ready() {
+                    let old_fleet = app.servers[slot].fleet.clone()
+                    if app.servers[slot].fleet_answer(n, servers) {
+                        app.reconcile_fleet_panel(slot, old_fleet)
+                        fleet_changed = true
+                    }
                 }
             },
             .Reply { n, answer: .Ticket { ticket, address } } => {
@@ -67,13 +82,15 @@ pub fn App.receive_server(mut app: App, key: ServerKey, text: str) -> bool needs
                 }
             },
             .Event { event: .ServerSet { server } } if app.servers[slot].client.ready() => {
-                upsert_fleet(mut app.servers[slot].fleet, server.clone())
-                app.servers[slot].fleet_supported = true
-                app.servers[slot].fleet_loaded = true
+                let old_fleet = app.servers[slot].fleet.clone()
+                app.servers[slot].fleet_status_set(server)
+                app.reconcile_fleet_panel(slot, old_fleet)
                 fleet_changed = true
             },
             .Event { event: .ServerRemoved { server } } if app.servers[slot].client.ready() => {
-                remove_fleet(mut app.servers[slot].fleet, server)
+                let old_fleet = app.servers[slot].fleet.clone()
+                app.servers[slot].fleet_status_removed(server)
+                app.reconcile_fleet_panel(slot, old_fleet)
                 fleet_changed = true
             },
             .Event { event: .PersonBlocked { user, blocked } } if app.servers[slot].client.ready() => {
@@ -85,6 +102,7 @@ pub fn App.receive_server(mut app: App, key: ServerKey, text: str) -> bool needs
                         app.servers[slot].blocked = false
                         app.servers[slot].failure_reason = ""
                     }
+                    app.servers[slot].sync_bar_status()
                     fleet_changed = true
                 }
             },
@@ -95,31 +113,37 @@ pub fn App.receive_server(mut app: App, key: ServerKey, text: str) -> bool needs
         app.refresh_server(slot, changes)
     }
     if logged_in { app.enter_logged_in(slot) }
+    if frame is .Fault { n, code, message, retry_ms } {
+        let fault = model.FaultInfo { code, message: message.clone(), retry_ms }
+        app.refresh_dialog_at(slot, .Fault { n, fault })
+    }
+    app.fleet_advance(slot)
+    if changes.len() == 0 { app.flush_loads_at(slot) }
     any_changes || fleet_changed
 }
 
 priv fn clear_account_view(mut app: App, slot: u64) {
+    app.end_overlay_at(slot)
     app.servers[slot].main = Room.new()
     app.servers[slot].side = Room.new()
     app.servers[slot].sidebar = Sidebar.new()
-    app.servers[slot].here = wire.NONE
-    app.servers[slot].thread = wire.NONE
-    app.servers[slot].overlay = .None
-    app.servers[slot].own_notices.clear()
-    app.servers[slot].contact_notices.clear()
+    let _ = app.open(app.servers[slot].key, .Nothing, .Background)
+    app.servers[slot].keyring_problem = ""
+    app.servers[slot].clear_action_failures()
+    app.servers[slot].channel_names.clear()
+    app.servers[slot].session_user = wire.NONE
+    app.servers[slot].session_device = wire.NONE
+    app.servers[slot].device_notices = DeviceNotices.new()
     app.servers[slot].full_mailboxes.clear()
     app.servers[slot].ready_mailboxes.clear()
     app.servers[slot].group_additions.clear()
     app.servers[slot].group_delivery.clear()
-    app.servers[slot].expanded_additions = wire.NONE
-    app.servers[slot].expanded_contact_notices = wire.NONE
+    app.servers[slot].notice_choice = .None
     app.servers[slot].blocked_sends.clear()
+    app.servers[slot].outbox_refused = false
     app.servers[slot].pending_opens.clear()
-    app.servers[slot].pending_removals.clear()
     app.servers[slot].opening_community = .None
-    app.servers[slot].fleet_request = .None
-    app.servers[slot].fleet.clear()
-    app.servers[slot].fleet_loaded = false
+    app.servers[slot].fleet_reset()
     app.servers[slot].ticket_account = wire.NONE
     clear_verification_view(mut app.servers[slot])
 }
@@ -130,11 +154,14 @@ pub fn App.server_linked(mut app: App, slot: u64, conn: u64) {
     let flow = app.servers[slot].enter.clone()
     if flow is .SignIn { .. } || flow is .Entering { .. } { app.servers[slot].client.cancel_resume() }
     app.servers[slot].client.link_up(conn)
+    app.servers[slot].sync_bar_status()
+    app.sync_forward_at(slot)
     match flow {
         .SignIn { .. } => app.send_sign_in(slot),
         .Entering { .. } => app.send_enter(slot),
         _ => ()
     }
+    app.fleet_advance(slot)
 }
 
 pub fn App.foreign_server_at(mut app: App, slot: u64, reason: str) {
@@ -163,6 +190,7 @@ pub fn App.foreign_server_at(mut app: App, slot: u64, reason: str) {
 
 pub fn App.connection_lost_at(mut app: App, slot: u64) {
     if slot >= app.servers.len() { return }
+    app.servers[slot].fleet_disconnect()
     let reason = std.mem.replace(mut app.servers[slot].failure_reason, "")
     let waiting_for_dial = app.servers[slot].door.awaiting_link && reason.len() == 0u64
     match app.servers[slot].enter.clone() {
@@ -208,18 +236,27 @@ pub fn App.connection_lost_at(mut app: App, slot: u64) {
     }
     app.sync_sidebar_voice()
     app.sync_sidebar_speaking()
+    app.photos.forget(app.servers[slot].key)
     app.servers[slot].pending_opens.clear()
     app.servers[slot].opening_community = .None
+    app.servers[slot].sync_bar_status()
     app.servers[slot].main.messages.connection_lost()
     app.servers[slot].side.messages.connection_lost()
-    app.encryption_connection_lost_at(slot)
+    app.servers[slot].device_notices.connection_lost()
+    app.convert_lost_wants_at(slot)
     let overlay = app.take_overlay(slot)
     match move overlay {
         .Dialog(dialog) => {
             dialog.connection_lost()
+            dialog.clear_obsolete_delete_problem(app.servers[slot].client.state)
             app.servers[slot].overlay = .Dialog(move dialog)
         }
-        .Safety(_) | .DeviceCheck(_) | .ConfirmLeave(_) | .ScreenPicker(_) => app.servers[slot].overlay = .None
+        .Safety(screen) => cleanup_overlay_at(mut app, slot, .Safety(screen)),
+        .DeviceCheck(check) => cleanup_overlay_at(mut app, slot, .DeviceCheck(check)),
+        .ConfirmLeave(confirm) => { app.servers[slot].overlay = .ConfirmLeave(move confirm) },
+        .ScreenPicker(picker) => cleanup_overlay_at(mut app, slot, .ScreenPicker(picker)),
+        .CameraPicker(picker) => cleanup_overlay_at(mut app, slot, .CameraPicker(picker)),
+        .Soundboard(board) => cleanup_overlay_at(mut app, slot, .Soundboard(move board)),
         other => { app.servers[slot].overlay = move other }
     }
     if app.servers[slot].client.state.session is .None && !waiting_for_dial {
@@ -242,6 +279,7 @@ pub fn App.handle_net_event(
     if app.servers[slot].net_epoch != epoch || app.servers[slot].client.login_stopped() { return false }
     match event {
         .Up { conn } => {
+            app.servers[slot].outbox_refused = false
             app.server_linked(slot, conn)
             true
         },
@@ -255,15 +293,21 @@ pub fn App.handle_net_event(
             }
         },
         .Down { reason } => {
+            app.servers[slot].outbox_refused = false
             app.servers[slot].failure_reason = reason.clone()
             app.servers[slot].client.link_down(app.now_ms)
             app.connection_lost_at(slot)
             true
         },
         .Retry { in_ms } => {
+            app.servers[slot].outbox_refused = false
             app.servers[slot].client.link_down(app.now_ms + in_ms)
             app.connection_lost_at(slot)
             true
+        },
+        .SendRoom => {
+            app.servers[slot].outbox_refused = false
+            false
         },
     }
 }
@@ -287,11 +331,17 @@ pub fn App.refresh(mut app: App, changes: Vec<model.Change>) needs { client.Stor
 }
 
 pub fn App.refresh_at(mut app: App, slot: u64, changes: Vec<model.Change>) needs { client.Store } {
-    if slot >= app.servers.len() || changes.len() == 0 { return }
+    if slot >= app.servers.len() { return }
+    if changes.len() == 0 {
+        app.flush_loads_at(slot)
+        return
+    }
     let metrics = app.widths.metrics()
     app.servers[slot].main.messages.metrics = metrics.clone()
     app.servers[slot].side.messages.metrics = metrics
-    app.servers[slot].adopt_message_heights(app.heights)
+    app.servers[slot].adopt_message_heights(app.heights, app.photos)
+    app.servers[slot].remember_channel_names()
+    app.servers[slot].sync_bar_status()
     for change in changes {
         match change {
             .KeyringProblem { message } => app.servers[slot].keyring_problem = message.clone(),
@@ -312,34 +362,51 @@ pub fn App.refresh_at(mut app: App, slot: u64, changes: Vec<model.Change>) needs
                     app.manifest_dirty = true
                 }
             },
-            .Session { .. } => {
+            .Image { hash, data } => app.accept_photo(app.servers[slot].key, hash, data),
+            .ImageFailed { hash, fault } => app.photos.failed(app.servers[slot].key, hash, fault, app.now_ms),
+            .Community { .. } => app.photos.forget_refused(app.servers[slot].key),
+            .SendConfirmed { nonce, .. } => app.servers[slot].confirm_action_failure(nonce),
+            .Session { user } => {
+                let same = match app.servers[slot].client.state.session {
+                    .Some(session) => session.device == app.servers[slot].session_device
+                        && user == app.servers[slot].session_user && user == session.user.id,
+                    .None => false,
+                }
+                if !same {
+                    app.servers[slot].clear_action_failures()
+                    app.servers[slot].channel_names.clear()
+                }
                 app.servers[slot].keyring_problem = ""
-                app.servers[slot].door.recovery = .None
-                app.servers[slot].temporary = false
-                app.servers[slot].blocked = false
-                app.servers[slot].failure_reason = ""
+                app.servers[slot].session_user = user
                 if app.servers[slot].client.state.session is .Some(session) {
+                    app.servers[slot].session_device = session.device
                     let name = session.user.name.clone()
                     if !name.trim().is_empty() {
                         app.servers[slot].account_name = name.clone()
                         app.servers[slot].door.name = name
                     }
                 }
+                app.servers[slot].door.recovery = .None
+                app.servers[slot].temporary = false
+                app.servers[slot].blocked = false
+                app.servers[slot].failure_reason = ""
                 app.manifest_dirty = true
             },
             _ => ()
         }
         let previous = app.servers[slot].sidebar.community
-        app.encryption_changed_at(slot, change)
-        app.servers[slot].refresh_panes(change)
+        app.servers[slot].encryption_changed(change)
+        app.servers[slot].refresh_panes(change, app.photos, true)
         if change is .Community { community, removed: false }
             && previous != community && app.servers[slot].sidebar.community == community {
-            let overlay = app.take_overlay(slot)
-            let _ = app.open_community_at(slot, community)
-            app.servers[slot].overlay = move overlay
+            let _ = app.open(app.servers[slot].key, .Community { community }, .Background)
+        }
+        app.refresh_dialog_at(slot, change)
+        app.resolve_picker_load_at(slot, change)
+        if change is .SendFailed { channel, nonce, action, fault, delivery, .. } {
+            app.servers[slot].note_send_failure(channel, nonce, action, fault, delivery)
         }
         app.resolve_open_at(slot, change)
-        app.refresh_dialog_at(slot, change)
         let server_key = app.servers[slot].key
         if app.voice.server == .Some(server_key) {
             app.voice_changed_at(slot, change)
@@ -349,22 +416,35 @@ pub fn App.refresh_at(mut app: App, slot: u64, changes: Vec<model.Change>) needs
             && (app.servers[slot].sidebar.muted || app.servers[slot].sidebar.deafened) {
             let muted = app.servers[slot].sidebar.muted
             let deafened = app.servers[slot].sidebar.deafened
-            let _ = app.servers[slot].client.ask(.SetVoice { muted, deafened })
+            let _ = app.servers[slot].ask(.SetVoice { muted, deafened })
         }
-        if app.servers[slot].opening_community is .Some(community) { app.try_open_community_at(slot, community) }
-        if change is .Channel { channel, removed: true } && channel == app.servers[slot].here {
-            app.servers[slot].here = wire.NONE
-            app.servers[slot].thread = wire.NONE
+        if app.servers[slot].opening_community is .Some(opening) {
+            app.try_open_community_at(slot, opening.community, opening.dialog_open)
+        }
+        if change is .Channel { channel, removed: true, deleted } {
+            if channel == app.servers[slot].here {
+                let _ = app.open(server_key, .Nothing, .Background)
+            }
+            if deleted {
+                app.servers[slot].main.composer.forget_channel(channel)
+                app.servers[slot].side.composer.forget_channel(channel)
+            }
         }
         match change {
             .Incoming { key, id, author } => {
-                if app.settings.message_sound { app.alert_requests += 1 }
+                if app.settings.message_sound && !app.conversation_visible(slot, key) { app.alert_requests += 1 }
                 app.queue_incoming_notice(slot, key, id, author)
             }
             _ => ()
         }
     }
-    if app.servers[slot].opening_community is .Some(community) { app.try_open_community_at(slot, community) }
+    app.servers[slot].prune_channel_names()
+    app.close_inactive_soundboard()
+    app.servers[slot].remember_channel_names()
+    app.servers[slot].sync_bar_status()
+    if app.servers[slot].opening_community is .Some(opening) {
+        app.try_open_community_at(slot, opening.community, opening.dialog_open)
+    }
     let server_key = app.servers[slot].key
     if app.servers[slot].client.state.session is .None
         && app.voice.server == .Some(server_key) && app.voice.in_intent() {
@@ -383,6 +463,8 @@ pub fn App.refresh_at(mut app: App, slot: u64, changes: Vec<model.Change>) needs
         clear_verification_view(mut app.servers[slot])
     }
     app.resolve_message_links()
+    app.reconcile_switcher()
+    app.flush_loads_at(slot)
 }
 
 pub fn App.remove_pending_open_at(mut app: App, slot: u64, n: u64) {
@@ -393,31 +475,32 @@ pub fn App.remove_pending_open_at(mut app: App, slot: u64, n: u64) {
     app.servers[slot].pending_opens = kept
 }
 
-pub fn App.take_pending_open_at(mut app: App, slot: u64, n: u64) -> Option<OpenTarget> {
-    let target: Option<OpenTarget> = .None
+pub fn App.take_pending_open_at(mut app: App, slot: u64, n: u64) -> Option<PendingOpen> {
+    let found: Option<PendingOpen> = .None
     let kept: Vec<PendingOpen> = []
     for pending in app.servers[slot].pending_opens {
         if pending.n == n {
-            target = .Some(pending.target)
+            found = .Some(pending)
         } else {
             kept.push(pending)
         }
     }
     app.servers[slot].pending_opens = kept
-    target
+    found
 }
 
 pub fn App.resolve_open_at(mut app: App, slot: u64, change: model.Change) {
     match change {
         .Fault { n, .. } => app.remove_pending_open_at(slot, n),
         .Made { n, id } => {
-            let target = app.take_pending_open_at(slot, n)
-            if target is .Some(opened) {
-                match opened {
-                    .Channel => app.open_channel_at(slot, id),
+            let opened = app.take_pending_open_at(slot, n)
+            if opened is .Some(pending) {
+                match pending.target {
+                    .Channel => {
+                        let _ = app.open(app.servers[slot].key, .Channel { channel: id }, .Answer, pending.dialog_open)
+                    }
                     .Community => {
-                        app.servers[slot].opening_community = .Some(id)
-                        app.try_open_community_at(slot, id)
+                        app.servers[slot].opening_community = .Some(OpeningCommunity { community: id, dialog_open: pending.dialog_open })
                     }
                     .None => ()
                 }
@@ -427,50 +510,10 @@ pub fn App.resolve_open_at(mut app: App, slot: u64, change: model.Change) {
     }
 }
 
-pub fn App.open_channel_at(mut app: App, slot: u64, channel: wire.Id) {
-    app.servers[slot].here = channel
-    app.servers[slot].thread = wire.NONE
-    app.servers[slot].overlay = .None
-    if app.servers[slot].client.state.channels.get_view(channel) is .Some(found) {
-        let community = found.community
-        app.servers[slot].sidebar.menu = .None
-        if community.is_some() {
-            if !(app.servers[slot].sidebar.place is .Community) || app.servers[slot].sidebar.community != community {
-                let _ = app.servers[slot].on_sidebar(.Community { id: community })
-            }
-        } else {
-            let _ = app.servers[slot].on_sidebar(.Home)
-        }
+pub fn App.try_open_community_at(mut app: App, slot: u64, community_id: wire.Id, dialog_open: bool) {
+    if app.open(app.servers[slot].key, .Community { community: community_id }, .Answer, dialog_open) {
+        app.servers[slot].opening_community = .None
     }
-    app.load_at(slot, .Main)
-    app.servers[slot].main.composer.activate(app.key_at(slot, .Main))
-}
-
-pub fn App.open_community_at(mut app: App, slot: u64, community_id: wire.Id) -> bool {
-    if !app.servers[slot].client.state.communities.contains(community_id) { return false }
-    let _ = app.servers[slot].on_sidebar(.Community { id: community_id })
-    let current = app.servers[slot].here
-    if app.servers[slot].client.state.channels.get_view(current) is .Some(channel)
-        && channel.community == community_id { return true }
-    app.servers[slot].side.composer.blur()
-    app.servers[slot].side.messages.leave()
-    let sidebar = app.servers[slot].sidebar
-    let next = if sidebar.channels.get_view(0) is .Some(text) { text.id }
-        else if sidebar.voices.get_view(0) is .Some(voice) { voice.id }
-        else { wire.NONE }
-    if next.is_some() {
-        app.open_channel_at(slot, next)
-        return true
-    }
-    app.servers[slot].main.composer.blur()
-    app.servers[slot].main.messages.leave()
-    app.servers[slot].here = wire.NONE
-    app.servers[slot].thread = wire.NONE
-    true
-}
-
-pub fn App.try_open_community_at(mut app: App, slot: u64, community_id: wire.Id) {
-    if app.open_community_at(slot, community_id) { app.servers[slot].opening_community = .None }
 }
 
 pub fn device_users(state: model.State, target: wire.Id) -> Vec<wire.Id> {
@@ -507,8 +550,7 @@ pub fn App.sync_sidebar_speaking(mut app: App) {
 pub fn App.try_voice_rejoin(mut app: App) {
     let key = app.voice.server ?? return
     let .Some(slot) = app.server_slot(key) else { return }
-    let online = app.servers[slot].client.status is .Online
-    if !app.voice.wants_rejoin(app.servers[slot].client.state, online) { return }
+    if !app.voice.wants_rejoin(app.servers[slot].client.state, app.servers[slot].client.ready()) { return }
     let channel = app.voice.want
     let community = match app.servers[slot].client.state.channels.get_view(channel) {
         .Some(info) => info.community
@@ -520,12 +562,14 @@ pub fn App.try_voice_rejoin(mut app: App) {
     app.voice.phase = .Connecting
     app.voice.failure = ""
     app.voice.server_host = host_from_address(app.servers[slot].address.clone())
-    let n = app.servers[slot].client.ask(.JoinVoice { channel })
-    app.voice.track_join(n)
+    if app.servers[slot].ask(.JoinVoice { channel }) is .Some(n) {
+        app.voice.track_join(n)
+    }
 }
 
 pub fn App.take_voice_snapshot(mut app: App, snap: VoiceSnapshot) -> bool {
     let was_in_call = app.voice.call_started
+    let was_covered = app.voice.screen.covers_window()
     let owner_slot = app.voice_owner_slot()
     let snapshot_slot = owner_slot ?? app.slot()
     let interrupted = was_in_call && (snap.phase is .Connecting || snap.phase is .Live)
@@ -534,15 +578,36 @@ pub fn App.take_voice_snapshot(mut app: App, snap: VoiceSnapshot) -> bool {
     if interrupted {
         app.voice.screen.connection_epoch = snap.connection_epoch
         app.stop_sharing("Your connection was interrupted. Choose a screen to share again.")
-        if app.servers[snapshot_slot].overlay is .ScreenPicker(_) {
-            app.servers[snapshot_slot].overlay = .None
+        app.voice.camera.connection_epoch = snap.connection_epoch
+        let camera_live = app.voice.camera.publishing != 0 && app.voice.camera.pending.is_none()
+        if camera_live {
+            app.voice.camera.resume = true
+            app.voice.camera.clear_preview()
+        } else {
+            app.cancel_camera("Your connection was interrupted. Choose a camera and turn it on again.")
+        }
+        if app.servers[snapshot_slot].overlay is .ScreenPicker(_)
+            || app.servers[snapshot_slot].overlay is .CameraPicker(_)
+            || app.servers[snapshot_slot].overlay is .Soundboard(_) {
+            app.end_overlay_at(snapshot_slot)
+            app.reconcile_picker()
         }
     }
     let changed = app.voice.apply_snapshot(app.servers[snapshot_slot].client.state, snap)
+    app.close_inactive_soundboard()
+    app.voice.sync_duration(app.now_ms)
+    app.console_levels.sample(app.voice, app.now_ms, snap.playback_peak)
+    if app.voice.camera.resume && snap.phase is .Live && app.voice.call_started && app.voice.camera.publishing != 0 {
+        app.voice.camera.resume = false
+        let camera = app.voice.camera.publishing
+        let selected = app.voice.camera.selected
+        app.voice.ops.push(.ShareCamera { camera, id: selected })
+        app.voice.ops.push(.StopCameraPreview)
+    }
     if was_in_call && app.voice.phase is .Failed {
         if owner_slot is .Some(slot) {
             if app.servers[slot].client.status is .Online {
-                let _ = app.servers[slot].client.ask(.LeaveVoice)
+                let _ = app.servers[slot].ask(.LeaveVoice)
             }
         }
     }
@@ -550,20 +615,34 @@ pub fn App.take_voice_snapshot(mut app: App, snap: VoiceSnapshot) -> bool {
     let before = app.servers[shown_slot].sidebar.speaking.clone()
     app.sync_sidebar_speaking()
     interrupted || changed || before != app.servers[shown_slot].sidebar.speaking
+        || was_covered != app.voice.screen.covers_window()
 }
 
 pub fn App.voice_changed_at(mut app: App, slot: u64, change: model.Change) {
     let server_key = app.servers[slot].key
     if app.voice.server != .Some(server_key) { return }
+    if app.servers[slot].overlay is .Soundboard(_) {
+        app.soundboard_change(slot, change)
+    }
     match change {
+        .SoundPlayed { channel, source, pcm } => {
+            if app.voice.call_started && app.voice.phase is .Live && app.voice.channel == channel
+                && !app.voice.deafened && !app.voice.mute_others && app.servers[slot].client.ready() {
+                app.voice.ops.push(.PlaySound { source, pcm: pcm.clone() })
+            }
+        }
         .Media { n, grant } => {
             let _ = app.voice.accept_media(n, grant, app.voice.server_host)
         }
         .Fault { n, fault } => {
             let _ = app.voice.join_failed(n, fault.message)
             if app.voice.screen.pending == .Some(n) {
-                let full = fault.code is .Conflict && screen_slots_full(app.servers[slot].client.state, app.voice.channel)
+                let full = fault.code is .Conflict && video_slots_full(app.servers[slot].client.state, app.voice.channel)
                 app.voice.finish_screen(if full { "" } else { fault.message })
+            }
+            if app.voice.camera.pending == .Some(n) {
+                let full = fault.code is .Conflict && video_slots_full(app.servers[slot].client.state, app.voice.channel)
+                app.voice.finish_camera(if full { "" } else { fault.message })
             }
         }
         .Voice { channel, user, removed } => {
@@ -574,6 +653,7 @@ pub fn App.voice_changed_at(mut app: App, slot: u64, change: model.Change) {
             }
             if !removed && user == me && channel == app.voice.channel {
                 app.voice.screen_changed(app.servers[slot].client.state)
+                app.voice.camera_changed(app.servers[slot].client.state)
             }
         }
         .Channel { channel, removed } => {
@@ -600,37 +680,14 @@ pub fn App.voice_changed_at(mut app: App, slot: u64, change: model.Change) {
     }
 }
 
-pub fn App.refresh_dialog_at(mut app: App, slot: u64, change: model.Change) {
-    if change is .Members { .. } {
-        let state = app.servers[slot].client.state.clone()
-        app.servers[slot].main.composer.members_changed(state, app.now_ms)
-        app.servers[slot].side.composer.members_changed(state, app.now_ms)
-    }
+priv fn App.sync_forward_at(mut app: App, slot: u64) {
     let overlay = app.take_overlay(slot)
     match move overlay {
         .Dialog(dialog) => {
-            let forward = dialog.kind is .Forward { .. }
-            let was_unavailable = dialog.forward.unavailable
-            if dialog.changed(change, app.servers[slot].client.state) {
-                app.servers[slot].overlay = .None
-                if forward && slot == app.shown { app.modal_focus_pending = true }
-                return
-            }
-            if forward && slot == app.shown && was_unavailable != dialog.forward.unavailable {
-                app.modal_focus_pending = true
-                if dialog.forward.unavailable {
-                    app.return_focus = composer_id(if app.servers[slot].thread.is_some() { .Thread } else { .Main })
-                }
-            }
-            if dialog.take_reload_devices() {
-                match dialog.kind {
-                    .Devices { user: target } => {
-                        let users = device_users(app.servers[slot].client.state, target)
-                        let n = app.servers[slot].client.ask(.ListDevices { users })
-                        dialog.track_load(n)
-                    }
-                    _ => ()
-                }
+            if dialog.kind is .Forward { .. } {
+                let state = app.servers[slot].client.state
+                let status = app.servers[slot].client.status
+                forward_sync(mut dialog, state, status, false)
             }
             app.servers[slot].overlay = .Dialog(move dialog)
         }
@@ -638,16 +695,61 @@ pub fn App.refresh_dialog_at(mut app: App, slot: u64, change: model.Change) {
     }
 }
 
-pub fn App.encryption_connection_lost_at(mut app: App, slot: u64) {
-    let previous = app.shown
-    app.shown = slot
-    app.encryption_connection_lost()
-    app.shown = previous
-}
-
-pub fn App.encryption_changed_at(mut app: App, slot: u64, change: model.Change) needs { client.Store } {
-    let previous = app.shown
-    app.shown = slot
-    app.encryption_changed(change)
-    app.shown = previous
+pub fn App.refresh_dialog_at(mut app: App, slot: u64, change: model.Change) {
+    let overlay = app.take_overlay(slot)
+    match move overlay {
+        .Dialog(dialog) => {
+            let forward = dialog.kind is .Forward { .. }
+            let was_unavailable = dialog.forward.unavailable
+            let was_failed = dialog.forward.failed
+            let kind = dialog.kind
+            if dialog.changed(change, app.servers[slot].client.state, app.servers[slot].client.status) {
+                cleanup_overlay_at(mut app, slot, .Dialog(move dialog))
+                if change is .Made { n, .. }
+                    && (kind is .NewChannel || kind is .NewDirect || kind is .NewCommunity) {
+                    for i in 0..app.servers[slot].pending_opens.len() {
+                        if app.servers[slot].pending_opens[i].n == n {
+                            app.servers[slot].pending_opens[i].dialog_open = true
+                        }
+                    }
+                }
+                if (forward || kind is .DeleteChannel { .. }) && slot == app.shown { app.focus_pending = .Restore }
+                return
+            }
+            dialog.clear_obsolete_delete_problem(app.servers[slot].client.state)
+            if forward && slot == app.shown && (was_unavailable != dialog.forward.unavailable || was_failed != dialog.forward.failed) {
+                app.focus_pending = .Restore
+                if dialog.forward.unavailable {
+                    app.return_menu = .None
+                }
+            }
+            if change is .DevicesFault { user, fault } {
+                match dialog.kind {
+                    .Devices { user: target } if target == user => {
+                        dialog.forget_replaced_load(app.servers[slot].client.state)
+                        dialog.device_refresh_failed(fault.message)
+                    }
+                    _ => (),
+                }
+            }
+            if dialog.take_reload_devices() {
+                match dialog.kind {
+                    .Devices { user: target } => {
+                        let users: Vec<wire.Id> = [target]
+                        dialog.track_device_refresh()
+                        if !app.servers[slot].client.refresh_devices(users) {
+                            dialog.device_refresh_failed(RECONNECTING_PROBLEM.clone())
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            if change is .Members { .. } || change is .Made { .. } {
+                dialog.continue_member_lookup(app.servers[slot].client.state)
+            }
+            if slot == app.shown && dialog.kind != kind { app.focus_pending = .Restore }
+            app.servers[slot].overlay = .Dialog(move dialog)
+        }
+        other => { app.servers[slot].overlay = move other }
+    }
 }

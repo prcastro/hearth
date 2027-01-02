@@ -1,0 +1,436 @@
+namespace client
+
+priv fn pq_last_message_in(hub: TestHub, channel: wire.Id) -> wire.Message {
+    let found = sample_message(channel, ALICE)
+    for event in hub.events {
+        if event is .MessageSent { message, .. } && message.channel == channel {
+            found = message.clone()
+        }
+    }
+    found
+}
+
+priv fn pq_group(raw: u64, members: Vec<wire.Id>, epoch: u64 = 1) -> wire.Channel {
+    wire.Channel {
+        id: wire.Id { raw }
+        community: wire.NONE
+        kind: .Group
+        name: "Crew"
+        privacy: .Sealed
+        members: members.clone()
+        epoch
+    }
+}
+
+priv fn pq_install(mut client: Client, channel: wire.Channel) needs { Store, std.sys.Random } {
+    model.open_timeline(mut client.state, model.ThreadKey { channel: channel.id, thread: wire.NONE })
+    let _ = feed(mut client, .Event { at: 0, event: .ChannelSet { channel: channel.clone() } })
+}
+
+test "removing a private group drops all its waiting actions and lets new messages send after rejoin" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let _ = talk(mut p, "warm dm")
+        let _ = p.a.take_changes()
+        let _ = p.a.take_outbox()
+        let group = pq_group(601, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        pq_install(mut p.a, group)
+        p.a.say(key, "warm", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let warm = pq_last_message_in(p.hub, group.id)
+        let _ = p.a.take_changes()
+        let _ = p.a.take_outbox()
+        p.a.say(key, "one", [], wire.NONE)
+        let first = take_private_sends(mut p.a, group.id)?
+        assert first.len() == 1
+        let .Send { nonce, .. } = first[0].op else {
+            assert false
+            return
+        }
+        let failed = feed(mut p.a, .Fault { n: first[0].n, code: .Unavailable, message: "busy", retry_ms: 0 })
+        assert failed.any({ change => change is .SendFailed { nonce: got, .. } && got == nonce })
+        let .Some(two) = p.a.enqueue_message(key, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(edited) = p.a.edit(key, warm.id, "after", []) else {
+            assert false
+            return
+        }
+        let .Some(reacted) = p.a.react(key, warm.id, "yes", true) else {
+            assert false
+            return
+        }
+        assert p.a.take_outbox().is_empty()
+        let .Some(dm_nonce) = p.a.enqueue_message(DMKEY, "dm", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let dm_send = take_private_sends(mut p.a, DM)?
+        assert dm_send.len() == 1
+        let _ = feed(mut p.a, .Fault { n: dm_send[0].n, code: .Unavailable, message: "busy", retry_ms: 0 })
+        let removal = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        for expected in [nonce.clone(), two.clone(), edited.clone(), reacted.clone()] {
+            assert removal.any({ change =>
+                match change {
+                    .SendFailed { nonce: got, fault, .. } => got == expected && fault.message.contains("no longer available"),
+                    _ => false,
+                }
+            })
+        }
+        assert !p.a.outgoing.queues.any({ queue => queue.channel == group.id })
+        assert !p.a.state.pending_sends.any({ pending => pending.channel == group.id })
+        assert !p.a.state.pending_requests.values_view().any({ op =>
+            match op {
+                .Send { channel, .. } | .Edit { channel, .. } | .React { channel, .. } => channel == group.id,
+                _ => false,
+            }
+        })
+        assert p.a.outgoing.queues.any({ queue =>
+            queue.channel == DM && queue.actions.len() == 1 && queue.actions[0].nonce == dm_nonce
+        })
+        assert p.a.state.pending_sends.any({ pending => pending.channel == DM && pending.nonce == dm_nonce })
+        assert p.a.take_outbox().is_empty()
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: wire.Channel { epoch: 2, ..group.clone() } } })
+        model.open_timeline(mut p.a.state, key)
+        let .Some(after) = p.a.enqueue_message(key, "after", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let confirmed = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 3_000)
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == after })
+        assert !p.a.outgoing.queues.any({ queue => queue.channel == group.id && !queue.actions.is_empty() })
+        let sent_count = p.hub.events.filter({ event =>
+            event is .MessageSent { message, .. } && message.channel == group.id && !message.sealed.is_empty()
+        }).len()
+        assert sent_count == 2
+    }
+}
+
+test "a blocked private group action leaves the queue when the group is removed" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let carol = wire.Id { raw: 44 }
+        let group = pq_group(602, [ALICE, carol])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        pq_install(mut p.a, group)
+        let .Some(nonce) = p.a.enqueue_message(key, "blocked", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let changes = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        assert changes.any({ change => change is .Blocked { nonce: got, .. } && got == nonce })
+        let removal = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        assert removal.any({ change => change is .SendFailed { nonce: got, .. } && got == nonce })
+        assert !p.a.outgoing.queues.any({ queue => queue.channel == group.id })
+        assert !p.a.state.pending_sends.any({ pending => pending.channel == group.id })
+        assert p.a.take_outbox().is_empty()
+    }
+}
+
+test "a private group waiting for keys drops its open requests when removed" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let members: Vec<wire.Id> = [ALICE]
+        for raw in 100..110u64 { members.push(wire.Id { raw }) }
+        let group = pq_group(603, members)
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        pq_install(mut p.a, group)
+        let .Some(nonce) = p.a.enqueue_message(key, "waiting", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let out = p.a.take_outbox()
+        assert out.len() > 0
+        let numbers: Vec<u64> = []
+        for text in out {
+            let request = wire.decode_request(text)?
+            numbers.push(request.n)
+        }
+        let removal = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        assert removal.any({ change => change is .SendFailed { nonce: got, .. } && got == nonce })
+        assert !p.a.outgoing.queues.any({ queue => queue.channel == group.id })
+        assert !p.a.state.pending_sends.any({ pending => pending.channel == group.id })
+        assert p.a.state.pending_requests.is_empty()
+        assert !p.a.pending_keyring_ops.values_view().any({ pending =>
+            match pending.purpose {
+                .Outgoing { channel } => channel == group.id,
+                _ => false,
+            }
+        })
+        assert p.a.take_outbox().is_empty()
+        let late = feed(mut p.a, .Reply { n: numbers[0], answer: .Devices { devices: [] } })
+        assert late.is_empty()
+        assert p.a.take_outbox().is_empty()
+    }
+}
+
+test "a late answer to a removed private group's sent message is ignored" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = pq_group(604, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        pq_install(mut p.a, group)
+        let .Some(nonce) = p.a.enqueue_message(key, "sent", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(sends) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, nonce) else {
+            assert false
+            return
+        }
+        let n = sends.n
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sends.op)
+        let removal = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        assert removal.any({ change => change is .SendFailed { nonce: got, .. } && got == nonce })
+        assert !p.a.outgoing.queues.any({ queue => queue.channel == group.id })
+        assert !p.a.state.pending_sends.any({ pending => pending.channel == group.id })
+        let _ = feed(mut p.a, .Event { at: 0, event: .ChannelSet { channel: wire.Channel { epoch: 2, ..group.clone() } } })
+        model.open_timeline(mut p.a.state, key)
+        let late = feed(mut p.a, .Reply { n, answer })
+        assert late.is_empty()
+        assert !p.a.state.pending_sends.any({ pending => pending.channel == group.id })
+        assert p.a.take_outbox().is_empty()
+        assert model.message_at(p.a.state, key, 1) is .None
+    }
+}
+
+test "a session snapshot without a private group drops its waiting actions" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = pq_group(605, [ALICE, BOB])
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        pq_install(mut p.a, group)
+        let .Some(one_nonce) = p.a.enqueue_message(key, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, one_nonce) else {
+            assert false
+            return
+        }
+        let .Send { nonce: one, .. } = first.op else {
+            assert false
+            return
+        }
+        let failed = feed(mut p.a, .Fault { n: first.n, code: .Unavailable, message: "busy", retry_ms: 0 })
+        assert failed.any({ change => change is .SendFailed { nonce: got, .. } && got == one })
+        let .Some(two) = p.a.enqueue_message(key, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        p.a.state.cursor = 19
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let resume = fixture_snapshot_number(mut p.a)
+        let changes = feed(mut p.a, .Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } })
+        for expected in [one.clone(), two.clone()] {
+            assert changes.any({ change => change is .SendFailed { nonce: got, fault, .. } && got == expected && fault.message.contains("no longer available") })
+        }
+        assert !p.a.outgoing.queues.any({ queue => queue.channel == group.id })
+        assert !p.a.state.pending_sends.any({ pending => pending.channel == group.id })
+        assert p.a.take_outbox().is_empty()
+    }
+}
+
+test "removing a community drops waiting actions for its private channel" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let home = wire.Id { raw: 700 }
+        let group = pq_group(606, [ALICE, BOB])
+        group.community = home
+        let key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        pq_install(mut p.a, group)
+        let .Some(one_nonce) = p.a.enqueue_message(key, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, one_nonce) else {
+            assert false
+            return
+        }
+        let .Send { nonce, .. } = first.op else {
+            assert false
+            return
+        }
+        let _ = feed(mut p.a, .Fault { n: first.n, code: .Unavailable, message: "busy", retry_ms: 0 })
+        let removal = feed(mut p.a, .Event { at: 0, event: .CommunityRemoved { community: home } })
+        assert removal.any({ change => change is .SendFailed { nonce: got, fault, .. } && got == nonce && fault.message.contains("no longer available") })
+        assert !p.a.outgoing.queues.any({ queue => queue.channel == group.id })
+        assert !p.a.state.pending_sends.any({ pending => pending.channel == group.id })
+        assert p.a.take_outbox().is_empty()
+    }
+}
+
+test "a private group thread action is dropped with its thread when the group goes away" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let group = pq_group(607, [ALICE, BOB])
+        let root_key = model.ThreadKey { channel: group.id, thread: wire.NONE }
+        pq_install(mut p.a, group)
+        p.a.say(root_key, "root", [], wire.NONE)
+        let _ = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 2_000)
+        let root = pq_last_message_in(p.hub, group.id)
+        let thread_key = model.ThreadKey { channel: group.id, thread: root.id }
+        model.open_timeline(mut p.a.state, thread_key)
+        let .Some(nonce) = p.a.enqueue_message(thread_key, "reply", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, nonce) else {
+            assert false
+            return
+        }
+        let _ = feed(mut p.a, .Fault { n: first.n, code: .Unavailable, message: "busy", retry_ms: 0 })
+        let removal = feed(mut p.a, .Event { at: 0, event: .ChannelRemoved { community: wire.NONE, channel: group.id } })
+        assert removal.any({ change =>
+            match change {
+                .SendFailed { nonce: got, thread, fault, .. } => got == nonce && thread == root.id && fault.message.contains("no longer available"),
+                _ => false,
+            }
+        })
+        assert !p.a.outgoing.queues.any({ queue => queue.channel == group.id })
+        assert !p.a.state.pending_sends.any({ pending => pending.channel == group.id })
+        assert p.a.take_outbox().is_empty()
+    }
+}
+
+test "a wrong confirmation from an earlier message leaves a private send held for retry" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let first = talk(mut p, "one")
+        let _ = p.a.take_changes()
+        p.a.say(DMKEY, "two", [], wire.NONE)
+        let sends = take_private_sends(mut p.a, DM)?
+        assert sends.len() == 1
+        let .Send { nonce: two, .. } = sends[0].op else {
+            assert false
+            return
+        }
+        let wrong_reply = feed(mut p.a, .Reply { n: sends[0].n, answer: .Sent { message: first.clone() } })
+        assert !wrong_reply.any({ change => change is .SendConfirmed { .. } })
+        assert wrong_reply.any({ change => change is .SendFailed { nonce: got, .. } && got == two })
+        assert p.a.state.pending_sends.len() == 1
+        let pending = p.a.state.pending_sends[0].clone()
+        assert pending.nonce == two && pending.failed.is_some()
+        assert p.a.outgoing.queues.any({ queue => queue.channel == DM && queue.head is .Held })
+        assert p.a.retry(two) is .Sent
+        let _ = p.a.tick(5_000)
+        let retried = hub_pump(mut p.hub, mut p.a, ALICE, ADEV, 5_000)
+        assert retried.any({ change => change is .SendConfirmed { nonce: got, .. } && got == two })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+        let second = pq_last_message_in(p.hub, DM)
+        assert second.id != first.id
+        let _ = p.a.take_changes()
+        p.a.say(DMKEY, "three", [], wire.NONE)
+        let sends2 = take_private_sends(mut p.a, DM)?
+        assert sends2.len() == 1
+        let .Send { nonce: three, .. } = sends2[0].op else {
+            assert false
+            return
+        }
+        let wrong_event = feed(mut p.a, .Event { at: 0, event: .MessageSent { message: first.clone(), nonce: three.clone() } })
+        assert !wrong_event.any({ change => change is .SendConfirmed { .. } || change is .SendFailed { .. } })
+        assert p.a.state.pending_sends.len() == 1
+        let waiting = p.a.state.pending_sends[0].clone()
+        assert waiting.nonce == three && waiting.failed.is_none()
+        assert p.a.outgoing.queues.any({ queue => queue.channel == DM && queue.head == .Sent { n: sends2[0].n } })
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, sends2[0].op)
+        let confirmed = feed(mut p.a, .Reply { n: sends2[0].n, answer })
+        assert confirmed.any({ change => change is .SendConfirmed { nonce: got, .. } && got == three })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "a reconnected private retry is confirmed by the earlier attempt ciphertext" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(start) = p.a.enqueue_message(DMKEY, "reconnect", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, start) else {
+            assert false
+            return
+        }
+        let .Send { nonce, sealed: sealed_first, .. } = first.op else {
+            assert false
+            return
+        }
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, first.op)
+        let .Sent { message: stored } = answer else {
+            assert false
+            return
+        }
+        assert stored.sealed == sealed_first
+        p.a.state.cursor = 19
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let resume = fixture_snapshot_number(mut p.a)
+        let _ = feed(mut p.a, .Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } })
+        let .Some(second) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 6_100, nonce) else {
+            assert false
+            return
+        }
+        assert second.op is .Send { nonce: same, sealed: sealed_second, .. }
+            && same == nonce && sealed_second != sealed_first
+        let changes = feed(mut p.a, .Reply { n: second.n, answer: .Sent { message: stored } })
+        assert changes.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}
+
+test "a stale epoch reseal keeps the stored retry attempt across a reconnect" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let p = ready_pair()
+        let .Some(start) = p.a.enqueue_message(DMKEY, "stale", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(first) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 2_000, start) else {
+            assert false
+            return
+        }
+        let .Send { nonce, sealed: sealed_first, .. } = first.op else {
+            assert false
+            return
+        }
+        let stale = feed(mut p.a, .Fault { n: first.n, code: .StaleEpoch, message: "stale", retry_ms: 0 })
+        assert !stale.any({ change => change is .SendConfirmed { .. } || change is .SendFailed { .. } })
+        assert !p.a.state.pending_sends[0].attempts.any({ attempt =>
+            attempt.digest == vault.hex_encode(vault.sha256(std.bytes.of_str(sealed_first).view_of()))
+        })
+        let .Some(second) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 5_000, nonce) else {
+            assert false
+            return
+        }
+        let .Send { sealed: sealed_second, .. } = second.op else {
+            assert false
+            return
+        }
+        assert sealed_second != sealed_first
+        let answer = hub_handle(mut p.hub, ALICE, ADEV, second.op)
+        let .Sent { message: stored } = answer else {
+            assert false
+            return
+        }
+        p.a.state.cursor = 19
+        p.a.link_down(6_000)
+        p.a.link_up(3)
+        let resume = fixture_snapshot_number(mut p.a)
+        let _ = feed(mut p.a, .Reply { n: resume, answer: .Session { session: pair_session(42, 9, "ta", 500) } })
+        let .Some(third) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 6_100, nonce) else {
+            assert false
+            return
+        }
+        let .Send { sealed: sealed_third, .. } = third.op else {
+            assert false
+            return
+        }
+        assert sealed_third != sealed_second
+        let changes = feed(mut p.a, .Reply { n: third.n, answer: .Sent { message: stored } })
+        assert changes.any({ change => change is .SendConfirmed { nonce: got, .. } && got == nonce })
+        assert p.a.state.pending_sends.is_empty() && !p.a.is_sealing()
+    }
+}

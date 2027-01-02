@@ -47,6 +47,7 @@ pub struct Config {
 pub struct Voice {
     pub muted: bool = false,
     pub deafened: bool = false,
+    pub mute_others: bool = false,
 }
 
 @derive(Eq, Show)
@@ -61,6 +62,7 @@ pub struct Stats {
     pub running: bool = false,
     pub mic_missing: bool = false,
     pub playback_missing: bool = false,
+    pub playback_peak: u16 = 0,
     pub mic_frames: u64 = 0,
     pub output_frames: u64 = 0,
     pub sent_frames: u64 = 0,
@@ -115,6 +117,8 @@ priv struct Control {
     stats: Stats = Stats {},
     speaking: [SpeakerMark; 25] = [SpeakerMark {}; 25],
     wake: i32 = -1,
+    loopback: bool = false,
+    sound: SoundClip = SoundClip {},
 }
 
 @derive(Copy)
@@ -122,6 +126,7 @@ priv struct Flags {
     stopped: bool,
     muted: bool,
     deafened: bool,
+    mute_others: bool,
     microphone_volume: u16 = VOLUME_DEFAULT,
     audio_epoch: u64,
     mic_epoch: u64,
@@ -180,7 +185,7 @@ pub fn Call.start(
     }
     let host_name = if host.len() > 0 { host } else { grant.host }
     let api = load_alsa(config.backend)
-    let call = start_engine(grant.source, key, host_name, grant.port, false, .ClientToServer, config, api, wake)
+    let call = start_engine(grant.source, key, host_name, grant.port, false, .ClientToServer, config, api, wake, camera_build_test_mode())
     wipe_key(mut key)
     call
 }
@@ -188,6 +193,25 @@ pub fn Call.start(
 pub fn Loopback.start(
     config: Config,
     wake: i32 = -1,
+) -> Call needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Threads,
+    sound.Dl,
+    sound.AlsaDyn,
+    sound.WasapiNative,
+    NativeAudio,
+} {
+    loopback_start_mode(config, wake, camera_build_test_mode())
+}
+
+priv fn loopback_start_mode(
+    config: Config,
+    wake: i32,
+    camera_test_mode: i32,
 ) -> Call needs {
     std.sys.Net,
     std.sys.Dns,
@@ -211,7 +235,7 @@ pub fn Loopback.start(
     let key: [u8; 32] = [0; 32]
     for i in 0..32u64 { key[i] = raw[i] }
     let api = load_alsa(config.backend)
-    let call = start_engine(1, key, "", 0, true, .ServerToClient, config, api, wake)
+    let call = start_engine(1, key, "", 0, true, .ServerToClient, config, api, wake, camera_test_mode)
     wipe_key(mut key)
     call
 }
@@ -229,6 +253,10 @@ priv fn load_alsa(backend: Backend) -> Option<sound.AlsaApi> needs { sound.Dl } 
 
 pub fn Call.state(call: Call) -> State {
     std.sync.Shared.with_mutex(call.control, |c| c.state.clone())
+}
+
+pub fn Call.voice(call: Call) -> Voice {
+    std.sync.Shared.with_mutex(call.control, |c| c.voice)
 }
 
 pub fn clamp_volume(volume: u16) -> u16 {
@@ -264,6 +292,15 @@ pub fn Call.set_participant_volume(call: Call, source: u32, volume: u16) {
     })
 }
 
+pub fn Call.set_mute_others(call: Call, on: bool) {
+    std.sync.Shared.with_mutex(call.control, |mut c| {
+        c.voice.mute_others = on
+        if on {
+            clear_sound_locked(mut c)
+        }
+    })
+}
+
 pub fn Call.set(call: Call, voice: Voice) needs { std.sys.Net } {
     std.sync.Shared.with_mutex(call.control, |mut c| {
         if c.voice.muted != voice.muted {
@@ -271,6 +308,9 @@ pub fn Call.set(call: Call, voice: Voice) needs { std.sys.Net } {
             if !voice.muted { c.unmute_epoch = c.mic_epoch }
         }
         c.voice = voice
+        if voice.deafened || voice.mute_others {
+            clear_sound_locked(mut c)
+        }
         if voice.muted {
             let changed = clear_speaking(mut c, c.own_source)
             if changed { signal_wake(c.wake) }
@@ -317,6 +357,7 @@ pub fn Call.stop(call: Call) {
     std.sync.Shared.with_mutex(call.control, |mut c| {
         c.stopped = true
         c.stats.running = false
+        clear_sound_locked(mut c)
     })
     video_stop_option(call.video)
 }
@@ -484,6 +525,7 @@ priv fn read_flags(control: std.sync.Shared<std.sync.Mutex<Control>>) -> Flags {
             stopped: c.stopped,
             muted: c.voice.muted,
             deafened: c.voice.deafened,
+            mute_others: c.voice.mute_others,
             microphone_volume: c.microphone_volume,
             audio_epoch: c.audio_epoch,
             mic_epoch: c.mic_epoch,
@@ -554,6 +596,7 @@ priv fn mark_failed(control: std.sync.Shared<std.sync.Mutex<Control>>, reason: s
         }
         c.stopped = true
         c.stats.running = false
+        clear_sound_locked(mut c)
         if changed { signal_wake(c.wake) }
     })
 }
@@ -571,6 +614,7 @@ priv fn mark_connecting(control: std.sync.Shared<std.sync.Mutex<Control>>) needs
     std.sync.Shared.with_mutex(control, |mut c| {
         if c.state is .Live {
             c.state = State.Connecting
+            clear_sound_locked(mut c)
             signal_wake(c.wake)
         }
     })
@@ -762,6 +806,7 @@ priv fn publish_playback(
         c.stats.played_frames += delta.played_frames
         c.stats.concealed_frames += delta.concealed_frames
         c.stats.output_frames += delta.output_frames
+        c.stats.playback_peak = delta.peak
         let changed = c.stats.playback_missing != delta.missing
         c.stats.playback_missing = delta.missing
         let expired = expire_speaking(mut c, now_ms)
@@ -786,6 +831,7 @@ priv fn start_engine(
     config: Config,
     api: Option<sound.AlsaApi>,
     wake: i32,
+    camera_test_mode: i32 = 0,
 ) -> Call needs {
     std.sys.Net,
     std.sys.Dns,
@@ -812,11 +858,15 @@ priv fn start_engine(
     control.audio_capture = config.capture.clone()
     control.audio_playback = config.playback.clone()
     control.audio_epoch = 1
+    control.loopback = loopback
     control.playback_volume = clamp_volume(config.playback_volume)
     control.microphone_volume = clamp_volume(config.microphone_volume)
     control.noise_suppression = config.noise_suppression
     let control_ref = std.sync.Shared.new_mutex<Control>(control)
     let video_ref = video_state_new(source)
+    if camera_test_mode != 0 {
+        std.sync.Shared.with_mutex(video_ref, |mut s| { s.camera_test_mode = camera_test_mode })
+    }
     let mic_job = MicJob {
         control: std.sync.Shared.share(control_ref),
         source,

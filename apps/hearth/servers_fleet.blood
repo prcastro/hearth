@@ -3,7 +3,7 @@ namespace hearth
 const ADD_LIMIT_PROBLEM: str = "You can add up to 32 servers. Remove one first."
 const HUB_TICKET_PROBLEM: str = "Could not ask the hub for a new ticket. Try again from the hub."
 
-pub fn App.add_server_at(mut app: App, address: str, hub_address: str) -> ServerKey needs { client.Store } {
+pub fn App.add_server_at(mut app: App, address: str, hub_address: str) -> ServerKey needs { client.Store, std.sys.Random } {
     for i in 0..app.servers.len() {
         if app.servers[i].address == address { return app.servers[i].key }
     }
@@ -19,28 +19,28 @@ pub fn App.add_server_at(mut app: App, address: str, hub_address: str) -> Server
     key
 }
 
-pub fn App.remove_server_key(mut app: App, key: ServerKey) {
+pub fn App.remove_server_key(mut app: App, key: ServerKey) needs { std.sys.Random } {
     let .Some(slot) = app.server_slot(key) else { return }
+    app.end_overlay_at(slot)
     let _ = app.servers.try_remove(slot)
     if app.servers.len() == 0 {
         let key2 = ServerKey.from_raw(app.next_key)
         app.next_key += 1
         app.servers.push(Server.new(key2, DEFAULT_ADDRESS.clone()))
         app.shown = 0
+        app.settle()
         return
     }
     if app.shown > slot { app.shown -= 1 }
     if app.shown >= app.servers.len() { app.shown = app.servers.len() - 1 }
+    let current = app.servers[app.shown].key
+    app.settle()
+    let _ = app.open(current, .Server, .Browse)
 }
 
 pub fn App.handle_server_fault(mut app: App, slot: u64, n: u64, code: wire.FaultCode, message: str) -> bool {
     let fleet_changed = false
-    if app.servers[slot].fleet_request == .Some(n) {
-        app.servers[slot].fleet_request = .None
-        app.servers[slot].fleet_loaded = true
-        app.servers[slot].fleet_problem = if code is .BadRequest {
-            "This server is not a fleet hub."
-        } else if code is .Unavailable { "The hub is offline." } else if message.trim().is_empty() { "Could not read the fleet list." } else { message.clone() }
+    if app.servers[slot].fleet_fail(n, fleet_fault_problem(code, message)) {
         fleet_changed = true
     }
     match app.servers[slot].enter.clone() {
@@ -168,7 +168,8 @@ pub fn App.try_auto_ticket(mut app: App, node_slot: u64) {
     let .Some(hub_slot) = app.server_slot(hub) else { return }
     if app.servers[hub_slot].enter is .RequestTicket { .. } { return }
     if !(app.servers[hub_slot].client.status is .Online)
-        || app.servers[hub_slot].client.state.session is .None { return }
+        || app.servers[hub_slot].client.state.session is .None
+        || !app.servers[hub_slot].client.ready() { return }
     let node_address = app.servers[node_slot].address.clone()
     if app.servers[node_slot].hub_node.is_none() {
         let owner: view Server = app.servers[hub_slot]
@@ -184,19 +185,22 @@ pub fn App.try_auto_ticket(mut app: App, node_slot: u64) {
         address: node_address,
         online: true
     }
-    let n = app.servers[hub_slot].client.ask(.GetTicket { server: node_id })
-    if n == 0u64 {
-        app.servers[node_slot].enter = .None
-        app.servers[node_slot].door.problem = HUB_TICKET_PROBLEM
-        return
-    }
-    app.servers[hub_slot].ticket_account = model.connected_id(app.servers[hub_slot].client.state)
-    app.servers[hub_slot].enter = .RequestTicket {
-        target: node,
-        auto: true,
-        node: app.servers[node_slot].key,
-        request_n: .Some(n),
-        started_ms: app.now_ms
+    match app.servers[hub_slot].ask(.GetTicket { server: node_id }) {
+        .None => {
+            app.servers[node_slot].enter = .None
+            app.servers[node_slot].door.problem = HUB_TICKET_PROBLEM
+            return
+        },
+        .Some(n) => {
+            app.servers[hub_slot].ticket_account = model.connected_id(app.servers[hub_slot].client.state)
+            app.servers[hub_slot].enter = .RequestTicket {
+                target: node,
+                auto: true,
+                node: app.servers[node_slot].key,
+                request_n: .Some(n),
+                started_ms: app.now_ms
+            }
+        }
     }
 }
 
@@ -237,6 +241,7 @@ pub fn App.server_try_again(mut app: App) needs { client.Store } {
     app.servers[slot].blocked = false
     app.servers[slot].failure_reason = ""
     app.servers[slot].keyring_problem = ""
+    app.servers[slot].sync_bar_status()
     if app.servers[slot].client.state.session is .Some(_) {
         app.servers[slot].door.problem = ""
         return
@@ -260,29 +265,19 @@ pub fn App.server_try_again(mut app: App) needs { client.Store } {
     app.servers[slot].door.problem = reason
 }
 
-pub fn App.back_server(mut app: App) needs { client.Store } {
+pub fn App.back_server(mut app: App) needs { client.Store, std.sys.Random } {
     if app.servers.len() <= 1 { return }
     let slot = app.shown
     let key = app.servers[slot].key
-    let temporary = app.servers[slot].temporary
-    let return_to = app.servers[slot].return_target()
-    let previous = if slot > 0 { slot - 1 } else { app.servers.len() - 1 }
+    let previous = app.servers[if slot > 0 { slot - 1 } else { app.servers.len() - 1 }].key
+    let return_to = app.servers[slot].return_target() ?? previous
+    let next = if app.server_slot(return_to) is .Some(_) { return_to } else { previous }
     if app.servers[slot].enter is .Entering { app.servers[slot].enter = .None }
-    if temporary {
+    if app.servers[slot].temporary {
         if app.servers[slot].client.locked() { client.Store.unlock(app.servers[slot].address.clone()) }
         app.remove_server_key(key)
-        if app.servers.len() > 0 {
-            if return_to is .Some(target) && app.server_slot(target) is .Some(target_slot) {
-                app.shown = target_slot
-            } else {
-                app.shown = if previous < app.servers.len() { previous } else { app.servers.len() - 1 }
-            }
-        }
-    } else if return_to is .Some(target) && app.server_slot(target) is .Some(target_slot) {
-        app.shown = target_slot
-    } else {
-        app.shown = previous
     }
+    let _ = app.open(next, .Server, .Browse)
 }
 
 pub fn App.add_server_address(mut app: App, text: str) {
@@ -296,7 +291,7 @@ pub fn App.add_server_address(mut app: App, text: str) {
     }
 }
 
-pub fn App.add_server_submit(mut app: App) needs { client.Store } {
+pub fn App.add_server_submit(mut app: App) needs { client.Store, std.sys.Random } {
     let overlay = app.take_overlay(app.shown)
     let form = match move overlay {
         .AddServer(value) => value,
@@ -318,8 +313,7 @@ pub fn App.add_server_submit(mut app: App) needs { client.Store } {
     }
     for i in 0..app.servers.len() {
         if app.servers[i].address == address {
-            if app.shown != i { app.manifest_dirty = true }
-            app.shown = i
+            let _ = app.open(app.servers[i].key, .Server, .Choose)
             return
         }
     }
@@ -338,30 +332,49 @@ pub fn App.add_server_submit(mut app: App) needs { client.Store } {
     app.servers[slot].enter = .Adding { return_to: previous, started_ms: app.now_ms }
     app.servers[slot].door.busy = false
     app.servers[slot].door.awaiting_link = false
-    app.shown = slot
+    let _ = app.open(key, .Server, .Choose)
 }
 
 pub fn App.open_fleet(mut app: App) {
     let slot = app.shown
     let key = app.servers[slot].key
-    app.servers[slot].overlay = .Fleet(FleetPanel { hub: key })
-    app.fleet_refresh()
+    app.replace_overlay_at(slot, .Fleet(FleetPanel { hub: key }))
+    app.servers[slot].fleet_problem = ""
+    app.servers[slot].fleet_want()
+    app.fleet_advance(slot)
 }
 
 pub fn App.fleet_refresh(mut app: App) {
     let slot = app.shown
-    app.servers[slot].fleet_loaded = false
     app.servers[slot].fleet_problem = ""
-    if !(app.servers[slot].client.status is .Online) {
-        app.servers[slot].fleet_problem = "This server is offline."
-        return
+    app.servers[slot].fleet_refresh_want()
+    app.fleet_advance(slot)
+}
+
+pub fn App.fleet_advance(mut app: App, slot: u64) {
+    if slot >= app.servers.len() { return }
+    if app.servers[slot].fleet_list is .Waiting { .. } && !app.servers[slot].client.ready() {
+        app.servers[slot].fleet_disconnect()
     }
-    if app.servers[slot].client.state.session is .None {
-        app.servers[slot].fleet_problem = "Sign in to see this server's fleet."
-        return
+    if !app.servers[slot].fleet_wanted() { return }
+    if slot != app.shown || !app.servers[slot].fleet_panel_open() { return }
+    if !app.servers[slot].client.ready() { return }
+    match app.servers[slot].ask(.ListServers) {
+        .Some(n) => { let _ = app.servers[slot].fleet_sent(n) },
+        .None => ()
     }
-    let n = app.servers[slot].client.ask(.ListServers)
-    app.servers[slot].fleet_request = .Some(n)
+}
+
+priv fn fleet_fault_problem(code: wire.FaultCode, message: str) -> str {
+    if code is .BadRequest {
+        "This server is not a fleet hub."
+    } else if code is .Unavailable {
+        "The hub is offline."
+    } else if message.trim().is_empty() {
+        "Could not read the fleet list."
+    } else {
+        message.clone()
+    }
 }
 
 pub fn App.fleet_pick(mut app: App, hub: ServerKey, server: wire.Id) {
@@ -371,7 +384,7 @@ pub fn App.fleet_pick(mut app: App, hub: ServerKey, server: wire.Id) {
         for i in 0..app.servers.len() {
             if app.servers[i].address == node.address && app.servers[i].key != hub {
                 let key = app.servers[i].key
-                if app.show_server(key) { app.servers[app.shown].overlay = .None }
+                if app.open(key, .Server, .Browse) { app.end_overlay_at(app.shown) }
                 return
             }
         }
@@ -389,7 +402,7 @@ pub fn App.fleet_scroll(mut app: App, delta: i64) {
                 return
             }
             let total = app.servers[hub_slot].fleet.len()
-            let visible: u64 = 5
+            let visible = FLEET_VISIBLE_ROWS
             let max_scroll = total.saturating_sub(visible)
             let current = panel.scroll.to_i64()
             let next = current + delta
@@ -418,23 +431,26 @@ pub fn App.request_ticket(mut app: App, hub: ServerKey, server: wire.Id) {
         return
     }
     app.servers[slot].fleet_problem = ""
-    let n = app.servers[slot].client.ask(.GetTicket { server })
-    if n == 0u64 {
-        app.servers[slot].fleet_problem = "Could not ask the hub for a ticket. Try again."
-        return
-    }
-    let hub_key = app.servers[slot].key
-    app.servers[slot].ticket_account = model.connected_id(app.servers[slot].client.state)
-    app.servers[slot].enter = .RequestTicket {
-        target: node,
-        auto: false,
-        node: hub_key,
-        request_n: .Some(n),
-        started_ms: app.now_ms
+    match app.servers[slot].ask(.GetTicket { server }) {
+        .None => {
+            app.servers[slot].fleet_problem = "Could not ask the hub for a ticket. Try again."
+            return
+        },
+        .Some(n) => {
+            let hub_key = app.servers[slot].key
+            app.servers[slot].ticket_account = model.connected_id(app.servers[slot].client.state)
+            app.servers[slot].enter = .RequestTicket {
+                target: node,
+                auto: false,
+                node: hub_key,
+                request_n: .Some(n),
+                started_ms: app.now_ms
+            }
+        }
     }
 }
 
-pub fn App.accept_enter_offer(mut app: App, hub: ServerKey) needs { client.Store } {
+pub fn App.accept_enter_offer(mut app: App, hub: ServerKey) needs { client.Store, std.sys.Random } {
     let .Some(hub_slot) = app.server_slot(hub) else { return }
     let overlay = app.take_overlay(hub_slot)
     let offer = match move overlay {
@@ -448,6 +464,7 @@ pub fn App.accept_enter_offer(mut app: App, hub: ServerKey) needs { client.Store
     if hub_user.is_none() || hub_user != app.servers[hub_slot].ticket_account {
         app.servers[hub_slot].enter = .None
         app.servers[hub_slot].fleet_problem = "The hub account changed. Ask for another ticket."
+        cleanup_overlay_at(mut app, hub_slot, .EnterOffer(offer))
         return
     }
     if app.servers[hub_slot].enter is .Offer { app.servers[hub_slot].enter = .None }
@@ -475,7 +492,7 @@ pub fn App.accept_enter_offer(mut app: App, hub: ServerKey) needs { client.Store
     app.servers[slot].blocked = false
     app.servers[slot].failure_reason = ""
     app.servers[slot].door.linked = offer.address.clone()
-    app.shown = slot
+    let _ = app.open(app.servers[slot].key, .Server, .Browse)
     if !app.servers[slot].locked {
         let problem = lock_problem_sentence()
         app.servers[slot].enter = .Entering {
@@ -502,19 +519,19 @@ pub fn App.accept_enter_offer(mut app: App, hub: ServerKey) needs { client.Store
 }
 
 pub fn App.queue_closing(mut app: App, key: ServerKey, slot: u64) {
-    let texts: Vec<str> = app.servers[slot].client.take_outbox().clone()
+    let texts: Vec<str> = app.servers[slot].client.take_closing_frames()
     let conn = app.servers[slot].client.conn
     for text in move texts {
         app.closing.push(ClosingMessage { key, conn, text })
     }
 }
 
-pub fn App.confirm_remove_server(mut app: App, server: ServerKey) {
+pub fn App.confirm_remove_server(mut app: App, server: ServerKey) needs { std.sys.Random } {
     let .Some(slot) = app.server_slot(server) else { return }
     let address = app.servers[slot].address.clone()
     if app.voice.server == .Some(server) {
         if app.servers[slot].client.status is .Online && app.servers[slot].client.state.session is .Some(_) {
-            let _ = app.servers[slot].client.ask(.LeaveVoice)
+            let _ = app.servers[slot].ask(.LeaveVoice)
             app.queue_closing(server, slot)
         }
         let _ = app.voice.leave()
@@ -522,7 +539,7 @@ pub fn App.confirm_remove_server(mut app: App, server: ServerKey) {
         app.sync_sidebar_speaking()
     }
     if app.servers[slot].client.status is .Online && app.servers[slot].client.state.session is .Some(_) {
-        let _ = app.servers[slot].client.ask(.Logout)
+        let _ = app.servers[slot].ask(.Logout)
         app.queue_closing(server, slot)
     }
     let held = app.servers[slot].client.locked()
@@ -557,16 +574,32 @@ pub fn App.direct_home(app: App, origin: ServerKey, users: Vec<wire.Id>) -> Serv
 
 pub fn App.open_direct_on(mut app: App, origin: ServerKey, users: Vec<wire.Id>, name: str) {
     let home = app.direct_home(origin, users)
-    let .Some(slot) = app.server_slot(home) else { return }
-    if slot != app.shown {
-        let old = app.shown
-        app.servers[old].overlay = .None
-        app.shown = slot
+    let .Some(target_slot) = app.server_slot(home) else { return }
+    let op: wire.Op = .OpenDirect { users: users.clone(), name: name.clone() }
+    let .Some(n) = app.servers[target_slot].ask(op) else {
+        if !app.not_sent_overlay(app.shown) {
+            app.servers[app.shown].note_not_sent()
+        }
+        return
+    }
+    let old = app.shown
+    if target_slot != old {
+        app.end_overlay_at(old)
+        let _ = app.open(home, .Server, .Browse)
+        app.end_overlay_at(app.shown)
+    } else {
+        let keep_dialog = match app.servers[old].overlay {
+            .Dialog(dialog) => dialog.busy,
+            _ => false,
+        }
+        if keep_dialog {
+            app.track_ask(n)
+        } else {
+            app.end_overlay_at(old)
+        }
     }
     let slot = app.shown
-    app.servers[slot].overlay = .None
-    let n = app.servers[slot].client.ask(.OpenDirect { users: users.clone(), name: name.clone() })
-    app.servers[slot].pending_opens.push(PendingOpen { n, target: .Channel })
+    app.servers[slot].add_pending_open(n, .Channel)
 }
 
 pub const SIGN_IN_TIMEOUT_MS: u64 = 20_000
@@ -618,15 +651,17 @@ pub fn App.send_sign_in(mut app: App, slot: u64) {
     let flow = app.servers[slot].enter.clone()
     let .SignIn { op, request_n, started_ms, return_to } = flow else { return }
     if request_n is .Some(_) { return }
-    let n = app.servers[slot].client.ask(op.clone())
     app.servers[slot].door.awaiting_link = false
-    if n > 0u64 {
-        app.servers[slot].enter = .SignIn { op, request_n: .Some(n), started_ms, return_to }
-        app.servers[slot].door.problem = ""
-    } else {
-        app.servers[slot].enter = .None
-        app.servers[slot].door.busy = false
-        app.servers[slot].door.problem = "Could not send the sign in. Try again."
+    match app.servers[slot].ask(op.clone()) {
+        .Some(n) => {
+            app.servers[slot].enter = .SignIn { op, request_n: .Some(n), started_ms, return_to }
+            app.servers[slot].door.problem = ""
+        },
+        .None => {
+            app.servers[slot].enter = .None
+            app.servers[slot].door.busy = false
+            app.servers[slot].door.problem = "Could not send the sign in. Try again."
+        }
     }
 }
 
@@ -642,16 +677,19 @@ pub fn App.send_enter(mut app: App, slot: u64) {
         return
     }
     let hub_address = app.servers[hub_slot].address.clone()
-    let n = app.servers[slot].client.enter(hub_address, user, ticket, "Desktop")
-    if n > 0u64 {
-        app.servers[slot].enter = .Entering {
-            hub, ticket, address, request_n: .Some(n), started_ms, problem: "", retryable: true
-        }
-        app.servers[slot].door.problem = ""
-    } else {
-        app.servers[slot].enter = .Entering {
-            hub, ticket, address, request_n: .None, started_ms,
-            problem: "Could not send the ticket. Try again from the hub.", retryable: false
+    match app.servers[slot].enter(hub_address, user, ticket, "Desktop") {
+        .Some(n) => {
+            app.servers[slot].enter = .Entering {
+                hub, ticket, address, request_n: .Some(n), started_ms, problem: "", retryable: true
+            }
+            app.servers[slot].door.problem = ""
+        },
+        .None => {
+            app.servers[slot].enter = .Entering {
+                hub, ticket, address, request_n: .None, started_ms,
+                problem: "Could not send the ticket. Try again from the hub.",
+                retryable: false
+            }
         }
     }
 }
@@ -663,7 +701,7 @@ pub fn App.present_ticket_offer(mut app: App, hub_slot: u64) {
     if !ready { return }
     let label = Server.label(app.servers[hub_slot])
     let hub_key = app.servers[hub_slot].key
-    app.servers[hub_slot].overlay = .EnterOffer(EnterOffer { hub: hub_key, node, ticket, address, hub_label: label })
+    app.replace_overlay_at(hub_slot, .EnterOffer(EnterOffer { hub: hub_key, node, ticket, address, hub_label: label }))
 }
 
 pub fn App.handle_ticket_reply(mut app: App, slot: u64, n: u64, ticket: str, address: str) -> bool {
@@ -745,7 +783,7 @@ pub fn App.tick_enter(mut app: App, slot: u64) {
         .Offer { started_ms, .. } => {
             if app.now_ms > started_ms.saturating_add(OFFER_TIMEOUT_MS) {
                 app.servers[slot].enter = .None
-                if app.servers[slot].overlay is .EnterOffer(_) { app.servers[slot].overlay = .None }
+                if app.servers[slot].overlay is .EnterOffer(_) { app.end_overlay_at(slot) }
                 app.servers[slot].fleet_problem = "That ticket expired. Ask again."
             }
         }
@@ -822,6 +860,37 @@ pub fn enter_fault_problem(code: wire.FaultCode, message: str) -> str {
         return "Could not enter that server."
     }
     message.clone()
+}
+
+priv fn fleet_scroll_after(old: Vec<wire.FleetServer>, new: Vec<wire.FleetServer>, old_scroll: u64) -> u64 {
+    let new_max = new.len().saturating_sub(FLEET_VISIBLE_ROWS)
+    let old_max = old.len().saturating_sub(FLEET_VISIBLE_ROWS)
+    let old_first = std.num.min(old_scroll, old_max)
+    if old.get_view(old_first) is .None { return std.num.min(old_scroll, new_max) }
+    for i in old_first..old.len() {
+        let id = old[i].id
+        for j in 0..new.len() {
+            if new[j].id == id {
+                return std.num.min(j, new_max)
+            }
+        }
+    }
+    std.num.min(old_first, new_max)
+}
+
+pub fn App.reconcile_fleet_panel(mut app: App, slot: u64, old: Vec<wire.FleetServer>) {
+    if slot >= app.servers.len() { return }
+    let key = app.servers[slot].key
+    let found: Option<FleetPanel> = match app.servers[slot].overlay {
+        .Fleet(panel) => .Some(panel),
+        _ => .None,
+    }
+    let .Some(panel) = found else { return }
+    if panel.hub != key { return }
+    let old_scroll: u64 = panel.scroll
+    let current = app.servers[slot].fleet.clone()
+    let scroll = fleet_scroll_after(old, current, old_scroll)
+    app.servers[slot].overlay = .Fleet(FleetPanel { hub: panel.hub, scroll })
 }
 
 pub fn upsert_fleet(mut fleet: Vec<wire.FleetServer>, server: wire.FleetServer) {

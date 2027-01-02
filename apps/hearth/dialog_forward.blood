@@ -5,14 +5,30 @@ priv const FORWARD_ROW_GAP: f32 = theme.SPACE_2
 priv const FORWARD_PREVIEW_BYTES: u64 = 72
 
 @derive(Eq, Show)
+pub struct ForwardFailure {
+    pub delivery: model.Delivery
+    pub reason: str = ""
+    pub denied: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ForwardHighlight {
+    Initial
+    Chosen { channel: wire.Id }
+    Lost
+}
+
+@derive(Eq, Show)
 pub struct ForwardForm {
     pub query: str = ""
     pub picked: u64 = 0
+    pub highlight: ForwardHighlight = .Initial
     pub destination: wire.Id = wire.NONE
     pub nonce: str = ""
     pub failed: bool = false
     pub blocked: bool = false
     pub unavailable: bool = false
+    pub failure: Option<ForwardFailure> = .None
 }
 
 @derive(Eq, Show)
@@ -21,6 +37,7 @@ pub struct ForwardDestination {
     pub title: str
     pub detail: str
     pub avatar_id: u64
+    pub avatar: str
     pub allowed: bool
     pub reason: str
 }
@@ -79,7 +96,14 @@ priv fn forward_destination(state: model.State, channel: wire.Channel, allowed: 
     } else {
         channel.id.raw
     }
-    ForwardDestination { channel: channel.id, title, detail, avatar_id, allowed, reason: reason.clone() }
+    let avatar = if channel.kind is .Direct {
+        let partner = direct_user(state, channel)
+        match state.users.get_view(partner) {
+            .Some(found) => found.avatar.clone()
+            .None => ""
+        }
+    } else { "" }
+    ForwardDestination { channel: channel.id, title, detail, avatar_id, avatar, allowed, reason: reason.clone() }
 }
 
 priv fn forward_matches(title: str, detail: str, needle: str) -> bool {
@@ -143,6 +167,42 @@ pub fn forward_audience(state: model.State, original: wire.Message, channel_id: 
     }
 }
 
+priv fn forward_highlight(form: ForwardForm, options: Vec<ForwardDestination>) -> Option<u64> {
+    match form.highlight {
+        .Chosen { channel } => options.find_index({ option => option.channel == channel }),
+        .Initial | .Lost => .None,
+    }
+}
+
+priv fn forward_bind_highlight(mut form: ForwardForm, options: Vec<ForwardDestination>, check_allowed: bool) {
+    match form.highlight {
+        .Initial => if options.len() > 0 {
+            form.highlight = .Chosen { channel: options[0].channel }
+            form.picked = 0
+        },
+        .Chosen { channel } => {
+            let present = if check_allowed {
+                options.any({ option => option.channel == channel && option.allowed })
+            } else {
+                options.any({ option => option.channel == channel })
+            }
+            if !present { form.highlight = .Lost }
+        },
+        .Lost => ()
+    }
+}
+
+priv fn forward_sync(mut dialog: Dialog, state: model.State, status: client.Status, check_allowed: bool) {
+    let .Forward { source, message } = dialog.kind else { return }
+    if !dialog.forward.nonce.is_empty() { return }
+    if forward_source(state, source, message) is .Some(original) {
+        let options = forward_destinations(state, status, source, original, dialog.forward.query)
+        forward_bind_highlight(mut dialog.forward, options, check_allowed)
+    } else if dialog.forward.highlight is .Chosen {
+        dialog.forward.highlight = .Lost
+    }
+}
+
 priv fn forward_pick(mut dialog: Dialog, channel: wire.Id, state: model.State, status: client.Status) -> Vec<Act> {
     let .Forward { source, message } = dialog.kind else { return [] }
     if !dialog.forward.nonce.is_empty() { return [] }
@@ -151,6 +211,7 @@ priv fn forward_pick(mut dialog: Dialog, channel: wire.Id, state: model.State, s
         return []
     }
     let options = forward_destinations(state, status, source, original, dialog.forward.query)
+    forward_bind_highlight(mut dialog.forward, options, false)
     if options.is_empty() {
         dialog.problem = "No destinations are available on this server."
         return []
@@ -162,10 +223,16 @@ priv fn forward_pick(mut dialog: Dialog, channel: wire.Id, state: model.State, s
         }
         found
     } else {
-        std.num.min(dialog.forward.picked, options.len() - 1)
+        let .Some(found) = forward_highlight(dialog.forward, options) else {
+            dialog.forward.destination = wire.NONE
+            dialog.problem = "This destination is no longer available."
+            return []
+        }
+        found
     }
     let option: view ForwardDestination = options[at]
     dialog.forward.picked = at
+    dialog.forward.highlight = .Chosen { channel: option.channel }
     if !option.allowed {
         dialog.forward.destination = wire.NONE
         dialog.problem = if option.reason.is_empty() { "You can't forward to this destination." } else { option.reason.clone() }
@@ -174,26 +241,23 @@ priv fn forward_pick(mut dialog: Dialog, channel: wire.Id, state: model.State, s
     dialog.forward.destination = option.channel
     dialog.forward.failed = false
     dialog.forward.blocked = false
+    dialog.forward.failure = .None
     dialog.problem = ""
     []
 }
 
-priv fn forward_text(mut dialog: Dialog, text: str) -> Vec<Act> {
+priv fn forward_text(mut dialog: Dialog, text: str, state: model.State, status: client.Status) -> Vec<Act> {
     if !dialog.forward.nonce.is_empty() { return [] }
     dialog.forward.query = cap_text(text)
     dialog.forward.picked = 0
+    dialog.forward.highlight = .Initial
     dialog.forward.destination = wire.NONE
     dialog.forward.failed = false
     dialog.forward.blocked = false
+    dialog.forward.failure = .None
     dialog.problem = ""
+    forward_sync(mut dialog, state, status, false)
     []
-}
-
-priv fn forward_highlight(form: ForwardForm, options: Vec<ForwardDestination>) -> u64 {
-    if form.destination.is_some() && options.find_index({ option => option.channel == form.destination }) is .Some(at) {
-        return at
-    }
-    std.num.min(form.picked, options.len().saturating_sub(1))
 }
 
 priv fn forward_move(mut dialog: Dialog, delta: i64, state: model.State, status: client.Status) {
@@ -201,15 +265,22 @@ priv fn forward_move(mut dialog: Dialog, delta: i64, state: model.State, status:
     if !dialog.forward.nonce.is_empty() { return }
     let .Some(original) = forward_source(state, source, message) else { return }
     let options = forward_destinations(state, status, source, original, dialog.forward.query)
+    forward_bind_highlight(mut dialog.forward, options, false)
     let total = options.len()
-    let picked = forward_highlight(dialog.forward, options)
+    let prior = forward_highlight(dialog.forward, options)
     dialog.forward.destination = wire.NONE
     if total == 0 {
         dialog.forward.picked = 0
         return
     }
+    let picked = match prior {
+        .Some(at) => at,
+        .None => std.num.min(dialog.forward.picked, total - 1),
+    }
     let total_i = total.to_i64()
-    dialog.forward.picked = ((picked.to_i64() + delta % total_i + total_i) % total_i).to_u64()
+    let next = ((picked.to_i64() + delta % total_i + total_i) % total_i).to_u64()
+    dialog.forward.picked = next
+    dialog.forward.highlight = .Chosen { channel: options[next].channel }
     dialog.problem = ""
 }
 
@@ -221,20 +292,38 @@ priv fn forward_confirm(
     status: client.Status,
 ) -> Vec<Act> {
     if dialog.busy { return [] }
+    let saved_failure = dialog.forward.failure
+    let failed = dialog.forward.failed && saved_failure is .Some(_)
     let .Some(original) = forward_source(state, source, message) else {
+        if failed && saved_failure is .Some(failure) {
+            dialog.problem = forward_failure_text(failure, state.channels.contains(dialog.forward.destination))
+            return []
+        }
         dialog.problem = "This message is no longer available."
         return []
     }
     let destination = dialog.forward.destination
     if destination.is_none() {
+        if failed && saved_failure is .Some(failure) {
+            dialog.problem = forward_failure_text(failure, false)
+            return []
+        }
         dialog.problem = "Choose where to forward this message."
         return []
     }
     if !forward_destination_ready(state, status, source, original, destination) {
+        if failed && saved_failure is .Some(failure) {
+            dialog.problem = forward_failure_text(failure, false)
+            return []
+        }
         dialog.problem = "This destination is no longer available."
         return []
     }
     if !forward_retry_ready(dialog, state, original.body) {
+        if failed && saved_failure is .Some(failure) {
+            dialog.problem = forward_failure_text(failure, true)
+            return []
+        }
         dialog.problem = "This copy can't be retried. Close this window and choose a message to forward."
         return []
     }
@@ -245,6 +334,7 @@ priv fn forward_confirm(
     if !dialog.forward.nonce.is_empty() {
         return [.Retry { nonce: dialog.forward.nonce.clone() }]
     }
+    dialog.forward.failure = .None
     [.Forward { source, message, channel: destination, body: original.body.clone() }]
 }
 
@@ -257,11 +347,24 @@ pub fn Dialog.forward_started(mut dialog: Dialog, result: Result<str, model.Faul
         .Ok(nonce) => {
             dialog.problem = ""
             dialog.forward.nonce = nonce.clone()
+            dialog.forward.failure = .None
         }
         .Err(fault) => {
-            dialog.problem = forward_failure_text(fault)
+            let failure = ForwardFailure { delivery: .NotSent, reason: fault.message.clone() }
+            dialog.problem = forward_failure_text(failure, true)
+            dialog.forward.failure = .Some(failure)
             dialog.forward.nonce = ""
         }
+    }
+}
+
+pub fn Dialog.forward_retry_sent(mut dialog: Dialog, nonce: str) {
+    if dialog.kind is .Forward { .. } && dialog.forward.nonce == nonce {
+        dialog.busy = true
+        dialog.forward.failed = false
+        dialog.forward.blocked = false
+        dialog.forward.failure = .None
+        dialog.problem = ""
     }
 }
 
@@ -270,23 +373,52 @@ pub fn Dialog.forward_retry_denied(mut dialog: Dialog, nonce: str) {
         dialog.busy = false
         dialog.forward.failed = true
         dialog.forward.blocked = false
-        dialog.problem = "Could not try again. The message was not sent."
+        let failure = match dialog.forward.failure {
+            .Some(existing) => existing.clone(),
+            .None => ForwardFailure {
+                delivery: .NotSent
+                reason: "Could not try again. The message was not sent."
+                denied: true
+            },
+        }
+        dialog.problem = forward_failure_text(failure, true)
+        dialog.forward.failure = .Some(failure)
     }
 }
 
-priv fn forward_failure_text(fault: model.FaultInfo) -> str {
-    if fault.message.is_empty() { "This copy wasn't sent." } else { "Not sent: ${fault.message}" }
+priv fn forward_failure_text(failure: ForwardFailure, present: bool) -> str {
+    let clean = failure.reason.trim().clone()
+    if failure.denied { return clean }
+    if clean == model.SEND_REUSE_TEXT { return clean }
+    if failure.delivery is .Unconfirmed {
+        return unconfirmed_delivery_text("This copy wasn’t confirmed.", present)
+    }
+    if !present && !clean.contains("no longer available") {
+        if clean.is_empty() { return "Not sent: This destination is no longer available." }
+        let last = clean.byte(clean.len() - 1)
+        if last == 46u8 || last == 33u8 || last == 63u8 {
+            return "Not sent: ${clean} This destination is no longer available."
+        }
+        return "Not sent: ${clean}. This destination is no longer available."
+    }
+    if clean.is_empty() { "This copy wasn't sent." } else { "Not sent: ${clean}" }
 }
 
-priv fn forward_changed(mut dialog: Dialog, change: model.Change, state: model.State) -> bool {
+priv fn forward_changed(mut dialog: Dialog, change: model.Change, state: model.State, status: client.Status) -> bool {
     if dialog.kind is .Forward { source, message } {
         let original = forward_source(state, source, message)
         dialog.forward.unavailable = original.is_none()
-        if dialog.forward.nonce.is_empty() && dialog.forward.destination.is_some() {
-            if original is .Some(row) && forward_destination_ready(state, .Online, source, row, dialog.forward.destination) {
-                return false
+        if dialog.forward.nonce.is_empty() {
+            if original is .Some(row) {
+                if dialog.forward.destination.is_some()
+                    && !forward_destination_ready(state, status, source, row, dialog.forward.destination) {
+                    dialog.forward.destination = wire.NONE
+                }
+                forward_sync(mut dialog, state, status, false)
+            } else {
+                if dialog.forward.destination.is_some() { dialog.forward.destination = wire.NONE }
+                if dialog.forward.highlight is .Chosen { dialog.forward.highlight = .Lost }
             }
-            dialog.forward.destination = wire.NONE
         }
     }
     if dialog.forward.nonce.is_empty() { return false }
@@ -296,7 +428,11 @@ priv fn forward_changed(mut dialog: Dialog, change: model.Change, state: model.S
                 dialog.busy = false
                 dialog.forward.failed = true
                 dialog.forward.blocked = false
-                dialog.problem = "This destination is no longer available."
+                if dialog.forward.failure is .Some(failure) {
+                    dialog.problem = forward_failure_text(failure, false)
+                } else {
+                    dialog.problem = "This destination is no longer available."
+                }
             }
             false
         }
@@ -309,10 +445,11 @@ priv fn forward_changed(mut dialog: Dialog, change: model.Change, state: model.S
             dialog.forward.nonce = ""
             dialog.forward.failed = false
             dialog.forward.blocked = false
+            dialog.forward.failure = .None
             dialog.problem = ""
             true
         }
-        .SendFailed { nonce, fault, .. } => {
+        .SendFailed { nonce, fault, delivery, .. } => {
             if nonce.is_empty() || dialog.forward.nonce != nonce { return false }
             dialog.busy = false
             dialog.pending = .None
@@ -320,7 +457,9 @@ priv fn forward_changed(mut dialog: Dialog, change: model.Change, state: model.S
             dialog.confirm = .None
             dialog.forward.failed = true
             dialog.forward.blocked = false
-            dialog.problem = forward_failure_text(fault)
+            let failure = ForwardFailure { delivery, reason: fault.message.clone() }
+            dialog.problem = forward_failure_text(failure, state.channels.contains(dialog.forward.destination))
+            dialog.forward.failure = .Some(failure)
             false
         }
         .Blocked { nonce, .. } => {
@@ -328,6 +467,7 @@ priv fn forward_changed(mut dialog: Dialog, change: model.Change, state: model.S
             dialog.busy = true
             dialog.forward.failed = false
             dialog.forward.blocked = true
+            dialog.forward.failure = .None
             dialog.problem = "Waiting for a device to be approved. This copy will send after approval; you can close this window."
             false
         }
@@ -335,6 +475,7 @@ priv fn forward_changed(mut dialog: Dialog, change: model.Change, state: model.S
             if nonce.is_empty() || dialog.forward.nonce != nonce { return false }
             dialog.busy = true
             dialog.forward.blocked = false
+            dialog.forward.failure = .None
             dialog.problem = ""
             false
         }
@@ -454,8 +595,13 @@ pub fn forward_draw(
         v.on_key(.Down, ui.Mods {}, .Dialog(.ForwardMove { delta: 1 }))
         v.on_key(.PageUp, ui.Mods {}, .Dialog(.ForwardMove { delta: -5 }))
         v.on_key(.PageDown, ui.Mods {}, .Dialog(.ForwardMove { delta: 5 }))
-        let enter: DialogMsg = if dialog.forward.destination.is_some() { .Confirm } else { .ForwardChoose }
-        v.on_key(.Enter, ui.Mods {}, .Dialog(enter))
+        let can_submit = !dialog.busy && forward_can_submit(dialog, app.servers[app.shown].client, source, message)
+        let enter: Option<DialogMsg> = if dialog.forward.destination.is_some() {
+            if can_submit { .Some(.Confirm) } else { .None }
+        } else if !dialog.busy && dialog.forward.nonce.is_empty() {
+            .Some(.ForwardChoose)
+        } else { .None }
+        if enter is .Some(choice) { v.on_key(.Enter, ui.Mods {}, .Dialog(choice)) }
         let options = forward_destinations(state, status, source, original, dialog.forward.query)
         let list_h = std.num.clamp<f32>(height - 190.0 - warning_h, FORWARD_ROW_H, 260.0)
         let rows_fit = std.num.max<u64>(1u64, ((list_h + FORWARD_ROW_GAP) / (FORWARD_ROW_H + FORWARD_ROW_GAP)).to_u64())
@@ -465,7 +611,11 @@ pub fn forward_draw(
             let total = options.len()
             let visible = std.num.min(rows_fit, total)
             let picked = forward_highlight(dialog.forward, options)
-            let start = if picked >= visible { picked + 1 - visible } else { 0u64 }
+            let anchor = match picked {
+                .Some(at) => at,
+                .None => std.num.min(dialog.forward.picked, total - 1),
+            }
+            let start = if anchor >= visible { anchor + 1 - visible } else { 0u64 }
             let end = std.num.min(start + visible, total)
             let count = end - start
             let shown_h = count.to_f32() * FORWARD_ROW_H + (count - 1).to_f32() * FORWARD_ROW_GAP
@@ -473,12 +623,12 @@ pub fn forward_draw(
                 for i in start..end {
                     if options.get_view(i) is .Some(option) {
                         let selected_destination = option.allowed && option.channel == dialog.forward.destination
-                        let highlighted = i == picked && dialog.forward.destination.is_none()
+                        let highlighted = picked is .Some(at) && i == at && dialog.forward.destination.is_none()
                         let surface: RowSurface = if highlighted { .Highlighted } else { .Raised }
                         let box = ui.Box { w: .Fill, h: .Fixed { pt: FORWARD_ROW_H }, align: .Center, gap: theme.SPACE_8 }
                         let detail: str = if option.allowed { option.detail.clone() } else { "${option.detail} · ${option.reason}" }
                         selectable_row(mut v, "destination", option.channel.raw, box, colors, surface, selected_destination, option.title, .Dialog(.ForwardPick { channel: option.channel }), detail) { mut v =>
-                            identity_avatar(mut v, "face", "letters", colors, option.avatar_id, initials(option.title), 28.0, theme.TEXT_SIZE_METADATA)
+                            identity_avatar(mut v, "face", "letters", colors, option.avatar_id, initials(option.title), 28.0, theme.TEXT_SIZE_METADATA, photo_view(app, option.avatar))
                             v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
                                 let title_style = if !option.allowed { meta_ink } else if selected_destination || highlighted { picked_ink } else { name_ink }
                                 let width = content_width - 2.0 * theme.SPACE_12 - 28.0 - theme.SPACE_8 - (if selected_destination { 80.0 } else { 0.0 })

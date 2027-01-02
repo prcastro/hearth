@@ -1,0 +1,217 @@
+namespace chat
+
+priv fn raw_update_community(mut world: World, peer: Peer, community: wire.Id, name: str) -> wire.Frame
+    needs { Ports } fails { Problem } {
+    let n = world.next_n
+    world.next_n += 1
+    let text = "{\"n\":"
+    std.text.push_u64(mut text, n)
+    text.push(",\"op\":{\"t\":\"UpdateCommunity\",\"community\":\"")
+    std.text.push_u64(mut text, community.raw)
+    text.push("\",\"name\":")
+    text.push(std.json.encode<str>(name))
+    text.push("}}")
+    let _ = world.take(peer.conn)
+    world.give(.Text { conn: peer.conn, text })?
+    for frame in world.inbox.get_cloned(peer.conn) ?? [] {
+        match frame {
+            .Reply { n: got, .. } if got == n => return frame.clone()
+            .Fault { n: got, .. } if got == n => return frame.clone()
+            .Reset => return .Reset
+            _ => ()
+        }
+    }
+    fail .Broken { reason: "the server did not answer UpdateCommunity" }
+}
+
+priv fn update_refusal(frame: wire.Frame) -> str {
+    match frame {
+        .Fault { code: .NotFound, message, .. } => "NotFound: $message"
+        .Fault { message, .. } => "other: $message"
+        _ => "accepted"
+    }
+}
+
+priv fn update_name_repeat(piece: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count { out.push(piece) }
+    out
+}
+
+test "an owner renames a community and every member sees the new name" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let cara = world.person("cara")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        drain(mut world, [ann.conn, ben.conn, cara.conn])
+        let reply = raw_update_community(mut world, ann, community.id, "  New Club  ")?
+        assert reply is .Reply { answer: .Done, .. }
+        let ann_events = world.events(ann.conn)
+        assert ann_events.len() == 1
+        let encoded = std.json.encode<wire.Event>(ann_events[0])
+        assert encoded.contains("\"t\":\"CommunityChanged\"")
+        assert encoded.contains("\"name\":\"New Club\"")
+        let ben_events = world.events(ben.conn)
+        assert ben_events.len() == 1
+        assert world.events(cara.conn).is_empty()
+        let stored = world.engine.communities.get_cloned(community.id) ?? community.clone()
+        assert stored.name == "New Club"
+        let loaded = Engine.load(world.engine.settings, wire.NONE, world.clock_ms)?
+        let .Some(reloaded) = loaded.communities.get_cloned(community.id) else {
+            fail Problem.Broken { reason: "community missing after reload" }
+        }
+        assert reloaded.name == "New Club"
+    }
+}
+
+test "renaming needs manage community and hides missing communities" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let cat = world.person("cat")?
+        let dave = world.person("dave")?
+        let community = world.community([ann.clone(), ben.clone(), cat.clone()])?
+        drain(mut world, [ann.conn, ben.conn, cat.conn, dave.conn])
+        let denied = raw_update_community(mut world, cat, community.id, "Forbidden name")?
+        assert denied is .Fault { code: .Forbidden, .. }
+        let hidden = raw_update_community(mut world, dave, community.id, "Hidden name")?
+        assert hidden is .Fault { code: .NotFound, .. }
+        let missing = raw_update_community(mut world, dave, wire.Id { raw: 999_999 }, "Hidden name")?
+        assert update_refusal(hidden) == "NotFound: not found"
+        assert update_refusal(missing) == update_refusal(hidden)
+        let hidden_empty = world.ask(dave, .UpdateCommunity { community: community.id, name: .None })?
+        let hidden_invalid = world.ask(dave, .UpdateCommunity { community: community.id, name: .Some("") })?
+        assert update_refusal(hidden_empty) == update_refusal(hidden)
+        assert update_refusal(hidden_invalid) == update_refusal(hidden)
+        let role = world.made(ann, .CreateRole {
+            community: community.id
+            name: "manager"
+            allow: wire.Id { raw: access.VIEW | access.MANAGE_COMMUNITY }
+        })?
+        let _ = world.answer(ann, .GrantRole { user: ben.user, role })?
+        drain(mut world, [ann.conn, ben.conn, cat.conn, dave.conn])
+        let allowed = raw_update_community(mut world, ben, community.id, "Allowed name")?
+        assert allowed is .Reply { answer: .Done, .. }
+        let stored = world.engine.communities.get_cloned(community.id) ?? community.clone()
+        assert stored.name == "Allowed name"
+    }
+}
+
+test "renaming validates names rejects empty patches and skips unchanged writes" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let community = world.community([ann.clone()])?
+        drain(mut world, [ann.conn])
+        let empty = world.ask(ann, .UpdateCommunity { community: community.id, name: .None })?
+        assert empty is .Fault { code: .BadRequest, .. }
+        let blank = world.ask(ann, .UpdateCommunity { community: community.id, name: .Some("   ") })?
+        assert blank is .Fault { code: .BadRequest, .. }
+        let control = world.ask(ann, .UpdateCommunity { community: community.id, name: .Some("New\nClub") })?
+        assert control is .Fault { code: .BadRequest, .. }
+        for hidden_name in ["", "\u{200B}\u{2060}", "\u{FEFF}", "Club\u{202E}bulC", "Club\u{2066}", "Club\u{85}", "Club\u{2028}"] {
+            let refused = world.ask(ann, .UpdateCommunity { community: community.id, name: .Some(hidden_name.clone()) })?
+            assert refused is .Fault { code: .BadRequest, .. }
+        }
+        let long = update_name_repeat("x", 101)
+        let too_long = world.ask(ann, .UpdateCommunity { community: community.id, name: .Some(long) })?
+        assert too_long is .Fault { code: .BadRequest, .. }
+        let stored = world.engine.communities.get_cloned(community.id) ?? community.clone()
+        assert stored.name == "Test"
+        let log_at = world.engine.log_at
+        let _ = world.take(ann.conn)
+        let same = world.ask(ann, .UpdateCommunity { community: community.id, name: .Some("  Test  ") })?
+        assert same is .Reply { answer: .Done, .. }
+        assert world.engine.log_at == log_at
+        assert world.events(ann.conn).is_empty()
+        let reloaded = Engine.load(world.engine.settings, wire.NONE, world.clock_ms)?
+        let .Some(verified) = reloaded.communities.get_cloned(community.id) else {
+            fail Problem.Broken { reason: "community missing after reload" }
+        }
+        assert verified.name == "Test"
+        let longest = update_name_repeat("é", 100)
+        let accepted = world.ask(ann, .UpdateCommunity { community: community.id, name: .Some(longest) })?
+        assert accepted is .Reply { answer: .Done, .. }
+    }
+}
+
+test "a rename replays to an offline member and appears in a fresh session" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, world.clock_ms)?
+        let login_conn = world.open()?
+        let login_peer = e1_peer(login_conn)
+        let (login_frame, _) = e1_login(mut world, login_peer, "ben", "password", true)?
+        let login_session = e1_session(login_frame)?
+        let token = login_session.token.clone()
+        let cursor_conn = world.open()?
+        let cursor_peer = e1_peer(cursor_conn)
+        let initial = e1_session(world.ask(cursor_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        let cursor = initial.cursor
+        assert cursor == 1
+        drain(mut world, [ann.conn, ben.conn])
+        let reply = raw_update_community(mut world, ann, community.id, "Renamed")?
+        assert reply is .Reply { answer: .Done, .. }
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let done = world.ask(resume_peer, .Resume { token: token.clone(), cursor })?
+        match done {
+            .Reply { answer, .. } => assert answer == .Done,
+            _ => assert false,
+        }
+        let frames = world.take(resume_conn)
+        let saw_rename = frames.any({ frame =>
+            match frame {
+                .Event { event: .CommunityChanged { community: changed, name }, .. } =>
+                    changed == community.id && name == .Some("Renamed"),
+                _ => false,
+            }
+        })
+        assert saw_rename
+        let fresh_conn = world.open()?
+        let fresh_peer = e1_peer(fresh_conn)
+        let fresh = e1_session(world.ask(fresh_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        assert fresh.communities.len() == 1
+        assert fresh.communities[0].name == "Renamed"
+    }
+}
+
+test "a removed member gets a reset instead of a rename replay" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, world.clock_ms)?
+        let login_conn = world.open()?
+        let login_peer = e1_peer(login_conn)
+        let (login_frame, _) = e1_login(mut world, login_peer, "ben", "password", true)?
+        let login_session = e1_session(login_frame)?
+        let token = login_session.token.clone()
+        let cursor_conn = world.open()?
+        let cursor_peer = e1_peer(cursor_conn)
+        let initial = e1_session(world.ask(cursor_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        let cursor = initial.cursor
+        assert cursor == 1
+        let _ = world.answer(ann, .Kick { community: community.id, user: ben.user })?
+        let rename = raw_update_community(mut world, ann, community.id, "Renamed")?
+        assert rename is .Reply { answer: .Done, .. }
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let frame = world.ask(resume_peer, .Resume { token: token.clone(), cursor })?
+        assert frame == .Reset
+        let events = world.take(resume_conn).any({ entry =>
+            match entry {
+                .Event { .. } => true,
+                _ => false,
+            }
+        })
+        assert !events
+    }
+}

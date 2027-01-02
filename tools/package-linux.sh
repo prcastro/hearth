@@ -68,8 +68,16 @@ cp "$ROOT/LICENSE" "$stage/"
 if [ -f "$ROOT/README.md" ]; then
     cp "$ROOT/README.md" "$stage/README.md"
 fi
-if [ -f "$ROOT/assets/fonts/NotoEmoji-OFL.txt" ]; then
-    cp "$ROOT/assets/fonts/NotoEmoji-OFL.txt" "$stage/NotoEmoji-OFL.txt"
+for license in NotoEmoji-OFL.txt GeistMono-OFL.txt Doto-OFL.txt; do
+    if [ -f "$ROOT/assets/fonts/$license" ]; then
+        cp "$ROOT/assets/fonts/$license" "$stage/$license"
+    fi
+done
+if [ -f "$ROOT/assets/emoji/LICENSE-GRAPHICS.txt" ]; then
+    cp "$ROOT/assets/emoji/LICENSE-GRAPHICS.txt" "$stage/Twemoji-LICENSE-GRAPHICS.txt"
+fi
+if [ -f "$ROOT/assets/emoji/README.md" ]; then
+    cp "$ROOT/assets/emoji/README.md" "$stage/Twemoji-README.md"
 fi
 cp "$ROOT/licenses/Opus-COPYING.txt" "$ROOT/licenses/RNNoise-COPYING.txt" \
     "$ROOT/licenses/libvpx-LICENSE.txt" "$ROOT/licenses/libvpx-PATENTS.txt" \
@@ -80,6 +88,7 @@ fi
 if [ -f "$ROOT/tools/Caddyfile.example" ]; then
     cp "$ROOT/tools/Caddyfile.example" "$stage/Caddyfile.example"
 fi
+"$ROOT/tools/stage-desktop-files.sh" "$stage"
 
 if command -v sha256sum >/dev/null 2>&1; then
     (cd "$stage" && sha256sum $binaries > SHA256SUMS)

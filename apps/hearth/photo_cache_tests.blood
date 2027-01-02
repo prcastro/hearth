@@ -1,0 +1,190 @@
+namespace hearth
+
+priv fn pc_hash(seed: u64) -> str { vault.hex_encode(vault.sha256(std.bytes.of_str("photo ${seed}").view_of())) }
+
+priv fn pc_picture(side: u32 = 1) -> MediaPicture {
+    MediaPicture { width: side, height: side, rgba: Vec.filled<u8>(side.to_u64() * side.to_u64() * 4, 90u8) }
+}
+
+priv fn pc_app() -> App needs { client.Store, std.sys.Random } {
+    let app = App.new(theme.Theme.default())
+    app.now_ms = 10_000
+    app.servers[0].client.link_up(1)
+    let n = app.servers[0].client.ask(.Login { name: "ann", password: "fixture", device: "d" })
+    let _ = app.servers[0].client.take_outbox()
+    let user = wire.User { id: wire.Id { raw: 1 }, name: "ann", display: "Ann" }
+    let session = wire.Session { user: user.clone(), server: "Test", device: wire.Id { raw: 9 }, token: "token", cursor: 0, users: [user] }
+    let changes = app.servers[0].client.receive_frame(.Reply { n, answer: .Session { session } }, 10_000)
+    app.refresh(changes)
+    let _ = app.servers[0].client.take_outbox()
+    app
+}
+
+priv fn pc_show(app: App, seeds: Vec<u64>) {
+    app.photos.begin_frame()
+    for seed in seeds { let _ = photo_view(app, pc_hash(seed)) }
+}
+
+priv fn pc_range(from: u64, to: u64) -> Vec<u64> { [i for i in from..to] }
+
+priv fn pc_requests(mut app: App) -> Vec<wire.Request> {
+    let out: Vec<wire.Request> = []
+    for text in app.servers[0].client.take_outbox() {
+        let decoded: Option<wire.Request> = try { .Some(wire.decode_request(text)?) } catch { std.json.Bad { .. } => .None }
+        if decoded is .Some(request) && request.op is .GetImage { .. } { out.push(request) }
+    }
+    out
+}
+
+priv fn pc_deliver(mut app: App, frame: wire.Frame) needs { client.Store, std.sys.Random } {
+    let changes = app.servers[0].client.receive_frame(frame, app.now_ms)
+    app.refresh(changes)
+}
+
+priv fn pc_drawn(app: App, from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    for seed in from..to { if app.photos.image(pc_hash(seed)) is .Some(_) { count += 1 } }
+    count
+}
+
+test "only photos on screen are requested and only a few at a time" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, ui.WindowHost } {
+        let app = pc_app()
+        assert !app.load_shown_photos(0) && pc_requests(mut app).is_empty()
+        pc_show(app, pc_range(0, 100))
+        let _ = app.load_shown_photos(0)
+        let first = pc_requests(mut app)
+        assert first.len() == PHOTO_REQUESTS
+        assert first[0].op == .GetImage { hash: pc_hash(0) }
+        let _ = app.load_shown_photos(0)
+        assert pc_requests(mut app).is_empty()
+        pc_deliver(mut app, .Fault { n: first[0].n, code: .NotFound, message: "no such image", retry_ms: 0 })
+        let _ = app.load_shown_photos(0)
+        let next = pc_requests(mut app)
+        assert next.len() == 1 && next[0].op == .GetImage { hash: pc_hash(PHOTO_REQUESTS) }
+    }
+}
+
+test "a missing photo is asked for again only after a reconnect" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, ui.WindowHost } {
+        let app = pc_app()
+        pc_show(app, [1])
+        let _ = app.load_shown_photos(0)
+        let asked = pc_requests(mut app)
+        pc_deliver(mut app, .Fault { n: asked[0].n, code: .NotFound, message: "no such image", retry_ms: 0 })
+        for _ in 0..3 { let _ = app.load_shown_photos(0) }
+        assert pc_requests(mut app).is_empty()
+        app.photos.forget(ServerKey.from_raw(99))
+        let _ = app.load_shown_photos(0)
+        assert pc_requests(mut app).is_empty()
+        app.photos.forget(app.servers[0].key)
+        let _ = app.load_shown_photos(0)
+        assert pc_requests(mut app).len() == 1
+    }
+}
+
+test "a rate limited photo waits and is then asked for again" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, ui.WindowHost } {
+        let app = pc_app()
+        pc_show(app, [1])
+        let _ = app.load_shown_photos(0)
+        let asked = pc_requests(mut app)
+        pc_deliver(mut app, .Fault { n: asked[0].n, code: .RateLimited, message: "slow down", retry_ms: 3_000 })
+        let _ = app.load_shown_photos(0)
+        assert pc_requests(mut app).is_empty() && app.photos.waiting(app.now_ms)
+        app.now_ms += 3_000
+        let _ = app.load_shown_photos(0)
+        assert pc_requests(mut app).len() == 1 && !app.photos.waiting(app.now_ms)
+    }
+}
+
+test "an answer is decoded only when it was asked for and matches its hash" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, ui.WindowHost } {
+        let app = pc_app()
+        let server = app.servers[0].key
+        let png = photo_png(4, 4, 255, 0)?
+        let hash = vault.hex_encode(vault.sha256(png.view_of()))
+        let data = std.enc.base64_str(png.view_of(), .Standard)
+        app.accept_photo(server, hash, data)
+        assert app.errands.is_empty()
+        app.photos.begin_frame()
+        let _ = photo_view(app, hash)
+        let _ = photo_view(app, pc_hash(1))
+        let _ = app.load_shown_photos(0)
+        app.accept_photo(server, pc_hash(1), data)
+        assert app.errands.is_empty()
+        app.accept_photo(server, hash, data)
+        assert app.errands.len() == 1 && app.errands[0] == .DecodePhoto { hash: hash.clone(), bytes: png }
+        assert app.photos.decoding() && app.photos.image(hash) is .None
+    }
+}
+
+test "at most 64 photos use window images and a photo scrolled back into view returns" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let window = ui.Window.open(64.0, 64.0, "photo slots", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer window.close()
+        let handle = window.host_handle()
+        let app = pc_app()
+        for seed in 0..100u64 { let _ = app.photos.complete(pc_hash(seed), pc_picture()) }
+        pc_show(app, pc_range(0, 100))
+        assert app.load_shown_photos(handle)
+        assert pc_drawn(app, 0, 64) == 64 && pc_drawn(app, 64, 100) == 0
+        assert !app.load_shown_photos(handle)
+        pc_show(app, pc_range(40, 100))
+        assert app.load_shown_photos(handle)
+        assert pc_drawn(app, 40, 100) == 60 && pc_drawn(app, 0, 100) == PHOTO_SLOT_LIMIT
+        pc_show(app, pc_range(0, 30))
+        assert app.load_shown_photos(handle)
+        assert pc_drawn(app, 0, 30) == 30 && pc_drawn(app, 0, 100) == PHOTO_SLOT_LIMIT
+        assert pc_requests(mut app).is_empty()
+    }
+}
+
+test "the photo cache drops the oldest pictures and keeps those on screen" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, ui.WindowHost } {
+        let app = pc_app()
+        let _ = app.photos.complete(pc_hash(0), pc_picture(96))
+        for seed in 1..400u64 {
+            pc_show(app, [0])
+            let _ = app.load_shown_photos(0)
+            let _ = app.photos.complete(pc_hash(seed), pc_picture(96))
+        }
+        let _ = pc_requests(mut app)
+        pc_show(app, [0, 1, 399])
+        let _ = app.load_shown_photos(0)
+        let asked = pc_requests(mut app)
+        assert asked.len() == 1 && asked[0].op == .GetImage { hash: pc_hash(1) }
+    }
+}
+
+test "a community with a malformed photo hash from the server is ignored" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, ui.WindowHost } {
+        let app = pc_app()
+        let community = wire.Id { raw: 100 }
+        app.servers[0].client.state.communities.insert(community, wire.Community {
+            id: community, name: "Club", owner: wire.Id { raw: 1 }, photo: "short"
+        })
+        app.refresh_at(0, [model.Change.Community { community, removed: false }])
+        assert server_photo(app, app.servers[0].key, "short") is .None
+        let _ = app.load_shown_photos(0)
+        assert pc_requests(mut app).is_empty()
+    }
+}
+
+test "a silent or busy server does not hold up photos from another server" {
+    provide { client.Store.Memory, std.sys.Random.Fixed, ui.WindowHost } {
+        let app = pc_app()
+        let shown = app.servers[0].key
+        let other = ServerKey.from_raw(99)
+        for seed in 0..PHOTO_REQUESTS { app.photos.set(pc_hash(seed), .Loading { server: other }) }
+        app.photos.failed(other, pc_hash(0), model.FaultInfo { code: .RateLimited, message: "slow down", retry_ms: 9_000 }, app.now_ms)
+        assert app.photos.waiting(app.now_ms)
+        pc_show(app, [50])
+        let _ = app.load_shown_photos(0)
+        let asked = pc_requests(mut app)
+        assert asked.len() == 1 && asked[0].op == .GetImage { hash: pc_hash(50) }
+        app.photos.forget(other)
+        assert !app.photos.waiting(app.now_ms) && shown != other
+    }
+}

@@ -20,12 +20,30 @@ pub enum OpenTarget { None, Channel, Community }
 pub struct PendingOpen {
     pub n: u64
     pub target: OpenTarget
+    pub dialog_open: bool = false
 }
+
+@derive(Copy, Eq, Show)
+pub struct OpeningCommunity {
+    pub community: wire.Id
+    pub dialog_open: bool = false
+}
+
+pub const FLEET_VISIBLE_ROWS: u64 = 5
 
 @derive(Copy, Eq, Show)
 pub struct FleetPanel {
     pub hub: ServerKey
     pub scroll: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum FleetList {
+    NotAsked
+    Wanted
+    Waiting { n: u64 }
+    Loaded
+    Failed { problem: str }
 }
 
 @derive(Eq, Show)
@@ -87,17 +105,26 @@ pub struct Server {
     pub thread: wire.Id
     pub main: Room
     pub side: Room
+    pub typing_in: Side = .Main
+    pub controls: MessageControls
     pub overlay: Overlay
     pub failure_reason: str
     pub keyring_problem: str
-    pub own_notices: Vec<OwnDeviceNotice>
-    pub contact_notices: Vec<ContactNotice>
+    pub action_failures: Vec<ActionFailure> = []
+    pub action_failures_dropped: u64 = 0
+    pub next_action_failure: u64 = 0
+    pub bar_notice: Option<BarNoticeId> = .None
+    pub bar_resume: Option<BarNoticeId> = .None
+    pub bar_status: Option<BarNoticeId> = .None
+    pub session_user: wire.Id = wire.NONE
+    pub session_device: wire.Id = wire.NONE
+    pub channel_names: std.SecureMap<u64, str>
+    pub device_notices: DeviceNotices
     pub full_mailboxes: Vec<wire.Id> = []
     pub ready_mailboxes: Vec<wire.Id> = []
     pub group_additions: Vec<GroupAddition>
     pub group_delivery: Map<wire.Id, Vec<wire.Id>> = Map.new()
-    pub expanded_additions: wire.Id
-    pub expanded_contact_notices: wire.Id
+    pub notice_choice: Option<NoticeChoice> = .None
     pub blocked_sends: Vec<BlockedSend>
     pub verified: Vec<client.VerifiedContact>
     pub verification_recheck: Vec<client.VerifiedContact> = []
@@ -106,23 +133,27 @@ pub struct Server {
     pub verification_unreadable: bool = false
     pub verification_dirty: bool = false
     pub verified_loaded: bool
-    pub pending_removals: Vec<PendingRemoval>
     pub pending_opens: Vec<PendingOpen>
-    pub opening_community: Option<wire.Id>
+    pub opening_community: Option<OpeningCommunity>
     pub enter: EnterFlow
     pub fleet: Vec<wire.FleetServer>
-    pub fleet_loaded: bool
-    pub fleet_supported: bool
+    pub fleet_list: FleetList
     pub fleet_problem: str
-    pub fleet_request: Option<u64>
     pub hub_node: wire.Id
     pub blocked: bool
     pub locked: bool
     pub temporary: bool
     pub wake_fd: i32
+    pub outbox_refused: bool = false
 }
 
-pub fn Server.new(key: ServerKey, address: str) -> Server {
+priv fn new_channel_names() -> std.SecureMap<u64, str> needs { std.sys.Random } {
+    let fallback: [u8; 16] = [0x51u8, 0x9Bu8, 0x2Cu8, 0xE7u8, 0x84u8, 0x1Fu8, 0xA6u8, 0x3Du8, 0xC2u8, 0x70u8, 0xE9u8, 0x5Bu8, 0x18u8, 0xF4u8, 0x8Au8, 0x6Du8]
+    let key = std.crypto.SipKey.random() catch { std.os.Errno { .. } => std.crypto.SipKey.from_bytes(fallback) }
+    std.SecureMap.with_key(key)
+}
+
+pub fn Server.new(key: ServerKey, address: str) -> Server needs { std.sys.Random } {
     let server = Server {
         key
         address: address.clone()
@@ -140,26 +171,22 @@ pub fn Server.new(key: ServerKey, address: str) -> Server {
         thread: wire.NONE
         main: Room.new()
         side: Room.new()
+        controls: MessageControls.new()
         overlay: .None
         failure_reason: ""
         keyring_problem: ""
-        own_notices: []
-        contact_notices: []
+        device_notices: DeviceNotices.new()
         group_additions: []
-        expanded_additions: wire.NONE
-        expanded_contact_notices: wire.NONE
         blocked_sends: []
         verified: []
         verified_loaded: false
-        pending_removals: []
         pending_opens: []
         opening_community: .None
         enter: .None
         fleet: []
-        fleet_loaded: false
-        fleet_supported: false
+        channel_names: new_channel_names()
+        fleet_list: .NotAsked
         fleet_problem: ""
-        fleet_request: .None
         hub_node: wire.NONE
         blocked: false
         locked: true
@@ -169,9 +196,11 @@ pub fn Server.new(key: ServerKey, address: str) -> Server {
     server.client.set_server(address)
     server.door.address = address.clone()
     server.door.linked = address.clone()
-    server.main.messages.set_active(false)
-    server.side.messages.set_active(false)
     server
+}
+
+pub fn Server.clear_message_controls(mut server: Server) {
+    server.controls.clear()
 }
 
 pub fn safe_label(text: str) -> str {
@@ -229,6 +258,10 @@ pub fn Server.end_login(mut server: Server, reason: str) -> bool {
     if !name.trim().is_empty() { server.door.name = name }
     server.client.forget_saved_session()
     server.keyring_problem = ""
+    server.clear_action_failures()
+    server.channel_names.clear()
+    server.session_user = wire.NONE
+    server.session_device = wire.NONE
     server.door.password = ""
     server.door.invite = ""
     server.door.registering = false
@@ -239,11 +272,13 @@ pub fn Server.end_login(mut server: Server, reason: str) -> bool {
         server.failure_reason = "This account is blocked on this server: ${server_reason}."
         server.door.problem = server_reason
         server.enter = .None
+        server.sync_bar_status()
         return true
     }
     server.blocked = false
     server.failure_reason = ""
     server.door.problem = server_reason
+    server.sync_bar_status()
     false
 }
 
@@ -268,6 +303,87 @@ pub fn Server.unread_counts(server: Server) -> model.Counts {
 
 priv fn merge_mention_counts(a: u32, b: u32) -> u32 {
     if a <= std.u32.MAX - b { a + b } else { std.u32.MAX }
+}
+
+pub fn Server.fleet_want(mut server: Server) {
+    if server.fleet_list is .NotAsked || server.fleet_list is .Loaded || server.fleet_list is .Failed { .. } {
+        server.fleet_list = .Wanted
+    }
+}
+
+pub fn Server.fleet_refresh_want(mut server: Server) {
+    server.fleet_list = .Wanted
+}
+
+pub fn Server.fleet_wanted(server: Server) -> bool {
+    server.fleet_list is .Wanted
+}
+
+pub fn Server.fleet_sent(mut server: Server, n: u64) -> bool {
+    if n == 0u64 || !(server.fleet_list is .Wanted) { return false }
+    server.fleet_list = .Waiting { n }
+    true
+}
+
+pub fn Server.fleet_answer(mut server: Server, n: u64, servers: Vec<wire.FleetServer>) -> bool {
+    if !(server.fleet_list is .Waiting { n: waiting } && waiting == n) { return false }
+    let capped: Vec<wire.FleetServer> = if servers.len() > 1024 {
+        servers.slice(0, 1024)
+    } else {
+        servers
+    }
+    server.fleet = capped
+    server.fleet_list = .Loaded
+    server.fleet_problem = ""
+    true
+}
+
+pub fn Server.fleet_fail(mut server: Server, n: u64, problem: str) -> bool {
+    if !(server.fleet_list is .Waiting { n: waiting } && waiting == n) { return false }
+    server.fleet_list = .Failed { problem: problem.clone() }
+    true
+}
+
+pub fn Server.fleet_disconnect(mut server: Server) {
+    if server.fleet_list is .Waiting { .. } {
+        server.fleet_list = .Wanted
+    }
+}
+
+pub fn Server.fleet_status_set(mut server: Server, row: wire.FleetServer) {
+    upsert_fleet(mut server.fleet, row)
+}
+
+pub fn Server.fleet_status_removed(mut server: Server, id: wire.Id) {
+    remove_fleet(mut server.fleet, id)
+}
+
+pub fn Server.fleet_reset(mut server: Server) {
+    server.fleet_list = .NotAsked
+    server.fleet_problem = ""
+    server.fleet.clear()
+}
+
+pub fn Server.fleet_loading(server: Server) -> bool {
+    server.fleet_list is .Wanted || server.fleet_list is .Waiting { .. }
+}
+
+pub fn Server.fleet_failure(server: Server) -> Option<str> {
+    match server.fleet_list {
+        .Failed { problem } => .Some(problem.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Server.fleet_loaded(server: Server) -> bool {
+    server.fleet_list is .Loaded
+}
+
+pub fn Server.fleet_panel_open(server: Server) -> bool {
+    match server.overlay {
+        .Fleet(panel) => panel.hub == server.key,
+        _ => false,
+    }
 }
 
 pub fn Server.fleet_server(server: Server, id: wire.Id) -> Option<wire.FleetServer> {

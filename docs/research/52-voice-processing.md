@@ -34,9 +34,9 @@ An arm64 Linux comparison of the suppressors alone, using the small model where 
 | [v0.2](https://github.com/xiph/rnnoise/tree/904a876dce1f9ab8860c0a5000ed151f9f6eef58) | 20 ms | −5.3 dB | −10.1 dB | −7.7 dB |
 | [70f1d25](https://github.com/xiph/rnnoise/blob/70f1d256acd4b34a572f999a05c87bf00b67730d/model_version) | 20 ms | −5.2 dB | −16.7 dB | −9.0 dB |
 
-The last model took about 1% of one core in the local standalone run. It improved the typing result and built without the missing `os_support.h` from the v0.2 ARM path. Pin the source and model separately in [the build](../../tools/audio-libs.sh). Leave suppression off initially: the delay matters, and the model can remove sustained tones. It does not cancel acoustic echo.
+The last model took about 1% of one core in the local standalone run. It improved the typing result and built without the missing `os_support.h` from the v0.2 ARM path. Pin the source and model separately in [the build](../../tools/audio-libs.sh). Suppression first shipped off because of the delay and because the model can remove sustained tones. It is now [on by default](../DECISIONS.md#voice-and-streams). It does not cancel acoustic echo.
 
-Use **Hear yourself** to try suppression before saving. Both switches and the device controls fit in the 720×480 window.
+Use **Hear yourself** to try suppression before saving. In a 720×480 window the settings scroll, and Tab brings each control into view.
 
 ![Voice settings at 720×480 with noise suppression enabled](../images/voice-settings.png)
 
@@ -77,7 +77,7 @@ Processing and encoding 12 seconds of speech mixed with fan noise and typing too
 
 On unmute or when raising the microphone volume from zero, the app reopens hardware capture and resets the processing state to discard queued audio. The jitter buffer protects the first three packets of a new utterance from depth correction. It tolerates one extra buffered frame so a start delayed by a single playback tick does not cut out the next syllable. To check for sustained audio under packet loss, [the two-client test](../../tools/prove-voice.sh) measures the remote tone in 50 ms windows. Measuring a full second as one waveform let phase changes after a dropped packet cancel audible parts of the tone.
 
-In a separate local call without injected loss, two Linux desktops fed the same recording with fan noise and typing through the file audio backend. One used defaults and the other loaded `noise_suppression: true` from its settings. Comparing the listener output to the matching offline run, every 20 ms frame above 250 RMS in the decoded reference appeared in order and sample-for-sample: 528 frames with defaults and 313 with suppression. The latter includes fewer frames of background noise. The playout offset shifted by one frame between utterances, so a single alignment across the entire recording would understate the match.
+In a separate local call without injected loss, two Linux desktops fed the same recording with fan noise and typing through the file audio backend. One used the defaults of the time, with suppression off, and the other loaded `noise_suppression: true` from its settings. Comparing the listener output to the matching offline run, every 20 ms frame above 250 RMS in the decoded reference appeared in order and sample-for-sample: 528 frames with defaults and 313 with suppression. The latter includes fewer frames of background noise. The playout offset shifted by one frame between utterances, so a single alignment across the entire recording would understate the match.
 
 ## When to move to WebRTC
 

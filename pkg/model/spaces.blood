@@ -235,14 +235,39 @@ priv fn store_member(mut state: State, member: wire.Member) {
     }
 }
 
+priv fn apply_role_answer(mut state: State, user: wire.Id, role: wire.Id, on: bool, mut changes: Vec<Change>) {
+    let ids: Vec<wire.Id> = state.communities.keys()
+    for community in ids {
+        let .Some(found) = state.communities.get_view(community) else { continue }
+        if !found.roles.any({ item => item.id == role }) { continue }
+        let page = state.member_pages.get_cloned(community) ?? MemberPage.new()
+        let changed = false
+        for i in 0..page.members.len() {
+            if page.members[i].user != user || page.members[i].roles.contains(role) == on { continue }
+            let updated = page.members[i].clone()
+            if on { updated.roles.push(role) } else { strip_member_role(mut updated, role) }
+            page.members[i] = updated
+            changed = true
+        }
+        if changed {
+            state.member_pages.insert(community, page)
+            changes.push(Change.Member { community, user, removed: false })
+        }
+    }
+}
+
 priv fn remove_member(mut state: State, community_id: wire.Id, user: wire.Id) {
-    forget_community_person(mut state, community_id, user)
+    evict_cached_member(mut state, community_id, user)
     let _ = state.communities.modify(community_id, |mut community: wire.Community| {
         if community.me is .Some(me) && me.user == user {
             community.me = .None
         }
         if community.member_count > 0 { community.member_count -= 1 }
     })
+}
+
+priv fn evict_cached_member(mut state: State, community_id: wire.Id, user: wire.Id) {
+    forget_community_person(mut state, community_id, user)
     if state.member_pages.get_cloned(community_id) is .Some(page) {
         let updated = page.clone()
         updated.members = updated.members.filter { member => member.user != user }
@@ -303,6 +328,7 @@ priv fn apply_community_added(mut state: State, community: wire.Community) {
 priv fn apply_community_removed(mut state: State, community_id: wire.Id) -> Vec<wire.Id> {
     let ids: Vec<wire.Id> = channels_of_community(state, community_id)
     let _ = state.communities.remove(community_id)
+    let _ = state.custom_reactions.remove(community_id)
     let _ = state.community_people.remove(community_id)
     let _ = state.member_pages.remove(community_id)
     for channel_id in ids {
@@ -328,11 +354,71 @@ priv fn remove_channel_data(mut state: State, channel: wire.Id) {
     remove_marks_for_channel(mut state, channel)
     remove_live_for_channel(mut state, channel)
     let _ = clear_previews_for_channel(mut state, channel)
+    forget_channel_sends(mut state, channel)
+}
+
+pub fn forget_channel_sends(mut state: State, channel: wire.Id) {
     state.pending_sends.retain { pending => pending.channel != channel }
     state.pending_requests.retain({ _, op => !op_for_channel(op, channel) })
 }
 
-priv fn op_for_channel(op: wire.Op, channel: wire.Id) -> bool {
+pub fn dropped_sends_for_channel(state: State, channel: wire.Id) -> Vec<DroppedSend> {
+    let out: Vec<DroppedSend> = []
+    for i in 0..state.pending_sends.len() {
+        if state.pending_sends[i].channel != channel { continue }
+        out.push(DroppedSend {
+            thread: state.pending_sends[i].thread
+            nonce: state.pending_sends[i].nonce.clone()
+            unresolved: state.pending_sends[i].unresolved.len()
+            failed: state.pending_sends[i].failed.is_some()
+        })
+    }
+    out
+}
+
+priv fn change_request_kind(state: State, n: u64) -> Option<(wire.Id, SendAction)> {
+    match state.pending_requests.get_view(n) {
+        .Some(.Edit { channel, .. }) => .Some((channel, .Edit)),
+        .Some(.React { channel, .. }) => .Some((channel, .Reaction)),
+        _ => .None,
+    }
+}
+
+priv fn collect_dropped_requests(mut state: State, keep: |u64, wire.Id| -> bool) -> Vec<DroppedRequest> {
+    let out: Vec<DroppedRequest> = Vec.new()
+    for n in state.pending_requests.keys() {
+        let found = change_request_kind(state, n)
+        let .Some((channel, kind)) = found else { continue }
+        if keep(n, channel) { continue }
+        out.push(DroppedRequest {
+            channel
+            request: n
+            action: kind
+            unresolved: change_unresolved(state, n)
+        })
+        forget_change(mut state, n)
+    }
+    out
+}
+
+pub fn dropped_requests_for_channel(mut state: State, channel: wire.Id) -> Vec<DroppedRequest> {
+    collect_dropped_requests(mut state, { _n, target => target != channel })
+}
+
+pub fn dropped_open_changes(mut state: State) -> Vec<DroppedRequest> {
+    collect_dropped_requests(mut state, { _n, _channel => false })
+}
+
+pub fn dropped_requests_missing(mut state: State, session: wire.Session) -> Vec<DroppedRequest> {
+    let kept: Set<u64> = Set.new()
+    for community in session.communities {
+        for channel in community.channels { let _ = kept.insert(channel.id.raw) }
+    }
+    for direct in session.directs { let _ = kept.insert(direct.id.raw) }
+    collect_dropped_requests(mut state, { _n, channel => kept.contains(channel.raw) })
+}
+
+pub fn op_for_channel(op: wire.Op, channel: wire.Id) -> bool {
     match op {
         .Send { channel: target, .. }
         | .Edit { channel: target, .. }
@@ -351,12 +437,14 @@ priv fn op_for_channel(op: wire.Op, channel: wire.Id) -> bool {
 priv fn clear_spaces(mut state: State) {
     state.users.clear()
     state.communities.clear()
+    state.custom_reactions.clear()
     state.community_people.clear()
     state.member_pages.clear()
     state.channels.clear()
 }
 
 priv fn clear_synced(mut state: State) {
+    state.spaces_loaded = false
     state.fleet = .None
     state.new_people.clear()
     clear_spaces(mut state)
@@ -407,6 +495,7 @@ priv fn load_session(mut state: State, session: wire.Session, mut changes: Vec<C
         apply_voice_set(mut state, member.clone())
     }
     state.letters = session.letters.clone()
+    state.spaces_loaded = true
     changes.push(Change.Session { user: user_id })
 }
 
@@ -414,6 +503,25 @@ priv fn reset_synced(mut state: State) {
     clear_synced(mut state)
     state.cursor = 0
     state.pending_requests.clear()
+}
+
+pub fn clean_custom_reactions(reactions: Vec<wire.CustomReaction>) -> Vec<wire.CustomReaction> {
+    let out: Vec<wire.CustomReaction> = []
+    for reaction in reactions {
+        if out.len() >= wire.MAX_CUSTOM_REACTIONS { break }
+        if reaction.name.is_empty() || !wire.is_image_hash(reaction.image) { continue }
+        if out.any({ item => item.name == reaction.name }) { continue }
+        out.push(reaction.clone())
+    }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+pub fn custom_reactions_for(state: State, community: wire.Id) -> Option<Vec<wire.CustomReaction>> {
+    match state.custom_reactions.get_view(community) {
+        .Some(list) => .Some(list.to_owned()),
+        .None => .None,
+    }
 }
 
 pub fn MemberPage.new() -> MemberPage {

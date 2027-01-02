@@ -57,6 +57,23 @@ priv fn fixture_snapshot_number(mut client: Client) -> u64 needs { Store, std.sy
     0
 }
 
+test "an older client ignores an unknown event variant without disconnecting" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://example/gateway")
+        client.link_up(1)
+        let _ = fixture_sign_in(mut client, test_session("token-1"), 1_000)
+        assert client.ready()
+        let _ = client.take_outbox()
+        let raw = r#"{"t":"Event","at":9,"event":{"t":"LaterFeature","flag":true}}"#
+        let changes = client.receive(raw, 2_000)
+        assert changes.is_empty()
+        assert client.ready()
+        assert client.status is .Online
+        assert client.state.cursor == 3u64
+        assert client.take_outbox().is_empty()
+    }
+}
+
 test "Store.Memory keeps sessions and keyring records per server" {
     provide { Store.Memory } {
         assert Store.load_session("one")? is .None
@@ -131,6 +148,23 @@ test "a session publishes keys, persists without text, and restores to resume" {
         assert resume_out.len() == 1u64
         let resume: wire.Request = wire.decode_request(resume_out[0])?
         assert resume.op == .Resume { token: "token-1", cursor: 0u64 }
+    }
+}
+
+test "a frame with an unknown event type is ignored without dropping the connection" {
+    provide { Store.Memory, std.sys.Random.Fixed } {
+        let client = Client.new_for_server("ws://example/gateway")
+        client.link_up(1)
+        let login = client.ask(.Login { name: "ann", password: "pw", device: "d" })
+        let _ = client.take_outbox()
+        let _ = client.receive(wire.encode_frame(.Reply { n: login, answer: .Session { session: test_session("token-1") } }), 1_000)
+        let _ = client.take_outbox()
+        let ignored = client.receive(r#"{"t":"Event","at":4,"event":{"t":"FutureEvent","value":1}}"#, 2_000)
+        assert ignored.is_empty() && client.ready() && client.status is .Online
+        let ping = client.ask(.Ping)
+        assert client.take_outbox().len() == 1u64
+        let changes = client.receive(wire.encode_frame(.Reply { n: ping, answer: .Done }), 3_000)
+        assert changes.any({ change => change is .Done { .. } }) && client.status is .Online
     }
 }
 
@@ -218,7 +252,7 @@ test "retry clears the failed state, keeps the nonce and queues it once" {
         message: sample_message(target, me)
         failed: .Some(model.FaultInfo { code: wire.FaultCode.Unavailable, message: "offline" })
     })
-    assert c.retry("n1")
+    assert c.retry("n1") is .Sent
     assert c.state.pending_sends.len() == 1
     assert c.state.pending_sends[0].failed is .None
     let out = c.take_outbox()
@@ -226,9 +260,9 @@ test "retry clears the failed state, keeps the nonce and queues it once" {
     let request = try { wire.decode_request(out[0])? } catch { std.json.Bad { .. } => return }
     let matches = request.op is .Send { nonce, .. } && nonce == "n1"
     assert matches
-    assert !c.retry("n1")
+    assert (c.retry("n1") is .Denied)
     assert c.take_outbox().is_empty()
-    assert !c.retry("missing")
+    assert (c.retry("missing") is .Denied)
     }
 }
 
@@ -245,10 +279,10 @@ test "retry leaves a pending message that needs sealing alone" {
         thread: wire.NONE
         text: "secret"
         message: sample_message(target, wire.Id { raw: 1 })
-        needs_sealing: true
+        private: true
         failed: .Some(model.FaultInfo { code: wire.FaultCode.StaleEpoch, message: "old epoch" })
     })
-    assert !c.retry("n2")
+    assert (c.retry("n2") is .Denied)
     assert c.take_outbox().is_empty()
     assert c.state.pending_sends[0].failed is .Some(_)
     }
@@ -290,35 +324,6 @@ test "Store append_keyring appends without replacing earlier records" {
         Store.save_keyring(slot, [test_record("first")])?
         Store.append_keyring(slot, [test_record("second")])?
         assert Store.load_keyring(slot)? == [test_record("first"), test_record("second")]
-    }
-}
-
-test "a blocked channel does not stop another channel" {
-    provide { Store.Memory, std.sys.Random.Fixed } {
-        let client = Client.new()
-        client.link_up(1)
-        let _ = fixture_sign_in(mut client, test_session("fixture"), 1_000)
-        client.state.channels.insert(wire.Id { raw: 1 }, channel(1, .Sealed))
-        client.sending.push(ChannelSending {
-            channel: wire.Id { raw: 1 }
-            actions: [.Send { nonce: "a", channel: wire.Id { raw: 1 }, thread: wire.NONE, body: "one", mentions: [], quote: wire.NONE }]
-            blocked: true
-            blocked_devices: [test_device(1001, wire.Id { raw: 7 }, seal.letter.DeviceKeys.new()?)]
-        })
-        client.sending.push(ChannelSending {
-            channel: wire.Id { raw: 2 }
-            actions: [.Send { nonce: "b", channel: wire.Id { raw: 2 }, thread: wire.NONE, body: "two", mentions: [], quote: wire.NONE }]
-        })
-        drive_actions(mut client, 1_000)
-        assert client.sending[0].blocked && client.sending[0].actions.len() == 1u64
-        assert client.sending[1].actions.len() == 0u64
-        let changes: Vec<model.Change> = client.take_changes()
-        assert changes.any({ change =>
-            match change {
-                .SendFailed { channel, nonce, .. } => channel.raw == 2u64 && nonce == "b",
-                _ => false,
-            }
-        })
     }
 }
 
@@ -423,24 +428,6 @@ test "a fresh login with a new device starts a fresh keyring" {
     }
 }
 
-test "stale epoch retries stop after five tries" {
-    let client = Client.new()
-    let channel = wire.Id { raw: 1 }
-    model.queue_sealed_send(mut client.state, channel, wire.NONE, "n1", "secret", [], wire.NONE)
-    client.sending.push(ChannelSending {
-        channel
-        actions: [.Send { nonce: "n1", channel, thread: wire.NONE, body: "secret", mentions: [], quote: wire.NONE }]
-        waiting_send: true
-    })
-    for i in 0..4u64 {
-        assert handle_stale_epoch(mut client, "n1") is .None
-        assert client.sending[0].actions.len() == 1u64 || i == 4u64
-    }
-    let failed: Option<model.Change> = handle_stale_epoch(mut client, "n1")
-    assert failed is .Some(_)
-    assert client.sending[0].actions.len() == 0u64
-}
-
 test "letters with an unknown sender wait and are not requested twice" {
     provide { Store.Memory, std.sys.Random.Fixed } {
         let client = Client.new_for_server("ws://one/gateway")
@@ -494,10 +481,11 @@ priv struct TestHub {
     events: Vec<wire.Event>,
     next_id: u64,
     seq: Map<model.ThreadKey, u64>,
+    sent: Map<str, wire.Message>,
 }
 
 priv fn test_hub() -> TestHub {
-    TestHub { devices: [], otks: Map.new(), letters: [], events: [], next_id: 1u64, seq: Map.new() }
+    TestHub { devices: [], otks: Map.new(), letters: [], events: [], next_id: 1u64, seq: Map.new(), sent: Map.new() }
 }
 
 priv fn hub_device(hub: TestHub, id: wire.Id) -> Option<wire.Device> {
@@ -619,6 +607,10 @@ priv fn hub_handle(mut hub: TestHub, user: wire.Id, device: wire.Id, op: wire.Op
             .Done
         },
         .Send { channel, thread, nonce, body, sealed, epoch, mentions, quote, forwarded } => {
+            let key: str = "${user.raw}:${nonce}"
+            if !nonce.is_empty() && hub.sent.get_cloned(key.clone()) is .Some(existing) {
+                return .Sent { message: existing }
+            }
             let id = hub.next_id
             hub.next_id += 1u64
             let base: u64 = hub.seq.get_cloned(model.ThreadKey { channel, thread }) ?? 0u64
@@ -640,6 +632,7 @@ priv fn hub_handle(mut hub: TestHub, user: wire.Id, device: wire.Id, op: wire.Op
                 info: .None
             }
             hub.events.push(.MessageSent { message: message.clone(), nonce: nonce.clone() })
+            if !nonce.is_empty() { hub.sent.insert(key, message.clone()) }
             .Sent { message }
         },
         _ => .Done,
@@ -1855,7 +1848,7 @@ test "forwarding an open message preserves raw body and marks a fresh top-level 
             _ => false,
         } })
         assert client.state.pending_sends[0].message.forwarded
-        assert client.retry(nonce)
+        assert client.retry(nonce) is .Sent
         let retried: Vec<str> = client.take_outbox()
         assert retried.len() == 1u64
         let again: wire.Request = try { wire.decode_request(retried[0])? } catch { std.json.Bad { .. } => { assert false; return } }
@@ -1966,13 +1959,13 @@ test "a refused private forward waits for a manual retry even after a reconnect"
         let _ = feed(mut p.a, .Reply { n: resume.n, answer: .Done })
         assert p.a.take_outbox().is_empty()
         assert p.a.state.pending_sends[0].failed.is_some()
-        assert p.a.retry(nonce)
+        assert p.a.retry(nonce) is .Sent
         let _ = p.a.tick(6_100)
         let .Some(second) = hub_next_send(mut p.hub, mut p.a, ALICE, ADEV, 6_100, nonce) else { assert false; return }
         assert p.a.state.pending_sends[0].forward_source == .Some(source)
         assert second.op is .Send { body: "", forwarded: false, sealed, .. } && !sealed.is_empty()
         let _ = feed(mut p.a, .Fault { n: second.n, code: .Forbidden, message: "not allowed" })
-        assert !p.a.retry(nonce) && !p.a.is_sealing()
+        assert (p.a.retry(nonce) is .Denied) && !p.a.is_sealing()
     }
 }
 
@@ -2158,11 +2151,7 @@ test "forwarding in a private chat seals a fresh top-level note marked forwarded
         assert client_a.state.pending_sends[0].message.body == body
         assert client_a.state.pending_sends[0].message.mentions.is_empty()
         assert client_a.state.pending_sends[0].message.quote.is_none()
-        let action_forwarded = false
-        if client_a.sending.len() > 0u64 && client_a.sending[0].actions.len() > 0u64 {
-            if client_a.sending[0].actions[0] is .Send { forwarded, .. } { action_forwarded = forwarded }
-        }
-        assert action_forwarded
+        assert client_a.is_sealing()
 
         let .Some(first) = hub_next_send(mut hub, mut client_a, alice, a_device, 2_000, nonce) else {
             assert false
@@ -2213,7 +2202,7 @@ test "forwarding in a private chat seals a fresh top-level note marked forwarded
             _ => false,
         } })
         assert client_a.state.pending_sends[0].message.forwarded
-        assert client_a.retry(nonce)
+        assert client_a.retry(nonce) is .Sent
         let _ = client_a.tick(2_300)
         let .Some(third) = hub_next_send(mut hub, mut client_a, alice, a_device, 2_300, nonce) else {
             assert false
@@ -2274,5 +2263,50 @@ test "a login already sent is not sent twice when the link closes in flight" {
         let retry = client.ask(.Login { name: "ann", password: "pw", device: "Desktop" })
         assert retry > 0u64
         assert client.take_outbox().len() == 1u64
+    }
+}
+
+test "outbox frames stay unmarked until accepted and safety runs again before retry" {
+    provide { Store.Memory, std.sys.Random.Live } {
+        let c = Client.new_for_server("ws://outbox.test/gateway")
+        c.link_up(1)
+        let _ = fixture_sign_in(mut c, test_session("token"), 1_000)
+        let _ = c.take_outbox()
+        let channel = wire.Id { raw: 200 }
+        c.state.channels.insert(channel, wire.Channel {
+            id: channel
+            community: wire.NONE
+            kind: .Text
+            name: "general"
+            privacy: .Open
+            members: [test_user().id]
+        })
+        let key = model.ThreadKey { channel, thread: wire.NONE }
+        let .Some(first) = c.enqueue_message(key, "one", [], wire.NONE) else {
+            assert false
+            return
+        }
+        let .Some(second) = c.enqueue_message(key, "two", [], wire.NONE) else {
+            assert false
+            return
+        }
+        assert c.state.pending_sends[0].unresolved.is_empty()
+        assert c.state.pending_sends[1].unresolved.is_empty()
+        let seen = 0u64
+        assert c.flush_outbox(c.state.now_ms, { _text => seen += 1; seen == 1 })
+        assert seen == 2u64
+        assert c.state.pending_sends[0].unresolved.len() == 1u64
+        assert c.state.pending_sends[1].unresolved.is_empty()
+        assert c.outbox.len() == 1
+        c.state.sealed_broken = true
+        assert !c.flush_outbox(c.state.now_ms, { _text => true })
+        assert c.state.pending_sends[1].unresolved.is_empty()
+        let changes = c.take_changes()
+        assert changes.any({ change => match change {
+            .SendFailed { nonce, delivery, .. } => nonce == second && delivery is .NotSent,
+            _ => false,
+        } })
+        assert c.outbox.is_empty()
+        let _ = first
     }
 }

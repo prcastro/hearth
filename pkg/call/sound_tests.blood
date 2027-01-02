@@ -1,0 +1,178 @@
+namespace call
+
+priv fn s_live_call() -> Call {
+    s_call_with(.Live, false)
+}
+
+priv fn s_call_with(move state: State, loopback: bool) -> Call {
+    let control = Control {
+        state,
+        loopback,
+        stats: Stats { running: true },
+    }
+    let shared = std.sync.Shared.new_mutex<Control>(control)
+    Call { control: shared, mic: .None, playback: .None }
+}
+
+priv fn s_pcm(samples: [i16]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(samples.len() * 2)
+    for sample in samples {
+        let value: u16 = sample.to_u16()
+        bytes.push((value & 0xFFu16).to_u8())
+        bytes.push((value >> 8u16).to_u8())
+    }
+    bytes
+}
+
+test "sound PCM16 upsamples four times with linear interpolation" {
+    let bytes = s_pcm([0i16, 100i16, -100i16])
+    let upsampled = upsample_sound_pcm(bytes.view_of())
+    assert upsampled.len() == 12
+    let expected: [i16; 12] = [0, 25, 50, 75, 100, 50, 0, -50, -100, -100, -100, -100]
+    for i in 0..12u64 {
+        assert upsampled[i] == expected[i]
+    }
+}
+
+test "sound PCM accepts nonempty even bytes up to two seconds" {
+    let empty: [u8; 0] = []
+    assert !valid_sound_pcm(empty)
+    let odd: [u8; 1] = [0]
+    assert !valid_sound_pcm(odd)
+    let pair: [u8; 2] = [0, 0]
+    assert valid_sound_pcm(pair)
+    let max_bytes = Vec.filled(wire.MAX_SOUND_BYTES, 0u8)
+    assert valid_sound_pcm(max_bytes.view_of())
+    let too_large = Vec.filled(wire.MAX_SOUND_BYTES + 2, 0u8)
+    assert !valid_sound_pcm(too_large.view_of())
+}
+
+test "play_sound rejects malformed PCM and inactive or loopback calls" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let live = s_live_call()
+            let empty: [u8; 0] = []
+            live.play_sound(7, empty)
+            let odd: [u8; 1] = [0]
+            live.play_sound(7, odd)
+            let too_large = Vec.filled(wire.MAX_SOUND_BYTES + 2, 0u8)
+            live.play_sound(7, too_large.view_of())
+            assert take_sound_chunk(live.control, true) is .None
+            let valid = s_pcm([1000i16])
+            let connecting = s_call_with(State.Connecting, false)
+            connecting.play_sound(7, valid.view_of())
+            assert take_sound_chunk(connecting.control, true) is .None
+            let loopback = s_call_with(State.Live, true)
+            loopback.play_sound(7, valid.view_of())
+            assert take_sound_chunk(loopback.control, true) is .None
+            live.reap()
+            connecting.reap()
+            loopback.reap()
+        }
+    }
+}
+
+test "play_sound keeps one newest sound and ends after its samples" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let call = s_live_call()
+            let first = s_pcm([1000i16])
+            call.play_sound(3, first.view_of())
+            let second = s_pcm([2000i16])
+            call.play_sound(3, second.view_of())
+            let chunk = take_sound_chunk(call.control, true)
+            match chunk {
+                .Some(got) => {
+                    assert got.samples[0] == 2000 && got.samples[3] == 2000
+                },
+                .None => assert false,
+            }
+            assert take_sound_chunk(call.control, true) is .None
+            let tail_input = [1000i16; 241]
+            let pcm = s_pcm(tail_input)
+            call.play_sound(3, pcm.view_of())
+            let full = take_sound_chunk(call.control, true)
+            match full {
+                .Some(got) => assert got.samples[0] == 1000 && got.samples[959] == 1000,
+                .None => assert false,
+            }
+            let tail = take_sound_chunk(call.control, true)
+            match tail {
+                .Some(got) => {
+                    assert got.samples[0] == 1000 && got.samples[3] == 1000
+                    assert got.samples[4] == 0
+                },
+                .None => assert false,
+            }
+            assert take_sound_chunk(call.control, true) is .None
+            call.reap()
+        }
+    }
+}
+
+priv fn s_sound_amplitude(master: u16, source: u16) -> i32 needs { NativeAudio, std.sys.Net } {
+    let call = s_live_call()
+    call.set_playback_volume(master)
+    call.set_participant_volume(7, source)
+    let pcm = s_pcm([1000i16])
+    call.play_sound(7, pcm.view_of())
+    let chunk = take_sound_chunk(call.control, true)
+    let mixed: [i16; 960] = [0; 960]
+    let result = match chunk {
+        .Some(sound) => {
+            let slots: Vec<RemoteSlot> = Vec.with_capacity(MAX_SOURCES)
+            for _ in 0..MAX_SOURCES {
+                slots.push(new_remote_slot())
+            }
+            let volumes: [u16; 25] = [VOLUME_DEFAULT; 25]
+            let tick = render_tick_levels(mut slots, 0, mut mixed, master, volumes, sound)
+            assert tick.audible == 0 && tick.played == 0
+            mixed[0].to_i32()
+        },
+        .None => {
+            assert false
+            0
+        },
+    }
+    call.reap()
+    result
+}
+
+test "play_sound respects source and playback volumes without marking speaking" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            assert s_sound_amplitude(100, 100) == 1000
+            assert s_sound_amplitude(100, 50) == 500
+            assert s_sound_amplitude(50, 100) == 500
+            assert s_sound_amplitude(50, 50) == 250
+            assert s_sound_amplitude(100, 0) == 0
+            assert s_sound_amplitude(0, 100) == 0
+        }
+    }
+}
+
+test "deafen and mute others discard sound while microphone mute keeps playback" {
+    provide { std.Unsafe } {
+        provide { TestEnv } {
+            let call = s_live_call()
+            let pcm = s_pcm([4000i16])
+            call.play_sound(7, pcm.view_of())
+            call.set_mute_others(true)
+            assert take_sound_chunk(call.control, true) is .None
+            call.set_mute_others(false)
+            assert take_sound_chunk(call.control, true) is .None
+            call.play_sound(7, pcm.view_of())
+            call.set(Voice { deafened: true })
+            assert take_sound_chunk(call.control, true) is .None
+            call.set(Voice {})
+            assert take_sound_chunk(call.control, true) is .None
+            call.play_sound(7, pcm.view_of())
+            call.set(Voice { muted: true })
+            assert take_sound_chunk(call.control, true) is .Some(_)
+            call.play_sound(7, pcm.view_of())
+            call.stop()
+            assert take_sound_chunk(call.control, true) is .None
+            call.reap()
+        }
+    }
+}

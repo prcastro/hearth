@@ -6,6 +6,12 @@ priv struct MadeLine {
 }
 
 @derive(std.Json)
+priv struct RenameLine {
+    community: wire.Id,
+    name: str,
+}
+
+@derive(std.Json)
 priv struct InviteLine {
     code: str,
 }
@@ -294,24 +300,62 @@ priv fn wait_pending_clear(mut conn: Conn) needs { std.sys.Clock, client.Store, 
 priv fn wait_history_share(mut conn: Conn, target: wire.Id)
     needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failure } {
     let observed_deadline: Option<u64> = .None
+    let observed_wait_due_ms: Option<u64> = .None
     let monotonic_deadline = now_ns()
+    let waiting_since_ns: Option<u64> = .None
+    let seen_remaining: Option<u64> = .None
+    let announced: bool = false
     loop {
         for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
         for change in conn.changes {
             match change {
                 .HandoverDone { device } if device == target => return,
+                .HandoverLimit { device } if device == target => fail Failure.runtime(client.HISTORY_LIMIT_MESSAGE),
                 .HandoverFailed { device } if device == target => fail Failure.runtime("History couldn’t be sent. Try again."),
                 _ => (),
             }
         }
-        let .Some(wall_deadline) = conn.client.handover_deadline(target) else {
-            fail Failure.runtime("History couldn’t be sent. Try again.")
+        let remaining = conn.client.handover_remaining(target)
+        if handover_progressed(seen_remaining, remaining) {
+            waiting_since_ns = .None
+            observed_wait_due_ms = .None
+        }
+        if remaining is .Some(current) {
+            seen_remaining = .Some(current)
         }
         if !conn.online { fail Failure.runtime("History couldn’t be sent. Try again.") }
         let now = now_ns()
-        if observed_deadline != .Some(wall_deadline) {
-            observed_deadline = .Some(wall_deadline)
-            monotonic_deadline = sat_add_ms(now, wall_deadline.saturating_sub(wall_ms()))
+        let wall_now = wall_ms()
+        if conn.client.handover_wait(target) is .Some(wait) {
+            match observe_wait(observed_wait_due_ms, waiting_since_ns, now, wall_now, wait.until_ms, monotonic_deadline, conn.wait_window_ms) {
+                .Same => (),
+                .TooLong { remaining_ms } => {
+                    if wait.reason is .ServerLimit { fail rate_limit_failure(remaining_ms) } else { fail device_wait_failure(remaining_ms) }
+                },
+                .Wait { observed_due_ms: next_due, waiting_since_ns: next_since, deadline_ns: next_deadline } => {
+                    observed_wait_due_ms = .Some(next_due)
+                    waiting_since_ns = .Some(next_since)
+                    monotonic_deadline = next_deadline
+                    if wait.reason is .ServerLimit {
+                        announced = rate_limit_notice(announced)
+                    } else {
+                        announced = device_wait_notice(announced)
+                    }
+                },
+            }
+        } else {
+            let .Some(wall_deadline) = conn.client.handover_deadline(target) else {
+                fail Failure.runtime("History couldn’t be sent. Try again.")
+            }
+            if observed_deadline != .Some(wall_deadline) {
+                observed_deadline = .Some(wall_deadline)
+                let ordinary = sat_add_ms(now, wall_deadline.saturating_sub(wall_now))
+                let next = std.num.max(monotonic_deadline, ordinary)
+                monotonic_deadline = match waiting_since_ns {
+                    .Some(since) => std.num.min(next, sat_add_ms(sat_add_ms(since, conn.wait_window_ms), IO_TIMEOUT_MS)),
+                    .None => next,
+                }
+            }
         }
         if now >= monotonic_deadline { fail Failure.runtime("History couldn’t be sent. Try again.") }
         let _ = pump(mut conn, clamp_pump((monotonic_deadline - now) / 1_000_000))?
@@ -439,10 +483,14 @@ priv fn send_body(mut conn: Conn, key: model.ThreadKey, body: str) -> wire.Messa
     message ?? fail Failure.runtime("the server did not confirm the message")
 }
 
-priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str, action: Option<(wire.Id, bool)> = .None) -> Option<wire.Message>
+priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str) -> Option<wire.Message>
     needs { std.sys.Clock, client.Store, std.sys.Net, std.sys.Random, std.sys.Stdio }
     fails { Failure } {
     let deadline: u64 = sat_add_ms(now_ns(), IO_TIMEOUT_MS)
+    let waiting_since_ns: Option<u64> = .None
+    let observed_due_ms: Option<u64> = .None
+    let announced_server: bool = false
+    let announced_device: bool = false
     loop {
         for change in conn.client.take_changes() { conn.changes.push(change.clone()) }
         show_notices(mut conn)
@@ -453,26 +501,38 @@ priv fn wait_action(mut conn: Conn, key: model.ThreadKey, nonce: str, action: Op
                     let message = find_timeline_message(conn.client.state, key, id) ?? fail Failure.runtime("the confirmed message is not available")
                     return .Some(message)
                 },
-                .ActionDone { channel, message, reaction, .. } if channel == key.channel && action == .Some((message, reaction)) => return .None,
-                .RetryScheduled { channel, nonce: waiting, due_ms } if channel == key.channel && waiting == nonce => {
-                    let remaining = due_ms.saturating_sub(wall_ms())
-                    let extended = sat_add_ms(now_ns(), remaining.saturating_add(IO_TIMEOUT_MS))
-                    deadline = std.num.max(deadline, extended)
-                    std.sys.Stdio.eprintln("The server asked us to wait. We’ll try again automatically.")
-                },
+                .ActionDone { channel, nonce: done } if channel == key.channel && done == nonce => return .None,
                 .SendFailed { channel, nonce: failed, fault, .. } if channel == key.channel && failed == nonce =>
                     fail Failure.runtime(fault_text(fault.code, fault.message, fault.retry_ms)),
                 .Blocked { channel, nonce: waiting, users, devices, .. } if channel == key.channel && waiting == nonce =>
                     fail Failure.runtime(blocked_command(users, devices)),
-                .ReloginRequired { message } => fail Failure.runtime(message.clone()),
+                .ReloginRequired { message } => fail Failure.runtime(message),
                 .Reset => fail Failure.runtime("the server reset the session"),
                 _ => (),
+            }
+        }
+        if conn.client.action_wait(key.channel) is .Some(wait) {
+            match observe_wait(observed_due_ms, waiting_since_ns, now_ns(), wall_ms(), wait.until_ms, deadline, conn.wait_window_ms) {
+                .Same => (),
+                .TooLong { remaining_ms } => {
+                    if wait.reason is .ServerLimit { fail rate_limit_failure(remaining_ms) } else { fail device_wait_failure(remaining_ms) }
+                },
+                .Wait { observed_due_ms: next_due, waiting_since_ns: next_since, deadline_ns: next_deadline } => {
+                    observed_due_ms = .Some(next_due)
+                    waiting_since_ns = .Some(next_since)
+                    deadline = next_deadline
+                    if wait.reason is .ServerLimit {
+                        announced_server = rate_limit_notice(announced_server)
+                    } else {
+                        announced_device = device_wait_notice(announced_device)
+                    }
+                },
             }
         }
         if conn.down is .Some(reason) {
             fail Failure.runtime("connection closed: ${reason}")
         }
-        if action.is_some() && !conn.client.is_sealing() { fail Failure.runtime("the server did not confirm the change") }
+        if !conn.client.is_sealing() && !conn.client.state.pending_sends.any({ pending => pending.nonce == nonce }) { fail Failure.runtime("the server did not confirm the change") }
         let now: u64 = now_ns()
         if now >= deadline {
             fail Failure.runtime("timed out waiting for the message to be confirmed")
@@ -693,9 +753,9 @@ priv fn execute_prepared(
                 let source = find_edit_source(mut conn, channel_id, message_id)?
                 let key = model.ThreadKey { channel: channel_id, thread: source.thread }
                 clear_events(mut conn)
-                conn.client.edit(key, message_id, body.clone(), [])
+                let nonce = conn.client.edit(key, message_id, body.clone(), [])
                 flush_outbox(mut conn)?
-                let _ = wait_action(mut conn, key, "", .Some((message_id, false)))?
+                let _ = wait_action(mut conn, key, nonce ?? "")?
             }
             emit_json<EditedLine>(EditedLine { message: message_id, body: body.clone() })?
         }
@@ -709,9 +769,9 @@ priv fn execute_prepared(
                 let thread = find_message_thread(mut conn, channel_id, message_id)
                 let key = model.ThreadKey { channel: channel_id, thread }
                 clear_events(mut conn)
-                conn.client.react(key, message_id, emoji.clone(), true)
+                let nonce = conn.client.react(key, message_id, emoji.clone(), true)
                 flush_outbox(mut conn)?
-                let _ = wait_action(mut conn, key, "", .Some((message_id, true)))?
+                let _ = wait_action(mut conn, key, nonce ?? "")?
             }
             emit_json<ReactionLine>(ReactionLine { message: message_id, emoji: emoji.clone() })?
         }
@@ -721,6 +781,20 @@ priv fn execute_prepared(
             match answer {
                 .Made { id } => emit_json<MadeLine>(MadeLine { id })?
                 _ => fail Failure.runtime("unexpected answer to create-community"),
+            }
+        }
+        .RenameCommunity { community, name } => {
+            let community_id: wire.Id = resolve_community(conn.client.state, community)?
+            let answer: wire.Answer = ask_answer(mut conn, .UpdateCommunity { community: community_id, name: .Some(name.clone()) })?
+            match answer {
+                .Done => {
+                    let canonical: str = match conn.client.state.communities.get_view(community_id) {
+                        .Some(found) => found.name.clone(),
+                        .None => name.trim(),
+                    }
+                    emit_json<RenameLine>(RenameLine { community: community_id, name: canonical })?
+                }
+                _ => fail Failure.runtime("unexpected answer to rename-community"),
             }
         }
         .Invite { community, uses, ttl_s } => {
@@ -856,7 +930,7 @@ priv fn raw_request_info(kind: Kind) -> (u64, bool) fails { Failure } {
     }
 }
 
-pub fn client_main(command: Command) -> Result<(), Failure>
+pub fn client_main(command: Command, wait_window_ms: u64) -> Result<(), Failure>
     needs {
         std.sys.Clock,
         std.sys.Env,
@@ -877,11 +951,11 @@ pub fn client_main(command: Command) -> Result<(), Failure>
         .None => client.default_root(),
     }
     provide { client.Store.File(root.clone()) } {
-        run_client(command, root)
+        run_client(command, root, wait_window_ms)
     }
 }
 
-priv fn run_client(command: Command, root: str) -> Result<(), Failure>
+priv fn run_client(command: Command, root: str, wait_window_ms: u64) -> Result<(), Failure>
     needs {
         std.sys.Clock,
         client.Store,
@@ -964,6 +1038,7 @@ priv fn run_client(command: Command, root: str) -> Result<(), Failure>
             down: .None
             inbox: []
             changes: []
+            wait_window_ms: wait_window_ms
         }
         let config: link.Config = link.Config {
             url: command.url.clone()

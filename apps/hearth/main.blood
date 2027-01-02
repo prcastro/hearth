@@ -18,15 +18,26 @@ pub fn main() -> u8 {
         call.NativeAudio,
         call.NativeVideo,
         call.NativeScreen,
+        call.NativeCamera,
         Paths.Native,
         OpenUrl.Native,
         EmojiFont.Native,
         EmojiFontNative,
+        IconPng,
+        WindowIconNative,
+        WindowIcon.Native,
+        ClipboardImage.Native,
+        ClipboardImageNative,
+        EmojiPackNative,
         UpdateNative,
         WindowsShell,
         WindowNudge,
         LinuxNotify,
-        Notify.Native
+        PanelHints,
+        PanelHost.Native,
+        Notify.Native,
+        NativePicker,
+        FilePicker.Native
     } {
         let args = std.os.args()
         let resolved = address_from_args(args.view_of())
@@ -188,29 +199,76 @@ priv fn voice_wake_fd(app: App) -> i32 {
 
 priv fn App.send_closing(mut app: App, nets: Vec<NetConn>) needs { std.sys.Net } {
     let pending = std.mem.take(mut app.closing)
+    let kept: Vec<ClosingMessage> = Vec.new()
+    let blocked: Vec<ServerKey> = Vec.new()
     for item in move pending {
-        for j in 0..nets.len() {
-            if nets[j].key == item.key {
-                let _ = nets[j].net.send_text(item.conn, item.text)
-                break
+        if !blocked.contains(item.key) {
+            let found = false
+            let sent = false
+            for j in 0..nets.len() {
+                if nets[j].key == item.key {
+                    found = true
+                    if nets[j].net.send_text(item.conn, item.text) { sent = true }
+                    break
+                }
             }
+            if sent { continue }
+            if found { blocked.push(item.key) }
         }
+        if blocked.contains(item.key) { kept.push(item) }
     }
+    app.closing = kept
 }
 
-priv fn App.send_outboxes(mut app: App, nets: Vec<NetConn>) needs { std.sys.Net } {
+@derive(Copy)
+pub struct OutboxFlush {
+    pub redraw: bool
+    pub queued: bool
+}
+
+pub fn App.flush_outbox_at(mut app: App, slot: u64) -> OutboxFlush needs { client.Store, std.sys.Random } {
+    if slot >= app.servers.len() { return OutboxFlush { redraw: false, queued: false } }
+    let before = app.servers[slot].client.outbox.len()
+    app.servers[slot].client.check_outbox()
+    let changes: Vec<model.Change> = app.servers[slot].client.take_changes()
+    let redraw = changes.len() > 0
+    if redraw {
+        app.acknowledge_handover_done_at(slot, changes)
+        app.refresh_server(slot, changes)
+    }
+    let queued = app.servers[slot].client.outbox.len() > before
+    OutboxFlush { redraw, queued }
+}
+
+pub fn App.send_outbox_to(mut app: App, slot: u64, net: link.Client, conn: u64) needs { std.sys.Net } {
+    if slot >= app.servers.len() || app.servers[slot].outbox_refused { return }
+    let now = app.now_ms
+    let refused = false
+    let _ = app.servers[slot].client.flush_outbox(now, { text =>
+        let ok = net.send_text(conn, text)
+        if !ok { refused = true }
+        ok
+    })
+    if refused { app.servers[slot].outbox_refused = true }
+}
+
+priv fn App.send_outboxes(mut app: App, nets: Vec<NetConn>) -> OutboxFlush needs { std.sys.Net, client.Store, std.sys.Random } {
+    let redrawn = false
+    let queued = false
     for i in 0..app.servers.len() {
         let key = app.servers[i].key
-        let texts = app.servers[i].client.take_outbox()
-        if texts.len() == 0 { continue }
+        let flushed = app.flush_outbox_at(i)
+        if flushed.redraw { redrawn = true }
+        if flushed.queued { queued = true }
         for j in 0..nets.len() {
             if nets[j].key == key {
                 let conn = app.servers[i].client.conn
-                for text in move texts { let _ = nets[j].net.send_text(conn, text) }
+                app.send_outbox_to(i, nets[j].net, conn)
                 break
             }
         }
     }
+    OutboxFlush { redraw: redrawn, queued }
 }
 
 priv fn show(root: str, address: str) needs {
@@ -239,10 +297,16 @@ priv fn show(root: str, address: str) needs {
     call.NativeAudio,
     call.NativeVideo,
     call.NativeScreen,
+    call.NativeCamera,
     Paths,
     OpenUrl,
     EmojiFont,
+    WindowIcon,
+    PanelHost,
+    EmojiPackNative,
     Notify,
+    FilePicker,
+    ClipboardImage,
     UpdateNative,
 } {
     let host = VoiceHost.new(-1)
@@ -250,6 +314,8 @@ priv fn show(root: str, address: str) needs {
     let app = App.new(theme.Theme.default())
     app.notices.wake_fd = Notify.start()
     defer Notify.stop()
+    app.picker.wake_fd = FilePicker.start()
+    defer FilePicker.stop()
     app.load_saved_servers(root, address)
     app.settings_path = app_settings_path()
     app.settings = load_app_settings(app.settings_path)
@@ -258,38 +324,50 @@ priv fn show(root: str, address: str) needs {
     app.zone_offset = zone_offset_or_zero(std.sys.Clock.wall())
     app.allow_private_media = allow_private_media()
     let _ = cleanup_video_leftovers()
-    let window = ui.app.Runner.open<ui.app.Main, Msg>()
-    let emoji_font = attach_emoji_font(mut window, ui.app.MAIN)
-    defer release_emoji_font(emoji_font)
-    defer window.close()
+    let window = ui.app.Runner.open<DesktopWindow, Msg>()
+    let fonts = attach_fonts(mut window)
+    defer release_fonts(fonts)
     defer { let _ = cleanup_video_leftovers() }
     let slot = std.sync.Shared.new_mutex<u64>(0)
     defer std.sync.Shared.release_mutex<u64>(move slot)
+    let emoji_cache = std.sync.Shared.new_mutex<EmojiImageCache>(EmojiImageCache.new())
+    defer std.sync.Shared.release_mutex<EmojiImageCache>(move emoji_cache)
     let ready = false
     let update_thread: Option<std.sys.Thread<UpdateResult>> = .None
+    let icon_thread: Option<std.sys.Thread<bool>> = .None
     let emoji_checked = false
     let media_hub = Hub.new()
     let media_router = Hub.router(media_hub)
     let media_temp_root = Paths.temp_root()
     scope {
-        provide { Measure.Window(slot) } {
+        provide { Measure.Window(slot), EmojiImages.Window(slot, emoji_cache) } {
             let closing: Vec<NetConn> = Vec.with_capacity<NetConn>(4)
             let net_budget = link.Budget.new(link.MAX_TOTAL_QUEUED_BYTES)
             defer link.Budget.release(move net_budget)
             let nets = app.sync_nets([], mut closing, net_budget)
             let event_turn: u64 = 0
-            while window.next(mut app, shell, draw, on) {
+            while window.next(mut app, shell, desktop_draw, on) {
+                if !window.is_open(.Main) { break }
+                app.sync_share_panel(mut window)
+                let screen_fullscreen = app.voice.screen.fullscreen
+                let screen_covered = app.voice.screen.covers_window()
+                let overlay_covered = !(app.servers[app.shown].overlay is .None)
                 for event in Notify.take() {
                     match event {
                         .Dropped { token } => app.forget_notice(token),
                         .Activated { token } => {
                             if app.notice_target_ready(token) { Notify.activate() }
-                            if window.send(mut app, ui.app.MAIN, .NoticeClick { token }, on) {
+                            if window.send(mut app, .Main, .NoticeClick { token }, on) {
                                 window.invalidate_all()
                             } else {
                                 app.forget_notice(token)
                             }
                         }
+                    }
+                }
+                for event in FilePicker.take() {
+                    if window.send(mut app, .Main, .Picker(event.clone()), on) {
+                        window.invalidate_all()
                     }
                 }
                 app.now_ms = now_ms()
@@ -298,12 +376,15 @@ priv fn show(root: str, address: str) needs {
                     app.servers[i].main.messages.zone_offset = app.zone_offset
                     app.servers[i].side.messages.zone_offset = app.zone_offset
                 }
-                let handle = window.window_handle(ui.app.MAIN)
+                let handle = window.window_handle(.Main)
+                if handle != 0 {
+                    if window.window(.Main) is .Some(info) {
+                        app.voice.screen.host.follow(handle, ui.Size { w: info.w, h: info.h }, app.now_ms)
+                    }
+                }
                 if handle != 0 && !emoji_checked {
                     emoji_checked = true
-                    if emoji_font is .Some(file) && !emoji_font_registered(file, handle) {
-                        std.sys.Stdio.eprintln("hearth: emoji font unavailable; emoji will not render.")
-                    }
+                    report_fonts(fonts, handle)
                 }
                 if handle != 0 && !ready {
                     app.updates = initial_update_state(UPDATE_TAG)
@@ -314,6 +395,7 @@ priv fn show(root: str, address: str) needs {
                         app.servers[i].main.composer.refresh(state)
                         app.servers[i].side.composer.refresh(state2)
                     }
+                    icon_thread = start_window_icon(move icon_thread)
                     window.invalidate_all()
                     ready = true
                 }
@@ -327,6 +409,8 @@ priv fn show(root: str, address: str) needs {
                 for i in 0..nets.len() { let _ = nets[i].wake.drain() }
                 let any_event = false
                 let more_events = false
+                let notices_redrawn = false
+                let queued_now = false
                 let net_count: u64 = nets.len()
                 if net_count > 0u64 {
                     let start: u64 = event_turn % net_count
@@ -352,29 +436,23 @@ priv fn show(root: str, address: str) needs {
                         if !drained { more_events = true }
                     }
                 }
-                if any_event {
-                    app.mark_seen()
-                    window.invalidate_all()
-                }
+                if any_event { window.invalidate_all() }
                 for i in 0..app.servers.len() {
                     if app.servers[i].locked && app.servers[i].client.status is .Online {
                         if !app.servers[i].client.persist() { window.invalidate_all() }
                     }
-                    let notices: Vec<model.Change> = app.servers[i].client.take_changes()
-                    if notices.len() > 0 {
-                        app.acknowledge_handover_done_at(i, notices)
-                        app.refresh_server(i, notices)
-                        window.invalidate_all()
-                    }
                 }
-                if app.modal_focus_pending { let _ = window.send(mut app, ui.app.MAIN, .NetReady, on) }
-                app.send_outboxes(nets)
+                send_main_focus(mut app, mut window)
+                let flushed = app.send_outboxes(nets)
+                if flushed.redraw { notices_redrawn = true; window.invalidate_all() }
+                if flushed.queued { queued_now = true; window.invalidate_all() }
                 app.send_closing(nets)
                 if app.manifest_dirty {
                     let _ = app.save_servers(root)
                     app.manifest_dirty = false
                 }
                 let changed = app.run_errands(handle, mut media_hub)
+                send_main_focus(mut app, mut window)
                 let outcomes: Vec<MediaOutcome> = []
                 let _ = Hub.poll(mut media_hub, mut outcomes)
                 while true {
@@ -385,17 +463,30 @@ priv fn show(root: str, address: str) needs {
                     Hub.attach(mut media_hub, id, move task)
                 }
                 let had_media = outcomes.len() > 0
-                for outcome in move outcomes { app.apply_media_outcome(handle, move outcome) }
+                for outcome in move outcomes {
+                    match move outcome {
+                        .Clipboard(image) => app.finish_clipboard_paste(move image, mut media_hub)
+                        other => app.apply_media_outcome(handle, move other)
+                    }
+                }
+                let photos_changed = app.load_shown_photos(handle)
                 VoiceHost.set_wake(mut host, voice_wake_fd(app))
+                if app.save_volume_at != 0 && app.now_ms >= app.save_volume_at { app.flush_console_volume() }
                 apply_voice_ops(mut host, mut app.voice)
                 let voice_changed = app.take_voice_snapshot(VoiceHost.poll(mut host))
                 let video_changed = app.poll_screens(host, handle)
+                let screen_toggled = app.settle_screen_turn(screen_fullscreen, screen_covered)
+                let revealed = (screen_covered && !app.voice.screen.covers_window())
+                    || (overlay_covered && app.servers[app.shown].overlay is .None)
+                if any_event || notices_redrawn || changed || had_media || revealed { app.mark_seen() }
                 AlertHost.poll(mut alert_host)
                 if !app.settings.message_sound { AlertHost.stop(mut alert_host) }
                 if app.take_alert_requests() > 0 {
                     let _ = AlertHost.trigger(mut alert_host, notification_audio_config(app.voice.settings))
                 }
-                app.send_outboxes(nets)
+                let flushed_again = app.send_outboxes(nets)
+                if flushed_again.redraw { notices_redrawn = true; window.invalidate_all() }
+                if flushed_again.queued { queued_now = true; window.invalidate_all() }
                 app.send_closing(nets)
                 if app.manifest_dirty {
                     let _ = app.save_servers(root)
@@ -404,11 +495,21 @@ priv fn show(root: str, address: str) needs {
                 nets = app.sync_nets(move nets, mut closing, net_budget)
                 closing = reap_closing(move closing)
                 if app.updates is .Installed(_) { window.request_quit() }
-                if more_events { window.wake_now() }
-                if changed || had_media || voice_changed || video_changed { window.invalidate_all() }
+                if screen_toggled && handle != 0 {
+                    let _ = ui.WindowHost.toggle_fullscreen(handle)
+                }
+                if app.voice.screen.fullscreen != screen_fullscreen || app.voice.screen.covers_window() != screen_covered {
+                    window.invalidate_all()
+                }
+                let stirred = app.photos.drew() || std.mem.take(mut app.updated) || any_event || queued_now || changed || had_media || photos_changed
+                if more_events || stirred { window.wake_now() }
+                if notices_redrawn || changed || had_media || photos_changed || voice_changed || video_changed { window.invalidate_all() }
             }
+            close_desktop_windows(mut window)
+            app.flush_console_volume()
             apply_voice_ops(mut host, mut app.voice)
             call.NativeScreen.dismiss()
+            FilePicker.stop()
             VoiceHost.shutdown(mut host)
             VoiceHost.close(move host)
             AlertHost.shutdown(mut alert_host)
@@ -431,13 +532,18 @@ priv fn show(root: str, address: str) needs {
             let waiting = true
             while waiting {
                 closing = reap_closing(move closing)
-                if closing.is_empty() || std.sys.Clock.now() >= deadline { break }
+                if closing.is_empty() && window_icon_finished(icon_thread) { break }
+                if std.sys.Clock.now() >= deadline { break }
                 std.sys.Clock.sleep(std.time.millis(5))
             }
-            if !closing.is_empty() {
+            if !closing.is_empty() || !window_icon_finished(icon_thread) {
                 let _ = cleanup_video_leftovers()
                 restart_after_update(app.updates)
                 std.os.exit(0)
+            }
+            match move icon_thread {
+                .Some(thread) => { let _ = std.sys.Thread.join(move thread) }
+                .None => ()
             }
             std.Vec.drain_with<NetConn>(move closing) { move conn => close_net_now(move conn) }
         }
@@ -447,8 +553,25 @@ priv fn show(root: str, address: str) needs {
     restart_after_update(app.updates)
 }
 
-fn shell(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
-    shell.window(ui.app.MAIN, "Hearth", 1100.0, 720.0)
+fn close_desktop_windows(mut window: ui.app.Runner<DesktopWindow, Msg>) needs { ui.WindowHost, EmojiImages } {
+    if window.is_open(.Main) { EmojiImages.release() }
+    window.close()
+}
+
+pub fn App.selection_scroll_side(app: App) -> Option<Side> {
+    let server = app.servers[app.shown]
+    if !(server.overlay is .None) || app.voice.screen.covers_window() { return .None }
+    for side in [Side.Main, .Thread] {
+        let selection = if side is .Main { server.main.messages.selection } else { server.side.messages.selection }
+        if selection is .Some(sel) && sel.dragging && sel.edge != 0 && app.pane_visible(side) {
+            return .Some(side)
+        }
+    }
+    .None
+}
+
+fn shell(app: App, mut shell: ui.app.Shell<DesktopWindow, Msg>) {
+    shell.window(.Main, "Hearth", 1100.0, 720.0)
     shell.on_change { info => .WindowFocus { focused: info.focused, width: info.w, height: info.h } }
     if !(std.os.target() is .Windows) {
         for i in 0..app.servers.len() {
@@ -456,14 +579,29 @@ fn shell(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
             if fd >= 0 { shell.fd(fd, .NetReady) }
         }
         if app.notices.wake_fd >= 0 { shell.fd(app.notices.wake_fd, .NoticeReady) }
+        if app.picker.wake_fd >= 0 { shell.fd(app.picker.wake_fd, .PickerReady) }
     }
     let interval = app.tick_ms()
+    if app.console_animating() {
+        shell.every("console", std.time.millis(CONSOLE_LEVELS_INTERVAL_MS.to_i64()), .ConsoleTick)
+    }
+    if app.save_volume_at != 0 { shell.every("volume", std.time.millis(500), .MediaPoll) }
     if interval > 0 { shell.every("tick", std.time.millis(interval.to_i64()), .Tick) }
-    let picking = app.servers[app.shown].overlay is .Dialog(dialog) && dialog.kind is .Image && dialog.busy
-    if app.media.busy() || picking { shell.every("media", std.time.millis(25), .MediaPoll) }
-    if app.voice.screen.publishing != 0 || !app.voice.screen.watching.is_empty() {
+    if app.selection_scroll_side() is .Some(side) {
+        shell.every("select-scroll", std.time.millis(32), .Messages { side, msg: .SelectScroll })
+    }
+    let picking = for i in 0..app.servers.len() {
+        if app.servers[i].overlay is .Dialog(dialog) && dialog.busy
+            && (dialog.kind is .Image || photo_purpose(dialog.kind).is_some()) { break true }
+    } else { false }
+    if app.media.busy() || picking || app.photos.decoding() || app.clipboard is .Some(_) { shell.every("media", std.time.millis(25), .MediaPoll) }
+    if app.photos.waiting(app.now_ms) { shell.every("photos", std.time.millis(1_000), .MediaPoll) }
+    if app.voice.screen.publishing != 0 || app.voice.camera.publishing != 0
+        || app.voice.camera.previewing != 0 || !app.voice.screen.watching.is_empty() {
         shell.every("screens", std.time.millis(50), .MediaPoll)
     }
+    if app.voice.screen.host.awaiting_answer() { shell.every("full-screen", std.time.millis(100), .MediaPoll) }
+    app.declare_share_panel(mut shell)
     if app.updates is .Checking | .Installing(_) {
         shell.every("update-poll", std.time.millis(200), .NetReady)
     } else if app.updates is .Idle {
@@ -476,7 +614,18 @@ fn on(
     move msg: Msg,
     mut cmds: ui.Cmds<Msg>,
 ) needs { client.Store, std.sys.Random, Measure } {
-    app.update(move msg, mut cmds)
+    let shell_wake = msg is .Tick | .NetReady | .NoticeReady | .PickerReady | .MediaPoll | .CheckUpdate
+        || msg is .Messages { msg: .SelectScroll, .. }
+    app.update(move msg, mut cmds, shell_wake && app.share_panel.stage is .Visible)
+}
+
+fn send_main_focus(mut app: App, mut window: ui.app.Runner<DesktopWindow, Msg>) needs {
+    ui.WindowHost, client.Store, std.sys.Random, Measure
+} {
+    if app.focus_pending is .None { return }
+    let _ = window.send(mut app, .Main, .NetReady, { mut app, move msg, mut cmds =>
+        app.update(move msg, mut cmds)
+    })
 }
 
 pub fn open_link_command(url: str) -> Option<std.sys.Command> needs { OpenUrl } {
@@ -521,6 +670,11 @@ priv fn App.reap_links(mut app: App) needs { std.sys.ProcSys } {
     app.link_pids = keep
 }
 
+priv fn picker_start(path: str) -> str needs { std.sys.Env } {
+    if !path.is_empty() { return path.clone() }
+    std.sys.Env.var_non_empty(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "."
+}
+
 priv fn App.run_errands(
     mut app: App,
     handle: u64,
@@ -536,26 +690,25 @@ priv fn App.run_errands(
         std.sys.Fs,
         std.sys.Env,
         call.NativeScreen,
+        call.NativeCamera,
         OpenUrl,
-        Notify
+        Notify,
+        FilePicker
     } {
     app.reap_links()
-    let pasted = false
+    let changed = false
     for errand in std.mem.take(mut app.errands) {
         match errand {
             .Copy { text } => { let _ = ui.engine.host_clipboard_write(handle, text) }
-            .Paste { side } => {
-                if ui.engine.host_clipboard_read(handle) is .Some(text) {
-                    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
-                    app.update(.Composer { side, msg: .Paste { text } }, mut cmds)
-                    pasted = true
-                }
+            .Paste { server, key, side } => {
+                let text = ui.engine.host_clipboard_read(handle)
+                if app.start_clipboard_paste(server, key, side, text, mut media_hub) { changed = true }
             }
             .ReadClipboard { field } => {
                 if ui.engine.host_clipboard_read(handle) is .Some(text) {
                     let cmds: ui.Cmds<Msg> = ui.Cmds.new()
                     app.update(.Secret(.Pasted { field, text }), mut cmds)
-                    pasted = true
+                    changed = true
                 }
             }
             .OpenLink { url } => {
@@ -566,18 +719,43 @@ priv fn App.run_errands(
             .ListScreens { server, source } => {
                 if app.servers[app.shown].key == server && app.voice.screen.source == source {
                     app.screen_choices(source, call.screen_sources())
-                    pasted = true
+                    changed = true
+                }
+            }
+            .ListCameras { server, source } => {
+                if app.servers[app.shown].key == server && app.voice.camera.source == source {
+                    app.camera_choices(source, call.camera_sources())
+                    changed = true
                 }
             }
             .PickImage { path } => {
                 if app.servers[app.shown].overlay is .Dialog(current) && current.kind is .Image && current.busy {
                     let dialog = current.clone()
-                    let home = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
-                    let start = if path.is_empty() { std.sys.Env.var_non_empty(home) ?? "." } else { path.clone() }
-                    dialog.image.job = media_hub.enqueue(.PickImage { path: start })
+                    dialog.image.job = media_hub.enqueue(.PickImage { path: picker_start(path) })
                     app.servers[app.shown].overlay = .Dialog(move dialog)
                 }
             }
+            .OpenPhoto { path } => {
+                if app.servers[app.shown].overlay is .Dialog(current) && photo_purpose(current.kind).is_some() && current.busy {
+                    let dialog = current.clone()
+                    dialog.photo.job = media_hub.enqueue(.OpenPhoto { path: picker_start(path) })
+                    app.servers[app.shown].overlay = .Dialog(move dialog)
+                }
+            }
+            .DecodePhoto { hash, bytes } => { let _ = media_hub.enqueue(.DecodePhoto { hash: hash.clone(), bytes: bytes.clone() }) }
+            .ReadSound { server, source, path } => {
+                app.queue_sound(server, source, path, mut media_hub)
+            }
+            .PickFile { token, title } => {
+                let .Some(pending) = app.picker.active else { continue }
+                if pending.token != token { continue }
+                if !FilePicker.open(token, handle, title, pending.purpose is .Sound { .. }) {
+                    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+                    app.update(.Picker(.Unavailable { token }), mut cmds)
+                    changed = true
+                }
+            }
+            .CancelFilePicker { token } => FilePicker.cancel(token)
             .LoadMedia { url, video } => {
                 if !media_hub.start(url.clone(), video, app.allow_private_media) {
                     app.media.complete(url, .Failed { reason: "Could not start the media loader." })
@@ -607,7 +785,7 @@ priv fn App.run_errands(
             }
         }
     }
-    pasted
+    changed
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }

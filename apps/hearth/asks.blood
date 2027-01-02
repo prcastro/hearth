@@ -1,0 +1,420 @@
+namespace hearth
+
+pub const RECONNECTING_PROBLEM: str = "The app is reconnecting. Try again."
+
+priv fn sent_number(n: u64) -> Option<u64> {
+    if n == 0u64 { .None } else { .Some(n) }
+}
+
+pub fn Server.ask(mut server: Server, op: wire.Op) -> Option<u64> {
+    sent_number(server.client.ask(op))
+}
+
+pub fn Server.put_image(mut server: Server, bytes: [u8]) -> Option<u64> {
+    sent_number(server.client.put_image(bytes))
+}
+
+pub fn Server.leave_group(mut server: Server, channel: wire.Id) -> bool {
+    if !server.client.ready() { return false }
+    server.client.leave_group(channel)
+}
+
+pub fn Server.enter(mut server: Server, hub: str, user: wire.Id, ticket: str, device: str) -> Option<u64> {
+    sent_number(server.client.enter(hub, user, ticket, device))
+}
+
+pub fn Server.add_pending_open(mut server: Server, n: u64, target: OpenTarget) {
+    if n == 0u64 { return }
+    server.pending_opens.push(PendingOpen { n, target })
+}
+
+pub fn Server.note_not_sent(mut server: Server) {
+    server.add_action_failure(RECONNECTING_PROBLEM.clone())
+}
+
+priv fn history_op_valid(state: model.State, op: wire.Op, key: model.ThreadKey) -> bool {
+    let .History { channel, thread, .. } = op else { return false }
+    channel == key.channel && thread == key.thread
+        && state.channels.contains(channel) && actions_channel_bits(state, channel) & access.VIEW != 0
+}
+
+priv fn App.flush_history_pane_at(mut app: App, slot: u64, side: Side) {
+    let key = app.key_at(slot, side)
+    let current = match side {
+        .Main => app.servers[slot].main.messages.current_want_op(),
+        .Thread => app.servers[slot].side.messages.current_want_op(),
+    }
+    match current {
+        .Some(op) => {
+            if history_op_valid(app.servers[slot].client.state, op, key) {
+                match app.servers[slot].ask(op) {
+                    .Some(n) => match side {
+                        .Main => app.servers[slot].main.messages.mark_current_sent(n),
+                        .Thread => app.servers[slot].side.messages.mark_current_sent(n),
+                    },
+                    .None => match side {
+                        .Main => app.servers[slot].main.messages.cancel_current_want(),
+                        .Thread => app.servers[slot].side.messages.cancel_current_want(),
+                    },
+                }
+            } else {
+                match side {
+                    .Main => app.servers[slot].main.messages.cancel_current_want(),
+                    .Thread => app.servers[slot].side.messages.cancel_current_want(),
+                }
+            }
+        }
+        .None => ()
+    }
+    let older = match side {
+        .Main => app.servers[slot].main.messages.older_want_op(),
+        .Thread => app.servers[slot].side.messages.older_want_op(),
+    }
+    match older {
+        .Some(op) => {
+            let before = match op {
+                .History { before, .. } => before,
+                _ => 0u64,
+            }
+            if before > 0u64 && history_op_valid(app.servers[slot].client.state, op, key) {
+                match app.servers[slot].ask(op) {
+                    .Some(n) => match side {
+                        .Main => app.servers[slot].main.messages.mark_older_sent(n, before),
+                        .Thread => app.servers[slot].side.messages.mark_older_sent(n, before),
+                    },
+                    .None => match side {
+                        .Main => app.servers[slot].main.messages.cancel_older_want(),
+                        .Thread => app.servers[slot].side.messages.cancel_older_want(),
+                    },
+                }
+            } else {
+                match side {
+                    .Main => app.servers[slot].main.messages.cancel_older_want(),
+                    .Thread => app.servers[slot].side.messages.cancel_older_want(),
+                }
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn App.flush_overlay_loads_at(mut app: App, slot: u64) {
+    let wants = match app.servers[slot].overlay {
+        .Dialog(dialog) => dialog.has_load_want(),
+        .ReactionPicker(picker) => picker.reactions_wanted,
+        _ => false,
+    }
+    if !wants { return }
+    let overlay = app.take_overlay(slot)
+    match move overlay {
+        .Dialog(dialog) => {
+            let d = dialog
+            if d.devices.wanted {
+                match d.kind {
+                    .Devices { user } => {
+                        let users = device_users(app.servers[slot].client.state, user)
+                        let background: Option<u64> = if d.devices.deferred {
+                            app.servers[slot].client.pending_background_devices(users)
+                        } else {
+                            .None
+                        }
+                        let sent: Option<u64> = match background {
+                            .Some(n) => .Some(n),
+                            .None => app.servers[slot].ask(.ListDevices { users }),
+                        }
+                        match sent {
+                            .Some(n) => {
+                                d.problem = ""
+                                d.track_load(n)
+                            }
+                            .None => d.track_load(0),
+                        }
+                    }
+                    _ => {
+                        d.devices.wanted = false
+                        d.devices.loading = false
+                        d.devices.deferred = false
+                    }
+                }
+            } else if d.reactions.wanted {
+                let op: Option<wire.Op> = match d.kind {
+                    .CustomReactions { community } =>
+                        if community_member(app.servers[slot].client.state, community) {
+                            .Some(.ListCustomReactions { community })
+                        } else { .None },
+                    _ => .None,
+                }
+                match op {
+                    .Some(load) => match app.servers[slot].ask(load) {
+                        .Some(n) => {
+                            d.problem = ""
+                            d.track_reactions(n)
+                        }
+                        .None => d.track_reactions(0),
+                    },
+                    .None => {
+                        d.reactions.wanted = false
+                        d.reactions.loading = false
+                    }
+                }
+            } else if d.members.wanted && d.members.due_ms is .None {
+                let state = app.servers[slot].client.state
+                let op = d.member_want_op(state)
+                match op {
+                    .Some(load) => {
+                        let search = match load {
+                            .Members { search, .. } => search.clone(),
+                            _ => "",
+                        }
+                        match app.servers[slot].ask(load) {
+                            .Some(n) => {
+                                d.problem = ""
+                                d.members.sent = search
+                                d.track_member(n)
+                            }
+                            .None => {
+                                d.members.wanted = false
+                                d.members.loading = false
+                                d.members.due_ms = .None
+                            }
+                        }
+                    }
+                    .None => {
+                        d.members.wanted = false
+                        d.members.loading = false
+                        d.members.due_ms = .None
+                    }
+                }
+            }
+            app.servers[slot].overlay = .Dialog(move d)
+        }
+        .ReactionPicker(picker) => {
+            let p = picker
+            if p.reactions_wanted {
+                let state = app.servers[slot].client.state
+                let community = reaction_community(state, p.key.channel)
+                let valid = can_react(state, p.key.channel, state.now_ms) && community.is_some()
+                if valid {
+                    match app.servers[slot].ask(.ListCustomReactions { community }) {
+                        .Some(n) => {
+                            p.reactions_wanted = false
+                            p.reactions_request = .Some(n)
+                        }
+                        .None => p.reactions_wanted = false,
+                    }
+                } else {
+                    p.reactions_wanted = false
+                }
+            }
+            app.servers[slot].overlay = .ReactionPicker(move p)
+        }
+        other => { app.servers[slot].overlay = move other }
+    }
+}
+
+priv fn App.flush_sidebar_member_at(mut app: App, slot: u64) {
+    if !app.servers[slot].sidebar.member_wanted { return }
+    let op = app.servers[slot].sidebar.role_member_op(app.servers[slot].client.state)
+    match op {
+        .Some(load) => match app.servers[slot].ask(load) {
+            .Some(n) => {
+                app.servers[slot].sidebar.clear_member_lookup()
+                app.servers[slot].sidebar.member_request = .Some(n)
+            }
+            .None => app.servers[slot].sidebar.clear_member_lookup(),
+        },
+        .None => app.servers[slot].sidebar.clear_member_lookup(),
+    }
+}
+
+priv fn App.flush_mention_at(mut app: App, slot: u64, side: Side) {
+    let key = app.key_at(slot, side)
+    let state = app.servers[slot].client.state
+    let search = match side {
+        .Main => app.servers[slot].main.composer.take_search(state, key)
+        .Thread => app.servers[slot].side.composer.take_search(state, key)
+    }
+    let .Some(op) = search else { return }
+    let .Some(n) = app.servers[slot].ask(op) else { return }
+    match side {
+        .Main => app.servers[slot].main.composer.search_sent(key, n)
+        .Thread => app.servers[slot].side.composer.search_sent(key, n)
+    }
+}
+
+priv fn App.mark_deferred_loads_at(mut app: App, slot: u64) {
+    if app.servers[slot].sidebar.member_wanted {
+        app.servers[slot].sidebar.member_deferred = true
+    }
+    let overlay = app.take_overlay(slot)
+    match move overlay {
+        .Dialog(dialog) => {
+            let d = dialog
+            if d.devices.wanted { d.devices.deferred = true }
+            app.servers[slot].overlay = .Dialog(move d)
+        }
+        other => { app.servers[slot].overlay = move other }
+    }
+}
+
+priv fn App.member_page_open_at(app: App, slot: u64, community: wire.Id) -> bool {
+    let state = app.servers[slot].client.state
+    match app.servers[slot].overlay {
+        .Dialog(dialog) => dialog.member_page_community(state) == .Some(community),
+        _ => false,
+    }
+}
+
+priv fn App.sidebar_lookup_held_at(app: App, slot: u64) -> bool {
+    let sidebar = app.servers[slot].sidebar
+    if !sidebar.member_deferred { return false }
+    let community = match sidebar.menu {
+        .Some(.Person { community, .. }) if community.is_some() => community,
+        _ => return false,
+    }
+    app.member_page_open_at(slot, community)
+}
+
+priv fn App.load_console_people(mut app: App, slot: u64) {
+    if slot != app.shown { return }
+    let server = app.servers[slot]
+    let state = server.client.state
+    let community = match state.channels.get_view(server.here) {
+        .Some(room) if app.panes(app.window_w).console_w > 0.0 => room.community,
+        _ => wire.NONE,
+    }
+    if community.is_none() || server.sidebar.console_community == community || server.sidebar.console_request.is_some()
+        || server.sidebar.member_request.is_some() || !app.console_interactive()
+        || !community_member(state, community) { return }
+    if server.sidebar.menu is .Some(.Person { community: target, .. }) && target == community { return }
+    if server.main.composer.drafts.get_view(app.key(.Main)) is .Some(draft) && draft.mentions.is_some() { return }
+    app.servers[slot].sidebar.console_community = community
+    let request = app.servers[slot].ask(.Members { community, search: "", after: wire.NONE })
+    app.servers[slot].sidebar.console_request = request
+}
+
+pub fn App.release_held_loads_at(mut app: App, slot: u64) {
+    if slot >= app.servers.len() || !app.servers[slot].client.ready() { return }
+    if app.servers[slot].sidebar.member_wanted && !app.sidebar_lookup_held_at(slot) {
+        app.flush_sidebar_member_at(slot)
+    }
+    if app.servers[slot].overlay is .Dialog(_) { return }
+    app.flush_mention_at(slot, .Main)
+    if app.servers[slot].thread.is_some() { app.flush_mention_at(slot, .Thread) }
+    app.load_console_people(slot)
+}
+
+pub fn App.flush_loads_at(mut app: App, slot: u64) {
+    if slot >= app.servers.len() { return }
+    if !app.servers[slot].client.ready() {
+        app.mark_deferred_loads_at(slot)
+        return
+    }
+    if app.servers[slot].main.messages.has_history_want() {
+        app.flush_history_pane_at(slot, .Main)
+    }
+    if app.servers[slot].side.messages.has_history_want() {
+        app.flush_history_pane_at(slot, .Thread)
+    }
+    let overlay_wants = match app.servers[slot].overlay {
+        .Dialog(dialog) => dialog.has_load_want(),
+        .ReactionPicker(picker) => picker.reactions_wanted,
+        _ => false,
+    }
+    if overlay_wants { app.flush_overlay_loads_at(slot) }
+    app.release_held_loads_at(slot)
+}
+
+pub fn App.resolve_picker_load_at(mut app: App, slot: u64, change: model.Change) {
+    let has_request = match app.servers[slot].overlay {
+        .ReactionPicker(picker) => picker.reactions_request is .Some(_),
+        _ => false,
+    }
+    if !has_request { return }
+    let matched = match change {
+        .Fault { n, .. } => match app.servers[slot].overlay {
+            .ReactionPicker(picker) => picker.reactions_request == .Some(n),
+            _ => false,
+        },
+        .CustomReactions { .. } => match app.servers[slot].overlay {
+            .ReactionPicker(picker) => match picker.reactions_request {
+                .Some(n) => !app.servers[slot].client.state.pending_requests.contains(n),
+                .None => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+    if !matched { return }
+    let overlay = app.take_overlay(slot)
+    match move overlay {
+        .ReactionPicker(picker) => {
+            let p = picker
+            p.reactions_request = .None
+            p.reactions_wanted = false
+            app.servers[slot].overlay = .ReactionPicker(move p)
+        }
+        other => app.servers[slot].overlay = move other,
+    }
+}
+
+pub fn App.convert_lost_wants_at(mut app: App, slot: u64) {
+    if app.servers[slot].sidebar.console_request is .Some(n)
+        && !app.servers[slot].client.state.pending_requests.contains(n) {
+        app.servers[slot].sidebar.console_request = .None
+        app.servers[slot].sidebar.console_community = wire.NONE
+    }
+    let overlay = app.take_overlay(slot)
+    match move overlay {
+        .ReactionPicker(picker) => {
+            let p = picker
+            let lost = match p.reactions_request {
+                .Some(n) => !app.servers[slot].client.state.pending_requests.contains(n),
+                .None => false,
+            }
+            if lost {
+                p.reactions_request = .None
+                let state = app.servers[slot].client.state
+                let community = reaction_community(state, p.key.channel)
+                p.reactions_wanted = can_react(state, p.key.channel, state.now_ms)
+                    && community.is_some() && !state.custom_reactions.contains(community)
+            }
+            app.servers[slot].overlay = .ReactionPicker(move p)
+        }
+        other => app.servers[slot].overlay = move other,
+    }
+    let lost_role = match app.servers[slot].sidebar.member_request {
+        .Some(n) => !app.servers[slot].client.state.pending_requests.contains(n),
+        .None => false,
+    }
+    if lost_role {
+        let wanted = app.servers[slot].sidebar.role_member_op(app.servers[slot].client.state) is .Some(_)
+        app.servers[slot].sidebar.member_request = .None
+        app.servers[slot].sidebar.member_wanted = wanted
+        app.servers[slot].sidebar.member_deferred = wanted
+    }
+    app.servers[slot].main.composer.connection_lost()
+    app.servers[slot].side.composer.connection_lost()
+}
+
+pub fn App.not_sent_overlay(mut app: App, slot: u64) -> bool {
+    let overlay = app.take_overlay(slot)
+    match move overlay {
+        .Dialog(dialog) => {
+            let d = dialog
+            d.not_sent()
+            app.servers[slot].overlay = .Dialog(move d)
+            true
+        },
+        .Switcher(switcher) => {
+            let s = switcher
+            s.problem = RECONNECTING_PROBLEM.clone()
+            app.servers[slot].overlay = .Switcher(move s)
+            true
+        },
+        other => {
+            app.servers[slot].overlay = move other
+            false
+        }
+    }
+}

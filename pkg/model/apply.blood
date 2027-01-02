@@ -9,22 +9,31 @@ pub fn apply(mut state: State, frame: wire.Frame) -> Vec<Change> {
         }
         .Reply { n, answer } => {
             let pending: Option<wire.Op> = state.pending_requests.remove(n)
+            if pending is .Some(.Edit { .. } | .React { .. }) && answer is .Done {
+                state.unresolved_changes.retain { left => left.request != n }
+            }
             if pending is .Some(op) && lookup_target(op) is .Some(target) {
                 apply_preview_answer(mut state, target, answer, mut changes)
+            } else if pending is .Some(op) && sound_reply(n, op, answer) is .Some(change) {
+                changes.push(move change)
             } else {
                 apply_answer(mut state, n, pending, answer, mut changes)
             }
         }
         .Fault { n, code, message, retry_ms } => {
+            resolve_request(mut state, n)
+            forget_send_fault(mut state, n)
             let pending: Option<wire.Op> = state.pending_requests.remove(n)
             let fault = FaultInfo { code, message: message.clone(), retry_ms }
             match pending {
+                .Some(.GetImage { hash }) => changes.push(Change.ImageFailed { hash: hash.clone(), fault }),
                 .Some(.Send { channel, thread, nonce, .. }) => {
-                    if mark_send_failed(mut state, nonce, fault) {
+                    if fail_pending_send(mut state, nonce, fault) {
                         if code is .StaleEpoch {
                             changes.push(Change.NeedsSealing { nonce: nonce.clone() })
                         } else {
-                            changes.push(Change.SendFailed { channel, thread, nonce: nonce.clone(), fault })
+                            let delivery = delivery_of(send_unresolved(state, nonce))
+                            changes.push(Change.SendFailed { channel, thread, nonce: nonce.clone(), action: .Message, fault, delivery })
                         }
                     } else {
                         changes.push(Change.Fault { n, fault })
@@ -45,7 +54,7 @@ pub fn apply(mut state: State, frame: wire.Frame) -> Vec<Change> {
                 if at > state.cursor {
                     state.cursor = at
                 }
-                apply_event(mut state, event, mut changes)
+                apply_event(mut state, at, event, mut changes)
             }
         }
         .Reset => {
@@ -70,12 +79,23 @@ priv fn apply_answer(
             if pending is .Some(.Resume { .. }) {
                 clear_done_state(mut state)
             }
+            match pending {
+                .Some(.GrantRole { user, role }) => apply_role_answer(mut state, user, role, true, mut changes),
+                .Some(.RevokeRole { user, role }) => apply_role_answer(mut state, user, role, false, mut changes),
+                .Some(.Kick { community, user } | .Ban { community, user }) => {
+                    evict_cached_member(mut state, community, user)
+                    changes.push(Change.Member { community, user, removed: true })
+                }
+                _ => (),
+            }
             changes.push(Change.Done { n })
         }
         .PasswordChanged { bots } => changes.push(Change.PasswordChanged { n, bots }),
         .Session { session } => {
             let removed_previews: Vec<MessageRef> = preview_refs_all(state)
+            let dropped = dropped_requests_missing(mut state, session)
             load_session(mut state, session, mut changes)
+            if !dropped.is_empty() { changes.push(Change.RequestsDropped { requests: dropped }) }
             push_preview_changes(removed_previews, mut changes)
         },
         .Made { id } => changes.push(Change.Made { n, id }),
@@ -95,7 +115,7 @@ priv fn apply_answer(
                 store_user(mut state, user)
             }
             match pending {
-                .Some(.History { channel, thread, after, .. }) => {
+                .Some(.History { channel, thread, before, after, .. }) => {
                     let owned: Vec<wire.Message> = []
                     for message in messages {
                         if !message_in_place(message, channel, thread) { continue }
@@ -106,8 +126,8 @@ priv fn apply_answer(
                         owned.push(message.clone())
                     }
                     let key = ThreadKey { channel, thread }
-                    apply_page(mut state, key, after, more, move owned, mut changes)
-                    changes.push(Change.Timeline { key })
+                    apply_page(mut state, key, after, more, before == 0 && after == 0, move owned, mut changes)
+                    push_change_once(mut changes, Change.Timeline { key })
                 }
                 _ => (),
             }
@@ -123,13 +143,14 @@ priv fn apply_answer(
                     remember_community_person(mut state, channel.community, root.author)
                 }
                 let root_key = message_key(root)
-                let sanitized: wire.Message = sanitize_incoming(mut state, root_key, root.clone())
+                let effective = reconcile_deletion(mut state, root.clone(), root_key, true, mut changes)
+                let sanitized: wire.Message = sanitize_incoming(mut state, root_key, effective)
                 remember_root(mut state, sanitized)
             }
             for mark in reads {
                 replace_read_mark(mut state, mark.clone())
             }
-            changes.push(Change.Threads)
+            push_change_once(mut changes, Change.Threads)
         }
         .Members { members, users, more } => {
             for user in users {
@@ -140,7 +161,8 @@ priv fn apply_answer(
                 .Some(.Members { community, search, after }) => {
                     let owned: Vec<wire.Member> = members.filter { member => member.community == community }
                     apply_members_answer(mut state, community, search, after, owned, more)
-                    changes.push(Change.Members { community })
+                    let complete = search.is_empty() && after.is_none() && !more
+                    changes.push(Change.Members { n, community, complete })
                 }
                 _ => (),
             }
@@ -153,7 +175,15 @@ priv fn apply_answer(
                 if !had { changes.push(Change.User { user: id }) }
             }
         }
+        .CustomReactions { community, reactions } => {
+            if state.communities.contains(community) {
+                let cleaned = clean_custom_reactions(reactions)
+                state.custom_reactions.insert(community, cleaned)
+                changes.push(Change.CustomReactions { community })
+            }
+        }
         .Media { grant } => changes.push(Change.Media { n, grant: grant.clone() }),
+        .Sounds { .. } => (),
         .Bot { user, token } => {
             let saved: wire.User = user.clone()
             store_user(mut state, user)
@@ -169,7 +199,43 @@ priv fn apply_answer(
         },
         .Letters { .. } => (),
         .ServerAdded { .. } | .Fleet { .. } | .Servers { .. } | .Ticket { .. } => (),
+        .Image { hash, data } => {
+            if pending is .Some(.GetImage { hash: wanted }) {
+                if wanted == hash {
+                    changes.push(Change.Image { hash: hash.clone(), data: data.clone() })
+                } else {
+                    let fault = FaultInfo { code: .NotFound, message: "wrong image" }
+                    changes.push(Change.ImageFailed { hash: wanted.clone(), fault })
+                }
+            }
+        }
+        .ImageSaved { hash } => {
+            if pending is .Some(.PutImage { .. }) {
+                changes.push(Change.ImageSaved { n, hash: hash.clone() })
+            }
+        }
     }
+}
+
+pub fn pending_send_match(state: State, nonce: str, message: wire.Message) -> Option<SendMatch> {
+    if nonce.is_empty() { return .None }
+    let .Some(index) = find_pending_send(state, nonce) else { return .None }
+    let pending = state.pending_sends[index]
+    if message.id.is_none() || message.author != connected_id(state) || message.device != session_device(state)
+        || message.channel != pending.channel || message.thread != pending.thread {
+        return .None
+    }
+    if pending.private {
+        if message.sealed.is_empty() { return .None }
+        let digest = sealed_digest(message.sealed)
+        for attempt in pending.attempts {
+            if attempt.digest == digest {
+                return .Some(SendMatch { order: attempt.order })
+            }
+        }
+        return .None
+    }
+    .Some(SendMatch {})
 }
 
 priv fn apply_sent_answer(
@@ -183,28 +249,23 @@ priv fn apply_sent_answer(
             if message.channel != channel || message.thread != thread { return }
             nonce.clone()
         },
-        _ => "",
+        _ => return,
     }
-    let confirmed = confirm_pending_send(mut state, nonce, message)
-    if confirmed { changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message.id }) }
+    let matched = pending_send_match(state, nonce, message)
+    let confirmed = matched is .Some(_) && take_pending_send(mut state, nonce).is_some()
+    let order: Option<u64> = match matched {
+        .Some(found) => found.order,
+        .None => .None,
+    }
+    if confirmed { changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message.id, order }) }
     if !confirmed && pending is .Some(.Send { sealed, .. }) && !sealed.is_empty() { return }
     let key = message_key(message)
     let seq: u64 = message.seq
-    if upsert_message(mut state, key, message.clone(), mut changes) {
-        changes.push(Change.Timeline { key })
+    let effective = reconcile_deletion(mut state, message.clone(), key, false, mut changes)
+    if upsert_message(mut state, key, effective, mut changes) {
+        push_change_once(mut changes, Change.Timeline { key })
     }
     sync_stored_root(mut state, key, seq, mut changes)
-}
-
-priv fn confirm_pending_send(mut state: State, nonce: str, message: wire.Message) -> bool {
-    if nonce.is_empty() { return false }
-    let .Some(index) = find_pending_send(state, nonce) else { return false }
-    let pending = state.pending_sends[index]
-    if pending.needs_sealing || !pending.sealed.is_empty() {
-        if message.id.is_none() || message.author != connected_id(state) || message.device != session_device(state)
-            || message.channel != pending.channel || message.thread != pending.thread { return false }
-    }
-    take_pending_send(mut state, nonce).is_some()
 }
 
 priv fn sync_root_for_message(
@@ -230,17 +291,22 @@ priv fn sync_stored_root(mut state: State, key: ThreadKey, seq: u64, mut changes
     sync_root_for_message(mut state, row, mut changes)
 }
 
-priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change>) {
+priv fn apply_event(mut state: State, at: u64, event: wire.Event, mut changes: Vec<Change>) {
     match event {
         .MessageSent { message, author, nonce } => {
             if author.id.is_some() {
                 store_user(mut state, author)
             }
             let key = message_key(message)
+            let matched = pending_send_match(state, nonce, message)
+            let order: Option<u64> = match matched {
+                .Some(found) => found.order,
+                .None => .None,
+            }
             if message.id.is_some() {
                 if message_location(state, message.id) is .Some(existing) && !same_message_place(existing, message) { return }
             }
-            let confirmed = confirm_pending_send(mut state, nonce, message)
+            let confirmed = matched is .Some(_) && take_pending_send(mut state, nonce).is_some()
             let seq: u64 = message.seq
             let channel_id: wire.Id = message.channel
             let author: wire.Id = message.author
@@ -251,47 +317,50 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
             }
             let fresh: bool = message_id.is_none()
                 || (message_location(state, message_id) is .None && seq > seen_seq)
-            let incoming: bool = fresh && !confirmed && !message.deleted && author != connected_id(state)
-            note_message_people(mut state, message)
+            let effective = reconcile_deletion(mut state, message.clone(), key, false, mut changes)
+            let incoming: bool = fresh && !confirmed && !effective.deleted && author != connected_id(state)
+            note_message_people(mut state, effective)
             if state.channels.get_view(channel_id) is .Some(channel) && channel.community.is_some() {
                 remember_community_person(mut state, channel.community, author)
             }
             advance_channel_seq(mut state, channel_id, seq)
-            if upsert_message(mut state, key, message.clone(), mut changes) {
-                changes.push(Change.Timeline { key })
+            if upsert_message(mut state, key, effective.clone(), mut changes) {
+                push_change_once(mut changes, Change.Timeline { key })
             }
             sync_stored_root(mut state, key, seq, mut changes)
-            if mark_message_sent(mut state, message) is .Some(mark_key) {
-                changes.push(Change.Read { key: mark_key })
+            if mark_message_sent(mut state, effective) is .Some(mark_key) {
+                push_change_once(mut changes, Change.Read { key: mark_key })
             }
             clear_typing_user(mut state, key, author, mut changes)
             if confirmed {
-                changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message_id })
+                changes.push(Change.SendConfirmed { nonce: nonce.clone(), message: message_id, order })
             }
             if incoming {
                 changes.push(Change.Incoming { key, id: message_id, author })
             }
         }
         .MessageChanged { message } => {
-            if preview_on_message_changed(mut state, message) is .Some(target) {
-                changes.push(.Preview { target })
-            }
             let key = message_key(message)
-            let .Some(existing) = message_location(state, message.id) else { return }
-            if !same_message_place(existing, message) { return }
-            note_message_people(mut state, message)
-            let seq: u64 = message.seq
-            if recount_everyone(mut state, key, message) { changes.push(Change.Read { key }) }
-            if replace_message(mut state, key, message.clone()) {
-                changes.push(Change.Timeline { key })
+            let effective = reconcile_deletion(mut state, message.clone(), key, false, mut changes)
+            if preview_on_message_changed(mut state, effective) is .Some(target) {
+                push_change_once(mut changes, .Preview { target })
             }
-            if message.thread.is_none() && message.id.is_some() {
-                let root_key = ThreadKey { channel: message.channel, thread: message.id }
-                if replace_message(mut state, root_key, message) {
-                    changes.push(Change.Timeline { key: root_key })
+            let .Some(existing) = message_location(state, effective.id) else { return }
+            if !same_message_place(existing, effective) { return }
+            note_message_people(mut state, effective)
+            let seq: u64 = effective.seq
+            if recount_everyone(mut state, key, effective) { push_change_once(mut changes, Change.Read { key }) }
+            if replace_message(mut state, key, effective) {
+                push_change_once(mut changes, Change.Timeline { key })
+            }
+            if effective.thread.is_none() && effective.id.is_some() {
+                let root_key = ThreadKey { channel: effective.channel, thread: effective.id }
+                if replace_message(mut state, root_key, effective) {
+                    push_change_once(mut changes, Change.Timeline { key: root_key })
                     sync_stored_root(mut state, root_key, seq, mut changes)
-                } else if state.roots.get_view(root_key) is .Some(root) && root.seq == message.seq && root.id == message.id {
-                    let sanitized = sanitize_incoming(mut state, root_key, message.clone())
+                } else if state.roots.get_view(root_key) is .Some(root)
+                    && root.seq == effective.seq && root.id == effective.id {
+                    let sanitized = sanitize_incoming(mut state, root_key, effective.clone())
                     sync_root_for_message(mut state, sanitized, mut changes)
                 }
             }
@@ -334,12 +403,41 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
             push_preview_changes(old_previews, mut changes)
             push_preview_changes(removed_previews, mut changes)
         }
+        .CommunityChanged { community, name, photo } => {
+            if state.communities.contains(community) {
+                let changed = false
+                let _ = state.communities.modify(community, |mut found: wire.Community| {
+                    if name is .Some(value) && found.name != value {
+                        found.name = value.clone()
+                        changed = true
+                    }
+                    if photo is .Some(value) && found.photo != value {
+                        found.photo = value.clone()
+                        changed = true
+                    }
+                })
+                if changed {
+                    changes.push(Change.Community { community, removed: false })
+                }
+            }
+        }
         .CommunityRemoved { community } => {
             let removed_previews: Vec<MessageRef> = preview_refs_for_community(state, community)
-            let ids: Vec<wire.Id> = apply_community_removed(mut state, community)
+            let ids: Vec<wire.Id> = channels_of_community(state, community)
+            let dropped: Vec<(wire.Id, Vec<DroppedSend>)> = []
+            let dropped_requests: Vec<DroppedRequest> = Vec.new()
             for channel in ids {
-                changes.push(Change.Channel { channel, removed: true })
+                dropped.push((channel, dropped_sends_for_channel(state, channel)))
+                for request in dropped_requests_for_channel(mut state, channel) { dropped_requests.push(request) }
             }
+            let _ = apply_community_removed(mut state, community)
+            for (channel, sends) in dropped {
+                changes.push(Change.Channel { channel, removed: true })
+                if !sends.is_empty() {
+                    changes.push(Change.SendsDropped { channel, sends: sends.clone() })
+                }
+            }
+            if !dropped_requests.is_empty() { changes.push(Change.RequestsDropped { requests: dropped_requests }) }
             changes.push(Change.Community { community, removed: true })
             push_preview_changes(removed_previews, mut changes)
         }
@@ -360,9 +458,15 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
         }
         .ChannelRemoved { community, channel } => {
             let removed_previews: Vec<MessageRef> = preview_refs_for_channel(state, channel)
+            let dropped = dropped_sends_for_channel(state, channel)
+            let dropped_requests = dropped_requests_for_channel(mut state, channel)
             remove_channel_from_community(mut state, community, channel)
             remove_channel_data(mut state, channel)
-            changes.push(Change.Channel { channel, removed: true })
+            changes.push(Change.Channel { channel, removed: true, deleted: at > 0 && community.is_some() })
+            if !dropped.is_empty() {
+                changes.push(Change.SendsDropped { channel, sends: dropped })
+            }
+            if !dropped_requests.is_empty() { changes.push(Change.RequestsDropped { requests: dropped_requests }) }
             push_preview_changes(removed_previews, mut changes)
         }
         .RoleSet { role } => {
@@ -378,6 +482,21 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
             remove_role(mut state, community, role)
             changes.push(Change.Role { community, role, removed: true })
             push_preview_changes(removed_previews, mut changes)
+        }
+        .CustomReactionAdded { community, reaction } => {
+            if state.custom_reactions.get_cloned(community) is .Some(current) {
+                let kept: Vec<wire.CustomReaction> = current.filter { item => item.name != reaction.name }
+                kept.push(reaction.clone())
+                state.custom_reactions.insert(community, clean_custom_reactions(kept))
+                changes.push(Change.CustomReactions { community })
+            }
+        }
+        .CustomReactionRemoved { community, name } => {
+            if state.custom_reactions.get_cloned(community) is .Some(current) {
+                let kept: Vec<wire.CustomReaction> = current.filter { item => item.name != name }
+                state.custom_reactions.insert(community, kept)
+                changes.push(Change.CustomReactions { community })
+            }
         }
         .MemberSet { member, user } => {
             let community: wire.Id = member.community
@@ -436,6 +555,45 @@ priv fn apply_event(mut state: State, event: wire.Event, mut changes: Vec<Change
             apply_voice_gone(mut state, channel, user)
             changes.push(Change.Voice { channel, user, removed: true })
         }
+        .SoundPlayed { channel, source, data } => {
+            if at != 0 || source == 0 { return }
+            let speaking: bool = match state.voice.get_view(channel) {
+                .Some(members) => members.any({ member => member.source == source }),
+                .None => false,
+            }
+            if !speaking { return }
+            let .Some(pcm) = wire.sound_bytes(data) else { return }
+            changes.push(Change.SoundPlayed { channel, source, pcm })
+        }
         .ServerSet { .. } | .ServerRemoved { .. } | .PersonBlocked { .. } => (),
     }
+}
+
+priv fn sound_reply(n: u64, op: wire.Op, answer: wire.Answer) -> Option<Change> {
+    match op {
+        .ListSounds { source } | .UploadSound { source, .. } | .DeleteSound { source, .. } => {
+            if answer is .Sounds { source: actual, sounds, manage, upload, speak }
+                && source == actual && valid_sounds(source, sounds) {
+                return .Some(.Sounds { n, source, sounds: sounds.clone(), manage, upload, speak })
+            }
+        }
+        .PlaySound { .. } => {
+            if answer is .Done { return .Some(.Done { n }) }
+        }
+        _ => return .None
+    }
+    let fault = FaultInfo { code: .BadRequest, message: "The server sent an invalid soundboard reply. Refresh and try again." }
+    .Some(.Fault { n, fault })
+}
+
+priv fn valid_sounds(source: u32, sounds: Vec<wire.Sound>) -> bool {
+    if source == 0 || sounds.len() > wire.MAX_SOUNDS { return false }
+    let ids: Set<u64> = Set.new()
+    let names: Set<str> = Set.new()
+    for sound in sounds {
+        if sound.id.is_none() || !wire.valid_sound_name(sound.name) { return false }
+        if !ids.insert(sound.id.raw) { return false }
+        if !names.insert(sound.name.clone()) { return false }
+    }
+    true
 }

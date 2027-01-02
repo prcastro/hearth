@@ -4,15 +4,6 @@ pub fn Server.on_sidebar(mut server: Server, move msg: SidebarMsg) -> Vec<Act> {
     server.sidebar.on(msg, server.client.state)
 }
 
-pub fn Server.on_messages(mut server: Server, side: Side, move msg: MessagesMsg) -> Vec<Act> {
-    let key = model.ThreadKey { channel: server.here, thread: if side is .Main { wire.NONE } else { server.thread } }
-    if side is .Main {
-        server.main.messages.on(msg, server.client, key)
-    } else {
-        server.side.messages.on(msg, server.client, key)
-    }
-}
-
 pub fn Server.on_composer(
     mut server: Server,
     side: Side,
@@ -27,37 +18,79 @@ pub fn Server.on_composer(
     }
 }
 
-pub fn Server.read_acts(mut server: Server) -> Vec<Act> {
+@derive(Copy, Eq, Show)
+priv struct VisiblePanes {
+    pub main: bool
+    pub thread: bool
+}
+
+priv fn Server.read_acts(mut server: Server, visible: VisiblePanes) -> Vec<Act> needs { Measure } {
     let acts: Vec<Act> = []
     if server.here.is_none() { return acts }
     let main_key = model.ThreadKey { channel: server.here, thread: wire.NONE }
-    if server.client.state.channels.contains(server.here) {
-        for act in move server.main.messages.on(.ReadCheck, server.client, main_key) { acts.push(act) }
+    let controls = server.controls.clone()
+    if visible.main {
+        for act in move server.main.messages.on(mut controls, .Main, .ReadCheck, server.client, main_key) { acts.push(act) }
     }
-    if server.thread.is_some() {
+    if visible.thread && server.thread.is_some() {
         let side_key = model.ThreadKey { channel: server.here, thread: server.thread }
-        for act in move server.side.messages.on(.ReadCheck, server.client, side_key) { acts.push(act) }
+        for act in move server.side.messages.on(mut controls, .Thread, .ReadCheck, server.client, side_key) { acts.push(act) }
     }
+    server.controls = controls
     acts
 }
 
-pub fn Server.refresh_panes(mut server: Server, change: model.Change) {
+pub fn Server.refresh_panes(
+    mut server: Server, change: model.Change, photos: PhotoCache = PhotoCache.new(), photos_known: bool = false,
+) {
     if change is .Preview { target } {
         model.prepare_preview(mut server.client.state, target, preview_excerpt)
     }
     server.door.changed(change)
     server.sidebar.changed(change, server.client.state)
     let main_key = model.ThreadKey { channel: server.here, thread: wire.NONE }
-    server.main.messages.changed(change, server.client, main_key)
     let side_key = model.ThreadKey { channel: server.here, thread: server.thread }
-    server.side.messages.changed(change, server.client, side_key)
+    server.changed_messages(.Main, change, main_key, photos, photos_known)
+    server.changed_messages(.Thread, change, side_key, photos, photos_known)
+    if change is .MessagesDeleted { channel, messages } {
+        server.main.composer.messages_deleted(channel, messages)
+        server.side.composer.messages_deleted(channel, messages)
+    }
+    server.main.composer.follow_change(server.client.state, change)
+    server.side.composer.follow_change(server.client.state, change)
 }
 
-pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { client.Store, std.sys.Random, Measure } {
+pub fn App.reconcile_switcher(mut app: App) {
+    let slot = app.shown
+    if slot >= app.servers.len() { return }
+    if !(app.servers[slot].overlay is .Switcher(_)) { return }
+    let overlay = app.take_overlay(slot)
+    match move overlay {
+        .Switcher(switcher) => {
+            let entries = Switcher.results_all(app, switcher.query)
+            switcher.reconcile(entries)
+            app.servers[slot].overlay = .Switcher(move switcher)
+        }
+        other => app.servers[slot].overlay = move other,
+    }
+}
+
+pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, defer_focus: bool = false) needs { client.Store, std.sys.Random, Measure } {
+    if msg is .ConsoleTick {
+        app.console_seconds += CONSOLE_LEVELS_INTERVAL_MS.to_f32() / 1000.0
+        let period = 50.0 * std.f32.TAU
+        if app.console_seconds >= period { app.console_seconds -= period }
+        return
+    }
+    if msg is .ShareControl { generation, action } {
+        app.share_control(generation, action)
+        return
+    }
+    app.updated = true
     let metrics = app.widths.metrics()
     app.servers[app.shown].main.messages.metrics = metrics.clone()
     app.servers[app.shown].side.messages.metrics = metrics
-    app.servers[app.shown].adopt_message_heights(app.heights)
+    app.servers[app.shown].adopt_message_heights(app.heights, app.photos)
     if app.servers[app.shown].client.status is .Waiting { .. } {
         app.servers[app.shown].main.messages.connection_lost()
         app.servers[app.shown].side.messages.connection_lost()
@@ -65,37 +98,85 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
     app.servers[app.shown].main.messages.zone_offset = app.zone_offset
     app.servers[app.shown].side.messages.zone_offset = app.zone_offset
     let previous_modal = app.servers[app.shown].overlay.focus_id()
+    let was_clearing = app.focus_pending is .Clear
     let user_input = !(msg is .WindowFocus { .. }
         || msg is .Tick || msg is .NetReady || msg is .NoticeReady || msg is .NoticeClick { .. }
+        || msg is .PickerReady || msg is .Picker(_)
         || msg is .MediaPoll || msg is .CheckUpdate || msg is .Quit
         || msg is .ResizeSidebar { .. } || msg is .ResizeThread { .. })
+    let read_check = !(msg is .NetReady || msg is .NoticeReady || msg is .PickerReady
+        || msg is .MediaPoll || msg is .CheckUpdate || msg is .InstallUpdate || msg is .Quit)
     if user_input {
-        app.servers[app.shown].main.messages.set_active(true)
-        app.servers[app.shown].side.messages.set_active(true)
         let keep_menu = match msg {
             .Messages { msg: inner } => match inner {
                 .More { .. } | .MenuMove { .. } | .MenuPick | .MenuTab { .. } | .MenuFocus { .. }
                 | .MenuBlur { .. } | .MenuHover { .. } | .MenuHoverOut { .. } | .MenuEscape | .MenuClose
-                | .ToolbarBlur { .. } | .CopyMessage { .. } | .CopyLink { .. } | .Forward { .. }
-                | .Edit { .. } | .Delete { .. } | .ConfirmDelete { .. } | .CancelDelete => true,
+                | .CopyMessage { .. } | .CopyLink { .. } | .Forward { .. }
+                | .Edit { .. } | .Delete { .. } | .ConfirmDelete { .. } | .CancelDelete
+                | .HoverReleased { .. } => true,
                 _ => false,
             },
             _ => false,
         }
         if !keep_menu {
-            app.servers[app.shown].main.messages.close_menu()
-            app.servers[app.shown].side.messages.close_menu()
+            app.servers[app.shown].controls.close_menu()
         }
     }
+    let opened_person: Option<wire.Id> = match msg {
+        .Sidebar(.OpenMenu { menu: .Person { user }, .. }) => .Some(user),
+        .Sidebar(.OpenMenuAt { menu: .Person { user }, .. }) => .Some(user),
+        _ => .None,
+    }
+    let screen_fullscreen = app.voice.screen.fullscreen
     let acts: Vec<Act> = match msg {
+        .ShareControl { .. } | .ConsoleTick => []
+        .ToggleTheme => {
+            if app.console_interactive() {
+                app.theme = app.theme.opposite()
+            }
+            []
+        }
+        .ToggleConsole => {
+            if app.console_interactive() {
+                app.console_hidden = !app.console_hidden
+                app.sync_known_widths()
+            }
+            []
+        }
+        .ConsoleScroll { offset, focus } => {
+            if app.console_interactive() {
+                app.servers[app.shown].sidebar.console_scroll = offset
+                if focus is .Some(id) { cmds.focus(id) }
+            }
+            []
+        }
+        .ConsoleShare { server, channel } => {
+            if app.console_interactive() && app.servers[app.shown].key == server
+                && app.can_share_screen(channel) && app.open(server, .Channel { channel }, .Choose) {
+                app.screen_action(.Choose)
+            }
+            []
+        }
+        .ConsoleVolume(value) => {
+            let volume = clamp_volume(value)
+            if app.console_interactive() && app.voice.settings_owner().is_none()
+                && volume != app.voice.settings.playback_volume {
+                app.voice.settings.playback_volume = volume
+                app.voice.set_levels(volume, app.voice.settings.microphone_volume)
+                app.save_volume_at = app.now_ms + 500
+            }
+            []
+        }
         .Secret(secret_msg) => app.on_secret(secret_msg.clone())
         .Door(door_msg) => app.servers[app.shown].door.on(door_msg.clone(), app.servers[app.shown].client)
         .Sidebar(sidebar_msg) => {
             if sidebar_msg is .ServerMenu { server, anchor } {
-                if app.show_server(server) {
+                if app.open(server, .Server, .Browse) {
                     let slot = app.shown
                     app.servers[slot].sidebar.menu = .Some(.Account)
                     app.servers[slot].sidebar.menu_anchor = anchor
+                    app.servers[slot].sidebar.menu_point = .None
+                    app.servers[slot].sidebar.clear_member_lookup()
                 }
                 []
             } else if sidebar_msg is .ToggleMute {
@@ -107,44 +188,62 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
                 app.sync_sidebar_voice()
                 app.voice_state_asks()
             } else if sidebar_msg is .Community { id } {
-                let _ = app.open_community_at(app.shown, id)
-                app.sync_known_widths()
+                let _ = app.open(app.servers[app.shown].key, .Community { community: id }, .Browse)
                 []
             } else {
                 app.servers[app.shown].on_sidebar(sidebar_msg)
             }
         }
         .Messages { side: .Main, msg: main_msg } => {
-            let acts = app.servers[app.shown].on_messages(.Main, main_msg.clone())
-            app.focus_message_menu(.Main, mut cmds)
-            acts
+            app.on_pane_messages(.Main, main_msg.clone(), mut cmds)
         }
         .Messages { side: .Thread, msg: thread_msg } => {
-            let acts = app.servers[app.shown].on_messages(.Thread, thread_msg.clone())
-            app.focus_message_menu(.Thread, mut cmds)
-            acts
+            app.on_pane_messages(.Thread, thread_msg.clone(), mut cmds)
         }
-        .Composer { side: .Main, msg: inner } => {
-            let acts = app.servers[app.shown].on_composer(.Main, inner.clone(), app.now_ms)
-            if !(inner is .Blur) {
-                app.return_focus = composer_id(.Main)
-                cmds.focus(composer_id(.Main))
+        .Composer { side, msg: inner } => {
+            if !app.pane_visible(side) {
+                []
+            } else {
+                let passive = composer_passive(inner)
+                let acts = app.servers[app.shown].on_composer(side, inner.clone(), app.now_ms)
+                if !(inner is .Blur) && !passive {
+                    let _ = app.servers[app.shown].clear_selections()
+                    app.servers[app.shown].typing_in = side
+                    app.return_menu = .None
+                    cmds.focus(composer_id(side))
+                }
+                acts
+            }
+        }
+        .Switcher(switcher_msg) => {
+            let acts = app.on_switcher(switcher_msg.clone())
+            if (switcher_msg is .Up | .Down) && app.servers[app.shown].overlay is .Switcher(_) {
+                cmds.focus(Switcher.focus_id())
             }
             acts
         }
-        .Composer { side: .Thread, msg: inner } => {
-            let acts = app.servers[app.shown].on_composer(.Thread, inner.clone(), app.now_ms)
-            if !(inner is .Blur) {
-                app.return_focus = composer_id(.Thread)
-                cmds.focus(composer_id(.Thread))
-            }
-            acts
-        }
-        .Switcher(switcher_msg) => app.on_switcher(switcher_msg.clone())
         .ReactionPicker(picker_msg) => app.on_reaction_picker(picker_msg.clone())
-        .Encryption(enc_msg) => app.on_encryption(enc_msg.clone())
+        .Encryption(enc_msg) => {
+            let acts = app.on_encryption(enc_msg.clone())
+            match notice_focus_after(app, enc_msg) {
+                .Target(id) => cmds.focus(id),
+                .Restore => app.focus_pending = .Restore,
+                .Ignore => ()
+            }
+            acts
+        }
+        .Bar(bar_msg) => {
+            app.on_bar(bar_msg.clone())
+            match bar_focus_after(app, bar_msg) {
+                .Target(id) => cmds.focus(id),
+                .Restore => app.focus_pending = .Restore,
+                .Ignore => ()
+            }
+            []
+        }
         .Dialog(dialog_msg) => {
             let acts = app.on_dialog(dialog_msg.clone())
+            if dialog_msg is .VoiceFocus { id, .. } { cmds.focus(id) }
             if dialog_msg is .NewRole || dialog_msg is .PickRole { .. } {
                 if app.servers[app.shown].overlay is .Dialog(dialog) && dialog.kind is .Roles { community } {
                     cmds.focus(Dialog.focus_id(.Roles { community }))
@@ -153,16 +252,43 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
             acts
         }
         .OpenSwitcher => {
-            app.servers[app.shown].overlay = .Switcher(Switcher.new())
+            let slot = app.shown
+            app.replace_overlay_at(slot, .Switcher(Switcher.initial(app)))
             []
         }
+        .CopySelection => {
+            let slot = app.shown
+            if !(app.servers[slot].overlay is .None) || app.voice.screen.covers_window() {
+                []
+            } else if app.servers[slot].main.messages.has_selection() {
+                app.servers[slot].on_messages(.Main, .CopySelection)
+            } else if app.servers[slot].side.messages.has_selection() {
+                app.servers[slot].on_messages(.Thread, .CopySelection)
+            } else {
+                []
+            }
+        }
         .Dismiss => {
-            if app.servers[app.shown].overlay is .None { [.CloseThread] } else { [.Dismiss] }
+            let slot = app.shown
+            if app.servers[slot].overlay is .Dialog(dialog) && dialog.kind is .DeleteChannel { .. } && dialog.busy {
+                []
+            } else if !(app.servers[slot].overlay is .None) {
+                [.Dismiss]
+            } else if app.servers[slot].clear_selections() {
+                []
+            } else {
+                [.CloseThread]
+            }
         }
         .NetReady => []
         .NoticeReady => []
         .NoticeClick { token } => {
-            app.open_notice(token, mut cmds)
+            app.open_notice(token)
+            []
+        }
+        .PickerReady => []
+        .Picker(event) => {
+            app.on_picker(event.clone())
             []
         }
         .MediaPoll => []
@@ -172,12 +298,15 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
         }
         .WindowFocus { focused, width, height } => {
             app.window_focused = focused
+            let slot = app.shown
+            let main_input = app.servers[slot].main.composer.input_state()
+            let typing_in_main = app.pane_visible(.Main) && main_input.focused
+                && app.servers[slot].overlay is .None
             app.window_w = width
             app.window_h = height
-            app.servers[app.shown].main.messages.set_active(focused)
-            app.servers[app.shown].side.messages.set_active(focused)
             app.sync_known_widths()
-            if focused { app.read_acts() } else { [] }
+            if typing_in_main && !main_input.composing && !app.pane_visible(.Main) { app.type_in(.Thread) }
+            []
         }
         .ResizeSidebar { width, viewport_w } => {
             app.resize_sidebar(width, viewport_w)
@@ -188,10 +317,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
             []
         }
         .Tick => {
-            let due: Vec<Act> = app.flush_searches(app.now_ms)
-            for act in due {
-                if act is .Ask(.Members { .. }) { app.act(act, mut cmds) }
-            }
+            app.flush_due_searches(app.now_ms)
             for i in 0..app.servers.len() {
                 let status = app.servers[i].client.status
                 let awaiting_sign_in = app.servers[i].client.awaiting_sign_in()
@@ -201,9 +327,10 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
                 app.acknowledge_handover_done_at(i, changes)
                 if changes.len() > 0 { app.refresh_server(i, changes) }
                 if !(app.servers[i].client.status is .Online) { app.connection_lost_at(i) }
+                if changes.len() == 0 { app.flush_loads_at(i) }
             }
             app.try_voice_rejoin()
-            app.read_acts()
+            []
         }
         .BackServer => {
             app.back_server()
@@ -214,19 +341,12 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
             []
         }
         .AddServerSubmit => {
-            let before = app.servers[app.shown].key
             app.add_server_submit()
             let slot = app.shown
             if app.servers[slot].overlay is .AddServer(_) {
                 cmds.focus(app.servers[slot].overlay.focus_id())
-            } else if app.servers[slot].overlay is .None {
-                if app.servers[slot].client.state.session is .None {
-                    app.return_focus = ui.Id.none()
-                    cmds.focus(Door.focus_id())
-                } else if app.servers[slot].key != before || app.return_focus.is_none() {
-                    app.return_focus = composer_id(.Main)
-                    cmds.focus(composer_id(.Main))
-                }
+            } else if app.servers[slot].overlay is .None && app.servers[slot].client.state.session is .None {
+                cmds.focus(Door.focus_id())
             }
             []
         }
@@ -252,7 +372,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
         }
         .EnterOfferCancel => {
             if app.servers[app.shown].enter is .Offer { app.servers[app.shown].enter = .None }
-            app.servers[app.shown].overlay = .None
+            app.dismiss_overlay_at(app.shown)
             []
         }
         .RemoveServerConfirm { server } => {
@@ -260,7 +380,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
             []
         }
         .RemoveServerCancel => {
-            app.servers[app.shown].overlay = .None
+            app.dismiss_overlay_at(app.shown)
             []
         }
         .ServerTryAgain => {
@@ -272,43 +392,104 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { c
             []
         }
         .JoinVoiceCancel => {
-            app.servers[app.shown].overlay = .None
+            app.dismiss_overlay_at(app.shown)
             []
         }
         .VoiceParticipantVolume { user, volume } => {
             app.set_participant_volume(user, volume)
             []
         }
+        .ToggleMuteOthers => {
+            let _ = app.voice.toggle_mute_others()
+            []
+        }
         .Screen(action) => {
+            let was_covered = app.voice.screen.covers_window()
+            let was_focused = app.voice.screen.focus_track
             app.screen_action(action)
+            app.move_screen_focus(was_covered, was_focused, action is .Stop, mut cmds)
+            []
+        }
+        .Soundboard(action) => {
+            app.soundboard_action(action)
+            []
+        }
+        .Camera(action) => {
+            let was_covered = app.voice.screen.covers_window()
+            let was_focused = app.voice.screen.focus_track
+            app.camera_action(action)
+            app.move_screen_focus(was_covered, was_focused, action is .Stop, mut cmds)
             []
         }
         .Quit => [.Quit]
     }
     for act in acts { app.act(act, mut cmds) }
+    if opened_person is .Some(user) { cmds.focus(person_menu_focus_id(app.in_voice_call_with(user))) }
+    app.reconcile_picker()
+    app.close_inactive_soundboard()
     let current_modal = app.servers[app.shown].overlay.focus_id()
-    if current_modal != previous_modal || app.modal_focus_pending {
-        app.modal_focus_pending = false
-        if !current_modal.is_none() {
+    let pending = app.focus_pending
+    if defer_focus {
+        if current_modal != previous_modal {
+            app.focus_pending = if was_clearing || pending is .Clear { .Clear } else { .Restore }
+        }
+    } else if current_modal != previous_modal || !(pending is .None) {
+        app.focus_pending = .None
+        let ended_video_focus = app.ended_video_focus
+        app.ended_video_focus = ui.Id.none()
+        if pending is .Target(target) {
+            if !target.is_none() { cmds.focus(target) }
+        } else if !current_modal.is_none() {
             cmds.focus(current_modal)
-        } else if !app.return_focus.is_none() {
-            cmds.focus(app.return_focus)
+        } else if pending is .Clear {
+            cmds.focus(ui.Id.none())
+        } else if !ended_video_focus.is_none() {
+            cmds.focus(ended_video_focus)
+        } else if !app.return_focus().is_none() {
+            let active = app.servers[app.shown].controls.active
+            if active.present() && app.return_menu == .Some(MenuButton { side: active.side, row: active.row }) {
+                app.servers[app.shown].controls.hover_ignored = true
+            }
+            cmds.focus(app.return_focus())
         }
     }
-    if user_input {
-        for act in app.read_acts() { app.act(act, mut cmds) }
+    if app.settle_screen_view(screen_fullscreen) {
+        cmds.fullscreen()
     }
     app.resolve_message_links()
+    app.settle()
+    app.release_held_loads_at(app.shown)
+    if read_check { app.mark_seen() }
+}
+
+fn App.move_screen_focus(app: App, was_covered: bool, track: call.VideoTrack, stopped: bool, mut cmds: ui.Cmds<Msg>) {
+    let covered = app.voice.screen.covers_window()
+    if covered && (!was_covered || stopped) {
+        cmds.focus(screen_back_id())
+    } else if was_covered && !covered {
+        let target = screen_focus_return_id(app, track)
+        if !target.is_none() { cmds.focus(target) }
+    }
+}
+
+fn App.on_pane_messages(mut app: App, side: Side, move msg: MessagesMsg, mut cmds: ui.Cmds<Msg>) -> Vec<Act> needs { Measure } {
+    let before = app.servers[app.shown].controls.active
+    let passive = messages_passive(msg)
+    let acts = app.servers[app.shown].on_messages(side, move msg, app.photos, true)
+    if !passive { app.servers[app.shown].typing_in = side }
+    if app.servers[app.shown].controls.active != before && before.present()
+        && app.return_menu == .Some(MenuButton { side: before.side, row: before.row }) {
+        app.return_menu = .None
+    }
+    app.focus_message_menu(side, mut cmds)
+    acts
 }
 
 fn App.focus_message_menu(mut app: App, side: Side, mut cmds: ui.Cmds<Msg>) {
-    let target = match side {
-        .Main => app.servers[app.shown].main.messages.take_focus_target(),
-        .Thread => app.servers[app.shown].side.messages.take_focus_target(),
-    }
+    let target = app.servers[app.shown].controls.take_focus_target(side)
     let .Some(found) = target else { return }
     let id = menu_focus_id(side, found)
-    if found is .More { .. } { app.return_focus = id }
+    if found is .More { row } { app.return_menu = .Some(MenuButton { side, row }) }
     cmds.focus(id)
 }
 
@@ -333,6 +514,18 @@ pub fn App.voice_state_asks(mut app: App) -> Vec<Act> {
     } else {
         []
     }
+}
+
+pub fn App.in_voice_call_with(app: App, user: wire.Id) -> bool {
+    if user.is_none() || app.shown >= app.servers.len() { return false }
+    let state = app.servers[app.shown].client.state
+    if user == model.connected_id(state) { return false }
+    if !app.voice.call_started || app.voice.server != .Some(app.servers[app.shown].key) { return false }
+    let .Some(members) = state.voice.get_view(app.voice.channel) else { return false }
+    for member in members {
+        if member.user == user { return true }
+    }
+    false
 }
 
 pub fn App.participant_source(app: App, user: wire.Id) -> Option<u32> {
@@ -365,7 +558,7 @@ pub fn App.leave_voice_and_ask(mut app: App) {
     }
     if target_slot is .Some(slot) {
         if app.servers[slot].client.status is .Online && app.servers[slot].client.state.session is .Some(_) {
-            let _ = app.servers[slot].client.ask(.LeaveVoice)
+            let _ = app.servers[slot].ask(.LeaveVoice)
         }
     }
 }
@@ -374,10 +567,11 @@ pub fn App.voice_join(mut app: App, channel: wire.Id) {
     let target_key = app.servers[app.shown].key
     let other_call = app.voice.server is .Some(other) && other != target_key && app.voice.in_intent()
     if other_call {
-        app.servers[app.shown].overlay = .JoinVoice(JoinVoiceConfirm {
+        let slot = app.shown
+        app.replace_overlay_at(slot, .JoinVoice(JoinVoiceConfirm {
             from: app.voice.server ?? ServerKey.none(),
             channel
-        })
+        }))
         return
     }
     app.voice_join_now(channel)
@@ -402,9 +596,10 @@ pub fn App.voice_join_now(mut app: App, channel: wire.Id) {
     app.voice.request_join(channel, community)
     app.sync_sidebar_voice()
     app.sync_sidebar_speaking()
-    if app.servers[slot].client.status is .Online && app.servers[slot].client.state.session is .Some(_) {
-        let n = app.servers[slot].client.ask(.JoinVoice { channel })
-        app.voice.track_join(n)
+    if app.servers[slot].client.ready() && app.servers[slot].client.state.session is .Some(_) {
+        if app.servers[slot].ask(.JoinVoice { channel }) is .Some(n) {
+            app.voice.track_join(n)
+        }
     }
 }
 
@@ -419,7 +614,7 @@ pub fn App.accept_join_voice(mut app: App) {
     }
     if app.server_slot(confirm.from) is .Some(old) {
         if app.servers[old].client.status is .Online && app.servers[old].client.state.session is .Some(_) {
-            let _ = app.servers[old].client.ask(.LeaveVoice)
+            let _ = app.servers[old].ask(.LeaveVoice)
         }
     }
     let _ = app.voice.leave()
@@ -427,18 +622,50 @@ pub fn App.accept_join_voice(mut app: App) {
     app.voice_join_now(confirm.channel)
 }
 
-pub fn App.mark_seen(mut app: App) {
+pub fn App.mark_seen(mut app: App) needs { Measure } {
     for act in move app.read_acts() {
-        if act is .Ask(op) { let _ = app.servers[app.shown].client.ask(op) }
+        if act is .Ask(op) { let _ = app.servers[app.shown].ask(op) }
     }
 }
 
-pub fn App.read_acts(mut app: App) -> Vec<Act> {
+priv fn composer_passive(msg: ComposerMsg) -> bool {
+    match msg {
+        .Blur => true
+        .Pointer { kind, .. } => !(kind is .Down)
+        .Wheel { .. } => true
+        .Width { .. } => true
+        .Paste { .. } => true
+        _ => false
+    }
+}
+
+priv fn messages_passive(msg: MessagesMsg) -> bool {
+    match msg {
+        .Scroll { .. } | .PageUp { .. } | .PageDown { .. } | .Home | .End
+        | .JumpLatest | .JumpUnread | .Resize { .. } | .HoverReleased { .. }
+        | .SelectMove { .. } | .SelectScroll | .SelectEnd { .. } | .SelectCancel { .. } | .ReadCheck
+        | .More { .. } | .MenuMove { .. } | .MenuTab { .. } | .MenuFocus { .. } | .MenuBlur { .. }
+        | .MenuHover { .. } | .MenuHoverOut { .. } | .MenuEscape | .MenuClose | .MenuPick
+        | .CopyMessage { .. } | .CopyLink { .. } | .Forward { .. }
+        | .Delete { .. } | .ConfirmDelete { .. } | .CancelDelete => true
+        _ => false
+    }
+}
+
+priv fn App.read_acts(mut app: App) -> Vec<Act> needs { Measure } {
     let slot = app.shown
-    app.servers[slot].read_acts()
+    if slot >= app.servers.len() { return [] }
+    if !app.servers[slot].client.ready() { return [] }
+    let visible = VisiblePanes {
+        main: app.conversation_visible(slot, app.key_at(slot, .Main))
+        thread: app.servers[slot].thread.is_some()
+            && app.conversation_visible(slot, app.key_at(slot, .Thread))
+    }
+    app.servers[slot].read_acts(visible)
 }
 
 pub fn App.track_ask(mut app: App, n: u64) {
+    if n == 0u64 { return }
     let overlay = app.take_overlay(app.shown)
     match move overlay {
         .Dialog(dialog) => {
@@ -458,10 +685,10 @@ fn App.begin_sign_in(mut app: App, slot: u64, op: wire.Op) needs { client.Store,
     }
     app.servers[slot].client.link_down(app.now_ms)
     app.servers[slot].net_epoch += 1
-    let n = app.servers[slot].client.ask(op)
+    let n = app.servers[slot].ask(op)
     app.servers[slot].enter = .SignIn {
         op: op.clone(),
-        request_n: if n > 0u64 { .Some(n) } else { .None },
+        request_n: n,
         started_ms: app.now_ms,
         return_to
     }
@@ -470,13 +697,126 @@ fn App.begin_sign_in(mut app: App, slot: u64, op: wire.Op) needs { client.Store,
     app.servers[slot].door.problem = ""
 }
 
+priv fn pending_pick_valid(app: App, pending: PendingPick) -> bool {
+    let .Some(slot) = app.server_slot(pending.server) else { return false }
+    if slot != app.shown { return false }
+    match pending.purpose {
+        .Message { key, side, thread, replace_preview } => {
+            if replace_preview {
+                return app.servers[slot].overlay is .Dialog(dialog)
+                    && dialog.kind is .Image { key: opened }
+                    && opened == key
+            }
+            if app.servers[slot].thread != thread { return false }
+            app.servers[slot].overlay is .None && app.key_at(slot, side) == key
+        }
+        .Sound { source } => app.soundboard_source() == source && app.servers[slot].overlay is .Soundboard(board)
+            && board.source == source && board.upload && !board.busy()
+        purpose => app.servers[slot].overlay is .Dialog(dialog)
+            && allowed_photo_purpose(dialog.kind, app.servers[slot].client.state) == .Some(purpose)
+    }
+}
+
+pub fn App.reconcile_picker(mut app: App) {
+    let .Some(pending) = app.picker.active else { return }
+    if pending_pick_valid(app, pending) { return }
+    app.picker.active = .None
+    app.errands.push(.CancelFilePicker { token: pending.token })
+    app.pick_note(pending, "The file dialog closed before an image was attached. Use the plus button to choose again.")
+}
+
+priv fn App.pick_note(mut app: App, pending: PendingPick, text: str) {
+    let .Message { key, side, replace_preview: false, .. } = pending.purpose else { return }
+    let .Some(slot) = app.server_slot(pending.server) else { return }
+    match side {
+        .Main => app.servers[slot].main.composer.notice(key, text),
+        .Thread => app.servers[slot].side.composer.notice(key, text),
+    }
+}
+
+fn App.ask_picker(mut app: App, purpose: PickPurpose, title: str) {
+    if app.picker.next_token == 0u64 || app.picker.next_token >= PICK_TOKEN_LIMIT {
+        app.picker.next_token = 1u64
+    }
+    let token = app.picker.next_token
+    app.picker.next_token += 1
+    app.picker.active = .Some(PendingPick { token, server: app.servers[app.shown].key, purpose })
+    app.errands.push(.PickFile { token, title: title.clone() })
+}
+
+fn App.choose_image(mut app: App, key: model.ThreadKey) {
+    if app.picker.active.is_some() { return }
+    let slot = app.shown
+    let side = if key.thread.is_none() { Side.Main } else { Side.Thread }
+    let replace_preview = match app.servers[slot].overlay {
+        .None => {
+            if app.key_at(slot, side) != key { return }
+            false
+        }
+        .Dialog(dialog) => {
+            if dialog.kind is .Image { key: opened } && opened == key {
+                true
+            } else {
+                return
+            }
+        }
+        _ => return,
+    }
+    app.ask_picker(.Message { key, side, thread: app.servers[slot].thread, replace_preview }, "Choose an image")
+}
+
+priv fn App.on_picker(mut app: App, move event: PickEvent) {
+    app.reconcile_picker()
+    let .Some(pending) = app.picker.active else { return }
+    if pending.token != event.token() { return }
+    app.picker.active = .None
+    if pending.purpose is .Sound { .. } {
+        app.sound_picked(move event)
+        return
+    }
+    match move event {
+        .Picked { path, .. } => match pending.purpose {
+            .Message { key, .. } => app.load_picked(key, ImageForm { path: path.clone() }, path)
+            .ProfilePhoto | .CommunityPhoto { .. } | .CustomReaction { .. } => app.photo_picked(path, false)
+            .Sound { .. } => ()
+        }
+        .Unavailable { .. } => match pending.purpose {
+            .Message { key, .. } => app.load_picked(key, ImageForm { browsing: true, fallback: true }, "")
+            .ProfilePhoto | .CommunityPhoto { .. } | .CustomReaction { .. } => app.photo_picked("", true)
+            .Sound { .. } => ()
+        }
+        .Cancelled { .. } => ()
+        .Failed { .. } => {
+            let text: str = "Could not open the file dialog."
+            app.pick_note(pending, text)
+            if app.servers[app.shown].overlay is .Dialog(current) {
+                let dialog = current.clone()
+                dialog.problem = text
+                app.servers[app.shown].overlay = .Dialog(move dialog)
+            }
+        }
+    }
+}
+
+priv fn App.load_picked(mut app: App, key: model.ThreadKey, move image: ImageForm, path: str) {
+    let slot = app.shown
+    let dialog = Dialog.new(.Image { key })
+    dialog.busy = true
+    dialog.image = image
+    app.replace_overlay_at(slot, .Dialog(move dialog))
+    app.focus_pending = .Restore
+    app.errands.push(.PickImage { path: path.clone() })
+}
+
 fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store, std.sys.Random, Measure } {
     let slot = app.shown
     match act {
         .Ask(op) => {
-            if op is .RemoveDevice { device } && app.own_notice_removing(device) {
-                let n = app.servers[slot].client.ask(.RemoveDevice { device })
-                app.encryption_removal_sent(device, n)
+            if op is .RemoveDevice { device } && app.servers[slot].device_notices.removing(device) {
+                match app.servers[slot].ask(.RemoveDevice { device }) {
+                    .Some(n) => app.servers[slot].device_notices.removal_sent(device, n),
+                    .None => app.servers[slot].device_notices.removal_not_sent(device),
+                }
                 return
             }
             match op {
@@ -490,24 +830,31 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
                 }
                 .SetVoice { muted, deafened } => {
                     let target = app.voice.server ?? app.servers[slot].key
-                    if app.server_slot(target) is .Some(slot) {
-                        let n = app.servers[slot].client.ask(.SetVoice { muted, deafened })
-                        if slot == app.shown { app.track_ask(n) }
+                    if app.server_slot(target) is .Some(owner_slot) {
+                        if app.servers[owner_slot].ask(.SetVoice { muted, deafened }) is .Some(n) {
+                            if owner_slot == app.shown { app.track_ask(n) }
+                        }
                     }
                     return
                 }
                 .OpenDirect { users, name } => {
                     let origin = app.servers[slot].key
                     app.open_direct_on(origin, users.clone(), name.clone())
-                    app.sync_known_widths()
                     return
                 }
                 _ => ()
             }
-            let members_op: bool = op is .Members { .. }
+            if op is .History { .. } || op is .Members { .. } || op is .ListCustomReactions { .. } {
+                app.flush_loads_at(slot)
+                return
+            }
+            if op is .Typing {
+                let _ = app.servers[slot].ask(op)
+                return
+            }
             let target: OpenTarget = match op {
                 .CreateCommunity { .. } => .Community,
-                .CreateChannel { .. } | .OpenDirect { .. } => .Channel,
+                .CreateChannel { .. } => .Channel,
                 _ => .None
             }
             let sign_in = op is .Login { .. } || op is .Register { .. }
@@ -515,20 +862,28 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
                 app.begin_sign_in(slot, op)
                 return
             }
+            let dialog_asking = match app.servers[slot].overlay {
+                .Dialog(dialog) => dialog.busy,
+                _ => false,
+            }
             let slot = app.shown
-            let n = app.servers[slot].client.ask(op)
-            if members_op {
-                app.track_member_ask(n)
-            } else {
-                app.track_ask(n)
-                if !(target is .None) { app.servers[slot].pending_opens.push(PendingOpen { n, target }) }
+            match app.servers[slot].ask(op) {
+                .Some(n) => {
+                    if dialog_asking { app.track_ask(n) }
+                    if !(target is .None) { app.servers[slot].add_pending_open(n, target) }
+                },
+                .None => if dialog_asking {
+                    let _ = app.not_sent_overlay(slot)
+                } else {
+                    app.servers[slot].note_not_sent()
+                },
             }
         }
         .Say { key, body, mentions, quote } => {
             app.servers[slot].client.say(key, body, mentions, quote)
             let side = if key.thread.is_none() { Side.Main } else { Side.Thread }
-            app.servers[slot].with_messages(side) { mut messages, client =>
-                messages.clear_new(client)
+            if key == app.key(side) {
+                app.servers[slot].clear_new(side, app.photos, true)
             }
         }
         .Forward { source, message, channel, body } => {
@@ -550,53 +905,38 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
             }
         }
         .SubmitEdit { key, message, body, mentions } => {
-            app.servers[slot].client.edit(key, message, body, mentions)
+            let accepted = app.servers[slot].client.submit_edit(key, message, body, mentions)
+            if accepted {
+                if key.thread.is_none() {
+                    app.servers[slot].main.composer.edit_accepted(key, app.servers[slot].client.state)
+                } else {
+                    app.servers[slot].side.composer.edit_accepted(key, app.servers[slot].client.state)
+                }
+            }
         }
-        .ReactMessage { key, message, emoji, on } => {
+        .ReactMessage { key, message, emoji, on, image } => {
             let state = app.servers[slot].client.state
             if can_react(state, key.channel, state.now_ms) {
-                app.servers[slot].client.react(key, message, emoji, on)
+                let _ = app.servers[slot].client.react(key, message, emoji, on, image)
             }
         }
         .ShowReactionPicker { key, message } => {
             let state = app.servers[slot].client.state
             if can_react(state, key.channel, state.now_ms) {
-                app.servers[slot].overlay = .ReactionPicker(ReactionPicker.new(key, message))
+                let picker = ReactionPicker.new(key, message)
+                let community = reaction_community(state, key.channel)
+                if community.is_some() && !state.custom_reactions.contains(community) {
+                    picker.reactions_wanted = true
+                }
+                app.replace_overlay_at(slot, .ReactionPicker(move picker))
+                app.flush_loads_at(slot)
             }
         }
-        .Open { channel } => {
-            app.open_channel_at(slot, channel)
-            app.servers[slot].side.composer.blur()
-            app.servers[slot].main.composer.focus(app.key(.Main))
-            app.return_focus = composer_id(.Main)
-            cmds.focus(composer_id(.Main))
-            app.sync_known_widths()
-        }
-        .OpenThread { channel, root } => {
-            app.servers[slot].here = channel
-            app.servers[slot].thread = root
-            app.servers[slot].main.composer.blur()
-            app.load(.Thread)
-            app.servers[slot].side.composer.focus(app.key(.Thread))
-            app.return_focus = composer_id(.Thread)
-            cmds.focus(composer_id(.Thread))
-            app.sync_known_widths()
-        }
-        .CloseThread => {
-            app.servers[slot].side.composer.blur()
-            app.servers[slot].side.messages.leave()
-            app.servers[slot].thread = wire.NONE
-            app.servers[slot].main.composer.focus(app.key(.Main))
-            app.return_focus = composer_id(.Main)
-            cmds.focus(composer_id(.Main))
-            app.sync_known_widths()
-        }
+        .Open { channel } => { let _ = app.open(app.servers[slot].key, .Channel { channel }, .Choose) }
+        .OpenThread { channel, root } => { let _ = app.open(app.servers[slot].key, .Thread { channel, root }, .Choose) }
+        .CloseThread => app.close_thread()
         .Show(kind) => {
             let dialog = Dialog.new(kind)
-            if kind is .Image {
-                dialog.busy = true
-                app.errands.push(.PickImage { path: "" })
-            }
             if kind is .VoiceSettings {
                 dialog.voice.microphone = app.voice.settings.microphone.clone()
                 dialog.voice.speaker = app.voice.settings.speaker.clone()
@@ -604,7 +944,7 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
                 dialog.voice.playback_volume = app.voice.settings.playback_volume
                 dialog.voice.noise_suppression = app.voice.settings.noise_suppression
             }
-            dialog.opened(app.servers[slot].client.state)
+            dialog.opened(app.servers[slot].client.state, app.servers[slot].client.status)
             if kind is .Profile {
                 dialog.profile.message_sound = app.settings.message_sound
                 dialog.profile.desktop_notifications = app.settings.desktop_notifications
@@ -613,20 +953,37 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
                 dialog.password.name = trimmed(app.servers[slot].door.name)
             }
             if kind is .Devices { user: target } {
-                let users = device_users(app.servers[slot].client.state, target)
-                let n = app.servers[slot].client.ask(.ListDevices { users })
-                dialog.track_load(n)
+                dialog.devices.shown = app.servers[slot].client.devices(target)
             }
-            app.servers[slot].overlay = .Dialog(move dialog)
+            if kind is .CustomReactions { community } {
+                let missing = !app.servers[slot].client.state.custom_reactions.contains(community)
+                dialog.reactions.loading = missing
+                dialog.reactions.wanted = missing
+            }
+            app.replace_overlay_at(slot, .Dialog(move dialog))
             if kind is .VoiceSettings {
-                app.voice.start_meter(app.voice.settings.clone())
+                app.voice.start_meter(app.servers[slot].key, app.voice.settings.clone())
+                reset_other_voice_settings(mut app, slot)
             }
             app.start_dialog_members()
+            app.flush_loads_at(slot)
+            cmds.focus(app.servers[slot].overlay.focus_id())
+        }
+        .ShowMemberRoles { community, user } => {
+            let dialog = Dialog.new(.Members { community })
+            dialog.opened(app.servers[slot].client.state, app.servers[slot].client.status)
+            dialog.set_member_role(user, app.servers[slot].client.state)
+            app.replace_overlay_at(slot, .Dialog(move dialog))
+            app.start_dialog_members()
+            app.flush_loads_at(slot)
             cmds.focus(app.servers[slot].overlay.focus_id())
         }
         .Dismiss => app.dismiss_overlay_at(slot)
         .Copy { text } => app.errands.push(.Copy { text: text.clone() })
         .PickImage { path } => app.errands.push(.PickImage { path: path.clone() })
+        .ChooseImage { key } => app.choose_image(key)
+        .ChoosePhoto => app.choose_photo()
+        .OpenPhoto { path } => app.errands.push(.OpenPhoto { path: path.clone() })
         .OpenLink { url } => app.errands.push(.OpenLink { url: url.clone() })
         .Load { url } => {
             let video = is_video_url(url)
@@ -634,32 +991,44 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
                 app.errands.push(.LoadMedia { url: url.clone(), video })
             }
         }
-        .ReadClipboard { side } => app.errands.push(.Paste { side })
+        .ReadClipboard { side } => app.errands.push(.Paste { server: app.servers[slot].key, key: app.key(side), side })
         .Quote { key, message, author, body } => {
             if key.thread.is_none() {
                 app.servers[slot].main.composer.quote(key, message, author, body)
-                app.servers[slot].main.composer.focus(key)
-                app.return_focus = composer_id(.Main)
-                cmds.focus(composer_id(.Main))
+                app.type_in(.Main)
             } else {
                 app.servers[slot].side.composer.quote(key, message, author, body)
-                app.servers[slot].side.composer.focus(key)
-                app.return_focus = composer_id(.Thread)
-                cmds.focus(composer_id(.Thread))
+                app.type_in(.Thread)
             }
         }
         .Retry { nonce } => {
-            if app.servers[slot].client.retry(nonce) {
-                app.servers[slot].refresh_message_panes()
-            } else {
-                let overlay = app.take_overlay(slot)
-                match move overlay {
-                    .Dialog(dialog) => {
-                        dialog.forward_retry_denied(nonce)
-                        app.servers[slot].overlay = .Dialog(move dialog)
+            match app.servers[slot].client.retry(nonce) {
+                .Sent => {
+                    app.servers[slot].refresh_message_panes(app.photos, true)
+                    let overlay = app.take_overlay(slot)
+                    match move overlay {
+                        .Dialog(dialog) => {
+                            dialog.forward_retry_sent(nonce)
+                            app.servers[slot].overlay = .Dialog(move dialog)
+                        }
+                        other => { app.servers[slot].overlay = move other }
                     }
-                    other => { app.servers[slot].overlay = move other }
-                }
+                },
+                .Warned => {
+                    let changes = app.servers[slot].client.take_changes()
+                    if changes.len() > 0 { app.refresh_server(slot, changes) }
+                    app.servers[slot].refresh_message_panes(app.photos, true)
+                },
+                .Denied => {
+                    let overlay = app.take_overlay(slot)
+                    match move overlay {
+                        .Dialog(dialog) => {
+                            dialog.forward_retry_denied(nonce)
+                            app.servers[slot].overlay = .Dialog(move dialog)
+                        }
+                        other => { app.servers[slot].overlay = move other }
+                    }
+                },
             }
         }
         .ManageBlocked { server, owner, channel, nonce, cancel } => {
@@ -677,60 +1046,71 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
             if blocked is .Some(head) && !app.servers[slot].client.blocked_head_matches(head.channel, head.thread, head.nonce, shown.device) { return }
             let accepted = app.servers[slot].client.confirm_device(shown.device, shown.code, shown.action)
             if !accepted {
-                app.encryption_handover_failed(shown.device.id, "Could not confirm this device. Check its code and try again.")
+                app.servers[slot].device_notices.history_failed(shown.device.id, "Could not confirm this device. Check its code and try again.")
                 app.servers[slot].keyring_problem = "Could not confirm this device. Check its code and try again."
             } else if shown.action == .ShareHistory {
-                for notice in mut app.servers[slot].own_notices {
-                    if notice.device.id == shown.device.id {
-                        notice.state = .Working
-                        notice.problem = ""
-                    }
-                }
+                app.servers[slot].device_notices.history_sending(shown.device.id)
             } else if shown.action == .ReceiveHistory {
-                app.servers[slot].offer_history_back(shown.device)
+                app.servers[slot].device_notices.offer_history_back(shown.device)
             } else {
-                app.encryption_device_accepted(shown.device)
-                app.invalidate_verified_at(slot, [shown.device.user], .ContactKeys)
-                app.servers[slot].refresh_message_panes()
+                app.servers[slot].device_notices.contact_accepted(shown.device)
+                app.servers[slot].invalidate_verified([shown.device.user], .ContactKeys)
+                app.servers[slot].refresh_message_panes(app.photos, true)
             }
             let changes = app.servers[slot].client.take_changes()
             if changes.len() > 0 { app.refresh(changes) }
         }
+        .ShowDeviceCheck(check) => {
+            app.replace_overlay_at(slot, .DeviceCheck(check.clone()))
+            cmds.focus(app.servers[slot].overlay.focus_id())
+        }
         .ShowSafety { user } => {
-            app.servers[slot].overlay = .Safety(safety_snapshot(app.servers[slot], user))
+            app.replace_overlay_at(slot, .Safety(safety_snapshot(app.servers[slot], user)))
         }
         .VerifySafety { shown } => {
             if same_safety_screen(app.servers[slot], shown) {
                 let _ = app.verify_shown(slot, shown)
-                app.servers[slot].overlay = .None
+                app.end_overlay_at(slot)
             }
         }
         .ShowLeave { channel } => {
-            app.servers[slot].overlay = .ConfirmLeave(LeaveConfirm { channel })
+            app.replace_overlay_at(slot, .ConfirmLeave(LeaveConfirm { channel }))
         }
         .LeaveGroup { channel } => {
-            let _ = app.servers[slot].client.leave_group(channel)
-            app.servers[slot].overlay = .None
+            if app.servers[slot].leave_group(channel) {
+                app.end_overlay_at(slot)
+            } else {
+                let problem: str = if !app.servers[slot].client.ready() {
+                    RECONNECTING_PROBLEM.clone()
+                } else {
+                    "Could not leave this group. Try again."
+                }
+                let overlay = app.take_overlay(slot)
+                match move overlay {
+                    .ConfirmLeave(confirm) => {
+                        app.servers[slot].overlay = .ConfirmLeave(LeaveConfirm { channel: confirm.channel, problem })
+                    },
+                    other => app.servers[slot].overlay = move other,
+                }
+            }
         }
         .Edit { key, message, body } => {
             if key.thread.is_none() {
                 app.servers[slot].main.composer.edit(key, message, body, app.servers[slot].client.state)
-                app.servers[slot].main.composer.focus(key)
-                app.return_focus = composer_id(.Main)
-                cmds.focus(composer_id(.Main))
+                app.type_in(.Main)
             } else {
                 app.servers[slot].side.composer.edit(key, message, body, app.servers[slot].client.state)
-                app.servers[slot].side.composer.focus(key)
-                app.return_focus = composer_id(.Thread)
-                cmds.focus(composer_id(.Thread))
+                app.type_in(.Thread)
             }
         }
         .VoiceSettings(settings) => {
+            app.save_volume_at = 0
             app.voice.change_settings(settings)
-            app.voice.stop_loopback()
-            app.voice.stop_meter()
+            if app.voice.settings_owner() == .Some(app.servers[slot].key) {
+                stop_voice_settings_preview(mut app.voice)
+            }
             app.sync_sidebar_voice()
-            app.servers[slot].overlay = .None
+            app.end_overlay_at(slot)
         }
         .SetMessageSound(enabled) => {
             if app.settings.message_sound != enabled {
@@ -746,11 +1126,8 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
             }
         }
         .VoiceLoopback { on, settings } => {
-            if on {
-                app.voice.start_loopback(settings)
-            } else {
-                app.voice.stop_loopback()
-            }
+            app.voice.set_loopback(app.servers[slot].key, on, settings)
+            if on { reset_other_voice_settings(mut app, slot) }
         }
         .ArmFresh { expected } => app.start_fresh_at(slot, expected),
         .VoiceLevels { playback_volume, microphone_volume } => {
@@ -777,69 +1154,49 @@ fn App.act(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { client.Store,
         }
         .ShowFleet => app.open_fleet()
         .AddServer => {
-            if app.return_focus.is_none() { app.return_focus = composer_id(.Main) }
-            app.servers[slot].overlay = .AddServer(AddServerForm {})
+            app.replace_overlay_at(slot, .AddServer(AddServerForm {}))
             cmds.focus(app.servers[slot].overlay.focus_id())
         }
         .ConfirmRemoveServer { server } => {
             let .Some(slot) = app.server_slot(server) else { return }
             let label = Server.label(app.servers[slot])
-            app.servers[slot].overlay = .RemoveServer(RemoveConfirm { server, label })
+            app.replace_overlay_at(slot, .RemoveServer(RemoveConfirm { server, label }))
         }
-        .SwitchServer { server } => { let _ = app.show_server(server) }
-        .SwitchServerHome { server } => { let _ = app.show_server_home(server) }
-        .SwitchServerThreads { server } => {
-            if app.show_server(server) {
-                let slot = app.shown
-                let state = app.servers[slot].client.state.clone()
-                let _ = app.servers[slot].sidebar.on(.Threads, state)
-            }
-        }
-        .SwitchServerCommunity { server, community } => { let _ = app.show_server_community(server, community) }
+        .SwitchServer { server } => { let _ = app.open(server, .Server, .Browse) }
+        .SwitchServerHome { server } => { let _ = app.open(server, .Home, .Browse) }
+        .SwitchServerThreads { server } => { let _ = app.open(server, .Threads, .Browse) }
+        .SwitchServerCommunity { server, community } => { let _ = app.open(server, .Community { community }, .Browse) }
         .ConfirmRemoveCurrentServer => {
             let slot = app.shown
             let key = app.servers[slot].key
             let label = Server.label(app.servers[slot])
-            app.servers[slot].overlay = .RemoveServer(RemoveConfirm { server: key, label })
+            app.replace_overlay_at(slot, .RemoveServer(RemoveConfirm { server: key, label }))
         }
-        .OpenOn { server, channel } => {
-            if app.show_server(server) {
-                let old = app.shown
-                app.servers[old].overlay = .None
-                app.open_channel_at(old, channel)
-                app.sync_known_widths()
-            }
-        }
-        .OpenThreadOn { server, channel, root } => {
-            if app.show_server(server) {
-                let slot = app.shown
-                app.servers[slot].overlay = .None
-                app.servers[slot].here = channel
-                app.servers[slot].thread = root
-                app.servers[slot].main.composer.blur()
-                app.load(.Thread)
-                app.servers[slot].side.composer.focus(app.key(.Thread))
-                app.return_focus = composer_id(.Thread)
-                cmds.focus(composer_id(.Thread))
-                app.sync_known_widths()
-            }
-        }
-        .OpenDirectOn { server, user } => {
-            app.open_direct_on(server, [user], "")
-            app.sync_known_widths()
-        }
+        .OpenOn { server, channel } => { let _ = app.open(server, .Channel { channel }, .Choose) }
+        .OpenDirectOn { server, user } => app.open_direct_on(server, [user], "")
         .AskOn { server, op } => {
             let next: Act = .Ask(op.clone())
-            if app.show_server(server) { app.act(next, mut cmds) }
+            if app.open(server, .Server, .Browse) { app.act(next, mut cmds) }
         }
         .EnterNode { hub, server } => app.request_ticket(hub, server)
         .Quit => cmds.quit()
     }
 }
 
-fn App.dismiss_overlay_at(mut app: App, slot: u64) {
+fn App.replace_overlay_at(mut app: App, slot: u64, move overlay: Overlay) {
     if slot >= app.servers.len() { return }
-    let overlay = app.take_overlay(slot)
+    let old = app.take_overlay(slot)
+    cleanup_overlay_at(mut app, slot, move old)
+    app.servers[slot].overlay = move overlay
+}
+
+fn App.end_overlay_at(mut app: App, slot: u64) {
+    app.replace_overlay_at(slot, .None)
+}
+
+priv fn cleanup_overlay_at(mut app: App, slot: u64, move overlay: Overlay) {
+    if overlay is .None { return }
+    let owner_key = app.servers[slot].key
     match move overlay {
         .Dialog(dialog) => {
             if dialog.kind is .ResetPassword && !dialog.password.success.is_empty() {
@@ -853,174 +1210,118 @@ fn App.dismiss_overlay_at(mut app: App, slot: u64) {
                     app.servers[slot].door.problem = ""
                 }
             }
+            if dialog.kind is .Forward { .. } && dialog.forward.failed && dialog.forward.failure is .Some(failure) {
+                let fault = model.FaultInfo { code: .Internal, message: failure.reason.clone() }
+                app.servers[slot].note_send_failure(
+                    dialog.forward.destination,
+                    dialog.forward.nonce,
+                    .Message,
+                    fault,
+                    failure.delivery,
+                )
+            }
             dialog.wipe_secrets()
             if dialog.kind is .VoiceSettings {
-                app.voice.set_levels(app.voice.settings.playback_volume, app.voice.settings.microphone_volume)
-                app.voice.stop_loopback()
-                app.voice.stop_meter()
+                let previewed = dialog.voice.microphone_volume != app.voice.settings.microphone_volume
+                    || dialog.voice.playback_volume != app.voice.settings.playback_volume
+                if previewed {
+                    app.voice.set_levels(app.voice.settings.playback_volume, app.voice.settings.microphone_volume)
+                }
+                if app.voice.settings_owner() == .Some(owner_key) {
+                    stop_voice_settings_preview(mut app.voice)
+                }
+            }
+        }
+        .CameraPicker(_) => {
+            if app.voice.server == .Some(owner_key) {
+                app.stop_camera_preview()
             }
         }
         _ => ()
     }
+    if slot == app.shown { app.focus_pending = .Restore }
+}
+
+fn App.dismiss_overlay_at(mut app: App, slot: u64) {
+    if slot >= app.servers.len() { return }
+    app.end_overlay_at(slot)
     if app.servers[slot].overlay is .None { app.present_ticket_offer(slot) }
 }
 
-fn App.open_notice(mut app: App, token: u64, mut cmds: ui.Cmds<Msg>) {
+priv fn reset_other_voice_settings(mut app: App, owner_slot: u64) {
+    for i in 0..app.servers.len() {
+        if i == owner_slot { continue }
+        let overlay = app.take_overlay(i)
+        match move overlay {
+            .Dialog(dialog) => {
+                if dialog.kind is .VoiceSettings { dialog.voice.hear_self = false }
+                app.servers[i].overlay = .Dialog(move dialog)
+            }
+            other => app.servers[i].overlay = move other
+        }
+    }
+}
+
+fn App.open_notice(mut app: App, token: u64) {
     let .Some(target) = app.take_notice_target(token) else { return }
     let .Some(slot) = app.server_slot(target.server) else { return }
     if app.servers[slot].client.state.session is .None { return }
     if !app.servers[slot].client.state.channels.contains(target.channel) { return }
-    let previous = app.shown
-    if previous != slot { app.dismiss_overlay_at(previous) }
-    if !app.show_server(target.server) { return }
-    let shown = app.shown
-    app.dismiss_overlay_at(shown)
-    app.open_channel_at(shown, target.channel)
-    if target.thread.is_some() {
-        app.servers[shown].thread = target.thread
-        app.servers[shown].main.composer.blur()
-        app.load_at(shown, .Thread)
-        app.servers[shown].side.composer.focus(app.key_at(shown, .Thread))
-        app.return_focus = composer_id(.Thread)
-        cmds.focus(composer_id(.Thread))
+    let to: Destination = if target.thread.is_none() {
+        .Channel { channel: target.channel }
     } else {
-        app.return_focus = composer_id(.Main)
-        cmds.focus(composer_id(.Main))
+        .Thread { channel: target.channel, root: target.thread }
     }
-    app.sync_known_widths()
-}
-
-pub fn App.show_server(mut app: App, key: ServerKey) -> bool {
-    let .Some(slot) = app.server_slot(key) else { return false }
-    if app.shown != slot { app.manifest_dirty = true }
-    app.shown = slot
-    app.sync_known_widths()
-    true
-}
-
-pub fn App.show_server_home(mut app: App, key: ServerKey) -> bool {
-    if !app.show_server(key) { return false }
-    let slot = app.shown
-    let state = app.servers[slot].client.state.clone()
-    let _ = app.servers[slot].sidebar.on(.Home, state)
-    app.sync_known_widths()
-    true
-}
-
-pub fn App.show_server_community(mut app: App, key: ServerKey, community: wire.Id) -> bool {
-    if !app.show_server(key) { return false }
-    let slot = app.shown
-    let _ = app.open_community_at(slot, community)
-    app.sync_known_widths()
-    true
+    let _ = app.open(target.server, to, .Choose)
 }
 
 pub fn clip_server_address(text: str) -> str {
     if text.len() <= 256 { text.clone() } else { text[0..text.floor_char_boundary(256)].clone() }
 }
 
-pub fn App.track_member_ask(mut app: App, n: u64) {
-    let overlay = app.take_overlay(app.shown)
-    match move overlay {
-        .Dialog(dialog) => {
-            if dialog.dialog_community(app.servers[app.shown].client.state) is .Some(_) {
-                dialog.track_member(n)
-            }
-            app.servers[app.shown].overlay = .Dialog(move dialog)
-        }
-        other => { app.servers[app.shown].overlay = move other }
-    }
-}
-
 pub fn App.start_dialog_members(mut app: App) {
     let overlay = app.take_overlay(app.shown)
     match move overlay {
         .Dialog(dialog) => {
-            let community: Option<wire.Id> = dialog.dialog_community(app.servers[app.shown].client.state)
+            let d = dialog
+            let community: Option<wire.Id> = d.dialog_community(app.servers[app.shown].client.state)
             match community {
-                .Some(id) => {
-                    let search: str = if dialog.kind is .Access { .. } { trimmed(dialog.members.filter) } else { "" }
-                    let n = app.servers[app.shown].client.ask(.Members {
-                        community: id,
-                        search: search.clone(),
-                        after: wire.NONE
-                    })
-                    dialog.track_member(n)
-                    dialog.members.sent = search
+                .Some(_) => {
+                    d.members.after = wire.NONE
+                    d.members.wanted = true
+                    d.members.loading = true
+                    d.members.due_ms = .None
                 }
                 .None => ()
             }
-            app.servers[app.shown].overlay = .Dialog(move dialog)
+            app.servers[app.shown].overlay = .Dialog(move d)
         }
         other => { app.servers[app.shown].overlay = move other }
     }
 }
 
-pub fn App.flush_searches(mut app: App, now_ms: u64) -> Vec<Act> {
-    let acts: Vec<Act> = []
+pub fn App.flush_due_searches(mut app: App, now_ms: u64) {
     let slot = app.shown
-    let main_key = app.key(.Main)
-    if app.servers[slot].main.composer.searches_due(main_key, now_ms) {
-        let state = app.servers[slot].client.state.clone()
-        let main_acts: Vec<Act> = app.servers[slot].main.composer.due_searches(state, main_key, now_ms)
-        for act in main_acts { acts.push(act.clone()) }
-    }
-    if app.servers[slot].thread.is_some() {
-        let side_key = app.key(.Thread)
-        if app.servers[slot].side.composer.searches_due(side_key, now_ms) {
-            let state2 = app.servers[slot].client.state.clone()
-            let side_acts: Vec<Act> = app.servers[slot].side.composer.due_searches(state2, side_key, now_ms)
-            for act in side_acts { acts.push(act.clone()) }
-        }
-    }
+    app.servers[slot].main.composer.search_due(app.key(.Main), now_ms)
+    app.servers[slot].side.composer.search_due(app.key(.Thread), now_ms)
     let overlay = app.take_overlay(slot)
     match move overlay {
         .Dialog(dialog) => {
-            if dialog.member_due(now_ms) {
-                if dialog.dialog_community(app.servers[slot].client.state) is .Some(community) {
-                    let search: str = trimmed(dialog.members.filter)
-                    let n = app.servers[slot].client.ask(.Members {
-                        community,
-                        search: search.clone(),
-                        after: wire.NONE
-                    })
-                    dialog.track_member(n)
-                    dialog.members.sent = search
-                }
+            let d = dialog
+            if d.member_due(now_ms) {
+                d.members.due_ms = .None
+                d.members.wanted = true
+                d.members.loading = true
             }
-            app.servers[slot].overlay = .Dialog(move dialog)
+            app.servers[slot].overlay = .Dialog(move d)
         }
         other => { app.servers[slot].overlay = move other }
     }
-    acts
 }
 
 pub fn App.foreign_server(mut app: App) {
     app.servers[app.shown].enter = .None
     app.servers[app.shown].door.connection_failed("ws protocol: not a Hearth server")
-}
-
-fn App.load(mut app: App, side: Side) {
-    app.load_at(app.slot(), side)
-}
-
-fn App.load_at(mut app: App, slot: u64, side: Side) {
-    let key = app.key_at(slot, side)
-    if key.thread.is_none()
-        && app.servers[slot].client.state.channels.get_view(key.channel) is .Some(channel) && channel.kind is .Voice {
-        return
-    }
-    let metrics = app.widths.metrics()
-    app.servers[slot].main.messages.metrics = metrics.clone()
-    app.servers[slot].side.messages.metrics = metrics
-    let known = app.servers[slot].client.state.timelines.contains(key)
-    model.open_timeline(mut app.servers[slot].client.state, key)
-    if !known { let _ = app.servers[slot].client.ask(.History { channel: key.channel, thread: key.thread }) }
-    let zone_offset = app.zone_offset
-    app.servers[slot].with_messages(side) { mut messages, client =>
-        messages.zone_offset = zone_offset
-        messages.open(client, key)
-    }
 }
 
 fn App.on_switcher(mut app: App, move msg: SwitcherMsg) -> Vec<Act> {
@@ -1043,14 +1344,22 @@ fn App.on_dialog(mut app: App, move msg: DialogMsg) -> Vec<Act> {
     match move overlay {
         .Dialog(dialog) => {
             if dialog.kind is .Image { key } && msg is .Confirm {
-                let side = if key.thread.is_none() { Side.Main } else { Side.Thread }
-                if key != app.key(side) { return [] }
                 let client = app.servers[app.shown].client
                 if block_reason(client.state, client.status, key, app.now_ms) is .Some(reason) {
                     dialog.problem = reason
                     app.servers[app.shown].overlay = .Dialog(move dialog)
                     return []
                 }
+            }
+            if msg is .RetryDevices && dialog.kind is .Devices { user } {
+                dialog.problem = ""
+                dialog.devices.failed = false
+                dialog.devices.reload = false
+                dialog.devices.loading = true
+                dialog.devices.wanted = true
+                app.servers[app.shown].overlay = .Dialog(move dialog)
+                app.flush_loads_at(app.shown)
+                return []
             }
             let status = app.servers[app.shown].client.status
             let acts = dialog.on(move msg, app.servers[app.shown].client.state, status)

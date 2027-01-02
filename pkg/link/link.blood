@@ -49,6 +49,7 @@ pub enum Event {
     Text(str)
     Down { reason: str }
     Retry { in_ms: u64 }
+    SendRoom
 }
 
 pub struct Client {
@@ -58,6 +59,9 @@ pub struct Client {
     priv queued: std.sync.Shared<std.sync.Atomic<u64>>,
     priv queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     priv budget: Budget,
+    priv room: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv drop_now: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv current_conn: std.sync.Shared<std.sync.Atomic<u64>>,
 }
 
 pub struct Worker {
@@ -68,6 +72,9 @@ pub struct Worker {
     priv queued: std.sync.Shared<std.sync.Atomic<u64>>,
     priv queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     priv budget: Budget,
+    priv room: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv drop_now: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv current_conn: std.sync.Shared<std.sync.Atomic<u64>>,
 }
 
 /// Readable descriptor the UI watches to know an event is queued; drain it after each readiness.
@@ -138,9 +145,15 @@ pub fn open_with_budget(budget: Budget) -> (Client, Worker, Wake) needs { std.sy
     let worker_queued = queued.share()
     let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
     let worker_bytes = queued_bytes.share()
+    let room = std.sync.Shared.new_atomic<u64>(0)
+    let worker_room = room.share()
+    let drop_now = std.sync.Shared.new_atomic<u64>(0)
+    let worker_drop = drop_now.share()
+    let current_conn = std.sync.Shared.new_atomic<u64>(0)
+    let worker_conn = current_conn.share()
     let client_budget = Budget.share(budget)
     let worker_budget = Budget.share(budget)
-    let client: Client = Client { commands, events, wake: command_write, queued, queued_bytes, budget: client_budget }
+    let client: Client = Client { commands, events, wake: command_write, queued, queued_bytes, budget: client_budget, room, drop_now, current_conn }
     let event_signal = event_write.borrow().raw_fd()
     let worker: Worker = Worker {
         commands: commands_rx,
@@ -150,6 +163,9 @@ pub fn open_with_budget(budget: Budget) -> (Client, Worker, Wake) needs { std.sy
         queued: worker_queued,
         queued_bytes: worker_bytes,
         budget: worker_budget,
+        room: worker_room,
+        drop_now: worker_drop,
+        current_conn: worker_conn,
     }
     let wake: Wake = Wake { fd: event_read, signal_raw: event_signal }
     (client, worker, wake)
@@ -191,7 +207,12 @@ pub fn Client.send_text(c: Client, conn: u64, text: str) -> bool needs { std.sys
 }
 
 pub fn Client.drop_connection(c: Client) -> bool needs { std.sys.Net } {
-    c.try_command(Command.Drop)
+    if c.try_command(Command.Drop) { return true }
+    let target = c.current_conn.with(|id: std.sync.Atomic<u64>| id.load(std.sync.Ordering.Acquire))
+    if target == 0u64 { return true }
+    let _ = c.drop_now.with(|flag: std.sync.Atomic<u64>| flag.store(target, std.sync.Ordering.Release))
+    let _ = signal(c.wake)
+    true
 }
 
 pub fn Client.close_connection(c: Client) -> bool needs { std.sys.Net } {
@@ -208,7 +229,11 @@ pub fn Client.try_command(c: Client, move command: Command) -> bool needs { std.
             let _ = signal(c.wake)
             true
         },
-        .Err(_) => false,
+        .Err(_) => {
+            let _ = c.room.with(|flag: std.sync.Atomic<u64>| flag.store(1, std.sync.Ordering.Release))
+            let _ = signal(c.wake)
+            false
+        },
     }
 }
 
@@ -244,23 +269,30 @@ priv fn release_event(c: Client, ev: Event) {
     budget_sub(c.budget, bytes)
 }
 
-pub fn Client.try_next(c: Client) -> Option<Event> {
+priv fn wake_room_waiter(c: Client) needs { std.sys.Net } {
+    let waiting = c.room.with(|flag: std.sync.Atomic<u64>| flag.load(std.sync.Ordering.Acquire))
+    if waiting != 0u64 { let _ = signal(c.wake) }
+}
+
+pub fn Client.try_next(c: Client) -> Option<Event> needs { std.sys.Net } {
     match c.events.try_recv() {
         .Ok(ev) => {
             queue_done(c.queued)
             release_event(c, ev)
+            wake_room_waiter(c)
             .Some(move ev)
         },
         .Err(_) => .None,
     }
 }
 
-pub fn Client.next_timeout(c: Client, timeout_ms: u64) -> Option<Event> {
+pub fn Client.next_timeout(c: Client, timeout_ms: u64) -> Option<Event> needs { std.sys.Net } {
     let ns = timeout_ms * 1_000_000
     match c.events.recv_timeout(ns) {
         .Ok(ev) => {
             queue_done(c.queued)
             release_event(c, ev)
+            wake_room_waiter(c)
             .Some(move ev)
         },
         .Err(_) => .None,
@@ -282,10 +314,13 @@ pub fn Client.deinit(move c: Client) needs { std.sys.Net } {
     }
     std.sync.Channel.close(c.commands)
     std.sync.Channel.close(c.events)
-    let Client { commands, events, wake, queued, queued_bytes, budget } = c
+    let Client { commands, events, wake, queued, queued_bytes, budget, room, drop_now, current_conn } = c
     std.sys.Net.close_quiet(move wake)
     std.sync.Shared.release_atomic<u64>(move queued)
     std.sync.Shared.release_atomic<u64>(move queued_bytes)
+    std.sync.Shared.release_atomic<u64>(move room)
+    std.sync.Shared.release_atomic<u64>(move drop_now)
+    std.sync.Shared.release_atomic<u64>(move current_conn)
     Budget.release(move budget)
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move events)
@@ -758,17 +793,23 @@ pub fn run_nudging(config: Config, worker: Worker) needs {
         worker.queued,
         worker_queued_bytes,
         worker_budget,
+        worker.room,
+        worker.drop_now,
+        worker.current_conn,
     )
     Budget.release(move worker_budget)
     std.sync.Shared.release_atomic<u64>(move worker_queued_bytes)
 }
 
 pub fn release_worker(move worker: Worker) needs { std.sys.Net } {
-    let Worker { commands, events, wake, command_wake, queued, queued_bytes, budget } = move worker
+    let Worker { commands, events, wake, command_wake, queued, queued_bytes, budget, room, drop_now, current_conn } = move worker
     std.sys.Net.close_quiet(move wake)
     std.sys.Net.close_quiet(move command_wake)
     std.sync.Shared.release_atomic<u64>(move queued)
     std.sync.Shared.release_atomic<u64>(move queued_bytes)
+    std.sync.Shared.release_atomic<u64>(move room)
+    std.sync.Shared.release_atomic<u64>(move drop_now)
+    std.sync.Shared.release_atomic<u64>(move current_conn)
     Budget.release(move budget)
     std.sync.Receiver.release(move commands)
     std.sync.Sink.release(move events)
@@ -880,6 +921,36 @@ priv fn next_conn_id(current: u64) -> u64 {
     if current == std.u64.MAX { 1 } else { current + 1 }
 }
 
+priv fn note_room(
+    room: std.sync.Shared<std.sync.Atomic<u64>>,
+    events: std.sync.Sink<Event>,
+    wake: std.os.Fd,
+    queued: std.sync.Shared<std.sync.Atomic<u64>>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    budget: Budget,
+    cap: u64,
+) needs { Nudge, std.sys.Net } {
+    let limit = cap - 1u64
+    loop {
+        let wanted: u64 = room.with(|flag: std.sync.Atomic<u64>| flag.swap(0u64, std.sync.Ordering.AcqRel))
+        if wanted == 0u64 { return }
+        match emit(events, wake, queued, queued_bytes, budget, cap, Event.SendRoom, false) {
+            .Sent | .Closed => return,
+            .Full => {
+                let _ = room.with(|flag: std.sync.Atomic<u64>| flag.store(1u64, std.sync.Ordering.Release))
+                let count: u64 = queued.with(|a: std.sync.Atomic<u64>| a.load(std.sync.Ordering.Acquire))
+                if count < limit { continue }
+                return
+            },
+        }
+    }
+}
+
+priv fn drop_requested(drop_now: std.sync.Shared<std.sync.Atomic<u64>>, conn_id: u64) -> bool {
+    let target = drop_now.with(|flag: std.sync.Atomic<u64>| flag.swap(0u64, std.sync.Ordering.AcqRel))
+    target != 0u64 && target == conn_id
+}
+
 priv fn run_loop(
     config: Config,
     commands: std.sync.Receiver<Command>,
@@ -889,6 +960,9 @@ priv fn run_loop(
     queued: std.sync.Shared<std.sync.Atomic<u64>>,
     queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     budget: Budget,
+    room: std.sync.Shared<std.sync.Atomic<u64>>,
+    drop_now: std.sync.Shared<std.sync.Atomic<u64>>,
+    current_conn: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs {
     Nudge,
     std.sys.Net,
@@ -955,12 +1029,15 @@ priv fn run_loop(
             },
         }
         conn_id = next_conn_id(conn_id)
+        let _ = current_conn.with(|id: std.sync.Atomic<u64>| id.store(conn_id, std.sync.Ordering.Release))
         let announced = emit(events, wake, queued, queued_bytes, budget, cap, Event.Up { conn: conn_id }, false)
         if announced is .Closed {
+            let _ = current_conn.with(|id: std.sync.Atomic<u64>| id.store(0u64, std.sync.Ordering.Release))
             connected.conn.abort()
             break
         }
         if announced is .Full {
+            let _ = current_conn.with(|id: std.sync.Atomic<u64>| id.store(0u64, std.sync.Ordering.Release))
             connected.conn.abort()
             match report_down_then_wait(
                 config_for(config, current_url),
@@ -998,7 +1075,10 @@ priv fn run_loop(
             cap,
             mut poller,
             command_wake,
+            room,
+            drop_now,
         )
+        let _ = current_conn.with(|id: std.sync.Atomic<u64>| id.store(0u64, std.sync.Ordering.Release))
         match outcome {
             .Stop => break,
             .Switch { url } => { current_url = url; attempt = 0 }
@@ -1075,6 +1155,8 @@ priv fn serve(
     cap: u64,
     mut poller: std.sys.Poller,
     command_wake: std.os.Fd,
+    room: std.sync.Shared<std.sync.Atomic<u64>>,
+    drop_now: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> ServeResult needs {
     Nudge,
     std.sys.Net,
@@ -1097,6 +1179,9 @@ priv fn serve(
     let idle_ns: u64 = millis_to_ns(config.idle_timeout_ms)
     let running: bool = true
     while running && !commands.is_closed() {
+        if drop_requested(drop_now, conn_id) {
+            return .Down { reason: "dropped", stable: false }
+        }
         let reading_commands: bool = true
         while reading_commands && !commands.is_closed() {
             match commands.try_recv() {
@@ -1115,6 +1200,7 @@ priv fn serve(
                 .Err(.Closed) => return .Stop,
             }
         }
+        note_room(room, events, wake, queued, queued_bytes, budget, cap)
         if commands.is_closed() { return .Stop }
         let allowed: bool = read_allowed(config, cap, queued, queued_bytes, budget)
         if !allowed && socket_watched {

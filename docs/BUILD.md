@@ -2,9 +2,13 @@
 
 Several agents build and test here at the same time. The [README](../README.md#try-it) has the toolchain setup and [CODING_STANDARDS.md](../CODING_STANDARDS.md) the code and test rules.
 
-Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. It builds the pinned Opus, RNNoise and VP8 libraries and unpacks the pinned PipeWire headers. `tools/build.sh` and `tools/check.sh` do this for you.
+Run `tools/audio-libs.sh linux` before a direct `blood` build or test that includes `call`. It builds the pinned Opus, RNNoise, VP8 and MP3 libraries and unpacks the pinned PipeWire headers. `tools/build.sh` and `tools/check.sh` do this for you.
 
 ## Test screen sharing without a desktop
+
+To test just the floating window, build `blood build hearth_demo.main --dev -o bin/hearth-demo` after preparing audio libraries. The test needs Xvfb (`Xvfb` and `xvfb-run`), `xauth`, `openbox`, `xdotool`, `xprop` and `xmessage` (both in `x11-utils` on Ubuntu), ImageMagick (`import`, `convert`, `compare`) and `timeout`.
+
+Run `timeout 40 tools/test-share-panel.sh bin/hearth-demo`. The `share-panel` demo supplies a local frame and an active call without using hardware or a server. The test checks focus, movement, stacking above another app, both actions and dismissal. It prints the directory containing the screenshots and logs.
 
 Run `tools/prove-screens.sh` on Linux with Xvfb, xdotool, ImageMagick, Python 3, FFmpeg (including ffplay, libx264 and drawtext), DejaVu fonts and the normal desktop build dependencies. The script prints a temporary directory containing the recording `screens.mp4`, screenshots, logs and raw audio. Keep the test accounts and server data in that directory private.
 
@@ -13,6 +17,12 @@ The proof first checks that closing a selected X11 window and reusing its ID can
 Run `tools/prove-screens.sh --four` to test the limit. A fifth client joins after four presenters start. The test checks all four moving pictures and microphone tones, tries to start a fifth share, then checks that the new caller can take a slot when a presenter stops. This mode saves screenshots without recording a video.
 
 Run `tools/prove-wayland.sh` for Wayland. It needs Docker and builds an Ubuntu 26.04 image, so nothing is installed on the machine. Inside, Hearth uses the real portal, PipeWire and a Sway desktop without a GPU. The test checks colours in all eight monitor orientations, a still and a moving screen, a refused choice, stopping while the choice is pending, an unplugged monitor, a stream that never starts and a crashed portal. The portal version in the image crashes when a monitor changes resolution, so resizing is not covered. Then one desktop app shares its screen and a second one watches it.
+
+## Test cameras without hardware
+
+Run `tools/prove-cameras.sh` on Linux with the same tools as the screen proof. It builds clients with `tools/build-gui.sh --test-camera`, which swaps in a synthetic camera backend for that test build only; normal development and release builds never read `HEARTH_CAMERA_TEST` and cannot reach the synthetic device. The proof sets `HEARTH_CAMERA_TEST=1` and `=2` on separate clients and checks the preview before confirmation, cancelling the preview, live camera and screen together, that an open picker closes and releases the camera once four videos are active, turning the camera off, leaving the call and quitting. It also checks that the camera marker descriptor is released after each case. Unit tests cover a refusal by the server, automatic media reconnect, joining another call and device release with the same synthetic backend. Real V4L2 and Media Foundation devices are not exercised by the proof.
+
+Run `tools/test-native-camera.sh` after changing `pkg/call/native_camera.c`. It runs the Linux capture code against a fake driver under the address and undefined behaviour sanitizers: odd sizes and strides, a busy or unplugged device, damaged frames and refused requests.
 
 ## Share the machine
 

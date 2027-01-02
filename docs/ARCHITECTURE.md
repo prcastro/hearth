@@ -33,18 +33,18 @@ So tests run the real logic with memory storage and a fixed clock, and a new dat
 | | `chat` | All server rules: accounts, communities, roles, messages, threads, unread, voice rooms, fleet |
 | | `store` | The storage port: what the rules need from a database, as services |
 | | `store_sql` | The storage adapter: SQL, migrations, SQLite |
-| | `relay` | Authorized audio and screen packets between callers in a room |
+| | `relay` | Authorized audio and video packets between callers in a room |
 | | `ticket`, `config` | Signed fleet tickets; settings |
 | Client | `link` | Network edge: connects, reconnects, limits what a server may queue |
 | | `model` | What the client knows, and how each event changes it. Pure |
-| | `client` | Sign in, resume, send queue, and the gate no plain text may pass in a private chat |
+| | `client` | Sign in, resume, the queue of outgoing messages, edits and reactions (`outgoing.blood`), and the gate no plain text may pass in a private chat (`sealing.blood`) |
 | | `rich`, `timeline`, `theme` | Markdown and code colours; scrolling long histories; colours and sizes |
 | | `fetch`, `video` | Linked images and video, only after a click |
 | Encryption | `vault` | The only package that calls Blood's crypto |
 | | `seal` | Message and letter formats |
 | | `keyring` | Keys on this device, which devices are trusted, who is in each chat |
 | Voice | `voice` | Packets, video fragmentation and recovery, speech levels, jitter buffer and mixing. Pure |
-| | `call`, `sound` | A running call, Opus, RNNoise and VP8; microphone, speaker and screen capture |
+| | `call`, `sound` | A running call, Opus, RNNoise, VP8 and MP3 decoding; microphone, speaker, screen and camera capture |
 
 ## A message, from key press to screen
 
@@ -67,7 +67,7 @@ Server:
 | Gate, plus up to 8 workers | Sockets |
 | Chat (one) | All rules and the database. One owner means no locks and no races |
 | Password | Argon2, which is slow on purpose |
-| Relay | Voice and screen sharing over UDP, never waits for chat |
+| Relay | Voice, screen and camera sharing over UDP, never waits for chat |
 | Fleet link | Connection to the hub, only on a node |
 
 They only exchange messages. If the database fails, the chat thread stops the server instead of continuing with wrong state.
@@ -80,8 +80,14 @@ Window: one thread for drawing and state, one network thread per server, microph
 
 - `app.blood`: the state, `Msg` and `Act`. `server.blood`: everything that belongs to one server.
 - `actions.blood`: what the person did. `events.blood`: what a server said.
+- `navigation.blood`: which server and conversation is shown. Opening one loads it, sizes the panes and settles the keyboard.
 - `frame.blood`, `sidebar.blood`, `messages.blood`, `composer.blood`, `dialog*.blood`: the parts on screen.
-- `encryption.blood`: notices, safety numbers, approving devices.
+- `layout.blood`: which panes fit. `console.blood` draws the voice and member pane, and `console_scroll.blood` keeps its keyboard focus in view. `voice_panel.blood` draws the full voice room. Both views use the same call and playback meter.
+- `message_parts.blood`: what a message row contains and how tall each part is, for heights, the height cache and drawing.
+- `message_layout.blood`: shared rich-text layout for drawing, text selection hit testing and copied text.
+- `device_notices.blood`: warnings about your own and your contacts' devices: how they combine, their limit, and removals. One per server, no I/O.
+- `encryption.blood`: routes private-chat events and clicks to their server and draws safety numbers and device checks.
+- `notice_strip.blood`: the one strip that shows device, group and mailbox notices, one at a time.
 - `servers_*.blood`: the server list and entering a server through the hub.
 - `main.blood`: the event loop and all adapters. `platform.blood`: what differs per operating system.
 
