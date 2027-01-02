@@ -20,11 +20,11 @@ The sharing controls use Blood's `FloatingPanel` (`WS_EX_TOPMOST`, `WS_EX_NOACTI
 
 **Turn on camera** uses Media Foundation (`MFEnumDeviceSources`, `IMFSourceReader` with `MFVideoFormat_RGB32`) and opens the device only for the preview or a confirmed live camera. It needs camera access for desktop apps in Settings, under Privacy & security, Camera; when Windows denies access, Hearth shows a camera start problem instead of a picture. Media Foundation is loaded when a camera is first listed, so Hearth still starts on Windows N editions without it. Pictures arrive on a callback, so a stalled camera can always be turned off. The camera code has run under Wine against a fake device only, not on a real Windows PC or camera. The synthetic test camera is limited to test builds and never appears in release packages.
 
-Choosing an image or a soundboard WAV file uses the Windows common item dialog, owned by the Hearth window and run on a worker thread so the app keeps running. This path has been cross-compiled only.
+Choosing an image or a soundboard MP3 or WAV file uses the Windows common item dialog, owned by the Hearth window and run on a worker thread so the app keeps running. This path has been cross-compiled only.
 
 ## Build it
 
-The build runs on Linux with Blood 0.0.25, CMake, Make, curl and an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) release that uses UCRT. The packaging script builds and links Opus, RNNoise and libvpx for Windows:
+The build runs on Linux with Blood 0.0.25, CMake, Make, curl and an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) release that uses UCRT. The packaging script builds and links Opus, RNNoise, libvpx and dr_mp3 for Windows:
 
 ```sh
 export LLVM_MINGW=/path/to/llvm-mingw

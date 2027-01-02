@@ -13,13 +13,13 @@ Soundboard operations use the JSON WebSocket. Each takes the `source` from the a
 | Request | Permission beyond joining | Reply |
 | --- | --- | --- |
 | `ListSounds { source }` | None | `Sounds` |
-| `UploadSound { source, name, data }` | `MANAGE_COMMUNITY` in the community | `Sounds` |
+| `UploadSound { source, name, data }` | `UPLOAD_SOUNDS` or `MANAGE_COMMUNITY` in the community | `Sounds` |
 | `DeleteSound { source, sound }` | `MANAGE_COMMUNITY` in the community | `Sounds` |
 | `PlaySound { source, sound }` | `SPEAK` in the channel | `Done` |
 
-`Sounds { source, sounds, manage, speak }` lists `{ id, name }` entries ordered by name, with the caller's current permissions. `sound` is the entry's ID. Names are unique within a community, case-sensitive, and contain 1–32 ASCII letters, digits, spaces, underscores or hyphens. No leading or trailing spaces. The library holds 16 entries per community and 256 per server. Upload and delete cost two ordinary request units each.
+`Sounds { source, sounds, manage, upload, speak }` lists `{ id, name }` entries ordered by name, with the caller's current permissions. `sound` is the entry's ID. Names are unique within a community, case-sensitive, and contain 1–32 ASCII letters, digits, spaces, underscores or hyphens. No leading or trailing spaces. The library holds 16 entries per community and 256 per server. Upload and delete cost two ordinary request units each.
 
-`data` is standard base64 of 1–24,000 signed 16-bit little-endian mono PCM samples at 12 kHz. The largest clip takes 64,000 ASCII characters. The desktop converts WAV files locally; paths and WAV headers stay on the device.
+`data` is standard base64 of 1–24,000 signed 16-bit little-endian mono PCM samples at 12 kHz. The largest clip takes 64,000 ASCII characters. The desktop converts MP3 and WAV files locally; paths and the original files stay on the device.
 
 The server sends `SoundPlayed { channel, source, data }` once at `at: 0` to the current voice connections in that channel, including the requesting connection. `source` identifies the person who pressed Play. A muted microphone does not prevent playback. A channel allows one play every two seconds; earlier attempts return `RateLimited`. The server never replays the event on resume or sends the clip to someone just viewing the channel.
 

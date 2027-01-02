@@ -39,7 +39,7 @@ typedef struct PickerJob {
     uint64_t token;
     HWND owner;
     wchar_t *title;
-    bool wav;
+    bool sound;
     bool cancelled;
     struct PickerJob *next;
 } PickerJob;
@@ -261,11 +261,11 @@ static bool configure_dialog(PickerJob *job, IFileOpenDialog *dialog) {
         { L"PNG images (*.png)", L"*.png" },
         { L"JPEG images (*.jpg; *.jpeg)", L"*.jpg;*.jpeg" }
     };
-    static const COMDLG_FILTERSPEC wav_filters[1] = {
-        { L"WAV audio (*.wav)", L"*.wav" }
+    static const COMDLG_FILTERSPEC sound_filters[1] = {
+        { L"Sounds (*.wav; *.mp3)", L"*.wav;*.mp3" }
     };
-    const COMDLG_FILTERSPEC *filters = job->wav ? wav_filters : image_filters;
-    UINT filter_count = job->wav ? 1u : 3u;
+    const COMDLG_FILTERSPEC *filters = job->sound ? sound_filters : image_filters;
+    UINT filter_count = job->sound ? 1u : 3u;
     DWORD options = 0;
     if (FAILED(IFileOpenDialog_GetOptions(dialog, &options))) {
         return false;
@@ -358,7 +358,7 @@ void hearth_picker_stop(void) {
     }
 }
 
-uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title, size_t title_len, uint64_t wav) {
+uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title, size_t title_len, uint64_t sound) {
     if (token == 0 || token > PICKER_TOKEN_MASK) {
         return 0;
     }
@@ -379,7 +379,7 @@ uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title,
     job->token = token;
     job->owner = (HWND)owner;
     job->title = copy_title(title, title_len);
-    job->wav = wav != 0;
+    job->sound = sound != 0;
     job->cancelled = false;
     job->next = NULL;
     if (!job->title) {
