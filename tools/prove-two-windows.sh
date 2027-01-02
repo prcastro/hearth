@@ -10,54 +10,50 @@ build_programs "$BIN" \
   hearth hearth.main --release \
   hearth-cli hearth_cli.main --release
 PORT=$(free_ports 1)
+URL="ws://127.0.0.1:$PORT/gateway"
+SAVED="$OUT/data/hearth/servers.json"
+pids=()
+cleanup() {
+  kill "${pids[@]}" 2>/dev/null || true
+  for ((attempt=0; attempt<30; attempt++)); do
+    if [[ -z $(jobs -pr) ]]; then return; fi
+    sleep 0.1
+  done
+  kill -KILL "${pids[@]}" 2>/dev/null || true
+}
+trap cleanup EXIT
 start_display "$OUT/display"
-trap 'kill "$DISPLAY_PID" 2>/dev/null || true' EXIT
-export BIN OUT PORT DISPLAY="$DISPLAY_NAME"
-python3 - <<'PY'
-import json, os, subprocess, time
-bin_dir = os.environ["BIN"]
-out = os.environ["OUT"]
-port = os.environ["PORT"]
-for d in ["server", "data", "shots"]:
-    os.makedirs(os.path.join(out, d), exist_ok=True)
-env = dict(os.environ, XDG_DATA_HOME=os.path.join(out, "data"), XDG_CONFIG_HOME=os.path.join(out, "cfg"))
-procs = []
-try:
-    server = subprocess.Popen([os.path.join(bin_dir, "hearthd"), "--listen", f"127.0.0.1:{port}", "--media-port", "0", "--name", "Hearth", "--data-dir", os.path.join(out, "server")], stdout=open(os.path.join(out, "server.out"), "w"), stderr=subprocess.STDOUT)
-    procs.append(server)
-    time.sleep(1.5)
-    assert server.poll() is None, f"the server stopped at startup; logs are in {out}"
-    invite = [l.split(": ")[1].strip() for l in open(os.path.join(out, "server.out")) if l.startswith("admin invite")][0]
-    pw = os.path.join(out, "pw")
-    open(pw, "w").write("password123")
-    url = f"ws://127.0.0.1:{port}/gateway"
-    reg = subprocess.run([os.path.join(bin_dir, "hearth-cli"), url, "--password-file", pw, "register", "ann", invite, "--device", "Desktop"], env=env, capture_output=True, text=True, check=True)
-    first = subprocess.Popen([os.path.join(bin_dir, "hearth"), url], env=env, stdout=open(os.path.join(out, "first.log"), "w"), stderr=subprocess.STDOUT)
-    procs.append(first)
-    manifest = os.path.join(out, "data", "hearth", "servers.json")
-    for _ in range(50):
-        if os.path.exists(manifest) and '"servers"' in open(manifest).read():
-            break
-        time.sleep(0.2)
-    before = json.load(open(manifest))
-    assert len(before["servers"]) == 1, before
-    second = subprocess.Popen([os.path.join(bin_dir, "hearth"), url], env=env, stdout=open(os.path.join(out, "second.log"), "w"), stderr=subprocess.STDOUT)
-    procs.append(second)
-    time.sleep(3.5)
-    after = json.load(open(manifest))
-    assert len(after["servers"]) == len(before["servers"]), (before, after)
-    assert after["servers"][0]["address"] == before["servers"][0]["address"], (before, after)
-    windows = subprocess.check_output(["xdotool", "search", "--name", "^Hearth$"], env=env, text=True).split()
-    assert len(windows) >= 2, windows
-    shot = os.path.join(out, "shots", "second-window.png")
-    subprocess.run(["import", "-window", windows[-1], shot], env=env, check=True)
-    print("PASS two windows keep the saved list", after)
-finally:
-    for p in reversed(procs):
-        p.terminate()
-        try:
-            p.wait(timeout=3)
-        except Exception:
-            p.kill()
-PY
+pids+=("$DISPLAY_PID")
+export DISPLAY="$DISPLAY_NAME" XDG_DATA_HOME="$OUT/data" XDG_CONFIG_HOME="$OUT/cfg"
+mkdir "$OUT"/{server,data,shots}
+"$BIN/hearthd" --listen "127.0.0.1:$PORT" --media-port 0 --name Hearth --data-dir "$OUT/server" >"$OUT/server.out" 2>&1 &
+pids+=("$!")
+sleep 1.5
+require_running "$!" "the server" "$OUT"
+printf 'password123\n' >"$OUT/pw"
+INVITE=$(sed -n 's/^admin invite: //p' "$OUT/server.out")
+"$BIN/hearth-cli" "$URL" --password-file "$OUT/pw" register ann "$INVITE" --device Desktop >/dev/null
+"$BIN/hearth" "$URL" >"$OUT/first.log" 2>&1 &
+pids+=("$!")
+for ((attempt=0; attempt<50; attempt++)); do
+  if grep -qs '"servers"' "$SAVED"; then break; fi
+  sleep 0.2
+done
+cp "$SAVED" "$OUT/before.json"
+"$BIN/hearth" "$URL" >"$OUT/second.log" 2>&1 &
+pids+=("$!")
+sleep 3.5
+only_server() {
+  json_field 'servers | select(length == 1)[0].address | values | @json' <"$1"
+}
+if ! before=$(only_server "$OUT/before.json") || ! after=$(only_server "$SAVED") || [[ $before != "$after" ]]; then
+  echo "FAIL the second window changed the saved list" >&2
+  exit 1
+fi
+if ! windows=$(xdotool search --name '^Hearth$') || (($(wc -l <<<"$windows") < 2)); then
+  echo "FAIL the second window is not open" >&2
+  exit 1
+fi
+import -window "$(tail -n 1 <<<"$windows")" "$OUT/shots/second-window.png"
+echo "PASS two windows keep the saved list $(cat "$SAVED")"
 rm -rf "$BIN"

@@ -38,7 +38,7 @@ The programs land in `bin/windows`. The script fails if either one needs a libra
 
 ## Test updates offline
 
-On the Linux build host, run `tools/windows/package.sh --test-update` with the same `LLVM_MINGW` setting. Copy `bin/update-test` to Windows and run `python test-update.py fixture.exe` inside it. Add `--manual` to click the arrow yourself and see the spinner. The test uses an isolated folder and checks the backup, replacement and restart. The fixture is only for testing.
+On the Linux build host, run `tools/windows/package.sh --test-update` with the same `LLVM_MINGW` setting. Copy `bin/update-test` to Windows and run `.\test-update.exe fixture.exe` inside it. Windows needs nothing installed. Add `--manual` to click the arrow yourself and see the spinner. The test uses an isolated folder and checks the backup, replacement and restart. The fixture is only for testing.
 
 ## How it differs from Linux
 

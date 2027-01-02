@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. /proof-lib.sh
 export LD_LIBRARY_PATH=/out/bin PATH="/out/bin:$PATH"
 url=ws://127.0.0.1:18080/gateway
 
@@ -14,14 +15,12 @@ cli() {
     shift
     XDG_DATA_HOME="/tmp/$who" hearth-cli "$url" "$@"
 }
-field() {
-    python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
-}
 printf 'password123\n' >/tmp/password
 cli ann --password-file /tmp/password register ann "$(sed -n 's/^admin invite: //p' /tmp/server.out)" --device Desktop >/dev/null
-club=$(cli ann create-community Club | field id)
+club=$(cli ann create-community Club | json_field id)
 cli ann create-channel "$club" Lounge --kind voice >/dev/null
-cli ben --password-file /tmp/password register ben "$(cli ann invite "$club" | field code)" --device Desktop >/dev/null
+invite=$(cli ann invite "$club" | json_field code)
+cli ben --password-file /tmp/password register ben "$invite" --device Desktop >/dev/null
 
 swaymsg -q 'output HEADLESS-1 resolution 1100x720 position 0 0'
 swaymsg -q create_output
@@ -41,7 +40,7 @@ start_hearth() {
         HEARTH_VOICE_CAPTURE=/dev/zero HEARTH_VOICE_PLAYBACK=/dev/null hearth "$url" >"/out/$1.log" 2>&1
 }
 mkfifo /tmp/mouse
-python3 /proof/mouse.py 5280 720 </tmp/mouse &
+proof mouse "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" 5280 720 </tmp/mouse &
 exec 7>/tmp/mouse
 click() {
     echo "$1 $2" >&7
@@ -51,21 +50,21 @@ launch HEADLESS-3 mpv --no-config --really-quiet --no-audio --vo=wlshm --fs av:/
 launch HEADLESS-1 start_hearth ann
 launch HEADLESS-2 start_hearth ben
 for left in 0 2000; do
-    click $((left + 110)) 159
-    click $((left + 794)) 24
-    click $((left + 1007)) 94
+    click "$left" VOICE_CHANNEL
+    click "$left" MEMBERS_TOGGLE
+    click "$left" JOIN_VOICE
 done
-click 724 95
+click 0 SHARE_SCREEN
 grim -o HEADLESS-1 /out/picker.png
-click 550 372
-click 696 444
+click 0 WAYLAND_CHOOSE_SCREEN
+click 0 WAYLAND_START_SHARING
 sleep 4
 grim -o HEADLESS-1 /out/ann.png
 grim -o HEADLESS-2 /out/ben.png
 sleep 1
 grim -o HEADLESS-2 /out/ben-later.png
-click 1030 18
+click 0 STOP_SHARING
 sleep 1
 grim -o HEADLESS-2 /out/ben-stopped.png
 grep -q 'session closed' /out/portal-wlr.log || { echo 'FAIL stopping left the portal session open'; exit 1; }
-python3 /proof/check-app.py
+proof wayland /out
