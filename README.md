@@ -18,12 +18,13 @@ A group chat you host yourself, in the spirit of Discord and Slack. The server i
 - **Voice settings:** click the gear at the bottom of the sidebar and choose **Voice settings**. Hearth adjusts speech levels automatically. **Noise suppression** starts on to reduce fan and keyboard noise, and adds about 20 ms. Use **Hear yourself** to check the result, and turn suppression off if it cuts sounds you want to keep.
 - **Video in calls.** Join a voice channel and use **Share screen** or **Turn on camera**. A call carries four live videos in total, screens and cameras together; one person can share a screen and a camera at once. Click a video to see only that one, as wide as the Hearth window allows in its real proportions. **Full screen** gives it the whole display. Escape leaves full screen, then returns to the call, as does **Back to call**. **Stop sharing** and **Turn off camera** keep you in the call. The camera opens only for the preview you asked for or while it is on, and closes when you cancel the preview, turn it off, leave or lose the call, or join another call. Leaving or losing the connection ends the share. Microphone mute leaves video running. Cameras use V4L2 on Linux and Media Foundation on Windows.
 - **Roles and permissions,** per community and per channel
+- **Custom reactions:** in the community menu, open **Roles** and turn on **Upload reactions** for a role. Members with that role can open **Custom reactions**, enter a name, choose a PNG or JPEG and select **Add reaction**. **Manage community** lets people add and remove reactions.
 - **Several servers in one window,** standing alone or linked through a central server
 - **A command line client** for scripts, bots and tests
 
 Not built yet: general file sharing, search, game streaming, and apps for macOS and phones. A Windows app builds from Linux but has not been tried on a real Windows PC yet; see [WINDOWS.md](docs/WINDOWS.md).
 
-Sharing a screen or camera requires **Speak** permission. Only the picture is shared; the microphone works as usual. On X11, sharing a window requires the Composite extension. On Wayland, choose the source in the system screen picker. That path needs the ScreenCast portal, PipeWire, `/usr/bin/python3` with PyGObject and GStreamer bindings, and GStreamer's base and PipeWire plugins. Watching a share needs none of the capture tools.
+Sharing a screen or camera requires **Speak** permission. Only the picture is shared; the microphone works as usual. On X11, sharing a window requires the Composite extension. On Wayland, choose the source in the system screen picker. That path needs the desktop's ScreenCast portal and PipeWire, which most Wayland desktops include. Watching a share needs neither.
 
 | Voice channel | Quick switcher |
 |---|---|
@@ -40,6 +41,16 @@ Compare voice channels before joining, during a call and with live video in Soot
 - **Forward** sends a separate copy to another channel or an existing DM or group chat on this server. Choose a destination, check the audience, then select **Forward**. A copy of a private message in a community channel is not encrypted: everyone who can read the channel and the server can read it. Private copies follow the same device checks as ordinary messages, and the destination group shows which members were left out. Forwarded copies keep the original formatting and images without sending new mention notifications. You can delete a copy, but you can’t edit it. Later edits and deletions of the original won’t change it.
 - **Copy link** puts a Hearth link on the clipboard. Paste it into a conversation to preview the first link in the draft. When you send it, each reader sees an excerpt only if they can read the original. This works across communities and between servers in the same fleet when the reader is signed in to both with the same account. A link can’t grant access or connect anyone to a server.
 
+## Soundboard
+
+Join a voice channel and open **Soundboard** in the call controls. Choose **Play** beside a sound to play it for everyone in the call, including yourself. You need Speak permission. You can keep your microphone muted. The channel can play one sound every two seconds. Deafen and **Mute everyone else** silence clips for you.
+
+With the **Add sounds** permission, enter a unique name, choose an MP3 or WAV file and press **Upload**. Turn the permission on for a role in the community’s **Roles** window; it starts off for everyone. Community managers can always upload. Names can use up to 32 characters: A–Z, a–z, numbers, spaces, hyphens and underscores. Use an MP3 or a 16-bit PCM WAV at 8–96 kHz, mono or stereo, up to two seconds and 1 MiB.
+
+The community shares up to 16 sounds across its channels. Choose **Refresh** to see changes from other callers. To delete a clip for everyone, choose **Remove** and confirm. This needs **Manage community**.
+
+![Soundboard with four community sounds and the controls for uploading a sound file](docs/images/soundboard.png)
+
 ## Small and fast
 
 | | |
@@ -54,7 +65,7 @@ Measured on one 16-core ARM Linux machine with release builds; the test clients 
 
 ## Try it
 
-You need Linux, Blood 0.0.25, Clang 19 or newer, CMake, Make and curl. `lld` is used when installed and makes builds faster. The first desktop build downloads and checks pinned sources for Opus, RNNoise (including the suppression model) and libvpx, and links them into the app.
+You need Linux, Blood 0.0.25, Clang 19 or newer, CMake, Make and curl. `lld` is used when installed and makes builds faster. The first desktop build downloads and checks pinned sources for Opus, RNNoise (including the suppression model), libvpx and dr_mp3, and links them into the app. It also downloads the PipeWire headers.
 
 ```sh
 export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
@@ -125,4 +136,4 @@ tools/test-update.sh     # exercises download, retry, replacement and restart of
 
 ## Licences
 
-Hearth is licensed under the [MIT License](LICENSE). The bundled [Geist Mono](assets/fonts/GeistMono-OFL.txt), [Doto](assets/fonts/Doto-OFL.txt) and [Noto Emoji](assets/fonts/NotoEmoji-OFL.txt) fonts use the SIL Open Font License 1.1. Color emoji artwork comes from [Twemoji](https://github.com/jdecked/twemoji) by Twitter and contributors, licensed under [CC BY 4.0](assets/emoji/LICENSE-GRAPHICS.txt); version, source and checksum are in [assets/emoji/README.md](assets/emoji/README.md). The desktop app includes [Opus](licenses/Opus-COPYING.txt) and [RNNoise](licenses/RNNoise-COPYING.txt) under BSD licences.
+Hearth is licensed under the [MIT License](LICENSE). The bundled [Geist Mono](assets/fonts/GeistMono-OFL.txt), [Doto](assets/fonts/Doto-OFL.txt) and [Noto Emoji](assets/fonts/NotoEmoji-OFL.txt) fonts use the SIL Open Font License 1.1. Color emoji artwork comes from [Twemoji](https://github.com/jdecked/twemoji) by Twitter and contributors, licensed under [CC BY 4.0](assets/emoji/LICENSE-GRAPHICS.txt); version, source and checksum are in [assets/emoji/README.md](assets/emoji/README.md). The desktop app includes [Opus](licenses/Opus-COPYING.txt) and [RNNoise](licenses/RNNoise-COPYING.txt) under BSD licences, and [dr_mp3](https://github.com/mackron/dr_libs), which is in the public domain.

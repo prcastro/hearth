@@ -80,7 +80,8 @@ if [ -f "$ROOT/assets/emoji/README.md" ]; then
     cp "$ROOT/assets/emoji/README.md" "$stage/Twemoji-README.md"
 fi
 cp "$ROOT/licenses/Opus-COPYING.txt" "$ROOT/licenses/RNNoise-COPYING.txt" \
-    "$ROOT/licenses/libvpx-LICENSE.txt" "$ROOT/licenses/libvpx-PATENTS.txt" "$stage/"
+    "$ROOT/licenses/libvpx-LICENSE.txt" "$ROOT/licenses/libvpx-PATENTS.txt" \
+    "$ROOT/licenses/PipeWire-COPYING.txt" "$stage/"
 if [ -f "$ROOT/tools/hearth.service" ]; then
     cp "$ROOT/tools/hearth.service" "$stage/hearth.service"
 fi

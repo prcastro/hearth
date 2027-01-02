@@ -387,6 +387,22 @@ static int region_rect(uint64_t id, uint32_t width, uint32_t height, Capture *ca
     return 0;
 }
 
+#ifndef _WIN32
+void hearth_screen_fit(const uint8_t *data, uint32_t width, uint32_t height, uint32_t stride,
+                       uint32_t red, uint32_t green, uint32_t blue, uint8_t *rgba)
+{
+    PixelFormat format = {
+        .bpp = 32,
+        .scanline_pad = 32,
+        .depth = 24,
+        .red = channel_from_mask(red),
+        .green = channel_from_mask(green),
+        .blue = channel_from_mask(blue),
+    };
+    scale_fit_rgba(data, width, height, stride, &format, rgba);
+}
+#endif
+
 static int source_bytes_fit(uint32_t width, uint32_t height, uint32_t bpp, uint32_t scanline_pad, uint64_t *row_bytes)
 {
     if (width == 0 || height == 0 || width > SCREEN_MAX_DIM || height > SCREEN_MAX_DIM) {

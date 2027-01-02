@@ -39,6 +39,7 @@ typedef struct PickerJob {
     uint64_t token;
     HWND owner;
     wchar_t *title;
+    bool sound;
     bool cancelled;
     struct PickerJob *next;
 } PickerJob;
@@ -255,11 +256,16 @@ static HRESULT show_dialog(PickerJob *job, IFileOpenDialog *dialog) {
 }
 
 static bool configure_dialog(PickerJob *job, IFileOpenDialog *dialog) {
-    static const COMDLG_FILTERSPEC filters[3] = {
+    static const COMDLG_FILTERSPEC image_filters[3] = {
         { L"Images (*.png; *.jpg; *.jpeg)", L"*.png;*.jpg;*.jpeg" },
         { L"PNG images (*.png)", L"*.png" },
         { L"JPEG images (*.jpg; *.jpeg)", L"*.jpg;*.jpeg" }
     };
+    static const COMDLG_FILTERSPEC sound_filters[1] = {
+        { L"Sounds (*.wav; *.mp3)", L"*.wav;*.mp3" }
+    };
+    const COMDLG_FILTERSPEC *filters = job->sound ? sound_filters : image_filters;
+    UINT filter_count = job->sound ? 1u : 3u;
     DWORD options = 0;
     if (FAILED(IFileOpenDialog_GetOptions(dialog, &options))) {
         return false;
@@ -267,7 +273,7 @@ static bool configure_dialog(PickerJob *job, IFileOpenDialog *dialog) {
     options |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
     return SUCCEEDED(IFileOpenDialog_SetOptions(dialog, options))
         && SUCCEEDED(IFileOpenDialog_SetTitle(dialog, job->title))
-        && SUCCEEDED(IFileOpenDialog_SetFileTypes(dialog, 3, filters))
+        && SUCCEEDED(IFileOpenDialog_SetFileTypes(dialog, filter_count, filters))
         && SUCCEEDED(IFileOpenDialog_SetFileTypeIndex(dialog, 1));
 }
 
@@ -352,7 +358,7 @@ void hearth_picker_stop(void) {
     }
 }
 
-uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title, size_t title_len) {
+uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title, size_t title_len, uint64_t sound) {
     if (token == 0 || token > PICKER_TOKEN_MASK) {
         return 0;
     }
@@ -373,6 +379,7 @@ uint64_t hearth_picker_open(uint64_t token, uint64_t host, const uint8_t *title,
     job->token = token;
     job->owner = (HWND)owner;
     job->title = copy_title(title, title_len);
+    job->sound = sound != 0;
     job->cancelled = false;
     job->next = NULL;
     if (!job->title) {

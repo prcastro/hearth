@@ -6,6 +6,23 @@ Types are in `pkg/wire`. This file says how they behave. Server and client are b
 
 `pkg/voice/packet.blood` defines the media header. For voice, `Audio` (stream 0) carries one 20 ms Opus packet (codec 2), 1–256 bytes. The clock is 48 kHz: the timestamp advances by 960 samples per frame. A jump of more than 24 sequence numbers starts a fresh talk spurt and resets decoder state. Listeners reject other codecs and durations. The relay forwards the compressed payload unchanged. There is no codec negotiation: upgrade everyone in a call together.
 
+## Soundboard
+
+Soundboard operations use the JSON WebSocket. Each takes the `source` from the active `MediaGrant` on this connection. The server checks the caller, channel visibility and `JOIN_VOICE` on each request. The community comes from that channel. Upgrade the server and clients together: older versions do not understand these operations or events.
+
+| Request | Permission beyond joining | Reply |
+| --- | --- | --- |
+| `ListSounds { source }` | None | `Sounds` |
+| `UploadSound { source, name, data }` | `UPLOAD_SOUNDS` or `MANAGE_COMMUNITY` in the community | `Sounds` |
+| `DeleteSound { source, sound }` | `MANAGE_COMMUNITY` in the community | `Sounds` |
+| `PlaySound { source, sound }` | `SPEAK` in the channel | `Done` |
+
+`Sounds { source, sounds, manage, upload, speak }` lists `{ id, name }` entries ordered by name, with the caller's current permissions. `sound` is the entry's ID. Names are unique within a community, case-sensitive, and contain 1–32 ASCII letters, digits, spaces, underscores or hyphens. No leading or trailing spaces. The library holds 16 entries per community and 256 per server. Upload and delete cost two ordinary request units each.
+
+`data` is standard base64 of 1–24,000 signed 16-bit little-endian mono PCM samples at 12 kHz. The largest clip takes 64,000 ASCII characters. The desktop converts MP3 and WAV files locally; paths and the original files stay on the device.
+
+The server sends `SoundPlayed { channel, source, data }` once at `at: 0` to the current voice connections in that channel, including the requesting connection. `source` identifies the person who pressed Play. A muted microphone does not prevent playback. A channel allows one play every two seconds; earlier attempts return `RateLimited`. The server never replays the event on resume or sends the clip to someone just viewing the channel.
+
 ## Video in voice calls
 
 On `JoinVoice`, the server sends the joining client live `VoiceSet` events for the current callers in that room. `VoiceMember.screen` and `VoiceMember.camera` are zero when idle. A member may publish one screen and one camera at the same time.
@@ -74,8 +91,8 @@ An image without a reference is removed one hour after its last upload. An image
 A community can define up to 50 named reactions for its open channels. A definition has a `name` (2 to 32 lowercase letters, digits, dots, dashes or underscores, using the account name rule and normalizing uppercase input) and an `image` hash from the shared small-image store. Images are fetched separately with `GetImage`; frames carry only the hash.
 
 - `ListCustomReactions { community }` answers `CustomReactions { community, reactions }`, sorted by name. Only a member or owner of the community may list them; everyone else gets `NotFound`. The list is capped at 50 entries and is not embedded in `Session` or `Community`, so it never grows the session frame.
-- `CreateCustomReaction { community, name, image }` needs `MANAGE_COMMUNITY` and an image the person may read; it answers `Done` or a fault (`BadRequest` for an invalid name or hash, `Conflict` for a duplicate name or a full library, `Forbidden` without permission, `NotFound` for a nonmember or for an image that is hidden or missing). It publishes `CustomReactionAdded { community, reaction }` to the community.
-- `DeleteCustomReaction { community, name }` needs the same permission and publishes `CustomReactionRemoved { community, name }`. Removing a definition leaves reactions already on messages intact, with their image. People can still join or take back those; the name cannot be added to other messages until it is recreated. Recreating the name with another image creates a distinct reaction because identity includes the image hash.
+- `CreateCustomReaction { community, name, image }` needs `UPLOAD_REACTIONS` or `MANAGE_COMMUNITY` in the community and an image the person may read. `UPLOAD_REACTIONS` is bit 21 (`2097152`) of the role mask, off by default. `SetOverwrite` rejects it in either channel mask with `BadRequest`. Creation answers `Done` or a fault (`BadRequest` for an invalid name or hash, `Conflict` for a duplicate name or a full library, `Forbidden` without permission, `NotFound` for a nonmember or for an image that is hidden or missing). It publishes `CustomReactionAdded { community, reaction }` to the community.
+- `DeleteCustomReaction { community, name }` needs `MANAGE_COMMUNITY` and publishes `CustomReactionRemoved { community, name }`. Removing a definition leaves reactions already on messages intact, with their image. People can still join or take back those; the name cannot be added to other messages until it is recreated. Recreating the name with another image creates a distinct reaction because identity includes the image hash.
 
 `Reaction` keeps `emoji` and `users`. A custom reaction has `emoji: ":name:"`, which older clients show as text, and an `image` hash; built-in reactions leave `image` out. `React` adds an optional `image`. Adding `:name:` joins the matching reaction already on the message, or else uses the definition in that community; anything else, or a different `image`, is `BadRequest`. Taking back with an `image` removes that exact reaction. Without one it removes all of the person's reactions with that token, so older clients can take back a reaction whose image was replaced. Custom reactions count toward the limit of 20 different reactions on one message.
 
