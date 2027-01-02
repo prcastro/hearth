@@ -1,0 +1,122 @@
+namespace proof
+
+priv const SENT: u64 = 60
+
+priv fn voice_packet(sequence: u64) -> Vec<u8> fails { voice.PacketError } {
+    let packet = Vec.filled<u8>(voice.HEADER_LEN, 0)
+    let header = voice.Header { stream: .Audio, codec: .Opus, source: 9, sequence: sequence.to_u16(), timestamp: 0 }
+    let _ = voice.encode_into(header, mut packet)?
+    packet
+}
+
+priv fn address_of(socket: std.os.Fd) -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.SocketAddr.localhost(std.sys.Net.local_port(socket)?)
+}
+
+priv fn arrivals(socket: std.os.Fd) -> Vec<(std.sys.SocketAddr, std.bytes.Bytes)> needs { std.sys.Net } {
+    let found: Vec<(std.sys.SocketAddr, std.bytes.Bytes)> = []
+    while receive(socket) is .Some(arrival) {
+        found.push(move arrival)
+    }
+    found
+}
+
+priv fn deliver(mut proxy: LossyProxy, now: u64, socket: std.os.Fd) -> Vec<(std.sys.SocketAddr, std.bytes.Bytes)> needs {
+    std.sys.Net, std.sys.Stdio
+} fails { Failure, std.sys.IoError, std.Malformed } {
+    proxy.step(now)?
+    proxy.step(now + MAX_DELAY / 2)?
+    let found = arrivals(socket)
+    let early = found.len()
+    proxy.step(now + MAX_DELAY)?
+    found.append_move(arrivals(socket))
+    assert early > 0 && early < found.len()
+    found
+}
+
+test "the voice proxy loses, delays and reorders packets both ways and moves a client to two new addresses" {
+    provide { std.sys.Host } {
+        let server = bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let client = bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move client)
+        let proxy = LossyProxy.open(std.sys.SocketAddr.localhost(0), address_of(server)?)?
+        defer LossyProxy.close(move proxy)
+        let reached: u64 = 0
+        let returned: u64 = 0
+        for round in 0..3 {
+            let start = round * 3_000_000_000
+            for sequence in round * SENT..(round + 1) * SENT {
+                let _ = std.sys.Net.send_to(client, address_of(proxy.listener)?, voice_packet(sequence)?)?
+            }
+            let heard = deliver(mut proxy, start, server)?
+            for (from, packet) in heard {
+                assert from.text().starts_with("${ADDRESSES[round]}:")
+                let _ = std.sys.Net.send_to(server, from, packet)?
+            }
+            reached += heard.len()
+            returned += deliver(mut proxy, start + MAX_DELAY, client)?.len()
+        }
+        let Summary { moved_twice, to_server, to_clients } = proxy.summary()
+        assert moved_twice == 1
+        assert to_server.audio == 3 * SENT && to_clients.audio == reached
+        assert to_server.dropped > 0 && reached == 3 * SENT - to_server.dropped
+        assert to_clients.dropped > 0 && returned == reached - to_clients.dropped
+        assert to_server.reordered > 0 && to_clients.reordered > 0
+    }
+}
+
+test "a late packet counts as reordered even where the sequence numbers start again" {
+    let lane = Lane {}
+    for sequence in [65534u64, 65535, 1, 0, 2] {
+        lane.note_order(voice_packet(sequence)?)
+    }
+    assert lane.traffic.reordered == 1
+}
+
+test "only a client that reaches the server from all three addresses counts as moved twice" {
+    provide { std.sys.Host } {
+        let server = bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let proxy = LossyProxy.open(std.sys.SocketAddr.localhost(0), address_of(server)?)?
+        defer LossyProxy.close(move proxy)
+        let clients: Vec<std.os.Fd> = Vec.new_linear()
+        defer close_all(move clients)
+        for _ in 0..3 {
+            clients.push_linear(bind(std.sys.SocketAddr.localhost(0))?)
+        }
+        for now in [0u64, FIRST_MOVE] {
+            for i in 0..3 {
+                let _ = std.sys.Net.send_to(clients[i], address_of(proxy.listener)?, voice_packet(now)?)?
+            }
+            proxy.step(now)?
+        }
+        assert proxy.summary().moved_twice == 0
+        let _ = std.sys.Net.send_to(clients[1], address_of(proxy.listener)?, voice_packet(0)?)?
+        proxy.step(SECOND_MOVE)?
+        assert proxy.summary().moved_twice == 1
+    }
+}
+
+test "a voice packet that is not Opus stops the proxy" {
+    let traffic = Traffic {}
+    let packet = voice_packet(0)?
+    traffic.tally(packet)?
+    for codec in [0u8, 1, 3, 255] {
+        for version in [voice.VERSION, 7] {
+            packet[0] = version
+            packet[2] = codec
+            assert (try traffic.tally(packet)).is_err()
+        }
+    }
+    assert traffic.audio == 1
+}
+
+test "packets that are too short or belong to an unknown stream pass without being counted" {
+    let traffic = Traffic {}
+    let packet = voice_packet(0)?
+    traffic.tally(packet[0..voice.HEADER_LEN - 1])?
+    packet[1] = 9
+    traffic.tally(packet)?
+    assert traffic.audio == 0
+}

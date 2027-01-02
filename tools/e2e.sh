@@ -223,10 +223,10 @@ if printf 'password-dave-1\n' | cli --state "$DAVE" register dave "$ONCE" >"$WOR
 fi
 grep -F -q 'no such invite' "$WORK/used.err" || fail "used-up invite error was not clear: $(cat "$WORK/used.err")"
 
-BEN_ID=$(cli --state "$BEN" whoami | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-CHARLIE_ID=$(cli --state "$CHARLIE" whoami | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+BEN_ID=$(cli --state "$BEN" whoami | json_field id)
+CHARLIE_ID=$(cli --state "$CHARLIE" whoami | json_field id)
 GROUP=$(cli --state "$ANN" raw "{\"n\":1,\"op\":{\"t\":\"OpenDirect\",\"users\":[\"$BEN_ID\",\"$CHARLIE_ID\"],\"name\":\"Coverage\"}}" |
-    python3 -c 'import json,sys; print(json.load(sys.stdin)["answer"]["id"])')
+    json_field answer.id)
 cli --state "$ANN" send "$GROUP" "all group members" >/dev/null
 cli --state "$CHARLIE" read "$GROUP" --limit 5 | grep -Fq '"body":"all group members"' || fail "charlie cannot read the first group message"
 cli --state "$CHARLIE" raw '{"n":1,"op":{"t":"Logout"}}' >/dev/null
@@ -234,16 +234,14 @@ cli --state "$ANN" send "$GROUP" "confirmed group members" >"$WORK/group-send.js
     cat "$WORK/group-send.err" >&2
     fail "a signed-out group member blocked the send"
 }
-python3 - "$WORK/group-send.json" "$WORK/group-send.err" "$GROUP" "$CHARLIE_ID" <<'PY'
-import json, sys
-result, notices, group, charlie = sys.argv[1:]
-with open(result) as f:
-    assert json.load(f)["channel"] == group
-with open(notices) as f:
-    rows = [json.loads(line) for line in f if line.startswith("{")]
-    notice, = (row for row in rows if row["notice"] == "group_no_confirmed_device")
-    assert notice["channel"] == group and notice["users"] == [charlie]
-PY
+check_json "the group message went to another chat" \
+    --arg group "$GROUP" 'length == 1 and .[0].channel == $group' "$WORK/group-send.json"
+grep '^{' "$WORK/group-send.err" | check_json "the send did not name the signed-out member" \
+    --arg group "$GROUP" --arg charlie "$CHARLIE_ID" '
+    all(has("notice")) and (
+        map(select(.notice == "group_no_confirmed_device"))
+        | length == 1 and .[0].channel == $group and .[0].users == [$charlie]
+    )'
 cli --state "$BEN" read "$GROUP" --limit 5 | grep -Fq '"body":"confirmed group members"' || fail "ben cannot read the partial group send"
 printf 'e2e: partial private group delivery names the signed-out member\n'
 
@@ -279,7 +277,7 @@ if command -v Xvfb >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
     sleep 0.5
     import -window root "$WORK/window-01-door.png"
 
-    xdotool mousemove 610 280 click 1
+    click_at NAME_FIELD
     sleep 0.2
     xdotool type --delay 20 ann
     xdotool key Tab
@@ -300,7 +298,7 @@ if command -v Xvfb >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
     sleep 1.5
     import -window root "$WORK/window-03-message-from-cli.png"
 
-    xdotool mousemove 600 680 click 1
+    click_at COMPOSER
     sleep 0.2
     xdotool type --delay 20 "Typed in the window e2e"
     sleep 0.2
@@ -327,7 +325,7 @@ if command -v Xvfb >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
     sleep 3
     import -window root "$WORK/window-06-reconnected.png"
 
-    xdotool mousemove 600 680 click 1
+    click_at COMPOSER
     sleep 0.2
     xdotool type --delay 20 "Reconnected window message e2e"
     sleep 0.2

@@ -15,55 +15,7 @@ read -r PORT PROXY_PORT < <(free_ports 2)
 D="$BIN/hearthd"; C="$BIN/hearth-cli"; W="$BIN/hearth-window"
 URL="ws://127.0.0.1:${PROXY_PORT}/gateway"
 WINDOW_URL="$URL"
-cat > "$OUT/frame_proxy.py" <<'PYEOF'
-import socket, sys, threading
-log_path = sys.argv[1]
-listen_port = int(sys.argv[2])
-target_port = int(sys.argv[3])
-log = open(log_path, "ab", buffering=0)
-
-def pump(src, dst, lock):
-    try:
-        while True:
-            data = src.recv(65536)
-            if not data:
-                break
-            with lock:
-                log.write(data)
-            dst.sendall(data)
-    except Exception:
-        pass
-    try:
-        dst.shutdown(socket.SHUT_WR)
-    except Exception:
-        pass
-
-def handle(client):
-    try:
-        upstream = socket.create_connection(("127.0.0.1", target_port))
-    except Exception:
-        client.close()
-        return
-    lock = threading.Lock()
-    one = threading.Thread(target=pump, args=(client, upstream, lock), daemon=True)
-    two = threading.Thread(target=pump, args=(upstream, client, lock), daemon=True)
-    one.start()
-    two.start()
-    one.join()
-    two.join()
-    client.close()
-    upstream.close()
-
-server = socket.socket()
-server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-server.bind(("127.0.0.1", listen_port))
-server.listen(16)
-while True:
-    conn, _ = server.accept()
-    threading.Thread(target=handle, args=(conn,), daemon=True).start()
-PYEOF
-: > "$OUT/frames.log"
-python3 "$OUT/frame_proxy.py" "$OUT/frames.log" "$PROXY_PORT" "$PORT" &
+"$BIN/proof" frames "$OUT/frames.log" "127.0.0.1:$PROXY_PORT" "127.0.0.1:$PORT" &
 PROXY=$!
 printf 'password123\n' > "$OUT/pw"
 "$D" --listen "127.0.0.1:${PORT}" --media-port 0 --name Hearth --data-dir "$OUT/server" > "$OUT/server.out" 2> "$OUT/server.err" &
@@ -85,11 +37,11 @@ require_running "$SERVER" "the server" "$OUT"
 INV0=$(sed -n 's/^admin invite: //p' "$OUT/server.out")
 run_cli() { local dir="$1"; shift; XDG_DATA_HOME="$dir" "$C" "$URL" "$@"; }
 
-USER_ID=$(run_cli "$OUT/ann" --password-file "$OUT/pw" register ann "$INV0" --device Desktop | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-CID=$(run_cli "$OUT/ann" create-community Club | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-INV=$(run_cli "$OUT/ann" invite "$CID" --uses 5 | python3 -c 'import sys,json; print(json.load(sys.stdin)["code"])')
-BEN_ID=$(run_cli "$OUT/ben" --password-file "$OUT/pw" register ben "$INV" --device Laptop | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-DID=$(run_cli "$OUT/ann" raw '{"n":77,"op":{"t":"OpenDirect","users":["'"$BEN_ID"'"],"name":""}}' | python3 -c 'import sys,json; print(json.loads(sys.stdin.read())["answer"]["id"])')
+run_cli "$OUT/ann" --password-file "$OUT/pw" register ann "$INV0" --device Desktop | json_field id >/dev/null
+CID=$(run_cli "$OUT/ann" create-community Club | json_field id)
+INV=$(run_cli "$OUT/ann" invite "$CID" --uses 5 | json_field code)
+BEN_ID=$(run_cli "$OUT/ben" --password-file "$OUT/pw" register ben "$INV" --device Laptop | json_field id)
+DID=$(run_cli "$OUT/ann" raw '{"n":77,"op":{"t":"OpenDirect","users":["'"$BEN_ID"'"],"name":""}}' | json_field answer.id)
 
 start_display "$OUT/display"
 XVFB=$DISPLAY_PID
@@ -100,18 +52,24 @@ start_window() {
   sleep 3
 }
 open_dm() {
-  xdotool mousemove 25 32 click 1
+  click_at HOME
   sleep 0.6
-  xdotool mousemove 160 78 click 1 sleep 0.5 mousemove 794 24 click 1
+  click_at FIRST_CHAT
+  sleep 0.5
+  click_at MEMBERS_TOGGLE
   sleep 1.5
 }
 send_from_window() {
-  xdotool mousemove 600 680 click 1
+  click_at COMPOSER
   sleep 0.3
   xdotool type --delay 25 "$1"
   sleep 0.2
   xdotool key Return
   sleep 2.5
+}
+
+session_token() {
+  cat "$OUT"/ann/hearth/*/session.json | json_field active.token
 }
 
 start_window
@@ -120,7 +78,7 @@ send_from_window "from window secret"
 run_cli "$OUT/ben" read "$DID" --limit 5 | grep -Fq '"body":"from window secret"'
 echo "PASS window to cli sealed dm"
 
-xdotool mousemove 600 680 click 1
+click_at COMPOSER
 sleep 0.3
 xdotool key Up
 sleep 0.5
@@ -133,9 +91,9 @@ sleep 2.5
 run_cli "$OUT/ben" read "$DID" --limit 5 | grep -Fq '"body":"edited from window secret"'
 echo "PASS window edit sealed dm"
 
-xdotool mousemove 450 630
+point_at LAST_MESSAGE
 sleep 0.5
-xdotool mousemove 1017 555 click 1
+click_at ADD_REACTION
 sleep 0.8
 import -window root "$OUT/window-reaction-picker.png"
 xdotool key Return
@@ -171,23 +129,23 @@ import -window root "$OUT/window-cli.png"
 echo "PASS cli to window sealed dm (screenshot $OUT/window-cli.png)"
 
 kill "$GUI"; sleep 0.6; GUI=""
-TOKEN_BEFORE=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'"$OUT"'/ann/hearth/*/session.json")[0]))["active"]["token"])')
+TOKEN_BEFORE=$(session_token)
 start_window
 open_dm
 import -window root "$OUT/window-reopen.png"
-TOKEN_AFTER=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'"$OUT"'/ann/hearth/*/session.json")[0]))["active"]["token"])')
+TOKEN_AFTER=$(session_token)
 test "$TOKEN_BEFORE" = "$TOKEN_AFTER"
 run_cli "$OUT/ben" read "$DID" --limit 5 | grep -Fq '"body":"from cli secret"'
 echo "PASS window reopen restored channels, history and dm without login"
 
 kill "$GUI"; sleep 0.6; GUI=""
 run_cli "$OUT/ann" whoami > "$OUT/ann-desktop.json"
-ANN_DEVICE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/ann-desktop.json")
-ANN_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/ann-desktop.json")
+ANN_DEVICE=$(json_field device < "$OUT/ann-desktop.json")
+ANN_CODE=$(json_field code < "$OUT/ann-desktop.json")
 start_window
 open_dm
 run_cli "$OUT/ann2" --password-file "$OUT/pw" login ann --device Phone > "$OUT/phone-login.json"
-PHONE_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/phone-login.json")
+PHONE_ID=$(json_field device < "$OUT/phone-login.json")
 sleep 1.5
 import -window root "$OUT/window-before-device-click.png"
 assert_phone_waiting() {
@@ -195,12 +153,12 @@ assert_phone_waiting() {
   test "$(sqlite3 "$OUT/server/hearth.db" "SELECT count(*) FROM letters WHERE to_device_id=$PHONE_ID;")" = 0
 }
 assert_phone_waiting
-xdotool mousemove 160 78 click 1
+click_at FIRST_CHAT
 sleep 0.6
 import -window root "$OUT/window-misplaced-device-click.png"
 assert_phone_waiting
 xdotool key Escape
-xdotool mousemove 200 78 click 1
+click_at APPROVE_DEVICE
 sleep 0.6
 import -window root "$OUT/window-compare-devices.png"
 assert_phone_waiting
@@ -236,38 +194,28 @@ echo "PASS the desktop can read the phone's earlier message after the separate h
 run_cli "$OUT/ann2" read "$DID" --limit 5 > "$OUT/phone-after-confirmation.jsonl"
 grep -Fq '"body":"edited from window secret"' "$OUT/phone-after-confirmation.jsonl"
 grep -Fq '"body":"from cli secret"' "$OUT/phone-after-confirmation.jsonl"
-ORIGINAL_ID=$(python3 - "$OUT/phone-after-confirmation.jsonl" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f:
-    rows = {row["body"]: row for row in map(json.loads, f)}
-for body in ("edited from window secret", "from cli secret"):
-    assert rows[body]["device_confirmed"] is True
-    assert rows[body]["order_confirmed"] is True
-print(rows["edited from window secret"]["id"])
-PY
-)
+check_json "the phone does not confirm both old messages" '
+  all(has("body")) and (
+    map(select(.body == "edited from window secret" or .body == "from cli secret"))
+    | length == 2 and all(.device_confirmed == true and .order_confirmed == true)
+  )' "$OUT/phone-after-confirmation.jsonl"
+ORIGINAL_ID=$(jq -er 'select(.body == "edited from window secret").id' "$OUT/phone-after-confirmation.jsonl")
 run_cli "$OUT/ann2" send "$DID" "from phone secret" > "$OUT/phone-send.json"
 run_cli "$OUT/ann2" reply "$DID" "$ORIGINAL_ID" "reply from phone secret" > "$OUT/phone-reply.json"
-python3 - "$OUT/phone-reply.json" "$DID" "$ORIGINAL_ID" "$PHONE_ID" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f:
-    reply = json.load(f)
-assert [reply["channel"], reply["thread"], reply["device"]] == sys.argv[2:]
-assert reply["sealed"]
-PY
+check_json "the phone's reply is not a sealed answer to the old message" \
+  --arg channel "$DID" --arg thread "$ORIGINAL_ID" --arg device "$PHONE_ID" '
+  length == 1 and (.[0]
+    | .channel == $channel and .thread == $thread and .device == $device and (.sealed | length) > 0)' "$OUT/phone-reply.json"
 run_cli "$OUT/ann2" edit "$DID" "$ORIGINAL_ID" "edited from phone secret" > "$OUT/phone-edit.json"
 run_cli "$OUT/ben" read "$DID" --limit 15 > "$OUT/contact-after-phone-edit.jsonl"
-python3 - "$OUT/contact-after-phone-edit.jsonl" "$ORIGINAL_ID" "$PHONE_ID" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f:
-    rows = list(map(json.loads, f))
-edited, = (row for row in rows if row["id"] == sys.argv[2])
-assert edited["body"] == "edited from phone secret"
-sent, = (row for row in rows if row["body"] == "from phone secret")
-for row in (edited, sent):
-    assert row["device"] == sys.argv[3]
-    assert row["device_confirmed"] is True and row["order_confirmed"] is True
-PY
+check_json "the contact does not confirm what the phone sent and edited" \
+  --arg id "$ORIGINAL_ID" --arg device "$PHONE_ID" '
+  map(select(.id == $id)) as $edited
+  | map(select(.body == "from phone secret")) as $sent
+  | all(has("id") and has("body"))
+    and ($edited | length) == 1 and $edited[0].body == "edited from phone secret" and ($sent | length) == 1
+    and ($edited + $sent | all(.device == $device and .device_confirmed == true and .order_confirmed == true))
+  ' "$OUT/contact-after-phone-edit.jsonl"
 start_window
 open_dm
 sleep 1
@@ -277,11 +225,11 @@ echo "PASS both code checks, readable history, a reply to an old message, and th
 kill "$GUI"; sleep 0.6; GUI=""
 
 run_cli "$OUT/ben2" --password-file "$OUT/pw" login ben --device Tablet > "$OUT/tablet-login.json"
-TABLET_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/tablet-login.json")
-TABLET_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/tablet-login.json")
+TABLET_ID=$(json_field device < "$OUT/tablet-login.json")
+TABLET_CODE=$(json_field code < "$OUT/tablet-login.json")
 run_cli "$OUT/ben" whoami > "$OUT/ben-desktop.json"
-BEN_DEVICE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["device"])' "$OUT/ben-desktop.json")
-BEN_CODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"])' "$OUT/ben-desktop.json")
+BEN_DEVICE=$(json_field device < "$OUT/ben-desktop.json")
+BEN_CODE=$(json_field code < "$OUT/ben-desktop.json")
 run_cli "$OUT/ann" send "$DID" "before tablet vouch" >/dev/null 2> "$OUT/ann-waiting.err"
 sleep 1
 if run_cli "$OUT/ben2" read "$DID" --limit 10 | grep -Fq '"body":"before tablet vouch"'; then
@@ -310,13 +258,13 @@ if grep -Eq '"notice":"(waiting_device|changed_keys)"' "$OUT/ann-after.err"; the
 fi
 run_cli "$OUT/ann" read "$DID" --limit 10 > "$OUT/ann-after-tablet.jsonl"
 run_cli "$OUT/ben2" read "$DID" --limit 10 > "$OUT/tablet-final.jsonl"
-python3 - "$OUT/ann-after-tablet.jsonl" "$OUT/tablet-final.jsonl" <<'PY'
-import json, sys
-for path in sys.argv[1:]:
-    with open(path) as f:
-        row, = (row for row in map(json.loads, f) if row["body"] == "after tablet vouch")
-    assert row["device_confirmed"] is True and row["order_confirmed"] is True
-PY
+for history in ann-after-tablet tablet-final; do
+  check_json "$history does not confirm the message after the vouch" '
+    all(has("body")) and (
+      map(select(.body == "after tablet vouch"))
+      | length == 1 and all(.device_confirmed == true and .order_confirmed == true)
+    )' "$OUT/$history.jsonl"
+done
 echo "PASS a contact sees an honest vouch with no warning and the new device catches up"
 sleep 2
 kill "$SERVER"; wait "$SERVER" 2>/dev/null || true
@@ -330,7 +278,9 @@ start_window
 open_dm
 sleep 1
 import -window root "$OUT/window-tampered.png"
-run_cli "$OUT/ben" read "$DID" --limit 30 | python3 -c 'import sys,json; ms=[json.loads(l) for l in sys.stdin if l.strip()]; bad=[m for m in ms if m["seq"]=='"$SEQ1"'][0]; assert bad["body"]==""; print("PASS tampered sealed text unreadable (screenshot '"$OUT"'/window-tampered.png)")'
+run_cli "$OUT/ben" read "$DID" --limit 30 | check_json "the tampered message is still readable" --argjson seq "$SEQ1" '
+  all(has("seq")) and (map(select(.seq == $seq)) | length > 0 and .[0].body == "")'
+echo "PASS tampered sealed text unreadable (screenshot $OUT/window-tampered.png)"
 
 start_display "$OUT/emoji-display"
 EMOJI_XVFB=$DISPLAY_PID

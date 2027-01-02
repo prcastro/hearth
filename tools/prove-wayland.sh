@@ -16,7 +16,8 @@ if [[ -n $wgpu ]]; then cp "$wgpu" "$OUT/bin/libwgpu_native.so"; fi
 docker build -q -t hearth-wayland-proof "$ROOT/tools/wayland" >/dev/null
 desktop() {
     timeout 240 docker run --rm --init --network none --user "$(id -u):$(id -g)" \
-        -v "$OUT:/out" -v "$ROOT/tools/wayland:/proof:ro" hearth-wayland-proof /proof/desktop.sh "$1"
+        -v "$OUT:/out" -v "$ROOT/tools/wayland:/proof:ro" -v "$ROOT/tools/proof-lib.sh:/proof-lib.sh:ro" \
+        hearth-wayland-proof /proof/desktop.sh "$1"
 }
 desktop /proof/capture.sh
 desktop /proof/app.sh

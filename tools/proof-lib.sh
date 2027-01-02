@@ -6,6 +6,7 @@ build_programs() {
     BLOOD_CC=${BLOOD_CC:-$ROOT/tools/cc}
     export BLOOD_CC
     mkdir -p "$proof_bin"
+    set -- proof proof.main --release "$@"
     while [ "$#" -gt 0 ]; do
         case "$2" in
             hearth.main | hearth_demo.main) "$ROOT/tools/audio-libs.sh" linux ;;
@@ -16,19 +17,35 @@ build_programs() {
 }
 
 free_ports() {
-    python3 -c '
-import socket, sys
-held = []
-while len(held) < int(sys.argv[1]):
-    tcp = socket.create_server(("127.0.0.1", 0))
-    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    held.append((tcp, udp))
-    try:
-        udp.bind(("0.0.0.0", tcp.getsockname()[1]))
-    except OSError:
-        held.pop()
-print(*[tcp.getsockname()[1] for tcp, _ in held])
-' "$1"
+    "$proof_bin/proof" ports "$1"
+}
+
+point_at() {
+    point=$("$proof_bin/proof" position "$1")
+    xdotool mousemove $point
+}
+
+click_at() {
+    point_at "$1"
+    xdotool click 1
+}
+
+make_tone() {
+    ffmpeg -loglevel error -f lavfi -i "sine=frequency=$2:sample_rate=48000:duration=$3" \
+        -af volume=2 -f s16le "$1"
+}
+
+json_field() {
+    jq -ers "if length == 1 then .[0].$1 else error(\"expected one JSON value, not \(length)\") end"
+}
+
+check_json() {
+    claim=$1
+    shift
+    if ! jq -es "$@" >/dev/null; then
+        printf 'FAIL %s\n' "$claim" >&2
+        exit 1
+    fi
 }
 
 require_running() {
