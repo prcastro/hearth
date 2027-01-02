@@ -19,6 +19,51 @@ priv fn s1_token(mut world: World, peer: Peer, name: str) -> wire.Session needs 
     e1_session(frame)?
 }
 
+priv fn s1_offline_cursor(mut world: World, user: wire.Id, token: str) -> u64
+    needs { Ports } fails { Problem } {
+    s1_add_login(mut world, user, token)?
+    let conn = world.open()?
+    let peer = e1_peer(conn)
+    let initial = e1_session(world.ask(peer, .Resume { token: token.clone(), cursor: 0 })?)?
+    let cursor = initial.cursor
+    world.give(.Closed { conn })?
+    cursor
+}
+
+priv fn s1_add_login(mut world: World, user: wire.Id, token: str) needs { Ports } fails { Problem } {
+    let login = store.Login {
+        token_hash: vault.token_hash(token)
+        user
+        device: world.engine.new_id()
+        scopes: access.ALL
+        created_at_ms: world.clock_ms
+        seen_at_ms: world.clock_ms
+    }
+    store.Accounts.add_login(login) catch { e => fail broken(e) }
+}
+
+priv fn s1_mark_of(marks: Vec<wire.ReadMark>, channel: wire.Id, thread: wire.Id) -> Option<wire.ReadMark> {
+    for mark in marks {
+        if mark.channel == channel && mark.thread == thread { return .Some(mark) }
+    }
+    .None
+}
+
+priv fn s1_assert_mark_counts(state: model.State, marks: Vec<wire.ReadMark>) {
+    for mark in marks {
+        let counts = model.unread(state, mark.channel, mark.thread)
+        assert counts.unread == (mark.latest > mark.seq)
+        assert counts.mentions == mark.mentions
+    }
+}
+
+priv fn s1_mention(user: wire.Id) -> str {
+    let body: str = "hey <@"
+    std.text.push_u64(mut body, user.raw)
+    body.push(">")
+    body
+}
+
 priv fn s1_add_channel(mut world: World, community: wire.Community, channel: wire.Channel) -> wire.Community
     needs { Ports } fails { Problem } {
     store.Spaces.put_channel(channel.clone()) catch { e => fail broken(e) }
@@ -142,6 +187,7 @@ test "resume with a cursor replays missed events through current rights and then
             body: "hidden"
             info: .None
         }
+        let _ = store.Messages.add(hidden_message.clone()) catch { e => fail broken(e) }
         let hidden_at = s1_append(world, .Channel(hidden_id), .MessageSent { message: hidden_message }, world.clock_ms)?
         let other_at = s1_append(world, .User(carol.user), .UserChanged { user: s1_user(carol.user) }, world.clock_ms)?
         assert hidden_at > visible_at && other_at > hidden_at
@@ -173,6 +219,7 @@ test "resume with a cursor replays missed events through current rights and then
             }
         })
         assert !saw_hidden
+        assert !frames.any({ frame => wire.encode_frame(frame).contains("hidden") })
         let saw_presence = frames.any({ frame =>
             match frame {
                 .Event { at, event } => {
@@ -306,6 +353,54 @@ test "resume replays more than five hundred events in chunks without gaps" {
                 _ => assert false
             }
         }
+    }
+}
+
+test "resume replays visible events once in order across chunks with hidden entries between" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let carol = world.person("carol")?
+        let _ = world.community([ann.clone(), ben.clone()])?
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, world.clock_ms)?
+        let login_conn = world.open()?
+        let login_peer = e1_peer(login_conn)
+        let login_session = s1_token(mut world, login_peer, "ann")?
+        let token = login_session.token.clone()
+        let cursor_conn = world.open()?
+        let cursor_peer = e1_peer(cursor_conn)
+        let initial = e1_session(world.ask(cursor_peer, .Resume { token: token.clone(), cursor: 0 })?)?
+        let cursor = initial.cursor
+        let expected: Vec<u64> = []
+        for index in 0..690u64 {
+            if index % 23 == 7 {
+                let _ = s1_append(world, .User(carol.user), .UserChanged { user: s1_user(carol.user) }, 10_000 + index)?
+            } else {
+                let at = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, 10_000 + index)?
+                expected.push(at)
+            }
+        }
+        assert expected.len() > RESUME_CHUNK.to_u64()
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let done = world.ask(resume_peer, .Resume { token: token.clone(), cursor })?
+        assert done is .Reply { answer: .Done, .. }
+        let frames = world.take(resume_conn)
+        let replayed: Vec<u64> = []
+        for frame in frames {
+            match frame {
+                .Event { at, event } if at > 0 => {
+                    match event {
+                        .UserChanged { user } => assert user.id == ann.user,
+                        _ => assert false,
+                    }
+                    replayed.push(at)
+                }
+                _ => ()
+            }
+        }
+        assert replayed == expected
     }
 }
 
@@ -568,5 +663,282 @@ test "replaying a message does not show an offline author online" {
         assert !frames.any({ frame => frame is .Reset })
         let shown = state.users.get_cloned(ben.user)
         assert shown is .Some(user) && user.presence == .Offline
+    }
+}
+
+test "resume replays a deleted message without its text" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let cara = world.person("cara")?
+        let community = world.community([ann.clone(), cara.clone()])?
+        let channel = community.channels[0].id
+        let token = "cara-token"
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, world.clock_ms)?
+        let cursor = s1_offline_cursor(mut world, cara.user, token)?
+        world.give(.Closed { conn: cara.conn })?
+        let sent = world.answer(ann, .Send { channel, body: "the door code is 4471", nonce: "delete-me" })?
+        let .Sent { message } = sent else { fail Problem.Broken { reason: "send failed" } }
+        assert world.answer(ann, .Delete { channel, message: message.id })? == .Done
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let done = world.ask(resume_peer, .Resume { token: token.clone(), cursor })?
+        assert done is .Reply { answer: .Done, .. }
+        let frames = world.take(resume_conn)
+        assert !frames.any({ frame => wire.encode_frame(frame).contains("the door code is 4471") })
+        let saw_deleted = frames.any({ frame =>
+            match frame {
+                .Event { at, event: .MessageSent { message: got, .. } } => {
+                    at > 0 && got.id == message.id && got.channel == channel && got.deleted
+                }
+                _ => false,
+            }
+        })
+        assert saw_deleted
+    }
+}
+
+test "resume replays the current text of an edited message" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let cara = world.person("cara")?
+        let community = world.community([ann.clone(), cara.clone()])?
+        let channel = community.channels[0].id
+        let token = "cara-token"
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, world.clock_ms)?
+        let cursor = s1_offline_cursor(mut world, cara.user, token)?
+        world.give(.Closed { conn: cara.conn })?
+        let sent = world.answer(ann, .Send { channel, body: "the old plan", nonce: "edit-me" })?
+        let .Sent { message } = sent else { fail Problem.Broken { reason: "send failed" } }
+        assert world.answer(ann, .Edit { channel, message: message.id, body: "the new plan" })? == .Done
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let done = world.ask(resume_peer, .Resume { token: token.clone(), cursor })?
+        assert done is .Reply { answer: .Done, .. }
+        let frames = world.take(resume_conn)
+        assert !frames.any({ frame => wire.encode_frame(frame).contains("the old plan") })
+        let saw_current = frames.any({ frame =>
+            match frame {
+                .Event { at, event: .MessageSent { message: got, .. } } => {
+                    at > 0 && got.id == message.id && got.body == "the new plan"
+                }
+                _ => false,
+            }
+        })
+        assert saw_current
+        let saw_changed = frames.any({ frame =>
+            match frame {
+                .Event { at, event: .MessageChanged { message: got } } => {
+                    at > 0 && got.id == message.id && got.body == "the new plan"
+                }
+                _ => false,
+            }
+        })
+        assert saw_changed
+    }
+}
+
+test "resume keeps a message nonce and its offline author" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let cara = world.person("cara")?
+        let community = world.community([ann.clone(), cara.clone()])?
+        let channel = community.channels[0].id
+        let token = "cara-token"
+        let _ = s1_append(world, .User(ann.user), .UserChanged { user: s1_user(ann.user) }, world.clock_ms)?
+        let cursor = s1_offline_cursor(mut world, cara.user, token)?
+        world.give(.Closed { conn: cara.conn })?
+        let sent = world.answer(ann, .Send { channel, body: "still here", nonce: "keep-this-nonce" })?
+        let .Sent { message } = sent else { fail Problem.Broken { reason: "send failed" } }
+        let resume_conn = world.open()?
+        let resume_peer = e1_peer(resume_conn)
+        let done = world.ask(resume_peer, .Resume { token: token.clone(), cursor })?
+        assert done is .Reply { answer: .Done, .. }
+        let frames = world.take(resume_conn)
+        let saw_nonce = frames.any({ frame =>
+            match frame {
+                .Event { at, event: .MessageSent { message: got, author, nonce } } => {
+                    at > 0 && got.id == message.id && nonce == "keep-this-nonce"
+                        && author.id == ann.user && author.presence == .Offline
+                }
+                _ => false,
+            }
+        })
+        assert saw_nonce
+    }
+}
+
+test "logged message events hold no message text or sealed text" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let open = community.channels[0].id
+        let first = world.answer(ann, .Send { channel: open, body: "open-original-secret", nonce: "o1" })?
+        let .Sent { message: open_message } = first else { fail Problem.Broken { reason: "send failed" } }
+        assert world.answer(ann, .Edit { channel: open, message: open_message.id, body: "open-edited-secret" })? == .Done
+        assert world.answer(ann, .React { channel: open, message: open_message.id, emoji: "open-reaction-secret" })? == .Done
+        assert world.answer(ann, .Delete { channel: open, message: open_message.id })? == .Done
+
+        let direct = world.made(ann, .OpenDirect { users: [ben.user] })?
+        let sealed_first = "sealed-original-secret"
+        let sealed_second = "sealed-edited-secret"
+        let direct_sent = world.answer(ann, .Send { channel: direct, body: "", sealed: sealed_first.clone(), epoch: 1, nonce: "s1" })?
+        let .Sent { message: sealed_message } = direct_sent else { fail Problem.Broken { reason: "send failed" } }
+        assert world.answer(ann, .Edit { channel: direct, message: sealed_message.id, body: "", sealed: sealed_second.clone(), epoch: 1 })? == .Done
+        let raw: Vec<u8> = Vec.filled(134u64, 1u8)
+        let sealed_emoji = vault.base64url_encode(raw.view_of())
+        assert world.answer(ann, .React { channel: direct, message: sealed_message.id, emoji: sealed_emoji.clone() })? == .Done
+        assert world.answer(ann, .Delete { channel: direct, message: sealed_message.id })? == .Done
+
+        let entries = store.Log.since(0, 1000) catch { e => fail broken(e) }
+        assert entries.any({ entry => entry.audience == .Channel(open) })
+        assert entries.any({ entry => entry.audience == .Channel(direct) })
+        assert !entries.any({ entry =>
+            entry.event.contains("open-original-secret")
+                || entry.event.contains("open-edited-secret")
+                || entry.event.contains("open-reaction-secret")
+                || entry.event.contains(sealed_first)
+                || entry.event.contains(sealed_second)
+                || entry.event.contains(sealed_emoji)
+        })
+    }
+}
+
+test "replay ends with the current mark after a deleted everyone mention" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let token = "ben-token"
+        s1_add_login(mut world, ben.user, token)?
+        let state = model.State.new()
+        let (peer, _) = lp_connect(mut world, token, 0, mut state)?
+        model.open_timeline(mut state, model.ThreadKey { channel, thread: wire.NONE })
+        let root_answer = world.answer(ann, .Send { channel, body: "root", nonce: "r1" })?
+        let .Sent { message: root } = root_answer else { fail Problem.Broken { reason: "send failed" } }
+        lp_deliver(mut state, world.take(peer.conn))
+        model.open_timeline(mut state, model.ThreadKey { channel, thread: root.id })
+        assert world.answer(peer, .Follow { channel, thread: root.id, on: true })? == .Done
+        lp_deliver(mut state, world.take(peer.conn))
+        let cursor = state.cursor
+        world.give(.Closed { conn: peer.conn })?
+        let everyone = world.answer(ann, .Send { channel, thread: root.id, body: "<@everyone>", nonce: "r2", mentions: [community.id] })?
+        let .Sent { message: first } = everyone else { fail Problem.Broken { reason: "send failed" } }
+        let _ = world.answer(ann, .Send { channel, thread: root.id, body: s1_mention(ben.user), nonce: "r3", mentions: [ben.user] })?
+        assert world.answer(ann, .Delete { channel, message: first.id })? == .Done
+        let _ = lp_connect(mut world, token, cursor, mut state)?
+        let marks = world.engine.marks_for(ben.user)?
+        let .Some(thread_mark) = s1_mark_of(marks.clone(), channel, root.id) else {
+            fail Problem.Broken { reason: "missing thread mark" }
+        }
+        assert thread_mark.mentions == 1
+        s1_assert_mark_counts(state, marks)
+    }
+}
+
+test "replay ends with the current mark after everyone is added by an edit" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let token = "ben-token"
+        s1_add_login(mut world, ben.user, token)?
+        let state = model.State.new()
+        let (peer, _) = lp_connect(mut world, token, 0, mut state)?
+        model.open_timeline(mut state, model.ThreadKey { channel, thread: wire.NONE })
+        let root_answer = world.answer(ann, .Send { channel, body: "root", nonce: "r1" })?
+        let .Sent { message: root } = root_answer else { fail Problem.Broken { reason: "send failed" } }
+        lp_deliver(mut state, world.take(peer.conn))
+        model.open_timeline(mut state, model.ThreadKey { channel, thread: root.id })
+        assert world.answer(peer, .Follow { channel, thread: root.id, on: true })? == .Done
+        lp_deliver(mut state, world.take(peer.conn))
+        let cursor = state.cursor
+        world.give(.Closed { conn: peer.conn })?
+        let reply_answer = world.answer(ann, .Send { channel, thread: root.id, body: s1_mention(ben.user), nonce: "r2", mentions: [ben.user] })?
+        let .Sent { message: reply } = reply_answer else { fail Problem.Broken { reason: "send failed" } }
+        let edited: str = s1_mention(ben.user)
+        edited.push(" <@everyone>")
+        assert world.answer(ann, .Edit { channel, message: reply.id, body: edited, mentions: [ben.user, community.id] })? == .Done
+        let _ = lp_connect(mut world, token, cursor, mut state)?
+        let marks = world.engine.marks_for(ben.user)?
+        let .Some(thread_mark) = s1_mark_of(marks.clone(), channel, root.id) else {
+            fail Problem.Broken { reason: "missing thread mark" }
+        }
+        assert thread_mark.mentions == 2
+        s1_assert_mark_counts(state, marks)
+    }
+}
+
+test "replay does not count a main mention twice after another device reads" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let token = "ben-token"
+        s1_add_login(mut world, ben.user, token)?
+        let phone = world.device_of(ben.user)?
+        let state = model.State.new()
+        let (peer, _) = lp_connect(mut world, token, 0, mut state)?
+        model.open_timeline(mut state, model.ThreadKey { channel, thread: wire.NONE })
+        let _ = world.answer(ann, .Send { channel, body: "seed", nonce: "seed-1" })?
+        lp_deliver(mut state, world.take(peer.conn))
+        let cursor = state.cursor
+        world.give(.Closed { conn: peer.conn })?
+        let first = world.answer(ann, .Send { channel, body: s1_mention(ben.user), nonce: "m1", mentions: [ben.user] })?
+        let .Sent { message: first_message } = first else { fail Problem.Broken { reason: "send failed" } }
+        assert world.answer(phone, .MarkRead { channel, seq: first_message.seq })? == .Done
+        let _ = world.answer(ann, .Send { channel, body: s1_mention(ben.user), nonce: "m2", mentions: [ben.user] })?
+        let _ = lp_connect(mut world, token, cursor, mut state)?
+        let marks = world.engine.marks_for(ben.user)?
+        let .Some(main_mark) = s1_mark_of(marks.clone(), channel, wire.NONE) else {
+            fail Problem.Broken { reason: "missing main mark" }
+        }
+        assert main_mark.mentions == 1
+        s1_assert_mark_counts(state, marks)
+    }
+}
+
+test "replay stops following a thread unfollowed on another device" {
+    provide { Memory } {
+        let world = World.new()?
+        let ann = world.person("ann")?
+        let ben = world.person("ben")?
+        let community = world.community([ann.clone(), ben.clone()])?
+        let channel = community.channels[0].id
+        let token = "ben-token"
+        s1_add_login(mut world, ben.user, token)?
+        let phone = world.device_of(ben.user)?
+        let state = model.State.new()
+        let (peer, _) = lp_connect(mut world, token, 0, mut state)?
+        model.open_timeline(mut state, model.ThreadKey { channel, thread: wire.NONE })
+        let root_answer = world.answer(ann, .Send { channel, body: "root", nonce: "r1" })?
+        let .Sent { message: root } = root_answer else { fail Problem.Broken { reason: "send failed" } }
+        lp_deliver(mut state, world.take(peer.conn))
+        let thread_key = model.ThreadKey { channel, thread: root.id }
+        model.open_timeline(mut state, thread_key)
+        assert world.answer(peer, .Follow { channel, thread: root.id, on: true })? == .Done
+        lp_deliver(mut state, world.take(peer.conn))
+        let _ = world.answer(ann, .Send { channel, thread: root.id, body: "reply", nonce: "r2" })?
+        lp_deliver(mut state, world.take(peer.conn))
+        let cursor = state.cursor
+        world.give(.Closed { conn: peer.conn })?
+        assert world.answer(phone, .Follow { channel, thread: root.id, on: false })? == .Done
+        let _ = lp_connect(mut world, token, cursor, mut state)?
+        let marks = world.engine.marks_for(ben.user)?
+        s1_assert_mark_counts(state, marks)
+        let .Some(thread_mark) = state.read_marks.get_cloned(thread_key) else {
+            fail Problem.Broken { reason: "missing unfollowed mark" }
+        }
+        assert !thread_mark.following
     }
 }
